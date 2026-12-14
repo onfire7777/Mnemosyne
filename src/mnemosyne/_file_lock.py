@@ -16,6 +16,20 @@ _process_holds: dict[str, SimpleNamespace] = {}
 _process_holds_lock = threading.Lock()
 
 
+FileStamp = tuple[int, int, int, int, int]
+
+
+def file_stamp(file: Path | int, *, private: bool = False) -> FileStamp | None:
+    """Compare atomic replacements and in-place writes using the path or the file we read."""
+    try:
+        stat = os.stat(file)
+    except FileNotFoundError:
+        return None
+    if private and os.name != "nt" and stat.st_mode & 0o077:
+        return None
+    return stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size
+
+
 @contextmanager
 def process_shared_file_lock(path: Path) -> Iterator[None]:
     """exclusive_file_lock taken once per process: nested and concurrent entries by its threads share it.

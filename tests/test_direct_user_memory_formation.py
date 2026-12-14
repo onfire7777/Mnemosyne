@@ -27,6 +27,25 @@ def source(engine, content, **kwargs):
     ))
 
 
+def test_projection_with_legacy_positional_only_owner_filter_preserves_custody():
+    class LegacyStore(LocalMemoryEngine):
+        def knowledge_source_batch(
+            self, tenant_id, branch="main", user_id=None, /, *, collection="assertions",
+            entity_bearing=False, after="", limit=256,
+        ):
+            return super().knowledge_source_batch(
+                tenant_id, branch, user_id=user_id, collection=collection,
+                entity_bearing=entity_bearing, after=after, limit=limit,
+            )
+
+    engine = LegacyStore()
+    cid = source(engine, "I live in Paris.")
+    result = project_direct_user_memory(engine, "t", cid)
+    [fact] = engine.export_tenant("t")["assertions"]
+    assert result["assertion_ids"] == [fact["id"]]
+    assert (fact["user_id"], fact["object"], fact["source_evidence_cids"]) == ("alice", "Paris", [cid])
+
+
 @pytest.mark.parametrize("text,predicate,obj", [
     ("I live in Paris.", "residence", "Paris"),
     ("I prefer concise answers.", "prefer", "concise answers"),

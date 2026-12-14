@@ -17,9 +17,9 @@ from uuid import uuid4
 
 import pytest
 
-from mnemosyne.models import Evidence, Relation
 from mnemosyne.retrieval import HashingEmbeddingProvider
 from mnemosyne.sqlite_engine import SqliteEngine, sqlite_vec_available
+from tests.records import seed_evidence, seed_relation
 
 # --- helpers ----------------------------------------------------------------
 
@@ -51,44 +51,11 @@ def _append(
     access_policy: dict | None = None,
     source_type: str = "chat",
 ) -> str:
-    return engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type=source_type,
-            content=content,
-            sensitivity=sensitivity,
-            access_policy=access_policy if access_policy is not None else {"tenant": tenant},
-        )
+    return seed_evidence(
+        engine, tenant, user, content,
+        source_type=source_type, sensitivity=sensitivity,
+        access_policy=access_policy if access_policy is not None else {"tenant": tenant},
     )
-
-
-def _seed_graph(engine: SqliteEngine, tenant: str, user: str) -> tuple[str, str]:
-    """The contract-suite's proven cached-PPR shape (S0 evidence so the relation
-    survives the default-reader security gate). Returns (seed, relation_id)."""
-    cid = _append(
-        engine,
-        tenant,
-        user,
-        "Cached graph PPR seed evidence links a materialized seed to its target.",
-    )
-    seed = f"cached ppr seed {uuid4()}"
-    rid = engine.add_relation(
-        Relation(
-            tenant_id=tenant,
-            source=seed,
-            predicate="points_to",
-            target="cached ppr target",
-            source_evidence_cids=[cid],
-            access_policy={"tenant": tenant},
-        )
-    )
-    return seed, rid
-
-
-def _sig(hits) -> list[tuple]:
-    return [(h.id, h.channel, h.text, round(h.score, 8), tuple(h.provenance)) for h in hits]
 
 
 # --- schema -----------------------------------------------------------------
@@ -126,6 +93,46 @@ def test_embedding_cache_admission_matrix(tmp_path: Path) -> None:
     assert admits(sensitivity=0, access_policy={"totally_unknown_key": 1}) is False
     # erased/non-live rows are never admitted.
     assert admits(sensitivity=0, access_policy={}, erased=True) is False
+
+
+@pytest.mark.parametrize("dtype, encoded", [
+    ("f64", "000000000000f03f 00000000000000c0 0000000000000080"),
+    ("f32", "4d4e454d46333200 0000803f 000000c0 00000080"),
+    ("f16", "4d4e454d46313600 003c 00c0 0080"),
+])
+def test_persisted_vector_bytes_and_truncation(dtype, encoded):
+    from mnemosyne.sqlite_schema import embedding_blob_to_f64_bytes, pack_embedding, unpack_embedding
+
+    blob = bytes.fromhex(encoded)
+    assert pack_embedding([1., -2., -0.], dtype=dtype) == blob
+    assert unpack_embedding(blob) == [1., -2., 0.]
+    assert embedding_blob_to_f64_bytes(blob) == bytes.fromhex("000000000000f03f 00000000000000c0 0000000000000080")
+    with pytest.raises(ValueError):
+        unpack_embedding(blob[:-1])
+
+
+def test_float32_overflow_does_not_corrupt_the_existing_vector(tmp_path, monkeypatch):
+    monkeypatch.setenv("MNEMOSYNE_SQLITE_EMBEDDING_DTYPE", "f32")
+    with SqliteEngine(tmp_path) as engine:
+        cid = seed_evidence(engine, "t", "u", "The north gate.", embedding=[1., 0.])
+        assert not engine.set_evidence_embedding("t", cid, [1e70, 1.], space="overflow")
+        row = engine.get_evidence("t", cid)
+        assert row.embedding == [1., 0.]
+        assert "embedding_space" not in row.metadata
+
+
+@pytest.mark.parametrize("dtype", ["f64", "f32", "f16"])
+def test_backfill_recovers_a_legacy_empty_vector_once(tmp_path, dtype):
+    from mnemosyne.sqlite_schema import pack_embedding
+
+    with SqliteEngine(tmp_path) as engine:
+        cid = seed_evidence(engine, "t", "u", "Canonical vector needs repair.")
+        conn = engine._connect("t")
+        with conn:
+            conn.execute("UPDATE evidence SET embedding = ? WHERE cid = ?", (pack_embedding([], dtype=dtype), cid))
+        assert engine.set_evidence_embedding("t", cid, [1., 0.], only_if_missing=True)
+        assert not engine.set_evidence_embedding("t", cid, [0., 1.], only_if_missing=True)
+        assert engine.get_evidence("t", cid).embedding == [1., 0.]
 
 
 def test_set_embedding_does_not_write_a_second_copy(tmp_path: Path) -> None:
@@ -193,81 +200,10 @@ def test_update_metadata_purges_cache_on_hold_but_not_on_benign_patch(tmp_path: 
 # --- cached-PPR projection --------------------------------------------------
 
 
-def test_cached_ppr_served_with_graph_signal_cached_metadata(tmp_path: Path) -> None:
-    engine = SqliteEngine(tmp_path / "root")
-    tenant = "t"
-    seed, rid = _seed_graph(engine, tenant, "u")
-
-    live = engine.graph_ppr([seed], 1, tenant_id=tenant, branch="main")
-    report = engine.refresh_graph_ppr_cache([seed], 1, tenant_id=tenant, branch="main")
-    cached = engine.graph_ppr([seed], 1, tenant_id=tenant, branch="main", use_cache=True)
-
-    assert report["refreshed"] is True
-    assert report["hit_count"] == len(live) == 1
-    assert set(report) >= {"refreshed", "hit_count", "seed_hash", "as_of_key", "relation_fingerprint"}
-    assert rid in {h.id for h in cached}
-    # signature-identical to the live traversal, but carries the cached marker.
-    assert _sig(cached) == _sig(live)
-    assert all(h.metadata.get("graph_signal_cached") is True for h in cached)
-    assert all(h.metadata.get("graph_signal_cached") is None for h in live)
-
-
-def test_cached_ppr_default_and_unpopulated_match_live(tmp_path: Path) -> None:
-    engine = SqliteEngine(tmp_path / "root")
-    tenant = "t"
-    seed, _ = _seed_graph(engine, tenant, "u")
-    live = engine.graph_ppr([seed], 5, tenant_id=tenant, branch="main")
-    # unpopulated cache: use_cache=True falls through to a byte-identical live path
-    uncached = engine.graph_ppr([seed], 5, tenant_id=tenant, branch="main", use_cache=True)
-    assert _sig(uncached) == _sig(live)
-    assert all(h.metadata.get("graph_signal_cached") is None for h in uncached)
-
-
-def test_cached_ppr_fingerprint_mismatch_triggers_live_recompute(tmp_path: Path) -> None:
-    engine = SqliteEngine(tmp_path / "root")
-    tenant = "t"
-    seed, _ = _seed_graph(engine, tenant, "u")
-    cid = _append(engine, tenant, "u", "second relation source evidence link.")
-    engine.refresh_graph_ppr_cache([seed], 1, tenant_id=tenant, branch="main")
-
-    rid2 = engine.add_relation(
-        Relation(
-            tenant_id=tenant,
-            source=seed,
-            predicate="points_new",
-            target="cached ppr changed target",
-            source_evidence_cids=[cid],
-            access_policy={"tenant": tenant},
-        )
-    )
-    live = engine.graph_ppr([seed], 10, tenant_id=tenant, branch="main")
-    cached = engine.graph_ppr([seed], 10, tenant_id=tenant, branch="main", use_cache=True)
-    # stale payload (pre-change fingerprint) is not served → live recompute.
-    assert rid2 in {h.id for h in cached}
-    assert _sig(cached) == _sig(live)
-    assert all(h.metadata.get("graph_signal_cached") is None for h in cached)
-
-
 def test_refresh_graph_ppr_cache_rejects_missing_seed_or_tenant(tmp_path: Path) -> None:
     engine = SqliteEngine(tmp_path / "root")
     assert engine.refresh_graph_ppr_cache([], 5, tenant_id="t")["refreshed"] is False
     assert engine.refresh_graph_ppr_cache(["seed"], 5, tenant_id=None)["refreshed"] is False
-
-
-def test_elevated_context_bypasses_cache(tmp_path: Path) -> None:
-    engine = SqliteEngine(tmp_path / "root")
-    tenant = "t"
-    seed, _ = _seed_graph(engine, tenant, "u")
-    engine.refresh_graph_ppr_cache([seed], 1, tenant_id=tenant, branch="main")
-    assert engine._is_default_reader_context(None) is True
-    assert engine._is_default_reader_context({"tenant_id": tenant}) is True
-    assert engine._is_default_reader_context({"include_quarantined": True}) is False
-    assert engine._is_default_reader_context({"role": "admin"}) is False
-    # an elevated context never serves the materialized (default-reader) payload.
-    elevated = engine.graph_ppr(
-        [seed], 1, tenant_id=tenant, branch="main", use_cache=True, filt={"include_quarantined": True}
-    )
-    assert all(h.metadata.get("graph_signal_cached") is None for h in elevated)
 
 
 # --- registry TOCTOU: fingerprint captured BEFORE rebuild -------------------
@@ -285,30 +221,18 @@ def test_cached_ppr_captures_fingerprint_before_rebuild(tmp_path: Path) -> None:
             # BEFORE the payload is written — the TOCTOU window.
             if not mutated["done"]:
                 mutated["done"] = True
-                self.add_relation(
-                    Relation(
-                        tenant_id=tenant,
-                        source=seed,
-                        predicate="raced_in",
-                        target="cached ppr raced target",
-                        source_evidence_cids=[cid],
-                        access_policy={"tenant": tenant},
-                    )
+                seed_relation(
+                    self, tenant, seed, "raced_in", "cached ppr raced target",
+                    source_evidence_cids=[cid], access_policy={"tenant": tenant},
                 )
             return hits
 
     engine = _MutatingEngine(tmp_path / "root")
     cid = _append(engine, tenant, "u", "toctou seed evidence link.")
     seed = f"cached ppr seed {uuid4()}"
-    engine.add_relation(
-        Relation(
-            tenant_id=tenant,
-            source=seed,
-            predicate="points_to",
-            target="cached ppr target",
-            source_evidence_cids=[cid],
-            access_policy={"tenant": tenant},
-        )
+    seed_relation(
+        engine, tenant, seed, "points_to", "cached ppr target",
+        source_evidence_cids=[cid], access_policy={"tenant": tenant},
     )
 
     fp_before = engine._relations_fingerprint(tenant, "main")

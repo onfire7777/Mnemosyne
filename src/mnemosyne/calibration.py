@@ -44,7 +44,7 @@ class CalibrationExample:
 
     @classmethod
     def from_mapping(cls, row: dict[str, Any]) -> "CalibrationExample":
-        if "confidence" not in row:
+        if not isinstance(row, Mapping) or "confidence" not in row:
             raise ValueError("calibration example requires confidence")
         if "correct" not in row:
             raise ValueError("calibration example requires correct")
@@ -55,9 +55,9 @@ class CalibrationExample:
         correct = row["correct"]
         if type(correct) is not bool:
             raise ValueError("calibration example correct must be a JSON boolean")
-        prediction_set_size = int(row.get("prediction_set_size", 1))
-        if prediction_set_size < 0:
-            raise ValueError("calibration example prediction_set_size must be non-negative")
+        prediction_set_size = row.get("prediction_set_size", 1)
+        if type(prediction_set_size) is not int or prediction_set_size < 0:
+            raise ValueError("calibration example prediction_set_size must be a non-negative integer")
         return cls(
             confidence=confidence,
             correct=correct,
@@ -91,6 +91,8 @@ class CalibrationTuneResult:
 
 def _is_finite_number(value: Any) -> bool:
     """Reject booleans and nonnumeric/nonfinite values before any clipping."""
+    if type(value) is float:
+        return math.isfinite(value)
     if isinstance(value, bool) or not isinstance(value, Real):
         return False
     try:
@@ -99,14 +101,21 @@ def _is_finite_number(value: Any) -> bool:
         return False
 
 
-def _has_valid_calibration(calibration: CalibrationSet) -> bool:
-    return (
-        isinstance(calibration.scores, (list, tuple))
-        and bool(calibration.scores)
-        and _is_finite_number(calibration.target_coverage)
-        and 0.0 <= calibration.target_coverage <= 1.0
-        and all(_is_finite_number(score) for score in calibration.scores)
-    )
+def valid_conformal_threshold(calibration: CalibrationSet) -> float | None:
+    """Fit once per decision or training batch. No threshold can admit an invalid set."""
+    scores, coverage = calibration.scores, calibration.target_coverage
+    if not (isinstance(scores, (list, tuple)) and scores and _is_finite_number(coverage) and 0 <= coverage <= 1):
+        return None
+    index = min(len(scores) - 1, max(0, int((len(scores) + 1) * (1.0 - coverage)) - 1))
+    if type(scores) is list and len(scores) >= 64:
+        from mnemosyne.text import NATIVE
+        select = getattr(NATIVE, "conformal_score", None)
+        if select is not None and (score := select(scores, index)) is not None:
+            return score
+    if not all(map(_is_finite_number, scores)):
+        return None
+    # Clipping is monotone, so it suffices to clip the selected value.
+    return max(0.0, min(1.0, sorted(scores)[index]))
 
 
 def conformal_threshold(calibration: CalibrationSet) -> float:
@@ -117,12 +126,18 @@ def conformal_threshold(calibration: CalibrationSet) -> float:
     answered memories clear the bar. An empty calibration set returns ``1.0``,
     which makes the system abstain on everything (fail-closed metacognition).
     """
-    if not _has_valid_calibration(calibration):
-        return 1.0
-    bounded = sorted(max(0.0, min(1.0, score)) for score in calibration.scores)
-    alpha = 1.0 - calibration.target_coverage
-    index = min(len(bounded) - 1, max(0, int((len(bounded) + 1) * alpha) - 1))
-    return bounded[index]
+    threshold = valid_conformal_threshold(calibration)
+    return 1.0 if threshold is None else threshold
+
+
+def abstain_at_threshold(
+    confidence: float, threshold: float | None, prediction_set_size: int, max_set_size: int = 3,
+) -> bool:
+    return (
+        threshold is None or not _is_finite_number(confidence)
+        or type(prediction_set_size) is not int or type(max_set_size) is not int
+        or not 0 < prediction_set_size <= max_set_size or confidence < threshold
+    )
 
 
 def should_abstain(confidence: float, calibration: CalibrationSet, prediction_set_size: int = 1, max_set_size: int = 3) -> bool:
@@ -132,16 +147,7 @@ def should_abstain(confidence: float, calibration: CalibrationSet, prediction_se
     ``max_set_size`` (the evidence is too thin or too ambiguous), or when the
     calibrated ``confidence`` falls below :func:`conformal_threshold`.
     """
-    if (
-        not _has_valid_calibration(calibration)
-        or not _is_finite_number(confidence)
-        or type(prediction_set_size) is not int
-        or type(max_set_size) is not int
-        or prediction_set_size <= 0
-        or prediction_set_size > max_set_size
-    ):
-        return True
-    return confidence < conformal_threshold(calibration)
+    return abstain_at_threshold(confidence, valid_conformal_threshold(calibration), prediction_set_size, max_set_size)
 
 
 def nonconformity_score(confidence: float) -> float:
@@ -166,9 +172,9 @@ def conformal_prediction_set(
     signals that no candidate is supported strongly enough, so the caller should
     abstain rather than guess.
     """
-    if not _has_valid_calibration(calibration):
+    threshold = valid_conformal_threshold(calibration)
+    if threshold is None:
         return []
-    threshold = conformal_threshold(calibration)
     # Compare confidences directly: subtracting them from 1 can round distinct
     # values to the same nonconformity score and admit a below-threshold label.
     chosen = [
@@ -354,43 +360,46 @@ def tune_calibration_set(
     ``ok`` only when every gate passes, so an under-powered or poorly separated
     calibration set fails closed instead of silently shipping.
     """
-    target_coverage = max(0.0, min(1.0, target_coverage))
-    min_empirical_coverage = (
-        max(0.0, target_coverage - 0.05)
-        if min_empirical_coverage is None
-        else max(0.0, min(1.0, min_empirical_coverage))
-    )
-    correct_examples = [example for example in examples if example.correct]
-    incorrect_examples = [example for example in examples if not example.correct]
-    calibration = CalibrationSet(
-        tenant_id=tenant_id,
-        memory_type=memory_type,
-        scores=[example.confidence for example in correct_examples],
-        target_coverage=target_coverage,
-    )
-    threshold = conformal_threshold(calibration)
-    accepted = [
-        example
-        for example in examples
-        if not should_abstain(
-            example.confidence,
-            calibration,
-            prediction_set_size=example.prediction_set_size,
-            max_set_size=max_prediction_set_size,
-        )
-    ]
-    accepted_correct = [example for example in accepted if example.correct]
-    accepted_incorrect = [example for example in accepted if not example.correct]
-    correct_coverage = len(accepted_correct) / len(correct_examples) if correct_examples else 0.0
-    false_accept_rate = len(accepted_incorrect) / len(incorrect_examples) if incorrect_examples else 0.0
-    abstention_rate = 1.0 - (len(accepted) / len(examples)) if examples else 1.0
+    if min_empirical_coverage is None and _is_finite_number(target_coverage):
+        min_empirical_coverage = max(0.0, target_coverage - 0.05)
+    for name, value in (
+        ("target_coverage", target_coverage), ("min_empirical_coverage", min_empirical_coverage),
+        ("max_false_accept_rate", max_false_accept_rate),
+    ):
+        if not _is_finite_number(value) or not 0 <= value <= 1:
+            raise ValueError(f"{name} must be a finite probability")
+    for name, count in (
+        ("min_examples", min_examples), ("min_correct", min_correct), ("min_incorrect", min_incorrect),
+        ("max_prediction_set_size", max_prediction_set_size),
+    ):
+        if type(count) is not int or count < 0:
+            raise ValueError(f"{name} must be a non-negative integer")
+    scores = [ex.confidence for ex in examples if ex.correct is True]
+    correct, incorrect = len(scores), len(examples) - len(scores)
+    calibration = CalibrationSet(tenant_id, memory_type, scores, target_coverage)
+    threshold = valid_conformal_threshold(calibration)
     failures: list[str] = []
+    accepted_correct = accepted_incorrect = 0
+    for ex in examples:
+        if (type(ex.correct) is not bool or not _is_finite_number(ex.confidence)
+                or type(ex.prediction_set_size) is not int or ex.prediction_set_size < 0):
+            failures.append("invalid calibration example")
+            break
+        if not abstain_at_threshold(ex.confidence, threshold, ex.prediction_set_size, max_prediction_set_size):
+            if ex.correct:
+                accepted_correct += 1
+            else:
+                accepted_incorrect += 1
+    accepted = accepted_correct + accepted_incorrect
+    correct_coverage = accepted_correct / correct if correct else 0.0
+    false_accept_rate = accepted_incorrect / incorrect if incorrect else 0.0
+    abstention_rate = 1.0 - (accepted / len(examples)) if examples else 1.0
     if len(examples) < min_examples:
         failures.append(f"example count {len(examples)} is below required minimum {min_examples}")
-    if len(correct_examples) < min_correct:
-        failures.append(f"correct example count {len(correct_examples)} is below required minimum {min_correct}")
-    if len(incorrect_examples) < min_incorrect:
-        failures.append(f"incorrect example count {len(incorrect_examples)} is below required minimum {min_incorrect}")
+    if correct < min_correct:
+        failures.append(f"correct example count {correct} is below required minimum {min_correct}")
+    if incorrect < min_incorrect:
+        failures.append(f"incorrect example count {incorrect} is below required minimum {min_incorrect}")
     if correct_coverage < min_empirical_coverage:
         failures.append(
             f"empirical correct coverage {correct_coverage:.6f} is below required minimum {min_empirical_coverage:.6f}"
@@ -399,16 +408,18 @@ def tune_calibration_set(
         failures.append(
             f"false accept rate {false_accept_rate:.6f} exceeds allowed maximum {max_false_accept_rate:.6f}"
         )
+    if threshold is None and not failures:
+        failures.append("calibration requires correct examples")
     return CalibrationTuneResult(
         calibration=calibration,
-        threshold=threshold,
+        threshold=1.0 if threshold is None else threshold,
         metrics={
             "examples": len(examples),
-            "correct_examples": len(correct_examples),
-            "incorrect_examples": len(incorrect_examples),
-            "accepted": len(accepted),
-            "accepted_correct": len(accepted_correct),
-            "accepted_incorrect": len(accepted_incorrect),
+            "correct_examples": correct,
+            "incorrect_examples": incorrect,
+            "accepted": accepted,
+            "accepted_correct": accepted_correct,
+            "accepted_incorrect": accepted_incorrect,
             "correct_coverage": correct_coverage,
             "false_accept_rate": false_accept_rate,
             "abstention_rate": abstention_rate,
@@ -749,16 +760,11 @@ def calibrate_retrieval_decision_confidence(
     support_threshold: float = 2.0 / 3.0,
     top_score_strength: float = 1.0,
 ) -> float:
-    """Return answer confidence for multi-hit retrieval packets.
+    """Estimate how well the returned evidence supports an answer.
 
-    The value always means one thing: how well the returned evidence supports an
-    answer. It is non-decreasing in ``evidence_quality`` and ``query_support_score``.
-    - Supported queries (``query_support_score >= support_threshold``): scales with
-      ``evidence_quality``, excess query-term coverage and top-hit score strength,
-      compressed smoothly towards 0.95 instead of a flat clamp.
-    - Low-support queries (``query_support_score < support_threshold``): the packet
-      abstains, so confidence stays near zero (at most 0.05), matching the few-hit
-      branch of ``_confidence`` and the other abstention caps.
+    Below the support threshold, both source quality and term coverage scale
+    the five-percent abstention ceiling. Above it, confidence increases with
+    quality, excess coverage and top-hit strength and approaches 0.95 smoothly.
     """
     eq = _bounded_unit(evidence_quality, default=0.0)
     qs = _bounded_unit(query_support_score, default=0.0)
@@ -766,7 +772,7 @@ def calibrate_retrieval_decision_confidence(
     thresh = max(0.05, min(0.95, float(support_threshold)))
 
     if qs < thresh:
-        return min(eq, 0.05 * qs / thresh)
+        return 0.05 * qs * eq
 
     support_excess = (qs - thresh) / max(1.0 - thresh, 0.01)
     # Smooth monotone scaling (replaces fixed 1.48x overconfidence multiplier)
@@ -778,9 +784,9 @@ def calibrate_retrieval_decision_confidence(
     return 0.8 + 0.15 * (1.0 - math.exp(-(raw - 0.8) / 0.15))
 
 
-def _is_neural_rerank_metadata(metadata: Mapping[str, Any] | None) -> bool:
+def is_neural_rerank_metadata(metadata: Mapping[str, Any] | None) -> bool:
     """Return True when hit metadata carries neural cross-encoder/reranker provenance."""
-    if not isinstance(metadata, Mapping):
+    if type(metadata) is not dict and not isinstance(metadata, Mapping):
         return False
     if "rerank_is_neural" in metadata:
         return metadata.get("rerank_is_neural") is True
@@ -802,7 +808,7 @@ def resolve_neural_rerank_logit(
     metadata: Mapping[str, Any] | None, *, hit_score: Any = None
 ) -> float | None:
     """Resolve a finite neural cross-encoder logit from hit metadata or score."""
-    if not _is_neural_rerank_metadata(metadata):
+    if not is_neural_rerank_metadata(metadata):
         return None
     assert metadata is not None
     score_kind = str(metadata.get("rerank_score_kind") or "similarity").strip().lower()
@@ -832,7 +838,7 @@ def neural_rerank_margin_signal(hits: Sequence[Any]) -> dict[str, Any]:
 
     for hit in hits[:5]:
         meta = getattr(hit, "metadata", None)
-        if not isinstance(meta, Mapping) or not _is_neural_rerank_metadata(meta):
+        if not is_neural_rerank_metadata(meta):
             continue
         has_neural = True
         score_kind = str(meta.get("rerank_score_kind") or "similarity").strip().lower()
@@ -844,10 +850,7 @@ def neural_rerank_margin_signal(hits: Sequence[Any]) -> dict[str, Any]:
             if not _is_finite_number(raw_val):
                 has_nonfinite = True
             else:
-                if score_kind == "logit":
-                    logits.append(float(raw_val))
-                else:
-                    raws.append(float(raw_val))
+                (logits if score_kind == "logit" else raws).append(float(raw_val))
 
         sim_present = "rerank_score" in meta and meta["rerank_score"] is not None
         if sim_present:
@@ -862,12 +865,7 @@ def neural_rerank_margin_signal(hits: Sequence[Any]) -> dict[str, Any]:
         hit_score = getattr(hit, "score", None)
         if hit_score is not None and not _is_finite_number(hit_score):
             has_nonfinite = True
-        elif (
-            not raw_present
-            and not sim_present
-            and hit_score is not None
-            and _is_finite_number(hit_score)
-        ):
+        elif not raw_present and not sim_present and hit_score is not None:
             if score_kind == "logit":
                 logits.append(_derive_neural_logit(float(hit_score)))
             else:
@@ -912,40 +910,26 @@ def calibrate_neural_margin_confidence(
     isotonic_calibrator: IsotonicCalibrator | None = None,
 ) -> tuple[float, dict[str, Any]]:
     """Fail closed on non-finite neural scores and cap negative-margin neural hits without inflating positives."""
-    base = _bounded_unit(base_confidence, default=0.0)
-    signal = neural_rerank_margin_signal(hits)
+    return apply_neural_margin(neural_rerank_margin_signal(hits), base_confidence, isotonic_calibrator)
+
+
+def apply_neural_margin(
+    signal: dict[str, Any], base_confidence: float, isotonic_calibrator: IsotonicCalibrator | None,
+) -> tuple[float, dict[str, Any]]:
+    """Apply an already computed margin without rescanning the hit list."""
     if signal["has_nonfinite"]:
         return 0.0, {**signal, "calibrated_applied": True, "reason": "nonfinite_neural_score"}
-    if not signal["has_neural"]:
+    base = _bounded_unit(base_confidence, default=0.0)
+    logit, sim, raw = signal["top_logit"], signal["top_sim"], signal["top_raw"]
+    if logit is not None and logit < 0.0:
+        score, reason = signal["p_ce"], "negative_logit"
+    elif signal["score_kind"] != "logit" and sim is not None and (sim < 0.35 or (raw is not None and raw < 0.0)):
+        score, reason = max(0.0, min(1.0, sim)), "negative_similarity_margin"
+    else:
         return base, {**signal, "calibrated_applied": False}
-
-    if signal["score_kind"] == "logit" and signal["top_logit"] is not None:
-        top_logit = float(signal["top_logit"])
-        if top_logit < 0.0:
-            p_ce = float(signal["p_ce"])
-            p_cal = isotonic_calibrator.predict(p_ce) if isotonic_calibrator is not None else p_ce
-            capped = min(base, max(0.0, min(1.0, 0.85 * p_cal)))
-            return capped, {
-                **signal,
-                "p_cal": p_cal,
-                "calibrated_applied": True,
-                "reason": "negative_logit",
-            }
-    elif signal["score_kind"] != "logit" and signal["top_sim"] is not None:
-        top_sim = float(signal["top_sim"])
-        top_raw = signal["top_raw"]
-        if top_sim < 0.35 or (top_raw is not None and float(top_raw) < 0.0):
-            p_raw = max(0.0, min(1.0, top_sim))
-            p_cal = isotonic_calibrator.predict(p_raw) if isotonic_calibrator is not None else p_raw
-            capped = min(base, max(0.0, min(1.0, 0.85 * p_cal)))
-            return capped, {
-                **signal,
-                "p_cal": p_cal,
-                "calibrated_applied": True,
-                "reason": "negative_similarity_margin",
-            }
-
-    return base, {**signal, "calibrated_applied": False}
+    p_cal = isotonic_calibrator.predict(score) if isotonic_calibrator is not None else score
+    capped = min(base, max(0.0, min(1.0, 0.85 * p_cal)))
+    return capped, {**signal, "p_cal": p_cal, "calibrated_applied": True, "reason": reason}
 
 
 def fit_isotonic_calibrator_from_examples(

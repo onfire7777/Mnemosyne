@@ -14,7 +14,7 @@ import re
 from typing import Any, Literal
 
 from mnemosyne.ids import new_id
-from mnemosyne.models import dt_to_json, parse_dt, utc_now
+from mnemosyne.models import dt_to_json, parse_dt, snapshot_value, utc_now
 
 KnowledgePageStatus = Literal["active", "stale", "retired", "archived", "draft"]
 EMPTY_PAGE_NOTICE = "No content yet."
@@ -73,18 +73,29 @@ def scrub_automatic_pages(records: list[dict[str, Any]], affected_cids: set[str]
     automatic = [r for r in records if (r.get("maintenance") or {}).get("schema") == "mnemosyne.automatic-knowledge/v1"]
     affected = {r["page_id"] for r in automatic if affected_cids is None or
                 set(r.get("source_evidence_cids") or []).intersection(affected_cids)}
-    while True:
-        paths = {r["path"] for r in automatic if r["page_id"] in affected}
-        expanded = affected | {r["page_id"] for r in automatic if any(
-            link.get("path") in paths for link in r["maintenance"].get("related_topics", []))}
-        if expanded == affected:
-            break
-        affected = expanded
+    if not affected:
+        return []
+    if len(affected) < len(automatic):
+        # Revocation travels from a topic to pages which name it. Visit each link once,
+        # including cycles and paths shared across owners.
+        backlinks: dict[str, list[dict[str, Any]]] = {}
+        pending = []
+        for page in automatic:
+            if page["page_id"] in affected:
+                pending.append(page["path"])
+            else:
+                for link in page["maintenance"].get("related_topics", []):
+                    backlinks.setdefault(link.get("path"), []).append(page)
+        while pending:
+            for page in backlinks.pop(pending.pop(), ()):
+                if page["page_id"] not in affected:
+                    affected.add(page["page_id"])
+                    pending.append(page["path"])
     result = []
     for original in automatic:
         if original["page_id"] not in affected:
             continue
-        row = copy.deepcopy(original)
+        row = dict(original)
         meta = row["maintenance"]
         key = meta.get("topic_key")
         topic_hash = meta.get("topic_hash") or hashlib.sha256(json.dumps(
@@ -100,7 +111,7 @@ def scrub_automatic_pages(records: list[dict[str, Any]], affected_cids: set[str]
                               "context": meta.get("context", {}), "claims": [], "related_topics": [],
                               "assertion_ids": meta.get("assertion_ids") or
                                   [c["assertion_id"] for c in meta.get("claims", [])]}
-        result.append(row)
+        result.append(copy.deepcopy(row))
     return result
 
 
@@ -184,8 +195,8 @@ class KnowledgePage:
             "status": self.status,
             "trust_tier": self.trust_tier,
             "sensitivity": self.sensitivity,
-            "access_policy": dict(self.access_policy),
-            "maintenance": copy.deepcopy(self.maintenance),
+            "access_policy": snapshot_value(self.access_policy),
+            "maintenance": snapshot_value(self.maintenance),
             "created_at": dt_to_json(self.created_at),
             "updated_at": dt_to_json(self.updated_at),
         }
@@ -193,11 +204,10 @@ class KnowledgePage:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> KnowledgePage:
         copy_data = dict(data)
-        copy_data["source_observation_ids"] = list(copy_data.get("source_observation_ids") or [])
-        copy_data["source_assertion_ids"] = list(copy_data.get("source_assertion_ids") or [])
-        copy_data["source_evidence_cids"] = list(copy_data.get("source_evidence_cids") or [])
-        copy_data["tags"] = list(copy_data.get("tags") or [])
-        copy_data["maintenance"] = copy.deepcopy(copy_data.get("maintenance") or {})
+        copy_data["access_policy"] = snapshot_value(data.get("access_policy") or {})
+        for key in ("source_observation_ids", "source_assertion_ids", "source_evidence_cids", "tags"):
+            copy_data[key] = list(data.get(key) or [])
+        copy_data["maintenance"] = snapshot_value(data.get("maintenance") or {})
         copy_data["created_at"] = parse_dt(copy_data.get("created_at")) or utc_now()
         copy_data["updated_at"] = parse_dt(copy_data.get("updated_at")) or utc_now()
         return cls(**copy_data)
@@ -223,6 +233,29 @@ def verify_knowledge_page_acyclic_custody(
     A KnowledgePage can NEVER cite another KnowledgePage or MentalModel.
     All citations must resolve to live, un-erased Layer 0 evidence.
     """
+    cids = knowledge_page_sources(page, engine, branch, get_observation=get_observation,
+                                  get_assertion=get_assertion, get_evidence=get_evidence)
+    for cid in cids:
+        if get_evidence is not None:
+            ev = get_evidence(cid)
+        elif hasattr(engine, "get_evidence"):
+            ev = engine.get_evidence(page.tenant_id, cid, branch=branch)
+        elif hasattr(engine, "evidence_is_erased") and engine.evidence_is_erased(page.tenant_id, cid, branch):
+            raise CustodyInvalidError(f"Source evidence CID {cid} has been erased.")
+        else:
+            continue
+        if ev is None or _field_of(ev, "erased") or _field_of(ev, "retired_at") is not None:
+            raise CustodyInvalidError(f"Source evidence CID {cid} is missing, erased, or retired.")
+
+
+def _field_of(row: Any, name: str, default: Any = None) -> Any:
+    return row.get(name, default) if isinstance(row, dict) else getattr(row, name, default)
+
+
+def knowledge_page_sources(
+    page: KnowledgePage, engine: Any, branch: str, *, get_observation=None, get_assertion=None, get_evidence=None,
+) -> dict[str, None]:
+    """Check citation types and referenced records before checking the distinct evidence ids."""
     all_sources = (
         list(page.source_evidence_cids)
         + list(page.source_observation_ids)
@@ -232,97 +265,54 @@ def verify_knowledge_page_acyclic_custody(
     # 1. Prohibit forbidden source prefixes
     for s in all_sources:
         s_lower = str(s).lower()
-        if any(s_lower.startswith(prefix) for prefix in _FORBIDDEN_SOURCE_PREFIXES):
+        if s_lower.startswith(_FORBIDDEN_SOURCE_PREFIXES):
             raise AcyclicCustodyViolation(
                 f"Knowledge page {page.path} violates acyclic custody: "
                 f"cannot cite KnowledgePage or MentalModel ({s}) as source evidence."
             )
 
-    if engine is None and get_observation is None and get_evidence is None:
-        return
+    if engine is None and get_observation is None and get_evidence is None and get_assertion is None:
+        return {}
 
-    # 2. Validate observation sources
-    for obs_id in page.source_observation_ids:
-        obs = None
+    def observation(oid: str) -> Any:
         if get_observation is not None:
-            obs = get_observation(obs_id)
-        elif engine is not None and hasattr(engine, "observation_get"):
-            obs = engine.observation_get(page.tenant_id, obs_id, branch=branch, validate_custody=False)
-        elif engine is not None and hasattr(engine, "get_observation_record"):
-            obs = engine.get_observation_record(page.tenant_id, obs_id, branch)
-        elif callable(engine):
-            obs = engine(obs_id)
+            return get_observation(oid)
+        if hasattr(engine, "observation_get"):
+            return engine.observation_get(page.tenant_id, oid, branch=branch, validate_custody=False)
+        if hasattr(engine, "get_observation_record"):
+            return engine.get_observation_record(page.tenant_id, oid, branch)
+        return engine(oid) if callable(engine) else None
 
-        if obs is None:
-            raise CustodyNotFoundError(f"Source observation {obs_id} does not exist.")
-        obs_status = obs.get("status") if isinstance(obs, dict) else getattr(obs, "status", None)
-        if obs_status in ("retracted", "quarantined"):
-            raise CustodyInvalidError(f"Source observation {obs_id} is {obs_status}.")
-
-        # Check observation's own sources
-        obs_cids = obs.get("source_evidence_cids", []) if isinstance(obs, dict) else getattr(obs, "source_evidence_cids", [])
-        for sub_cid in obs_cids:
-            sub_lower = str(sub_cid).lower()
-            if any(sub_lower.startswith(prefix) for prefix in _FORBIDDEN_SOURCE_PREFIXES):
-                raise AcyclicCustodyViolation(
-                    f"Observation {obs_id} has invalid recursive source {sub_cid}"
-                )
-            if get_evidence is not None:
-                sub_ev = get_evidence(sub_cid)
-                if sub_ev is None or getattr(sub_ev, "erased", False) or getattr(sub_ev, "retired_at", None) is not None:
-                    raise CustodyInvalidError(
-                        f"Source observation {obs_id} has lost live custody: evidence {sub_cid} was erased or retired."
-                    )
-            elif hasattr(engine, "evidence_is_erased") and engine.evidence_is_erased(
-                page.tenant_id, sub_cid, branch
-            ):
-                raise CustodyInvalidError(
-                    f"Source observation {obs_id} has lost live custody: evidence {sub_cid} was erased."
-                )
-
-    # 3. Validate assertion sources
-    for ass_id in page.source_assertion_ids:
-        ass = None
+    def assertion(aid: str) -> Any:
         if get_assertion is not None:
-            ass = get_assertion(ass_id)
-        elif hasattr(engine, "get_assertion"):
-            ass = engine.get_assertion(page.tenant_id, ass_id, branch)
-        elif ass is None and hasattr(engine, "assertions"):
-            ass = engine.assertions.get((page.tenant_id, ass_id, branch))
-        if ass is None:
-            raise CustodyNotFoundError(f"Source assertion {ass_id} does not exist.")
-        if getattr(ass, "status", None) in ("retracted", "quarantined"):
-            raise CustodyInvalidError(f"Source assertion {ass_id} is missing or retracted.")
+            return get_assertion(aid)
+        if hasattr(engine, "get_assertion"):
+            return engine.get_assertion(page.tenant_id, aid, branch)
+        if hasattr(engine, "_get_projection_for_adapter"):
+            return engine._get_projection_for_adapter(page.tenant_id, branch, "assertion", aid)
+        return getattr(engine, "assertions", {}).get((page.tenant_id, aid, branch))
 
-        for sub_cid in getattr(ass, "source_evidence_cids", []):
-            if get_evidence is not None:
-                sub_ev = get_evidence(sub_cid)
-                if sub_ev is None or getattr(sub_ev, "erased", False) or getattr(sub_ev, "retired_at", None) is not None:
-                    raise CustodyInvalidError(
-                        f"Source assertion {ass_id} has lost live custody: evidence {sub_cid} was erased or retired."
-                    )
-            elif hasattr(engine, "evidence_is_erased") and engine.evidence_is_erased(
-                page.tenant_id, sub_cid, branch
-            ):
-                raise CustodyInvalidError(
-                    f"Source assertion {ass_id} has lost live custody: evidence {sub_cid} was erased."
-                )
+    # Check a source once even when multiple citations lead to the same evidence.
+    cids = dict.fromkeys(page.source_evidence_cids)
+    for kind, ids, load in (
+        ("observation", page.source_observation_ids, observation),
+        ("assertion", page.source_assertion_ids, assertion),
+    ):
+        for identifier in ids:
+            row = load(identifier)
+            if row is None:
+                raise CustodyNotFoundError(f"Source {kind} {identifier} does not exist.")
+            status = _field_of(row, "status")
+            if status in ("retracted", "quarantined"):
+                raise CustodyInvalidError(f"Source {kind} {identifier} is {status}.")
+            sources = list(_field_of(row, "source_evidence_cids", []))
+            sources.extend(_field_of(q, "cid") for q in _field_of(row, "proof_quotes", []))
+            for cid in sources:
+                if str(cid).lower().startswith(_FORBIDDEN_SOURCE_PREFIXES):
+                    raise AcyclicCustodyViolation(f"Source {kind} {identifier} has invalid recursive source {cid}")
+                cids[cid] = None
 
-    # 4. Validate direct evidence CIDs
-    for cid in page.source_evidence_cids:
-        if get_evidence is not None:
-            ev = get_evidence(cid)
-            if ev is None or getattr(ev, "erased", False) or getattr(ev, "retired_at", None) is not None:
-                raise CustodyInvalidError(f"Direct source evidence CID {cid} is missing, erased, or retired.")
-        else:
-            if hasattr(engine, "evidence_is_erased") and engine.evidence_is_erased(
-                page.tenant_id, cid, branch
-            ):
-                raise CustodyInvalidError(f"Direct source evidence CID {cid} has been erased.")
-            if hasattr(engine, "get_evidence"):
-                ev = engine.get_evidence(page.tenant_id, cid, branch)
-                if ev is None or getattr(ev, "erased", False) or getattr(ev, "retired_at", None) is not None:
-                    raise CustodyInvalidError(f"Direct source evidence CID {cid} is missing, erased, or retired.")
+    return cids
 
 
 def render_knowledge_page_markdown(
@@ -396,6 +386,10 @@ def render_knowledge_page_markdown(
                 else:
                     ledger_lines.append(f"- **[obs:{obs_id}]**")
 
+        if page.source_assertion_ids:
+            ledger_lines.append("\n### Assertions")
+            ledger_lines.extend(f"- **[assertion:{aid}]**" for aid in page.source_assertion_ids)
+
         if page.source_evidence_cids:
             ledger_lines.append("\n### Evidence")
             for cid in page.source_evidence_cids:
@@ -414,7 +408,7 @@ def render_knowledge_page_markdown(
                 else:
                     ledger_lines.append(f"- **[cid:{cid}]**")
 
-        if not page.source_observation_ids and not page.source_evidence_cids:
+        if not (page.source_observation_ids or page.source_assertion_ids or page.source_evidence_cids):
             ledger_lines.append("\n*No sources cited.*")
 
         sections.append("\n".join(ledger_lines))

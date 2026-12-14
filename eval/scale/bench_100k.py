@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from eval.harness.metrics import ndcg_at_k, recall_at_k
-from mnemosyne.postgres_engine import PostgresEngine, _null_embedding_fallback_limit
+from mnemosyne.postgres_engine import PostgresEngine, _VECTOR_INDEXES, _null_embedding_fallback_limit
 
 ITEM_COUNT = 100_000
 WORKLOAD_ID = "phase15-s4-100k-synthetic-dev-v1"
@@ -34,17 +34,7 @@ POSTGRES_BACKFILL_APPLY = PostgresEngine.vector_backfill_apply
 SECOND_BACKFILL_PATH = None
 NULL_EMBEDDING_FALLBACK_LIMIT = _null_embedding_fallback_limit
 
-SCALE_INDEX_IDENTITY = frozenset(
-    {
-        "evidence_embedding_public_hnsw",
-        "assertions_embedding_public_hnsw",
-        "evidence_embedding_private_hnsw",
-        "assertions_embedding_private_hnsw",
-        "evidence_embedding_none_btree",
-        "assertions_embedding_none_btree",
-        "evidence_null_embedding_fallback_idx",
-    }
-)
+SCALE_INDEX_IDENTITY = frozenset(_VECTOR_INDEXES)
 
 _QUERY_CACHE: dict[tuple[str, str, str, str], list[str]] = {}
 

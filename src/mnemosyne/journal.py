@@ -21,17 +21,19 @@ import json
 import os
 import re
 import sys
+import tempfile
+from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from mnemosyne._file_lock import exclusive_file_lock
 
 
-def _canonical(record: dict[str, Any]) -> str:
-    return json.dumps(record, sort_keys=True, separators=(",", ":"))
+def _line(record: dict[str, Any]) -> bytes:
+    return (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode()
 
 
 def _fsync_dir(path: Path) -> None:
@@ -96,112 +98,121 @@ class JournalDivergence:
         return bool(self.missing_from_journal or self.journal_only or self.torn_tail)
 
 
+# Cache only hashes of verified, complete bytes bound to their owner. A same-size
+# replacement with the original mtime must never bypass the ownership check.
+_VERIFIED = deque[bytes](maxlen=64)
+
+
+def _committed_end(stream: BinaryIO) -> int:
+    """Locate the last complete LF-delimited record, even after a torn UTF-8 write."""
+    end = stream.seek(0, os.SEEK_END)
+    size = 1
+    while end:
+        start = max(0, end - size)
+        stream.seek(start)
+        last = stream.read(end - start).rfind(b"\n")
+        if last >= 0:
+            return start + last + 1
+        end, size = start, 65536
+    return 0
+
+
 class CIDJournal:
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
-    def _repair_torn_tail(self) -> None:
-        """Truncate an unfsynced torn final fragment before appending (Phase-0 T8).
-
-        ``append`` writes each record as one ``\\n``-terminated line and fsyncs
-        it, so a fully-committed record ALWAYS ends in ``\\n``. A crash in the
-        write→flush→fsync window can leave a trailing fragment with no
-        terminating newline (and possibly unparseable JSON). That fragment is by
-        construction unacknowledged, so truncating it back to the last complete
-        newline (byte offset 0 when there is none) is loss-free and restores an
-        append-safe tail — otherwise a subsequent ``append`` would leave the torn
-        fragment as a NON-final line, which ``_read`` rejects as real corruption."""
-        if not self.path.exists():
-            return
-        data = self.path.read_bytes()
-        if not data or data.endswith(b"\n"):
-            return
-        keep = data.rfind(b"\n") + 1  # 0 when no complete line precedes the fragment
-        with open(self.path, "r+b") as fh:
-            fh.truncate(keep)
-            fh.flush()
-            os.fsync(fh.fileno())
-        _fsync_dir(self.path.parent)
+    def _verified_prefix(self, tenant_id: str):
+        seed = hashlib.sha256(json.dumps(tenant_id).encode() + b"\n")
+        if _VERIFIED:
+            try:
+                with self.path.open("rb", buffering=0) as stream:
+                    digest = seed.copy()
+                    size = min(65536, os.fstat(stream.fileno()).st_size)
+                    while block := stream.read(size):
+                        digest.update(block)
+            except FileNotFoundError:
+                return seed
+            if digest.digest() in _VERIFIED:
+                return digest
+        for row in self._records(digest=seed):
+            if row.get("tenant_id") not in (None, tenant_id):
+                raise ValueError("journal tenant ownership mismatch")
+        return seed
 
     def validate_owner(self, tenant_id: str) -> None:
         """Reject filename aliases of an existing tenant, retaining legacy rows."""
-        if any(row.get("tenant_id") not in (None, tenant_id) for row in self.records()):
-            raise ValueError("journal tenant ownership mismatch")
+        self._verified_prefix(tenant_id)
 
     def append(self, record: dict[str, Any]) -> None:
+        record = dict(record)  # Bind the tenant and CID before waiting for the lock.
         if "cid" not in record:
             raise ValueError("journal records must carry a cid")
         with exclusive_file_lock(self.path.with_suffix(self.path.suffix + ".lock")):
-            if record.get("tenant_id") is not None:
-                self.validate_owner(record["tenant_id"])
-            self._append_locked(record)
+            tenant = record.get("tenant_id")
+            self._append_locked(record, self._verified_prefix(tenant) if tenant is not None else None)
 
     @contextmanager
     def owned_append(self, tenant_id: str) -> Iterator[Callable[[dict[str, Any]], None]]:
         """Hold tenant admission through an engine commit and its journal append."""
         with exclusive_file_lock(self.path.with_suffix(self.path.suffix + ".lock")):
-            self.validate_owner(tenant_id)
+            digest = self._verified_prefix(tenant_id)
             active = True
 
             def append_owned(record: dict[str, Any]) -> None:
                 if not active:
                     raise RuntimeError("journal append scope is closed")
+                record = dict(record)
                 if record.get("tenant_id") != tenant_id:
                     raise ValueError("journal tenant ownership mismatch")
-                self._append_locked(record)
+                self._append_locked(record, digest)
 
             try:
                 yield append_owned
             finally:
                 active = False
 
-    def _append_locked(self, record: dict[str, Any]) -> None:
+    def _append_locked(self, record: dict[str, Any], digest=None) -> None:
         if "cid" not in record:
             raise ValueError("journal records must carry a cid")
-        self._repair_torn_tail()
-        line = _canonical(record) + "\n"
-        with open(self.path, "a", encoding="utf-8", newline="\n") as fh:
-            fh.write(line)
-            fh.flush()
-            os.fsync(fh.fileno())
+        line = _line(record)
+        with self.path.open("a+b", buffering=8192) as stream:
+            end = _committed_end(stream)
+            if end != os.fstat(stream.fileno()).st_size:
+                stream.truncate(end)
+                os.fsync(stream.fileno())
+            stream.write(line)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if not end:
+            _fsync_dir(self.path.parent)
+        if digest is not None:
+            digest.update(line)
+            _VERIFIED.append(digest.digest())
 
-    def _read(self) -> tuple[list[dict[str, Any]], bool]:
-        """Parse the journal; return ``(records, torn_tail)``.
-
-        Because ``append`` fsyncs every line, only the FINAL line can be
-        legitimately torn (crash in the buffered-write-to-fsync window). A final
-        fragment without a newline is uncommitted even if it parses as JSON.
-        Every newline-terminated line must parse; corruption there raises
-        json.JSONDecodeError even when it is the final line.
-        """
-        records: list[dict[str, Any]] = []
-        if not self.path.exists():
-            return records, False
-        data = self.path.read_bytes()
-        # Match repair-before-append: even parseable JSON is uncommitted until
-        # its terminating newline lands. Exclude that fragment without mutating
-        # the journal, and before decoding a potentially torn UTF-8 sequence.
-        torn_tail = bool(data and not data.endswith(b"\n"))
-        if torn_tail:
-            data = data[: data.rfind(b"\n") + 1]
-        lines = data.decode("utf-8").splitlines()
-        for raw in lines:
-            line = raw.strip()
-            if not line:
-                continue
-            records.append(json.loads(line))
-        return records, torn_tail
+    def _records(self, *, report: JournalDivergence | None = None, digest=None) -> Iterator[dict[str, Any]]:
+        try:
+            stream = self.path.open("rb", buffering=8192)
+        except FileNotFoundError:
+            return
+        with stream:
+            remaining = _committed_end(stream)
+            if report is not None:
+                report.torn_tail = remaining != os.fstat(stream.fileno()).st_size
+            stream.seek(0)
+            while remaining:
+                raw = stream.readline(remaining)
+                if not raw.endswith(b"\n"):
+                    raise OSError("journal truncated during read")
+                remaining -= len(raw)
+                if digest is not None:
+                    digest.update(raw)
+                if line := raw.decode("utf-8").strip():
+                    yield json.loads(line)
 
     def records(self) -> Iterator[dict[str, Any]]:
-        """Yield complete records, tolerating a torn trailing line.
-
-        A torn FINAL line (post-crash) yields the complete records then stops;
-        a bad newline-terminated line raises json.JSONDecodeError. Callers needing the
-        loud signal use ``verify_against(...).torn_tail``.
-        """
-        records, _ = self._read()
-        yield from records
+        """Read the committed prefix, excluding any fragment without a final LF."""
+        yield from self._records()
 
     def _rewrite(
         self, transform: Callable[[dict[str, Any]], dict[str, Any] | None],
@@ -214,16 +225,19 @@ class CIDJournal:
             self._rewrite_locked(transform)
 
     def _rewrite_locked(self, transform: Callable[[dict[str, Any]], dict[str, Any] | None]) -> None:
-        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
-            for record in self.records():
-                out = transform(record)
-                if out is not None:
-                    fh.write(_canonical(out) + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, self.path)
-        _fsync_dir(self.path.parent)
+        fd, name = tempfile.mkstemp(dir=self.path.parent)
+        tmp = Path(name)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                for record in self.records():
+                    if (out := transform(record)) is not None:
+                        stream.write(_line(out))
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, self.path)
+            _fsync_dir(self.path.parent)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     def tombstone(
         self, cid: str, *, salted_hash: str, erased_at: str, tenant_id: str | None = None,
@@ -246,10 +260,8 @@ class CIDJournal:
         self._rewrite(lambda r: None if r.get("cid") == cid else r, tenant_id=tenant_id)
 
     def verify_against(self, ledger_cids: set[str]) -> JournalDivergence:
-        records, torn_tail = self._read()
-        journal_cids = {r["cid"] for r in records}
-        return JournalDivergence(
-            missing_from_journal=sorted(ledger_cids - journal_cids),
-            journal_only=sorted(journal_cids - ledger_cids),
-            torn_tail=torn_tail,
-        )
+        report = JournalDivergence()
+        journal_cids = {r["cid"] for r in self._records(report=report)}
+        report.missing_from_journal = sorted(ledger_cids - journal_cids)
+        report.journal_only = sorted(journal_cids - ledger_cids)
+        return report

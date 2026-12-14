@@ -149,3 +149,78 @@ def test_legacy_reward_repair_is_audited_idempotent_and_preserves_observations()
     assert runtime.writer.read("t")["receipts"] == receipts
     assert runtime.reprocess_outcomes("t")["reprocessed"] == 0
     assert any(event["op"] == "learning.outcome_reprocess" for event in runtime.writer.store.history("t"))
+
+
+def _retained_episode():
+    runtime = LearningRuntime(LocalMemoryEngine())
+    raw = ("checking project\n" * 45) + "72 passed in 1.30s"
+    event = dict(name="shell", source="tool", call_id="verify", command="pytest",
+                 stdout=raw, stderr="separate warning", exit_code=0)
+    key = runtime.observe_turn("t", "u", "session", "Verify tests", "Done", tool_events=[event])["episode_id"]
+    episode = runtime.episode("t", key)
+    episode.update(status="unknown", outcome_version=1, signals=[])
+    retained, = episode["tool_events"]
+    source = runtime.engine.get_evidence("t", retained["source_cid"])
+    return episode, source, raw, event
+
+
+def test_recover_exact_tool_result_once_and_preserve_independent_diagnostic():
+    from mnemosyne.experience.signals import reprocessed_episode, same_tool_event
+
+    episode, source, raw, event = _retained_episode()
+    retained, = episode["tool_events"]
+    assert raw in source.content and raw not in str(retained)
+    assert retained["stderr"] == source.metadata["tool_observation"]["stderr"] == "separate warning"
+    assert same_tool_event(retained, event)
+    assert not same_tool_event(retained, {**event, "stderr": "another result"})
+    calls = []
+
+    def lookup(cid):
+        calls.append(cid)
+        return source
+
+    updated = reprocessed_episode(episode, {}, {}, source_lookup=lookup)
+    assert calls == [source.cid]
+    assert updated["reward"] == 1 and updated["tool_events"] == episode["tool_events"]
+    assert reprocessed_episode(updated, {}, {}, source_lookup=lookup) == updated
+    assert calls == [source.cid]
+
+
+@pytest.mark.parametrize("conflict", ["sha", "added_stream", "source"])
+def test_repeat_host_call_cannot_replace_output_with_matching_receipt(conflict):
+    runtime = LearningRuntime(LocalMemoryEngine())
+    event = dict(source="tool", name="shell", call_id="verify", command="pytest", stdout="ok\n" * 300)
+    key = runtime.observe_turn("t", "u", "s", "Run tests", "Done", tool_events=[event])["episode_id"]
+    episode = runtime.episode("t", key)
+    retained, = episode["tool_events"]
+    changes = {
+        "sha": {"stdout": "failed", "output_sha256": retained["output_sha256"]},
+        "added_stream": {"stderr": "unexpected failure"},
+        "source": {"source_cid": "different"},
+    }
+    reconcile = runtime.reconcile_host_tool_events
+    assert reconcile("t", "u", "s", key, [event])["amended"] == 0
+    with pytest.raises(ValueError, match="cannot replace"):
+        reconcile("t", "u", "s", key, [{**event, **changes[conflict]}])
+    assert runtime.episode("t", key) == episode
+
+
+@pytest.mark.parametrize("change", ["checksum", "owner", "session", "retired", "unlinked"])
+def test_reprocessing_cannot_learn_success_from_unrelated_output(change):
+    from mnemosyne.experience.signals import reprocessed_episode
+
+    episode, source, raw, _ = _retained_episode()
+    source.content = raw
+    source.metadata = {"tool_observation": {"output_span": [0, len(raw)]}}
+    if change == "checksum":
+        source.content = raw.replace("72", "73")
+    elif change == "owner":
+        source.user_id = "someone else"
+    elif change == "session":
+        source.session_id = "another"
+    elif change == "retired":
+        source.retired_at = source.created_at
+    else:
+        episode["source_cids"] = []
+    result = reprocessed_episode(episode, {}, {}, source_lookup=lambda cid: source)
+    assert result["reward"] is None and result["status"] == "unknown"

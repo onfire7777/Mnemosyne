@@ -12,8 +12,41 @@ from mnemosyne.cid_lists import evidence_epoch
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.ids import evidence_cid
 from mnemosyne.journal import CIDJournal, journal_filename
-from mnemosyne.models import Evidence
+from mnemosyne.models import Assertion, Contradiction, Evidence, Justification, Preference, Relation
 from mnemosyne.policy import OperatingPolicy
+
+
+def test_public_audit_write_and_exports_have_detached_nested_values():
+    engine = LocalMemoryEngine()
+    diff = {"decision": {"votes": [1]}}
+    engine.record_audit_event("t", "owner", "review", "item", diff)
+    diff["decision"]["votes"].append(2)
+    for exported in (engine.export_tenant("t"), engine.export_all()):
+        entry, = exported["audit_log"]
+        assert entry["diff"]["decision"]["votes"] == [1]
+        entry["diff"]["decision"]["votes"].clear()
+        entry["actor"] = "changed"
+    entry, = engine.export_tenant("t")["audit_log"]
+    assert entry["actor"] == "owner" and entry["diff"]["decision"]["votes"] == [1]
+
+
+@pytest.mark.parametrize("operation", [
+    lambda e: e.record_audit_event("t", "owner", "review", "item", {}),
+    lambda e: e.add_contradiction(Contradiction("t", "one", "two")),
+    lambda e: e.add_justification(Justification("t", "one")),
+    lambda e: e.add_preference(Preference("t", "owner", "format", "Markdown")),
+    lambda e: e.add_relation(Relation("t", "one", "points to", "two")),
+], ids=["audit", "contradiction", "justification", "preference", "relation"])
+def test_failed_local_write_leaves_no_record_or_receipt(monkeypatch, operation):
+    engine = LocalMemoryEngine()
+    before = engine.export_tenant("t")
+
+    def unavailable():
+        raise OSError("disk full")
+    monkeypatch.setattr(engine, "_persist", unavailable)
+    with pytest.raises(OSError, match="disk full"):
+        operation(engine)
+    assert engine.export_tenant("t") == before
 
 
 def evidence(content: str, *, actor: str = "user") -> Evidence:
@@ -43,6 +76,51 @@ def fail_commit(monkeypatch: pytest.MonkeyPatch, *, stage: str) -> None:
         monkeypatch.setattr(Path, "replace", fail)
 
 
+@pytest.mark.parametrize("action", ["branch", "merge", "discard"])
+def test_failed_branch_commit_can_be_retried_without_reopening(tmp_path, monkeypatch, action):
+    store = tmp_path / "memory.json"
+    with LocalMemoryEngine(store) as engine:
+        if action != "branch":
+            engine.branch("draft", tenant_id="t")
+        branch = "main" if action == "branch" else "draft"
+        cid = engine.append_evidence(Evidence("t", "u", "user", "chat", "oak", embedding=[0, 1]), branch)
+        assert engine.set_evidence_segment_vectors("t", cid, [(0, 3, [1, 0])], branch)
+        engine.upsert_assertion(Assertion("t", "wood", "is", "oak", source_evidence_cids=[cid]), branch)
+        engine.add_relation(Relation("t", "wood", "is", "oak", source_evidence_cids=[cid]), branch)
+        original = engine.export_all(), copy.deepcopy(engine._segment_vectors), store.read_bytes()
+        operate = getattr(engine, action)
+        with monkeypatch.context() as patch:
+            fail_commit(patch, stage="replace")
+            with pytest.raises(OSError, match="injected replace"):
+                operate("draft", tenant_id="t")
+        assert (engine.export_all(), engine._segment_vectors, store.read_bytes()) == original
+        operate("draft", tenant_id="t")
+        retained = {"main", "draft"} if action != "discard" else set()
+        assert {key[1] for key in engine._segment_vectors} == retained
+        assert {row.branch for row in engine.assertions.values()} == retained
+
+
+def test_failed_move_preserves_live_fact_and_relation_then_updates_both_on_retry(tmp_path, monkeypatch):
+    from datetime import UTC, datetime
+
+    then, now = (datetime(year, 1, 1, tzinfo=UTC) for year in (2020, 2026))
+    with LocalMemoryEngine(tmp_path / "memory.json") as engine:
+        engine.upsert_assertion(Assertion("t", "user", "residence", "Boise", valid_from=then))
+        engine.add_relation(Relation("t", "user", "lives_in", "Boise", valid_from=then))
+        saved = engine.export_tenant("t")
+        fact, = engine.assertions.values()
+        edge, = engine.relations.values()
+        move = Assertion("t", "user", "residence", "Portland", valid_from=now)
+        with monkeypatch.context() as patch:
+            fail_commit(patch, stage="replace")
+            with pytest.raises(OSError, match="injected replace failure"):
+                engine.upsert_assertion(move)
+        assert fact.valid_to is edge.valid_to is None
+        assert engine.export_tenant("t") == saved
+        engine.upsert_assertion(move)
+        assert fact.valid_to == edge.valid_to == now
+
+
 @pytest.mark.parametrize("stage", ["fsync", "replace"])
 @pytest.mark.parametrize("operation", ["new", "duplicate", "erased", "deferred"])
 def test_failed_append_preserves_rows_audit_store_and_journal(
@@ -65,6 +143,7 @@ def test_failed_append_preserves_rows_audit_store_and_journal(
         before = engine.export_all()
         before_audit = copy.deepcopy(engine.audit_log)
         before_version = engine._store_version
+        dates = engine._temporal_anchors_cache().copy(), engine._temporal_intervals_cache().copy()
         before_store = path.read_bytes()
         journal_path = journal / journal_filename("tenant")
         before_journal = journal_path.read_bytes()
@@ -77,6 +156,7 @@ def test_failed_append_preserves_rows_audit_store_and_journal(
         assert engine.export_all() == before
         assert engine.audit_log == before_audit
         assert engine._store_version == before_version
+        assert (engine._temporal_anchors_cache(), engine._temporal_intervals_cache()) == dates
         assert path.read_bytes() == before_store
         assert journal_path.read_bytes() == before_journal
         if operation != "duplicate":

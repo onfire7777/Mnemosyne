@@ -170,7 +170,7 @@ def observe_completed_turn(runtime, tenant_id, user_id, session_id, user_text,
         tool_events=tool_events, receipt_ids=receipt_ids, used_skills=used_skills,
         used_lessons=used_lessons, source_cids=source_cids,
         observation_id=observation_id, agent_id=agent_id, mentioned_at=mentioned_at)
-    if observed.get("erased"):
+    if observed.get("erased") or observed.get("retained"):
         return observed
     if feedback is not None and not runtime.writer.read(tenant_id)["policy"].get(
         "host_feedback_done", {}

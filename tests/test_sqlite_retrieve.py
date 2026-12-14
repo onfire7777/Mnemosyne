@@ -35,9 +35,10 @@ import pytest
 
 from mnemosyne.consolidation import CONSOLIDATE_EVIDENCE_JOB, ConsolidationWorker
 from mnemosyne.engine import LocalMemoryEngine
-from mnemosyne.models import Assertion, Evidence, Preference, Relation, RetrievalResult, parse_dt
+from mnemosyne.models import Assertion, Evidence, Preference, RetrievalResult, parse_dt
 from mnemosyne.queue import QueueWorker, SqliteQueue
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.records import seed_assertion, seed_evidence, seed_relation
 
 TENANT = "tenant-retrieve"
 USER = "user-retrieve"
@@ -120,100 +121,41 @@ def _seed_matrix(engine: Any, *, tenant: str = TENANT, user: str = USER) -> None
             )
         )
     for s in range(3):
-        engine.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id=user,
-                actor="user",
-                source_type="chat",
-                content=f"alpha beta sensitivity row {s}",
-                trust_tier=0,
-                sensitivity=s,
-                access_policy={"tenant": tenant},
-            )
+        seed_evidence(
+            engine, tenant, user, f"alpha beta sensitivity row {s}",
+            trust_tier=0, sensitivity=s, access_policy={"tenant": tenant},
         )
     # a quarantined evidence row (excluded unless include_quarantined)
-    engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="external",
-            source_type="web",
-            content="alpha quarantined payload",
-            trust_tier=1,
-            access_policy={"tenant": tenant},
-            metadata={"quarantine_reason": "poison_suspected"},
-        )
+    seed_evidence(
+        engine, tenant, user, "alpha quarantined payload",
+        actor="external", source_type="web", trust_tier=1, access_policy={"tenant": tenant},
+        metadata={"quarantine_reason": "poison_suspected"},
     )
     # a principal-scoped row that a tenant-only read context cannot see
     # (may_read_item denies it app-side, identically in both engines)
-    engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="chat",
-            content="alpha principal-scoped row",
-            trust_tier=0,
-            access_policy={"tenant": tenant, "allow_principals": ["user:someone-else"]},
-        )
+    seed_evidence(
+        engine, tenant, user, "alpha principal-scoped row",
+        trust_tier=0, access_policy={"tenant": tenant, "allow_principals": ["user:someone-else"]},
     )
     # assertions: active, contested, superseded (superseded must be excluded)
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="chat",
-            content="alpha assertion source",
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    cid = seed_evidence(
+        engine, tenant, user, "alpha assertion source",
+        trust_tier=0, access_policy={"tenant": tenant},
     )
-    engine.upsert_assertion(
-        Assertion(
-            id="MX-ACTIVE",
-            tenant_id=tenant,
-            user_id=user,
-            subject="alpha",
-            predicate="rel",
-            object="active-val",
-            confidence=0.8,
-            source_evidence_cids=[cid],
-            status="active",
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    seed_assertion(
+        engine, tenant, "alpha", "rel", "active-val",
+        id="MX-ACTIVE", user_id=user, confidence=0.8, source_evidence_cids=[cid], status="active",
+        trust_tier=0, access_policy={"tenant": tenant},
     )
-    engine.upsert_assertion(
-        Assertion(
-            id="MX-CONTESTED",
-            tenant_id=tenant,
-            user_id=user,
-            subject="alpha",
-            predicate="rel2",
-            object="contested-val",
-            confidence=0.5,
-            source_evidence_cids=[cid],
-            status="contested",
-            trust_tier=1,
-            access_policy={"tenant": tenant},
-        )
+    seed_assertion(
+        engine, tenant, "alpha", "rel2", "contested-val",
+        id="MX-CONTESTED", user_id=user, confidence=0.5, source_evidence_cids=[cid], status="contested",
+        trust_tier=1, access_policy={"tenant": tenant},
     )
-    engine.upsert_assertion(
-        Assertion(
-            id="MX-SUPERSEDED",
-            tenant_id=tenant,
-            user_id=user,
-            subject="alpha",
-            predicate="rel3",
-            object="superseded-val",
-            confidence=0.5,
-            source_evidence_cids=[cid],
-            status="superseded",
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    seed_assertion(
+        engine, tenant, "alpha", "rel3", "superseded-val",
+        id="MX-SUPERSEDED", user_id=user, confidence=0.5, source_evidence_cids=[cid], status="superseded",
+        trust_tier=0, access_policy={"tenant": tenant},
     )
     # preferences: active + retracted (retracted excluded)
     engine.add_preference(
@@ -375,46 +317,23 @@ def test_pushdown_narrows_loaded_rows() -> None:
 # Mixed-precision bitemporal window parity (DATETIME HAZARD guard).
 # --------------------------------------------------------------------------- #
 def _seed_graph(engine: Any) -> None:
-    src = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="chat",
-            content="alpha relates to beta grounded source",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    src = seed_evidence(
+        engine, TENANT, USER, "alpha relates to beta grounded source",
+        trust_tier=0, access_policy={"tenant": TENANT},
     )
     # whole-second valid_from → dt_to_json emits NO fractional part; a lexical
     # TEXT compare vs a fractional moment ("...00.250000Z") would MISORDER it
     # ('Z' > '.'), wrongly excluding it. Python parse_dt keeps it correct.
-    engine.add_relation(
-        Relation(
-            id="REL-BETA",
-            tenant_id=TENANT,
-            source="alpha",
-            predicate="relates_to",
-            target="beta",
-            valid_from=T_WHOLE,
-            valid_to=None,
-            source_evidence_cids=[src],
-            access_policy={"tenant": TENANT},
-        )
+    seed_relation(
+        engine, TENANT, "alpha", "relates_to", "beta",
+        id="REL-BETA", valid_from=T_WHOLE, valid_to=None, source_evidence_cids=[src],
+        access_policy={"tenant": TENANT},
     )
     # sub-second valid_from strictly AFTER the query moment → excluded by both.
-    engine.add_relation(
-        Relation(
-            id="REL-GAMMA",
-            tenant_id=TENANT,
-            source="alpha",
-            predicate="relates_to",
-            target="gamma",
-            valid_from=T_SUB,
-            valid_to=None,
-            source_evidence_cids=[src],
-            access_policy={"tenant": TENANT},
-        )
+    seed_relation(
+        engine, TENANT, "alpha", "relates_to", "gamma",
+        id="REL-GAMMA", valid_from=T_SUB, valid_to=None, source_evidence_cids=[src],
+        access_policy={"tenant": TENANT},
     )
 
 
@@ -440,16 +359,9 @@ def test_consolidation_worker_smoke_completes(tmp_path: Any) -> None:
     engine = SqliteEngine(tmp_path / "engine")
     tenant, user = "consolidate-tenant", "consolidate-user"
     source_cids = [
-        engine.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id=user,
-                actor="user",
-                source_type="chat",
-                content=f"Consolidation source {i} preserves raw evidence provenance for summary.",
-                trust_tier=0,
-                access_policy={"tenant": tenant},
-            )
+        seed_evidence(
+            engine, tenant, user, f"Consolidation source {i} preserves raw evidence provenance for summary.",
+            trust_tier=0, access_policy={"tenant": tenant},
         )
         for i in range(4)
     ]

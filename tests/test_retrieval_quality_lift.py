@@ -19,6 +19,7 @@ from mnemosyne.retrieval import (
     query_time_window,
     schema_fast_path_rerank,
 )
+from tests.records import sample_hit
 
 
 def _make_passage_hit(
@@ -27,14 +28,8 @@ def _make_passage_hit(
     created_at: str,
     score: float = 0.0,
 ) -> Hit:
-    return Hit(
-        id=hit_id,
-        kind="evidence",
-        tenant_id="tenant-test",
-        branch="main",
-        text=text,
-        score=score,
-        channel="evidence",
+    return sample_hit(
+        hit_id, text, score, tenant_id="tenant-test", channel="evidence",
         metadata={
             "source_type": "session",
             "_candidate_created_at": created_at,

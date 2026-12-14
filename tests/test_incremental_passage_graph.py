@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
-import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from types import SimpleNamespace
 from datetime import datetime, timezone
 
-from mnemosyne.models import Hit
+import pytest
+
+from mnemosyne import text
 from mnemosyne.passages import (
     PassageGraph,
     PassageIndex,
     PassageRecord,
     rank_passages,
 )
+from tests.records import sample_hit
 
 
 def test_passage_record_creation_and_defaults():
@@ -77,25 +82,95 @@ def test_passage_index_incremental_add_text_ranking_parity():
             )
 
 
-def test_passage_index_incremental_add_text_speedup():
-    """Verify O(L) amortized time: adding one passage is orders of magnitude faster than full corpus rebuild."""
-    base_corpus = tuple(f"User episodic log entry number {i} discussing diverse topics and tasks." for i in range(500))
-    index = PassageIndex(base_corpus)
+def test_pure_append_does_not_rescan_historical_lengths(monkeypatch):
+    monkeypatch.setattr(text, "NATIVE", None)
+    index = PassageIndex(["user: orchard", "user: violet"])
 
-    new_doc = "Fresh newly appended passage about astronomy and telescope calibration."
+    class AppendOnly(list):
+        def __getitem__(self, key):
+            raise AssertionError("an append read historical lengths")
 
-    # Time incremental add
-    t0 = time.perf_counter()
-    index.add_text(new_doc)
-    t_inc = time.perf_counter() - t0
+        def __iter__(self):
+            raise AssertionError("an append rescanned all lengths")
 
-    # Time full cold rebuild of 501 items
-    t1 = time.perf_counter()
-    _ = PassageIndex(base_corpus + (new_doc,))
-    t_cold = time.perf_counter() - t1
+    index._py_lengths = AppendOnly(index.lengths)
+    index._py_user_lengths = AppendOnly(index.user_lengths)
+    index.add_text("user: orchard saffron")
+    cold = PassageIndex(index.texts)
+    assert index.average_length == cold.average_length
+    assert index.average_user_length == cold.average_user_length
 
-    assert t_inc < t_cold
-    assert len(index.texts) == 501
+
+def test_replacing_passages_rebuilds_scores_and_graph():
+    index = PassageIndex(["violet orchard"], session_ids=["s"])
+    assert index.scores("violet")[0] > 0
+    assert index.passage_graph._total_passages == 1
+    index.texts = ["lemon station", "silver tram"]
+    assert index.scores("violet").get(0, 0) == 0
+    assert index.scores("silver")[1] > 0
+    assert index.passage_graph._total_passages == 2
+
+
+def test_persistent_append_reuses_only_an_authorized_prefix(tmp_path, monkeypatch):
+    from mnemosyne.passages import _load_passage_sidecar, passage_sidecar_files
+
+    if text.NATIVE is None:
+        pytest.skip("native kernel not built")
+    monkeypatch.setenv("MNEMOSYNE_PASSAGE_SIDECAR", "1")
+    owner = SimpleNamespace(root_dir=tmp_path, _store_version=1)
+    rows = [sample_hit(str(i), f"Garden train {i}", 0) for i in range(2)]
+    assert rank_passages(owner, "train", rows, 1)
+    [path] = passage_sidecar_files(owner)
+    first = path.read_bytes()
+    owner._store_version += 1
+    rows.append(sample_hit("extra", "User: saffron orchard", 0))
+    expected = rank_passages(owner, "saffron", rows, 2)
+    assert [h.id for h in expected] == ["extra"]
+    assert path.read_bytes() == first
+
+    ids, texts = [h.id for h in rows], [h.text for h in rows]
+    assert _load_passage_sidecar(path, 2, ids, texts) is not None
+    assert _load_passage_sidecar(path, 2, ["other", *ids[1:]], texts) is None
+    assert _load_passage_sidecar(path, 2, ids, ["Redacted", *texts[1:]]) is None
+    restarted = SimpleNamespace(root_dir=tmp_path, _store_version=2)
+    assert rank_passages(restarted, "saffron", rows, 2) == expected
+    assert rank_passages(restarted, "train", rows, 4) == rank_passages(object(), "train", rows, 4)
+    rows.extend(sample_hit(str(i), f"Orchard train {i}", 0) for i in range(3, 64))
+    assert rank_passages(restarted, "orchard", rows, 2) == rank_passages(object(), "orchard", rows, 2)
+    assert path.read_bytes() != first
+
+
+@pytest.mark.parametrize("pure", [False, True], ids=["native", "python"])
+def test_concurrent_read_does_not_see_another_callers_append(monkeypatch, pure):
+    if pure:
+        monkeypatch.setattr(text, "NATIVE", None)
+    elif text.NATIVE is None:
+        pytest.skip("native kernel not built")
+    owner = SimpleNamespace()
+    public = [sample_hit("a", "yellow train", 0.0)]
+    extra = sample_hit("b", "secret orchard", 0.0)
+    expected = rank_passages(owner, "orchard train", public, 1)
+    assert [h.id for h in expected] == ["a"]
+    index = owner._passage_bm25_index
+    started, release = Event(), Event()
+    prepare = index._prepare_query_weights
+
+    def pause(query):
+        if query == "orchard train":
+            started.set()
+            assert release.wait(10)
+        return prepare(query)
+
+    monkeypatch.setattr(index, "_prepare_query_weights", pause)
+    with ThreadPoolExecutor(1) as pool:
+        restricted = pool.submit(rank_passages, owner, "orchard train", public, 1)
+        try:
+            assert started.wait(10)
+            allowed = rank_passages(owner, "secret", [*public, extra], 1)
+        finally:
+            release.set()
+        assert [h.id for h in allowed] == ["b"]
+        assert restricted.result() == expected
 
 
 def test_passage_graph_add_remove_and_compaction():
@@ -161,25 +236,13 @@ def test_rank_passages_reuses_cached_index_incrementally():
     dt3 = datetime(2023, 5, 3, 12, 0, tzinfo=timezone.utc)
 
     cands_initial = [
-        Hit(
-            id="c1",
-            kind="evidence",
-            text="First session discussing project architecture and microservices.",
-            score=1.0,
-            tenant_id="t",
-            branch="main",
-            channel="test",
+        sample_hit(
+            "c1", "First session discussing project architecture and microservices.", 1.0, channel="test",
             metadata={"created_at": dt1},
         ),
-        Hit(
-            id="c2",
-            kind="evidence",
-            text="Second session configuring Docker containers and continuous integration.",
-            score=1.0,
-            tenant_id="t",
-            branch="main",
-            channel="test",
-            metadata={"created_at": dt2},
+        sample_hit(
+            "c2", "Second session configuring Docker containers and continuous integration.", 1.0,
+            channel="test", metadata={"created_at": dt2},
         ),
     ]
 
@@ -191,14 +254,8 @@ def test_rank_passages_reuses_cached_index_incrementally():
 
     # Append a 3rd candidate
     cands_extended = list(cands_initial) + [
-        Hit(
-            id="c3",
-            kind="evidence",
-            text="Third session on Kubernetes orchestration and cloud deployments.",
-            score=1.0,
-            tenant_id="t",
-            branch="main",
-            channel="test",
+        sample_hit(
+            "c3", "Third session on Kubernetes orchestration and cloud deployments.", 1.0, channel="test",
             metadata={"created_at": dt3},
         )
     ]

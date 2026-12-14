@@ -381,3 +381,28 @@ def test_clock_rollover_during_save_withholds_old_day_answer(engine, monkeypatch
     result = service.refresh(CTX, mid)
     assert result["status"] == "stale"
     assert result["answer"] == ""
+
+
+@pytest.mark.parametrize(("question", "correction", "unrelated"), [
+    ("Когда открывается маяк?", "МАЯК теперь открывается в семь.", "Наблюдали птиц возле озера."),
+    ("متى يبدأ المؤتمر؟", "تغيير موعد المؤتمر إلى الثلاثاء.", "السماء صافية هذا المساء."),
+    ("銀河計画はいつ始まる？", "訂正。銀河計画の開始日は火曜日。", "隣の店で本を買った。"),
+    ("雪松项目什么时候启动？", "更正：雪松项目推迟到周二。", "昨天去了动物园。"),
+    ("When is naïve due?", "Correction: Naive moves to Tuesday.", "Tuesday is trash day."),
+])
+def test_delta_matching_finds_unicode_subjects_without_matching_unrelated_updates(question, correction, unrelated):
+    from mnemosyne.mental_models import MentalModelRecord, is_affected_by_evidence
+
+    model = MentalModelRecord(model_id="m", question=question)
+    assert is_affected_by_evidence(model, correction)
+    assert not is_affected_by_evidence(model, unrelated)
+
+
+def test_unicode_anchors_keep_answer_and_predicate_fallbacks():
+    from mnemosyne.mental_models import extract_model_dependencies, is_affected_by_evidence
+
+    model = {"question": "Zoë?", "answer": "Project Zephyr"}
+    assert is_affected_by_evidence(model, "Zephyr was renamed.")
+    assert is_affected_by_evidence(model, "Zoe moved.")
+    deps = extract_model_dependencies("雪松项目 status?")
+    assert {"雪松", "status"} <= set(deps["entities"])

@@ -154,3 +154,20 @@ def test_forecast_calibration_is_monotone_and_fit_on_judged_outcomes():
     policy = runtime.writer.read("t")["policy"]
     assert policy["calibration_version"] == 3
     assert policy["calibration_bins"]["5"]["n"] == 1
+
+
+@pytest.mark.parametrize("bad", [
+    {"scores": [False]}, {"scores": "09"}, {"scores": {"1": "wrong shape"}},
+    {"scores": [.25], "target_coverage": True}, {"scores": [.25], "examples": "bad"},
+])
+def test_malformed_calibration_job_preserves_the_previous_threshold(bad):
+    from mnemosyne.calibration import CalibrationSet
+    from mnemosyne.jobs import RuntimeJobHandlers
+    from mnemosyne.queue import InProcessQueue
+
+    engine = LocalMemoryEngine()
+    prior = CalibrationSet("t", "fact", [.85])
+    engine.set_calibration(prior)
+    result = RuntimeJobHandlers(engine, InProcessQueue()).run_calibration({"tenant_id": "t", **bad})
+    assert result.status in ("skipped", "failed") and not result.details["applied"]
+    assert engine._calibration_for("t", "fact") == prior

@@ -39,6 +39,7 @@ from mnemosyne.user_model import (
     detect_preference_drift,
     effective_authority,
 )
+from tests.records import sample_hit, seed_evidence
 
 
 def test_r1_1_dynamic_passage_graph_pmi_synonyms_and_embeddings() -> None:
@@ -159,35 +160,12 @@ def test_r2_temporal_spreading_observation_dedup_and_adaptive_route_bandit() -> 
     assert [h.id for h in spread] == ["h_oct1", "h_Aug", "h_may"]
 
     # R2.2 Observation-preferred deduplication with independent source expansion budget
-    obs_hit = Hit(
-        id="obs-1",
-        kind="observation",
-        tenant_id="t",
-        branch="main",
-        text="Synthesized observation about deployment.",
-        score=1.0,
-        channel="semantic",
-        provenance=("raw-1",),
-        metadata={"memory_type": "observation", "source_evidence_cids": ["raw-1"]},
+    obs_hit = sample_hit(
+        "obs-1", "Synthesized observation about deployment.", 1.0, kind="observation", channel="semantic",
+        provenance=("raw-1",), metadata={"memory_type": "observation", "source_evidence_cids": ["raw-1"]},
     )
-    raw_covered = Hit(
-        id="raw-1",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text="Raw chunk 1 about deployment.",
-        score=0.9,
-        channel="lexical",
-    )
-    raw_uncovered = Hit(
-        id="raw-2",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text="Raw chunk 2 about monitoring.",
-        score=0.8,
-        channel="lexical",
-    )
+    raw_covered = sample_hit("raw-1", "Raw chunk 1 about deployment.", 0.9)
+    raw_uncovered = sample_hit("raw-2", "Raw chunk 2 about monitoring.", 0.8)
     deduped, report = deduplicate_observation_preferred(
         [obs_hit, raw_covered, raw_uncovered],
         fact_budget_tokens=100,
@@ -211,20 +189,8 @@ def test_r3_reflect_disposition_hierarchical_evidence_and_adaptive_synthesis() -
     engine = LocalMemoryEngine()
     q1 = "On 2026-01-10 we used Redis 6 for session caching."
     q2 = "On 2026-06-15 we switched from Redis 6 to DragonflyDB for session caching."
-    c1 = engine.append_evidence(Evidence(
-        tenant_id="t_ref",
-        user_id="u1",
-        actor="user",
-        source_type="session",
-        content=q1,
-    ))
-    c2 = engine.append_evidence(Evidence(
-        tenant_id="t_ref",
-        user_id="u1",
-        actor="user",
-        source_type="session",
-        content=q2,
-    ))
+    c1 = seed_evidence(engine, "t_ref", "u1", q1, source_type="session")
+    c2 = seed_evidence(engine, "t_ref", "u1", q2, source_type="session")
     obs = Observation(
         tenant_id="t_ref",
         user_id="u1",
@@ -289,13 +255,10 @@ def test_r4_mental_model_delta_refresh_documents_and_pre_persistence_defense(tmp
     assert not is_affected_by_evidence(model_dict, "I bought a new pair of running shoes.")
 
     mm_service = MentalModelService(engine)
-    c_init = engine.append_evidence(Evidence(
-        tenant_id="t_doc",
-        user_id="u1",
-        actor="user",
+    c_init = seed_evidence(
+        engine, "t_doc", "u1", "The billing service runs on PostgreSQL 16 in production.",
         source_type="doc",
-        content="The billing service runs on PostgreSQL 16 in production.",
-    ))
+    )
     created_mm = mm_service.create(ctx, "mm-billing", "What does the billing service run on?")
     mm_id = created_mm["model_id"]
     assert mm_id
@@ -455,16 +418,9 @@ def test_hierarchy_evidence_is_denied_when_caller_can_read_nothing() -> None:
     from mnemosyne.knowledge_pages import KnowledgePage
 
     engine = LocalMemoryEngine()
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id="t",
-            user_id="alice",
-            actor="user",
-            source_type="chat",
-            content="Alice's salary at Acme is 250000 dollars.",
-            sensitivity=1,
-            access_policy={"tenant": "t", "allow_principals": ["alice"]},
-        )
+    cid = seed_evidence(
+        engine, "t", "alice", "Alice's salary at Acme is 250000 dollars.",
+        sensitivity=1, access_policy={"tenant": "t", "allow_principals": ["alice"]},
     )
     engine.knowledge_page_create(
         KnowledgePage(tenant_id="t", path="people/alice", title="Alice salary",

@@ -15,7 +15,7 @@ from mnemosyne.calibration import (
     example_confidence_from_hit,
     should_abstain,
 )
-from mnemosyne.models import Evidence, Hit
+from mnemosyne.models import Hit
 from mnemosyne.premise_verifier import PremiseConsistencyVerifier
 from mnemosyne.retrieval import (
     QUERY_SUPPORT_THRESHOLD,
@@ -23,6 +23,7 @@ from mnemosyne.retrieval import (
     RetrievalAdapters,
     query_support,
 )
+from tests.records import sample_hit, seed_evidence
 from tests.e2e_mnemosyne.harness import (
     DeterministicEmbeddingProvider,
     DeterministicReranker,
@@ -39,17 +40,7 @@ def _hit(
     tenant_id: str = "t-f8",
     metadata: dict | None = None,
 ) -> Hit:
-    return Hit(
-        id=hit_id,
-        kind="evidence",
-        tenant_id=tenant_id,
-        branch="main",
-        text=text,
-        score=score,
-        channel="lexical",
-        trust_tier=0,
-        metadata=dict(metadata or {}),
-    )
+    return sample_hit(hit_id, text, score, tenant_id=tenant_id, trust_tier=0, metadata=dict(metadata or {}))
 
 
 class _QueryScopedReranker:
@@ -83,16 +74,9 @@ class _QueryScopedReranker:
             clamped = max(-40.0, min(40.0, raw_score))
             sigmoid_score = 1.0 / (1.0 + math.exp(-clamped))
             reranked.append(
-                Hit(
-                    id=h.id,
-                    kind=h.kind,
-                    tenant_id=h.tenant_id,
-                    branch=h.branch,
-                    text=h.text,
-                    score=sigmoid_score,
-                    channel=f"{h.channel}+rerank",
-                    provenance=list(h.provenance),
-                    trust_tier=h.trust_tier,
+                sample_hit(
+                    h.id, h.text, sigmoid_score, kind=h.kind, tenant_id=h.tenant_id, branch=h.branch,
+                    channel=f"{h.channel}+rerank", provenance=list(h.provenance), trust_tier=h.trust_tier,
                     sensitivity=h.sensitivity,
                     metadata={
                         **h.metadata,
@@ -415,17 +399,10 @@ def test_tier2_f8_nonfinite_scores_and_margins_fail_closed(
             out: list[Hit] = []
             for h in hits[:k]:
                 out.append(
-                    Hit(
-                        id=h.id,
-                        kind=h.kind,
-                        tenant_id=h.tenant_id,
-                        branch=h.branch,
-                        text=h.text,
-                        score=0.9,
-                        channel=f"{h.channel}+rerank",
-                        provenance=list(h.provenance),
-                        trust_tier=h.trust_tier,
-                        sensitivity=h.sensitivity,
+                    sample_hit(
+                        h.id, h.text, 0.9, kind=h.kind, tenant_id=h.tenant_id, branch=h.branch,
+                        channel=f"{h.channel}+rerank", provenance=list(h.provenance),
+                        trust_tier=h.trust_tier, sensitivity=h.sensitivity,
                         metadata={
                             **h.metadata,
                             "reranker": self.name,
@@ -647,15 +624,9 @@ def test_tier3_f8_f9_temporal_anchor_retrieval_with_premise_mismatch_abstention(
         adapters=RetrievalAdapters(embedding=deterministic_embedder, reranker=reranker),
     )
     # 2026-04-10 (Fri) - "last Friday" -> 2026-04-03
-    cid = eng.append_evidence(
-        Evidence(
-            tenant_id=e2e_tenant_id,
-            user_id="user-1",
-            actor="user",
-            source_type="chat",
-            content="I booked a cabin in Asheville last Friday.",
-            created_at=datetime(2026, 4, 10, 12, 0, tzinfo=UTC),
-        )
+    cid = seed_evidence(
+        eng, e2e_tenant_id, "user-1", "I booked a cabin in Asheville last Friday.",
+        created_at=datetime(2026, 4, 10, 12, 0, tzinfo=UTC),
     )
     lex_hits = eng.lexical_search(
         "2026-04-03", 5, {"tenant_id": e2e_tenant_id, "branch": "main"}

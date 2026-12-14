@@ -3,10 +3,11 @@ from __future__ import annotations
 from mnemosyne.consolidation import ConsolidationWorker
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.ingestion import IngestRequest, IngestionPipeline
-from mnemosyne.models import Assertion, Evidence
+from mnemosyne.models import Evidence
 from mnemosyne.postgres_engine import PostgresEngine
 from mnemosyne.queue import InProcessQueue
 from mnemosyne.retrieval import Hit
+from tests.records import seed_assertion
 
 
 TENANT = "g1-tenant"
@@ -117,18 +118,10 @@ def test_g1_projection_reality_monitoring_abstains_on_self_generated_assertion()
         metadata={"reality_class": "self_generated"},
         actor="system",
     )
-    assertion_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id=TENANT,
-            user_id=USER,
-            subject="projection codename",
-            predicate="is",
-            object="Mirage",
-            source_evidence_cids=[cid],
-            confidence=0.95,
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    assertion_id = seed_assertion(
+        engine, TENANT, "projection codename", "is", "Mirage",
+        user_id=USER, source_evidence_cids=[cid], confidence=0.95, trust_tier=0,
+        access_policy={"tenant": TENANT},
     )
 
     result = engine.retrieve("projection codename Mirage", TENANT)
@@ -155,18 +148,10 @@ def test_g1_projection_reality_monitoring_treats_mixed_support_as_grounded() -> 
         "User supplied source confirms the mixed-support projection.",
         metadata={"reality_class": "grounded"},
     )
-    assertion_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id=TENANT,
-            user_id=USER,
-            subject="mixed support projection",
-            predicate="is",
-            object="confirmed",
-            source_evidence_cids=[generated, grounded],
-            confidence=0.95,
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    assertion_id = seed_assertion(
+        engine, TENANT, "mixed support projection", "is", "confirmed",
+        user_id=USER, source_evidence_cids=[generated, grounded], confidence=0.95, trust_tier=0,
+        access_policy={"tenant": TENANT},
     )
 
     result = engine.retrieve("mixed support projection confirmed", TENANT)
@@ -182,18 +167,10 @@ def test_g1_projection_reality_monitoring_treats_mixed_support_as_grounded() -> 
 
 def test_g1_legacy_projection_reality_monitoring_abstains_on_unknown_assertion() -> None:
     engine = LocalMemoryEngine()
-    assertion_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id=TENANT,
-            user_id=USER,
-            subject="legacy projection",
-            predicate="is",
-            object="Unclassified",
-            source_evidence_cids=[],
-            confidence=0.91,
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    assertion_id = seed_assertion(
+        engine, TENANT, "legacy projection", "is", "Unclassified",
+        user_id=USER, source_evidence_cids=[], confidence=0.91, trust_tier=0,
+        access_policy={"tenant": TENANT},
     )
     assertion_key = next(key for key, value in engine.assertions.items() if value.id == assertion_id)
     engine.assertions[assertion_key].calibration = {}
@@ -288,19 +265,10 @@ def test_g1_schema_congruent_uncorroborated_projection_is_contested() -> None:
     engine = LocalMemoryEngine()
     cid = _append(engine, "A schema-shaped but single-source claim exists.")
 
-    assertion_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id=TENANT,
-            user_id=USER,
-            subject="schema claim",
-            predicate="is",
-            object="single source",
-            source_evidence_cids=[cid],
-            status="candidate",
-            scope={"schema_congruent": True},
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    assertion_id = seed_assertion(
+        engine, TENANT, "schema claim", "is", "single source",
+        user_id=USER, source_evidence_cids=[cid], status="candidate", scope={"schema_congruent": True},
+        trust_tier=0, access_policy={"tenant": TENANT},
     )
     row = next(item for item in engine.export_tenant(TENANT)["assertions"] if item["id"] == assertion_id)
 
@@ -324,19 +292,10 @@ def test_g1_schema_fast_path_rejects_self_generated_echo_corroboration() -> None
         actor="system",
     )
 
-    assertion_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id=TENANT,
-            user_id=USER,
-            subject="echo schema claim",
-            predicate="is",
-            object="unsupported",
-            source_evidence_cids=[first, second],
-            status="candidate",
-            scope={"schema_congruent": True},
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    assertion_id = seed_assertion(
+        engine, TENANT, "echo schema claim", "is", "unsupported",
+        user_id=USER, source_evidence_cids=[first, second], status="candidate",
+        scope={"schema_congruent": True}, trust_tier=0, access_policy={"tenant": TENANT},
     )
     row = next(item for item in engine.export_tenant(TENANT)["assertions"] if item["id"] == assertion_id)
     schema_fast_path = row["calibration"]["schema_fast_path"]

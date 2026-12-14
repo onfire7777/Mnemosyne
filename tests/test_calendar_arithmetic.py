@@ -4,12 +4,12 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta, timezone
 
-from mnemosyne.models import Hit
 from mnemosyne.retrieval import (
     CalendarDelta,
     build_event_timeline,
     compute_calendar_delta,
 )
+from tests.records import sample_hit
 
 
 def test_calendar_delta_same_day():
@@ -113,34 +113,16 @@ def test_calendar_delta_string_inputs():
 
 def test_build_event_timeline_chronological_ordering():
     """Verify build_event_timeline orders hits chronologically and computes inter-event deltas."""
-    h_july = Hit(
-        id="h_july",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text="Attended summer festival in July.",
-        score=1.0,
-        channel="evidence",
+    h_july = sample_hit(
+        "h_july", "Attended summer festival in July.", 1.0, channel="evidence",
         metadata={"event_start": "2023-07-20T18:00:00Z"},
     )
-    h_feb = Hit(
-        id="h_feb",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text="Booked trip to Tokyo in February.",
-        score=1.0,
-        channel="evidence",
+    h_feb = sample_hit(
+        "h_feb", "Booked trip to Tokyo in February.", 1.0, channel="evidence",
         metadata={"event_start": "2023-02-10T10:00:00Z"},
     )
-    h_may = Hit(
-        id="h_may",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text="Ran half marathon in May.",
-        score=1.0,
-        channel="evidence",
+    h_may = sample_hit(
+        "h_may", "Ran half marathon in May.", 1.0, channel="evidence",
         metadata={"event_start": "2023-05-15T09:00:00Z"},
     )
 
@@ -169,24 +151,12 @@ def test_build_event_timeline_chronological_ordering():
 
 def test_build_event_timeline_days_between_two_events():
     """Verify exact days between two dated events, given out of chronological order."""
-    h_race = Hit(
-        id="river_race",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text="Ran the Riverside 10K race.",
-        score=1.0,
-        channel="evidence",
+    h_race = sample_hit(
+        "river_race", "Ran the Riverside 10K race.", 1.0, channel="evidence",
         metadata={"event_start": "2024-03-09T10:00:00Z"},
     )
-    h_sale = Hit(
-        id="book_sale",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text="Volunteered at the library book sale.",
-        score=1.0,
-        channel="evidence",
+    h_sale = sample_hit(
+        "book_sale", "Volunteered at the library book sale.", 1.0, channel="evidence",
         metadata={"event_start": "2024-03-12T19:00:00Z"},
     )
 
@@ -295,14 +265,8 @@ def test_calendar_delta_graceful_invalid_date_strings():
 
 def test_build_event_timeline_invalid_reference_string():
     """Verify build_event_timeline handles invalid reference_date string without raising ValueError."""
-    h = Hit(
-        id="h_valid",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text="A valid event.",
-        score=1.0,
-        channel="evidence",
+    h = sample_hit(
+        "h_valid", "A valid event.", 1.0, channel="evidence",
         metadata={"event_start": "2024-05-01T12:00:00Z"},
     )
     timeline = build_event_timeline([h], reference_date="bad-ref-date")
@@ -318,34 +282,15 @@ def test_build_event_timeline_mixed_timezones_monotonicity():
     # Event 1: 2023-01-02 01:00 UTC
     # Event 2: 2023-01-01 22:00 EST -> 2023-01-02 03:00 UTC (occurs 2 hours AFTER Event 1)
     # Event 3: 2023-01-02 18:00 JST -> 2023-01-02 09:00 UTC (occurs 6 hours AFTER Event 2)
-    h1 = Hit(
-        id="e1",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text="Event 1",
-        score=1.0,
-        channel="evidence",
-        metadata={"event_start": "2023-01-02T01:00:00Z"},
+    h1 = sample_hit(
+        "e1", "Event 1", 1.0, channel="evidence", metadata={"event_start": "2023-01-02T01:00:00Z"},
     )
-    h2 = Hit(
-        id="e2",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text="Event 2",
-        score=1.0,
-        channel="evidence",
+    h2 = sample_hit(
+        "e2", "Event 2", 1.0, channel="evidence",
         metadata={"event_start": datetime(2023, 1, 1, 22, 0, tzinfo=tz_est)},
     )
-    h3 = Hit(
-        id="e3",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text="Event 3",
-        score=1.0,
-        channel="evidence",
+    h3 = sample_hit(
+        "e3", "Event 3", 1.0, channel="evidence",
         metadata={"event_start": datetime(2023, 1, 2, 18, 0, tzinfo=tz_jst)},
     )
 

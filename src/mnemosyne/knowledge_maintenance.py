@@ -27,6 +27,7 @@ from mnemosyne._file_lock import exclusive_file_lock
 from mnemosyne.access_policy import may_read_item, merge_access_policies, vector_partition_for_item
 from mnemosyne.answering import AnswerReadContext
 from mnemosyne.knowledge_pages import KnowledgePage, KnowledgePageConflict, scrub_automatic_pages
+from mnemosyne.local_paths import is_raw_repo_path as _is_raw_repo_path
 from mnemosyne.models import OPERATIONAL_SOURCE_TYPES, parse_dt, utc_now
 from mnemosyne.retrieval import HashingEmbeddingProvider, projection_sources_readable
 from mnemosyne.security import SecurityPolicy
@@ -45,58 +46,6 @@ _TERM_EQUIVALENTS = {"runs": "run", "running": "run", "operates": "run", "operat
                      "hosts": "host", "hosting": "host", "hosted": "host", "deployed": "deploy",
                      "deployment": "deploy", "deploys": "deploy", "repository": "repo", "repositories": "repo",
                      "depends": "dependency", "dependencies": "dependency", "uses": "use", "using": "use"}
-
-
-_REPO_PATH_PREFIXES = (
-    "./", "../", "~/", "src/", "test/", "tests/", "integrations/", "eval/",
-    "docs/", "doc/", "sql/", "infra/", "scripts/", "lib/", "app/", "pkg/",
-    "cmd/", "internal/", "config/", "configs/", ".github/", ".agents/",
-    "mnemosyne/", "a/", "b/",
-)
-_CODE_CONFIG_EXT_RE = re.compile(
-    r"\.(?:py|pyi|ts|tsx|js|jsx|mjs|cjs|rs|go|sql|md|rst|json|toml|yaml|yml|ini|cfg|sh|zsh|bash|c|cc|cpp|h|hpp|java|kt|swift|rb|php|css|scss|html|xml|lock|txt|csv|diff|patch)$",
-    re.I,
-)
-_BRAND_DOT_NAMES = frozenset({
-    "node.js", "next.js", "vue.js", "react.js", "nuxt.js", "three.js",
-    "d3.js", "express.js", "bun.sh", "angular.js", "backbone.js",
-    "ember.js", "svelte.js", "solid.js", "alpine.js", "chart.js",
-    "p5.js", "pixi.js", "babylon.js", "reveal.js", "pdf.js",
-    "meteor.js", "preact.js", "lit.js", "mithril.js", "koa.js",
-})
-
-
-def _is_raw_repo_path(value: Any) -> bool:
-    if not isinstance(value, str):
-        return False
-    s = " ".join(value.split()).lstrip(" `'\"?!,;").rstrip(" `'\"?!,;:")
-    if s.endswith(".") and not s.endswith(".."):
-        s = s.rstrip(".")
-    if not s or "://" in s or s.startswith("git@") or not any(ch.isalnum() for ch in s):
-        return False
-    if any(ch.isspace() for ch in s):
-        tokens = s.split()
-        return 1 <= len(tokens) <= 5 and any(_is_raw_repo_path(tok) for tok in tokens)
-    if "\\" in s:
-        return True
-    base = re.sub(r"(?::\d+(?::\d+)?|#[\w.-]+)$", "", s)
-    if "/" in base:
-        lower = base.casefold()
-        if base.startswith(("/", "./", "../", "~/")) or lower.startswith(_REPO_PATH_PREFIXES):
-            return True
-        if base.count("/") >= 2 or "_" in base:
-            return True
-        segs = [seg for seg in base.split("/") if seg]
-        for seg in segs:
-            seg_cf = seg.casefold()
-            if seg_cf in _BRAND_DOT_NAMES or re.fullmatch(r"v?\d+(?:\.\d+)+", seg, re.I):
-                continue
-            if seg.islower() or _CODE_CONFIG_EXT_RE.search(seg):
-                return True
-        return False
-    if _CODE_CONFIG_EXT_RE.search(base) and base.casefold() not in _BRAND_DOT_NAMES:
-        return not re.fullmatch(r"v?\d+(?:\.\d+)+", base, re.I)
-    return False
 
 
 def _terms(text: str) -> set[str]:
@@ -178,8 +127,8 @@ def _embedding(engine, text: str, *, query=False) -> list[float]:
         if query and callable(getattr(provider, "embed_query_sensitive", None)):
             vector = list(provider.embed_query_sensitive(text))
         elif type(provider) is HashingEmbeddingProvider:
-            from mnemosyne.text import _hashing_embedding_pure
-            vector = list(_hashing_embedding_pure(text, provider.dims))
+            from mnemosyne.text import _hashing_vector
+            vector = _hashing_vector(text, provider.dims)
         elif callable(getattr(provider, "embed_sensitive", None)):
             if query and getattr(provider, "query_prefix", None):
                 text = provider.query_prefix + text
@@ -255,6 +204,7 @@ def _source_rows(engine: Any, context: AnswerReadContext, ids: list[str]) -> lis
 _VOLATILE_SOURCE_METADATA_KEYS = frozenset({
     "lifecycle",
     "retrieval_index_retry",
+    "embedding_space",
     "last_accessed",
     "access_count",
 })
@@ -267,7 +217,7 @@ def _stable_source_metadata(metadata: Any) -> dict[str, Any]:
     return {key: value for key, value in metadata.items() if key not in _VOLATILE_SOURCE_METADATA_KEYS}
 
 
-def _claim(engine: Any, context: AnswerReadContext, row: dict[str, Any]) -> dict[str, Any] | None:
+def _claim(engine: Any, context: AnswerReadContext, row: dict[str, Any], *, prior=None) -> dict[str, Any] | None:
     """Admit an existing assertion, preserving its exact evidence and epistemic class."""
     now = utc_now()
     if (row.get("tenant_id") != context.tenant_id or row.get("branch") != context.branch
@@ -348,6 +298,16 @@ def _claim(engine: Any, context: AnswerReadContext, row: dict[str, Any]) -> dict
                      "metadata": _stable_source_metadata(source.metadata),
                      "access_policy": source.access_policy, "trust_tier": source.trust_tier,
                      "sensitivity": source.sensitivity} for cid, source in sources.items()]
+    fingerprint = _digest([stable, source_state])
+    if prior and prior != fingerprint:
+        # Earlier pages included the model stamp. Validate their exact historical digest
+        # against the current sources until the next maintenance pass rewrites them.
+        for state in source_state:
+            metadata = sources[state["cid"]].metadata
+            if "embedding_space" in metadata:
+                state["metadata"]["embedding_space"] = metadata["embedding_space"]
+        if prior == _digest([stable, source_state]):
+            fingerprint = prior
     access = merge_access_policies([row.get("access_policy") or {}, *[s.access_policy for s in sources.values()]],
                                   tenant_id=context.tenant_id)
     sensitivity = max([int(row.get("sensitivity", 0))] + [s.sensitivity for s in sources.values()])
@@ -359,7 +319,7 @@ def _claim(engine: Any, context: AnswerReadContext, row: dict[str, Any]) -> dict
                 sensitivity=sensitivity, access_policy=access) != "none",
             "epistemic_class": epistemic, "section": section, "spans": spans,
             "source_evidence_cids": cids, "observed_at": meta.get("observed_at", row.get("transaction_time")),
-            "event_time": meta.get("event_time"), "fingerprint": _digest([stable, source_state]),
+            "event_time": meta.get("event_time"), "fingerprint": fingerprint,
             "trust_tier": max([int(row.get("trust_tier", 0))] + [s.trust_tier for s in sources.values()]),
             "sensitivity": sensitivity}
 
@@ -384,7 +344,7 @@ def automatic_page_current(engine: Any, page: KnowledgePage, context: AnswerRead
         rows = {row["id"]: row for row in _source_rows(engine, context, [c["assertion_id"] for c in claims])}
         for old in claims:
             row = rows.get(old["assertion_id"])
-            current = _claim(engine, context, row) if row else None
+            current = _claim(engine, context, row, prior=old.get("fingerprint")) if row else None
             if current is None or _digest(current) != _digest(old):
                 return False
         if _normal(page.title) != meta.get("topic_key"):
@@ -468,24 +428,11 @@ def _render_delivery(title: str, claims: list[dict[str, Any]]) -> str:
 
 def _cached_knowledge_pages(engine: Any, tenant_id: str, branch: str) -> list[tuple[Any, set[str], set[str]]]:
     """Return ``(page, content_and_title_terms, title_terms)`` with a SQLite watermark cache."""
-    watermark = None
-    if hasattr(engine, "_connect") and hasattr(engine, "_lock"):
-        try:
-            with engine._lock:
-                conn = engine._connect(tenant_id)
-                row = conn.execute(
-                    "SELECT COUNT(*), COALESCE(SUM(version), 0), "
-                    "COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0), "
-                    "COALESCE(MAX(updated_at), '') "
-                    "FROM knowledge_pages WHERE tenant_id = ? AND branch = ?",
-                    (tenant_id, branch),
-                ).fetchone()
-                watermark = (id(conn), tuple(row) if row is not None else ())
-        except Exception:
-            watermark = None
-    cache = engine.__dict__.get("_knowledge_context_cache") if hasattr(engine, "__dict__") else None
+    marker = getattr(engine, "_knowledge_watermark", None)
+    watermark = marker(tenant_id) if marker else None
+    cache = engine.__dict__.setdefault("_knowledge_context_cache", {}) if watermark is not None else None
     cache_key = (tenant_id, branch)
-    if watermark is not None and cache is not None:
+    if cache is not None:
         entry = cache.get(cache_key)
         if entry is not None and entry[0] == watermark:
             return entry[1]
@@ -495,10 +442,7 @@ def _cached_knowledge_pages(engine: Any, tenant_id: str, branch: str) -> list[tu
         content = " ".join(str(c.get(key, "")) for c in page.maintenance.get("claims", [])
                            for key in ("subject", "predicate", "object", "text"))
         prepared.append((page, _terms(content + " " + page.title), _terms(page.title)))
-    if watermark is not None and hasattr(engine, "__dict__"):
-        if cache is None:
-            cache = {}
-            engine.__dict__["_knowledge_context_cache"] = cache
+    if cache is not None:
         cache[cache_key] = (watermark, prepared)
     return prepared
 

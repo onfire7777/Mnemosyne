@@ -258,8 +258,9 @@ class SQLiteDeletionLedger:
     def _connection(self) -> Any:
         connection = sqlite3.connect(self.path, timeout=30)
         try:
-            connection.execute("PRAGMA journal_mode=WAL")
-            connection.execute("PRAGMA synchronous=FULL")
+            from .sqlite_schema import apply_pragmas
+
+            apply_pragmas(connection, ("PRAGMA journal_mode=WAL", "PRAGMA synchronous=FULL"), timeout=30)
             with connection:
                 yield connection
         finally:

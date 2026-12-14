@@ -272,3 +272,25 @@ def test_pronoun_retains_the_evidence_that_disambiguated_two_entities(engine):
     assert set(fact["source_evidence_cids"]) == {intro, focus, current}
     engine.forget("t", focus)
     assert not [row for row in rows(engine) if row["id"] == fact["id"] and row["status"] == "active"]
+
+
+def test_capture_without_entities_does_not_read_turn_history(engine, monkeypatch):
+    import mnemosyne.memory_formation as formation
+
+    def unexpected_scan(*args, **kwargs):
+        pytest.fail("reading prior turns when no identity could supply a referent")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(formation, "_user_evidence_rows", unexpected_scan)
+        capture(engine, "I like quiet mornings.")
+        intro, _ = capture(engine, "My deployment server is Atlas.", hour=1)
+    current, _ = capture(engine, "It runs Debian.", hour=2)
+    fact, = (row for row in rows(engine) if row["predicate"] == "runs")
+    assert fact["subject"] == "Atlas" and set(fact["source_evidence_cids"]) == {intro, current}
+
+
+def test_neutral_local_turn_blocks_unrelated_cross_session_focus(engine):
+    capture(engine, "My deployment server is Atlas.")
+    capture(engine, "ok", session="new", hour=1)
+    cid, result = capture(engine, "It runs Debian.", session="new", hour=2)
+    assert not result["assertion_ids"] and not preview_direct_user_memory(engine, "t", cid)["assertions"]

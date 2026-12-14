@@ -28,6 +28,8 @@ _REGISTRY_LOCK = threading.RLock()
 def register_source_cache_engine(engine: Any) -> None:
     with _REGISTRY_LOCK:
         _ENGINES.add(engine)
+        if hasattr(engine, "_passage_epoch") and not hasattr(engine, "_passage_cache_lock"):
+            engine._passage_cache_lock = threading.Lock()
 
 
 def _storage_namespace(engine: Any) -> tuple[Any, ...]:
@@ -43,10 +45,35 @@ def _storage_namespace(engine: Any) -> tuple[Any, ...]:
 
 def purge_source_snapshot_caches(engine: Any, tenant_id: str) -> None:
     """Drop revoked plaintext from live engines sharing this storage locator."""
-    namespace = _storage_namespace(engine)
     with _REGISTRY_LOCK:
-        engines = [item for item in _ENGINES if _storage_namespace(item) == namespace]
+        peers = [item for item in _ENGINES if item is not engine and hasattr(item, "dsn") == hasattr(engine, "dsn")]
+    engines = [engine]
+    if peers:
+        namespace = _storage_namespace(engine)
+        engines.extend(item for item in peers if _storage_namespace(item) == namespace)
+    from mnemosyne import retrieval, text
+    from mnemosyne._engine_common import _node_tokens
+    from mnemosyne.assertion_semantics import assertion_predicate_key
+    from mnemosyne.passages import _stem_passage_token, purge_passage_sidecars
+    from mnemosyne.pipeline import purge_retrieval_results
+
+    purge_retrieval_results(tenant_id)
+    # These pure scorers are shared across engines. Their keys contain raw
+    # documents or tokens, without tenant IDs for targeted eviction.
+    for scorer in (text._document_term_stats, text._bm25_doc_stats, text._hashing_embedding_cached,
+                   text._bm25_stem, retrieval.normalise_query_term, retrieval.similar_query_terms,
+                   _stem_passage_token, _node_tokens, assertion_predicate_key):
+        scorer.cache_clear()
     for item in engines:
+        if discard := getattr(item, "_discard_search_caches", None):
+            discard()
+        if hasattr(item, "__dict__"):
+            item.__dict__.pop("_knowledge_context_cache", None)
+            item.__dict__.pop("_learning_state_cache", None)
+        if hasattr(item, "_passage_epoch"):
+            with getattr(item, "_passage_cache_lock", None) or nullcontext():
+                item._passage_epoch += 1
+                item._passage_bm25_index = None
         # Use the same lock as snapshot publication. A cold snapshot may still
         # exist only in a reader's local variable when the source write commits.
         # Wait for its publication, then purge it before erasure returns.
@@ -63,8 +90,6 @@ def purge_source_snapshot_caches(engine: Any, tenant_id: str) -> None:
                     snapshot = snapshot_cache.pop(key, None)
                     if snapshot is not None:
                         snapshot[2][1].clear()
-    from mnemosyne.passages import purge_passage_sidecars
-
     purge_passage_sidecars(engine)
 
 

@@ -21,6 +21,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 
 from mnemosyne.models import Hit
+from mnemosyne.text import coerce_vector, finite_float, normalize_vector, with_query_prefix as _with_query_prefix
 
 
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
@@ -272,32 +273,13 @@ def _string(value: object, *, label: str, non_empty: bool = True) -> str:
     return value
 
 
-def _finite_number(value: object, *, label: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise CompactProtocolError(f"{label} must be numeric")
-    result = float(value)
-    if not math.isfinite(result):
-        raise CompactProtocolError(f"{label} must be finite")
-    return result
-
-
-def _with_query_prefix(text: str, prefix: str) -> str:
-    if not prefix:
-        return text
-    marker = prefix.rstrip()
-    if text.startswith(prefix) or (marker and text.startswith(marker)):
-        return text
-    return f"{prefix}{text}"
-
-
 def _vector(value: object, *, dims: int, label: str) -> list[float]:
     if not isinstance(value, list) or len(value) != dims:
         raise CompactProtocolError(f"{label} has the wrong dimensions")
-    vector = [_finite_number(item, label=label) for item in value]
-    norm = math.sqrt(sum(item * item for item in vector))
-    if norm == 0.0:
-        raise CompactProtocolError(f"{label} must be non-zero")
-    return [item / norm for item in vector]
+    try:
+        return normalize_vector(coerce_vector(value, field=label), dims)
+    except ValueError as exc:
+        raise CompactProtocolError(str(exc)) from exc
 
 
 def _utf8_slice(value: str, start: int, end: int, *, label: str) -> str:
@@ -631,10 +613,10 @@ class CompactAnsweringProvider:
             if index in seen:
                 raise CompactProtocolError("rerank row index is duplicated")
             seen.add(index)
-            score = _finite_number(
-                fields.get("score", fields.get("relevance_score")),
-                label="rerank score",
-            )
+            try:
+                score = finite_float(fields.get("score", fields.get("relevance_score")), field="rerank score")
+            except ValueError as exc:
+                raise CompactProtocolError(str(exc)) from exc
             hit = hits[index]
             ranked.append(
                 Hit(

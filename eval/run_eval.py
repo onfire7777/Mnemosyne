@@ -33,7 +33,6 @@ if str(_EVAL_DIR.parent) not in sys.path:
     sys.path.insert(0, str(_EVAL_DIR.parent))
 
 from eval.harness import ignition, report, suites  # noqa: E402
-from eval.harness import test_classes as _test_classes  # noqa: E402
 from eval.harness.synthetic import DEFAULT_EPISODES, generate_retrieval_cases  # noqa: E402
 from eval.harness.test_classes import run_all_mandatory_classes  # noqa: E402
 
@@ -70,7 +69,6 @@ def main(argv: list[str] | None = None) -> int:
     gf = list(args.global_flags)
     # Set the process-global backend so every suite + mandatory class inherits it.
     suites.configure_backend(args.backend, args.postgres_dsn)
-    _test_classes.configure_backend(args.backend, args.postgres_dsn)
 
     curated = _load(DATASETS / "retrieval_curated.json")
     poison = _load(DATASETS / "poison_suite.json")

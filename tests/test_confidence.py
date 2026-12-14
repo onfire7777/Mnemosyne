@@ -7,6 +7,7 @@ import pytest
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.models import Hit
 from mnemosyne.postgres_engine import PostgresEngine
+from tests.records import sample_hit
 
 
 def _make_hit(
@@ -18,17 +19,9 @@ def _make_hit(
     trust_tier: int = 0,
     provenance: tuple[str, ...] = (),
 ) -> Hit:
-    return Hit(
-        id=id,
-        kind="evidence",
-        tenant_id="test-tenant",
-        branch="main",
-        text=text,
-        score=score,
-        channel=channel,
-        trust_tier=trust_tier,
-        provenance=provenance,
-        metadata=metadata or {},
+    return sample_hit(
+        id, text, score, tenant_id="test-tenant", channel=channel, trust_tier=trust_tier,
+        provenance=provenance, metadata=metadata or {},
     )
 
 
@@ -111,6 +104,27 @@ def test_matching_evidence_confidence_responds_to_quality(engine) -> None:
     assert engine._confidence("Paris", [high]) < 1.0
 
 
+@pytest.mark.parametrize("count", [1, 4])
+def test_partial_support_preserves_source_quality_without_certifying_an_answer(count):
+    def confidence(trust, support):
+        hits = [_make_hit(str(i), "Paris", trust_tier=trust, provenance=(str(i),)) for i in range(count)]
+        return LocalMemoryEngine._confidence("Paris and Tokyo", hits, support_score=support)
+
+    assert confidence(0, 0.0) == 0
+    assert 0 < confidence(4, 0.5) < confidence(0, 0.5) <= 0.05
+    assert confidence(0, 0.25) < confidence(0, 0.5) < confidence(0, 1.0)
+
+
+def test_bm25_strength_does_not_switch_scales_at_one():
+    def confidence(score):
+        hits = [_make_hit(str(i), "Paris", score, metadata={"score_scale": "bm25"}) for i in range(4)]
+        return LocalMemoryEngine._confidence("Paris", hits, support_score=1.0)
+
+    strengths = [confidence(score) for score in (0.75, 1.0, 1.0001, 2.0, 10.0)]
+    assert all(left < right for left, right in zip(strengths, strengths[1:]))
+    assert strengths[2] - strengths[1] < 0.0001
+
+
 @pytest.mark.parametrize("score", [float("nan"), float("inf"), -float("inf"), 1e308])
 def test_confidence_nonfinite_and_huge_scores_stay_finite_and_equal(score) -> None:
     hits = [_make_hit(id=str(i), text="Paris", score=score) for i in range(3)]
@@ -125,6 +139,20 @@ def test_nonfinite_query_support_cannot_certify_evidence(support) -> None:
     hit = _make_hit(id="h", text="Paris", score=1)
     assert LocalMemoryEngine._confidence("Paris", [hit], support_score=support) == 0
     assert PostgresEngine._confidence("Paris", [hit], support_score=support) == 0
+
+
+def test_local_ranking_avoids_reading_neural_calibrators(engine):
+    from uuid import uuid4
+
+    from tests.records import seed_evidence, trace_sql
+
+    tenant = "ordinary-" + uuid4().hex
+    cid = seed_evidence(engine, tenant, "reader", "The studio key hangs beside the window.")
+    with trace_sql(engine, tenant) as queries:
+        result = engine.retrieve("Where is the studio key?", tenant, record_access=False)
+    assert not result.abstained and result.hits[0].id == cid
+    assert "neural_margin" not in result.explain["confidence"]
+    assert not [sql for sql in queries if "isotonic_calibrators" in sql.lower()]
 
 
 def test_matching_low_confidence_evidence_abstains_under_calibration() -> None:

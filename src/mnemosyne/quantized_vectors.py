@@ -133,7 +133,6 @@ class QuantizedVectorIndex:
         self._scales = np.empty((0,), dtype=np.float32)
         self._binary = np.empty((0, (self.dims + 7) // 8), dtype=np.uint8)
         self._native: Any = None
-        self._native_dirty: bool = True
 
     def _ensure_native(self) -> Any:
         native_mod = text_kernels.NATIVE
@@ -144,7 +143,7 @@ class QuantizedVectorIndex:
         )
         if native_cls is None or not self._ids:
             return None
-        if self._native is None or self._native_dirty:
+        if self._native is None:
             self._native = native_cls.from_packed_buffers(
                 self.dims,
                 len(self._ids),
@@ -153,7 +152,6 @@ class QuantizedVectorIndex:
                 np.ascontiguousarray(self._scales, dtype="<f4").tobytes(),
                 np.ascontiguousarray(self._f32, dtype="<f4").tobytes(),
             )
-            self._native_dirty = False
         return self._native
 
     def __len__(self) -> int:
@@ -248,7 +246,7 @@ class QuantizedVectorIndex:
                 if self._binary.shape[0] == 0
                 else np.vstack([self._binary, b_u8[sel]])
             )
-        self._native_dirty = True
+        self._native = None
 
     def remove_ids(self, ids_to_remove: Sequence[str] | set[str]) -> int:
         """Physically purge vector rows for erased/redacted items."""
@@ -264,7 +262,7 @@ class QuantizedVectorIndex:
         self._int8 = self._int8[keep_mask]
         self._scales = self._scales[keep_mask]
         self._binary = self._binary[keep_mask]
-        self._native_dirty = True
+        self._native = None
         return len(remove_set)
 
     def search(
@@ -467,8 +465,6 @@ class QuantizedVectorIndex:
             # Reconstruct L2-normalized float32 approximation from int8 + scales
             dequant = idx._int8.astype(np.float32) * idx._scales[:, None]
             idx._f32 = _l2_normalize_rows(dequant)
-        idx._native = None
-        idx._native_dirty = True
         return idx
 
 

@@ -36,6 +36,7 @@ __all__ = [
     "shared_map",
     "shared_or_copy",
     "evidence_epoch",
+    "visibility_epoch",
     "bump_evidence_epoch",
     "track_evidence",
     "untrack_evidence",
@@ -47,7 +48,7 @@ __all__ = [
 class CidList(list):
     """A read-only list of evidence CIDs shared by many rows (see the module docstring)."""
 
-    __slots__ = ("__weakref__",)
+    __slots__ = ("__weakref__", "_members", "_text", "_unions")
 
     def __new__(cls, *args: Any, _shared: bool = False) -> Any:
         if not _shared:
@@ -56,7 +57,15 @@ class CidList(list):
         return super().__new__(cls)
 
     def __init__(self, values: Iterable[Any] = (), *, _shared: bool = False) -> None:
+        if not _shared or hasattr(self, "_members"):
+            self._read_only()
         list.__init__(self, values)
+        self._members = self._text = self._unions = None
+
+    def _plain_cids(self) -> bool:
+        if self._text is None:
+            self._text = all(type(value) is str and value for value in self)
+        return self._text
 
     def _read_only(self, *args: Any, **kwargs: Any) -> Any:
         raise TypeError("a shared source-evidence CID list is read-only; assign a new list instead")
@@ -89,6 +98,8 @@ class SharedMap(dict):
         return super().__new__(cls)
 
     def __init__(self, *args: Any, _shared: bool = False, **kwargs: Any) -> None:
+        if not _shared:
+            self._read_only()
         dict.__init__(self, *args, **kwargs)
 
     def _read_only(self, *args: Any, **kwargs: Any) -> Any:
@@ -160,10 +171,11 @@ def intern_cids(values: Iterable[Any]) -> list[Any]:
 
 
 class _Epoch:
-    __slots__ = ("value", "untracked")
+    __slots__ = ("value", "untracked", "visibility")
 
     def __init__(self) -> None:
         self.value = 0
+        self.visibility = 0
         # Evidence stored without being trackable: changes to it cannot be seen, so no
         # cache may trust the epoch while any such row is live in a store.
         self.untracked = 0
@@ -179,8 +191,15 @@ def evidence_epoch() -> int:
     return _EPOCH.value
 
 
-def bump_evidence_epoch() -> None:
+def visibility_epoch() -> int:
+    """In-place erasure and policy changes can invalidate reads without a store write."""
+    return _EPOCH.visibility
+
+
+def bump_evidence_epoch(*, visibility: bool = False) -> None:
     _EPOCH.value += 1
+    if visibility:
+        _EPOCH.visibility = _EPOCH.value
 
 
 def evidence_caching_safe() -> bool:

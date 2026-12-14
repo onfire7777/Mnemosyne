@@ -54,6 +54,41 @@ from mnemosyne.models import OPERATIONAL_SOURCE_TYPES_SQL
 
 SCHEMA_VERSION = 1
 
+# Normalize whole seconds and UTC offsets without letting SQLite round the
+# fraction to milliseconds. Use the same expression for the index and cursor.
+OBSERVATION_CLOCK = """datetime(substr(created_at, 1, 19) ||
+    CASE WHEN substr(created_at, -6, 1) IN ('+', '-') THEN substr(created_at, -6) ELSE '' END)
+    || printf('.%06d', CASE WHEN substr(created_at, 20, 1) = '.'
+        THEN round(CAST(substr(created_at, 20, 7) AS REAL) * 1000000) ELSE 0 END)"""
+
+# Ordinary lower-case keys and known aliases can be read directly by predicate.
+# Keep everything needing Unicode, whitespace or negation handling in a partial index.
+PREDICATE_VARIANT = """(predicate GLOB '*[^a-z0-9._]*' OR instr(predicate, char(0))
+    OR instr(predicate, 'not_') OR instr(predicate, 'never_') OR instr(predicate, 'no_longer_'))"""
+
+# Keep the index predicate identical to the context read, including its malformed JSON guard.
+ENTITY_BEARING = """status IN ('active', 'superseded') AND json_valid(calibration)
+    AND json_extract(calibration, '$.epistemic_class') = 'direct_user'
+    AND (predicate = 'entity_alias' OR COALESCE(
+        json_extract(calibration, '$.entity_mentions'), '') NOT IN ('', '[]', '{}', 0))"""
+
+# Index the common short lists. Keep longer citation lists intact and scan only their tails.
+CITATION_SLOTS = tuple(f"json_extract(source_evidence_cids, '$[{i}]')" for i in range(2))
+CITATION_TAIL = f"json_valid(source_evidence_cids) AND json_array_length(source_evidence_cids) > {len(CITATION_SLOTS)}"
+
+# Share one index for case-insensitive profile matches and exact replays.
+# SQLite lower() folds only ASCII. Non-printing or Unicode text uses the
+# fallback bucket, then the caller checks Python strip/casefold on candidates.
+_PREF_TEXT = "json_extract(record, '$.statement')"
+PREFERENCE_PREFIX = f"""CASE WHEN {_PREF_TEXT} GLOB '*[^ -~]*' OR instr({_PREF_TEXT}, char(0))
+    THEN '' ELSE lower(substr(trim({_PREF_TEXT}), 1, 32)) END"""
+PREFERENCE_KEY = f"""json_extract(record, '$.user_id'), {PREFERENCE_PREFIX},
+    json_extract(record, '$.category'), substr({_PREF_TEXT}, 1, 128)"""
+
+_LEFT, _RIGHT = "json_extract(record, '$.a')", "json_extract(record, '$.b')"
+CONTRADICTION_PAIR = f"min({_LEFT}, {_RIGHT}), max({_LEFT}, {_RIGHT})"
+OPEN_CONTRADICTION = "json_valid(record) AND json_extract(record, '$.status') = 'open'"
+
 # Applied on every connect (spec §4.2): durable WAL writes, enforced FKs, and
 # a bounded busy wait so concurrent per-tenant access degrades loudly.
 BUSY_TIMEOUT_MS = 5000
@@ -74,13 +109,36 @@ PRAGMA_STATEMENTS: tuple[str, ...] = (
 )
 
 
+def check_schema_version(conn: sqlite3.Connection) -> None:
+    # Refuse a store a newer release wrote before touching it: older code could
+    # drop or misread its erasure, trust or history fields.
+    try:
+        stored = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+    except sqlite3.OperationalError as exc:
+        if str(exc) != "no such table: meta":
+            raise
+        return
+    if stored is not None and not (str(stored[0]).isdigit() and int(stored[0]) <= SCHEMA_VERSION):
+        raise RuntimeError(
+            f"sqlite store was written by a newer Mnemosyne (schema {stored[0]!r} > {SCHEMA_VERSION}); "
+            "upgrade or restore a backup"
+        )
+
+
 def configure_connection(conn: sqlite3.Connection) -> None:
     """Enable WAL even when several clients open a new database at once."""
+    # Switching to WAL changes the file header even if we subsequently decline the schema.
+    check_schema_version(conn)
+    apply_pragmas(conn, PRAGMA_STATEMENTS)
+
+
+def apply_pragmas(conn: sqlite3.Connection, statements: tuple[str, ...], *, timeout: float = 5.0) -> None:
+    """Apply connection settings even when multiple processes enable WAL at startup."""
     # SQLite may return SQLITE_BUSY immediately during a journal-mode lock
     # upgrade, without invoking its built-in busy handler. Only retry busy
-    # responses, within the same five-second budget as ordinary writes.
-    deadline = time.monotonic() + 5.0
-    for pragma in PRAGMA_STATEMENTS:
+    # responses, within the same time budget as ordinary writes.
+    deadline = time.monotonic() + timeout
+    for pragma in statements:
         while True:
             try:
                 conn.execute(pragma)
@@ -90,6 +148,72 @@ def configure_connection(conn: sqlite3.Connection) -> None:
                 if (code & 0xFF) != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
                     raise
                 time.sleep(0.025)
+
+
+# unicode61 splits identifier parts (api_port -> api, port) in the same
+# places as text.py. FTS only supplies candidates. Python still scores them.
+_FTS_TABLE = """CREATE VIRTUAL TABLE IF NOT EXISTS evidence_fts USING fts5(
+    cid UNINDEXED, tenant_id UNINDEXED, branch UNINDEXED, content, tokenize = "unicode61"
+)"""
+
+
+def _fts_projection(prefix: str, anchors: bool) -> str:
+    """Use exactly the same text and eligibility for writes, recovery and maintenance."""
+    content = f"{prefix}content"
+    if anchors:
+        dates = f"{prefix}temporal_anchors"
+        content = (f"CASE WHEN {content} != '' AND {dates} != '' "
+                   f"THEN {content} || char(10) || {dates} ELSE {content} END")
+    origin = "" if prefix else " FROM evidence"
+    return (f"INSERT INTO evidence_fts(rowid, cid, tenant_id, branch, content) "
+            f"SELECT {prefix}rowid, {prefix}cid, {prefix}tenant_id, {prefix}branch, {content}{origin} "
+            f"WHERE {prefix}source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL} AND {prefix}erased = 0")
+
+
+def _fts_triggers(anchors: bool) -> dict[str, str]:
+    insert = _fts_projection("new.", anchors) + ";"
+    delete = "DELETE FROM evidence_fts WHERE rowid = old.rowid;"
+    fields = "cid, tenant_id, branch, content, source_type, erased" + (", temporal_anchors" if anchors else "")
+    return {
+        name: f"CREATE TRIGGER IF NOT EXISTS {name} AFTER {operation} ON evidence BEGIN {body} END"
+        for name, operation, body in (
+            ("evidence_fts_ai", "INSERT", insert),
+            ("evidence_fts_ad", "DELETE", delete),
+            ("evidence_fts_au", f"UPDATE OF {fields}", f"{delete} {insert}"),
+        )
+    }
+
+
+_FTS_TRIGGERS = _fts_triggers(True)
+
+
+def refresh_evidence_fts(conn: sqlite3.Connection, *, force: bool = False, anchors: bool = True) -> None:
+    """Repair the tenant file inside the caller's transaction, including lost or legacy triggers."""
+    stored = dict(conn.execute(
+        "SELECT name, sql FROM sqlite_master WHERE name IN "
+        "('evidence_fts','evidence_fts_ai','evidence_fts_ad','evidence_fts_au')"
+    ))
+    table = stored.get("evidence_fts")
+    for name, ddl in (_FTS_TRIGGERS if anchors else _fts_triggers(False)).items():
+        if stored.get(name) != ddl.replace(" IF NOT EXISTS", "", 1):
+            conn.execute(f"DROP TRIGGER IF EXISTS {name}")
+            conn.execute(ddl)
+            force = True
+    if table is not None and "using fts5" not in " ".join(table.lower().split()):
+        raise ValueError("evidence_fts is not an FTS5 projection")
+    if force or not table or table.split() != _FTS_TABLE.replace(" IF NOT EXISTS", "").split():
+        # The complete projection can be replaced transactionally. Deleting
+        # individual FTS5 rows would rewrite every posting before rebuilding it.
+        if table:
+            conn.execute("DROP TABLE evidence_fts")
+        conn.execute(_FTS_TABLE)
+        conn.execute(_fts_projection("", anchors))
+    # FTS5 secure-delete removes forgotten terms immediately. Earlier SQLite
+    # versions only remove them on segment merge and cannot open this format.
+    if sqlite3.sqlite_version_info >= (3, 42) and not conn.execute(
+        "SELECT 1 FROM evidence_fts_config WHERE k = 'secure-delete' AND v = 1"
+    ).fetchone():
+        conn.execute("INSERT INTO evidence_fts(evidence_fts, rank) VALUES('secure-delete', 1)")
 
 
 ENSURE_STATEMENTS: list[str] = [
@@ -203,6 +327,18 @@ ENSURE_STATEMENTS: list[str] = [
     CREATE INDEX IF NOT EXISTS assertions_tenant_branch_subject_predicate_idx
         ON assertions (tenant_id, branch, subject, predicate)
     """,
+    f"""CREATE INDEX IF NOT EXISTS assertions_predicate_variants_idx
+        ON assertions (tenant_id, branch, subject, predicate) WHERE {PREDICATE_VARIANT}""",
+    f"""CREATE INDEX IF NOT EXISTS assertions_owner_entities
+        ON assertions (tenant_id, branch, user_id, id) WHERE {ENTITY_BEARING}""",
+    """CREATE INDEX IF NOT EXISTS assertions_owner_commitments
+        ON assertions (tenant_id, branch, user_id, id) WHERE predicate = 'commitment_state'""",
+    *(f"""CREATE INDEX IF NOT EXISTS assertions_source_{i}
+          ON assertions (tenant_id, branch, {slot})
+          WHERE json_valid(source_evidence_cids) AND {slot} IS NOT NULL"""
+      for i, slot in enumerate(CITATION_SLOTS)),
+    f"""CREATE INDEX IF NOT EXISTS assertions_source_tail
+        ON assertions (tenant_id, branch) WHERE {CITATION_TAIL}""",
     # relations — UNIQUE(tenant_id, branch, id); mirrors the Relation model.
     """
     CREATE TABLE IF NOT EXISTS relations (
@@ -238,6 +374,8 @@ ENSURE_STATEMENTS: list[str] = [
         embedding BLOB
     )
     """,
+    f"""CREATE INDEX IF NOT EXISTS preferences_lookup
+        ON preferences (tenant_id, {PREFERENCE_KEY}) WHERE json_valid(record)""",
     """
     CREATE TABLE IF NOT EXISTS justifications (
         id TEXT PRIMARY KEY,
@@ -252,6 +390,8 @@ ENSURE_STATEMENTS: list[str] = [
         record TEXT NOT NULL
     )
     """,
+    f"""CREATE INDEX IF NOT EXISTS contradictions_open ON contradictions (tenant_id, {CONTRADICTION_PAIR})
+        WHERE {OPEN_CONTRADICTION}""",
     # calibrations — PK(tenant_id, memory_type); record rehydrates via
     # CalibrationSet(**json.loads(record)).
     """
@@ -293,6 +433,8 @@ ENSURE_STATEMENTS: list[str] = [
         FOREIGN KEY (tenant_id, branch) REFERENCES branches(tenant_id, name)
     )
     """,
+    "CREATE INDEX IF NOT EXISTS mental_model_owner ON mental_models"
+    "(tenant_id, branch, json_extract(record, '$.owner_id'), model_id)",
     # Owner-scoped source manifests are committed with their evidence changes.
     """
     CREATE TABLE IF NOT EXISTS documents (
@@ -519,6 +661,10 @@ ENSURE_STATEMENTS: list[str] = [
     CREATE INDEX IF NOT EXISTS observations_tenant_branch_topic_idx
         ON observations(tenant_id, branch, topic, status)
     """,
+    f"""
+    CREATE INDEX IF NOT EXISTS observations_by_time
+        ON observations(tenant_id, branch, status, {OBSERVATION_CLOCK}, observation_id)
+    """,
     # knowledge_pages — Living wiki-style projections with markdown and inline citations
     """
     CREATE TABLE IF NOT EXISTS knowledge_pages (
@@ -554,77 +700,11 @@ ENSURE_STATEMENTS: list[str] = [
     CREATE UNIQUE INDEX IF NOT EXISTS knowledge_pages_tenant_branch_user_path_idx
         ON knowledge_pages(tenant_id, branch, user_id, path) WHERE status != 'retired' AND status != 'archived'
     """,
-    # evidence_fts (Task 4) — FTS5 candidate-recall index over evidence.content.
-    #
-    # The unicode61 tokenizer splits on ``_`` as mnemosyne.text's tokenizer
-    # does for identifier parts (``api_port`` also yields ``api`` and ``port``;
-    # a quoted ``"api_port"`` MATCH is the phrase ``api port``). That makes the
-    # ``[a-z0-9_]+`` ``fts_safe_query`` predicate sound: for a query whose every
-    # token is unicode61-safe, the FTS MATCH candidate set is a SUPERSET of the
-    # rows ``lexical_score`` would score > 0, so the app-side rescore (which is the
-    # ONLY ranking authority — FTS5 never ranks) reproduces LocalMemoryEngine's
-    # full-scan result exactly. Tokens carrying ``:+./-`` are unsafe (unicode61
-    # would split them differently) → the engine full-scans instead of
-    # prefiltering. The shadow tables (evidence_fts_{data,idx,content,docsize,
-    # config}) are created implicitly; table-presence assertions use ``<=`` so
-    # they are additive.
     """
-    CREATE VIRTUAL TABLE IF NOT EXISTS evidence_fts USING fts5(
-        cid UNINDEXED,
-        tenant_id UNINDEXED,
-        branch UNINDEXED,
-        content,
-        tokenize = "unicode61"
-    )
+    CREATE INDEX IF NOT EXISTS knowledge_pages_by_path
+        ON knowledge_pages(tenant_id, branch, status, path, page_id)
     """,
-    # Keep evidence_fts in lockstep with non-operational evidence rows (standard
-    # external trigger pattern). Operational learning_tool_result rows are skipped
-    # so raw tool stdout never bloats the lexical index; include_operational reads
-    # scan evidence directly.
-    f"""
-    CREATE TRIGGER IF NOT EXISTS evidence_fts_ai AFTER INSERT ON evidence
-    WHEN new.source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL} AND new.erased = 0
-    BEGIN
-        INSERT INTO evidence_fts(rowid, cid, tenant_id, branch, content)
-        VALUES (
-            new.rowid,
-            new.cid,
-            new.tenant_id,
-            new.branch,
-            CASE
-                WHEN new.content != '' AND new.temporal_anchors != ''
-                    THEN new.content || char(10) || new.temporal_anchors
-                ELSE new.content
-            END
-        );
-    END
-    """,
-    f"""
-    CREATE TRIGGER IF NOT EXISTS evidence_fts_ad AFTER DELETE ON evidence
-    WHEN old.source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL}
-    BEGIN
-        DELETE FROM evidence_fts WHERE rowid = old.rowid;
-    END
-    """,
-    f"""
-    CREATE TRIGGER IF NOT EXISTS evidence_fts_au
-    AFTER UPDATE OF cid, tenant_id, branch, content, source_type, erased, temporal_anchors ON evidence
-    BEGIN
-        DELETE FROM evidence_fts WHERE rowid = old.rowid;
-        INSERT INTO evidence_fts(rowid, cid, tenant_id, branch, content)
-        SELECT
-            new.rowid,
-            new.cid,
-            new.tenant_id,
-            new.branch,
-            CASE
-                WHEN new.content != '' AND new.temporal_anchors != ''
-                    THEN new.content || char(10) || new.temporal_anchors
-                ELSE new.content
-            END
-        WHERE new.source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL} AND new.erased = 0;
-    END
-    """,
+    _FTS_TABLE, *_FTS_TRIGGERS.values(),
     # evidence_segment_vectors — derived per-segment vectors of long embedded
     # evidence (char spans of its content), never exported or cited on their own.
     # They live exactly as long as the row's text and own vector: the triggers
@@ -648,6 +728,9 @@ ENSURE_STATEMENTS: list[str] = [
     CREATE TRIGGER IF NOT EXISTS evidence_segment_vectors_au
     AFTER UPDATE OF embedding, content, erased ON evidence
     WHEN OLD.embedding IS NOT NEW.embedding OR OLD.content IS NOT NEW.content OR NEW.erased != 0
+      OR CASE WHEN json_valid(OLD.metadata) AND json_valid(NEW.metadata)
+              THEN json_extract(OLD.metadata, '$.embedding_space') IS NOT json_extract(NEW.metadata, '$.embedding_space')
+              ELSE OLD.metadata IS NOT NEW.metadata END
     BEGIN
         DELETE FROM evidence_segment_vectors
         WHERE tenant_id = OLD.tenant_id AND branch = OLD.branch AND cid = OLD.cid;
@@ -672,6 +755,21 @@ _EMBEDDING_MAGIC_F32 = b"MNEMF32\x00"
 _EMBEDDING_MAGIC_F16 = b"MNEMF16\x00"
 
 
+# Read only the format tag and BLOB length when checking a parent vector.
+EMBEDDING_DIMS_SQL = (
+    f"CASE WHEN substr(embedding, 1, 8) = X'{_EMBEDDING_MAGIC_F32.hex()}' THEN (length(embedding) - 8) / 4 "
+    f"WHEN substr(embedding, 1, 8) = X'{_EMBEDDING_MAGIC_F16.hex()}' THEN (length(embedding) - 8) / 2 "
+    "ELSE length(embedding) / 8 END"
+)
+
+
+# The same prefixes distinguish compact storage when validating a direct branch copy.
+EMBEDDING_ALIGNED_SQL = (
+    f"length(embedding) % CASE substr(embedding, 1, 8) WHEN X'{_EMBEDDING_MAGIC_F32.hex()}' THEN 4 "
+    f"WHEN X'{_EMBEDDING_MAGIC_F16.hex()}' THEN 2 ELSE 8 END = 0"
+)
+
+
 def stored_embedding_dtype() -> str:
     """Width the SQLite engine writes vectors in: f64 (default, byte parity with Local)
     or opt-in f32 (``MNEMOSYNE_SQLITE_EMBEDDING_DTYPE=f32``: half the disk and hydrate
@@ -679,80 +777,65 @@ def stored_embedding_dtype() -> str:
     return "f32" if os.environ.get("MNEMOSYNE_SQLITE_EMBEDDING_DTYPE", "").strip().lower() == "f32" else "f64"
 
 
-def pack_embedding(
-    embedding: list[float] | None, *, dtype: str = "f64"
-) -> bytes | None:
-    """Pack an embedding as a little-endian BLOB.
+_VECTOR_FORMATS = {
+    "f64": (b"", "d"),
+    "f32": (_EMBEDDING_MAGIC_F32, "f"),
+    "f16": (_EMBEDDING_MAGIC_F16, "e"),
+}
 
-    Default ``dtype="f64"`` emits raw little-endian IEEE-754 float64 bytes for
-    zero-copy ``dense_scan_packed`` parity. Opt-in ``dtype="f32"`` and
-    ``dtype="f16"`` prepend an 8-byte aligned magic header (``MNEMF32\\x00`` /
-    ``MNEMF16\\x00``) so :func:`unpack_embedding` decodes all formats seamlessly.
-    """
+
+def pack_embedding(embedding: list[float] | None, *, dtype: str = "f64") -> bytes | None:
+    """Write little-endian vectors. The default f64 has no header, narrower formats carry an 8-byte tag."""
     if embedding is None:
         return None
-    if dtype == "f64":
-        packed = array.array("d", (float(value) for value in embedding))
-        if sys.byteorder == "big":  # pragma: no cover — no supported big-endian target
-            packed.byteswap()
-        return packed.tobytes()
-    if dtype == "f32":
-        packed_f32 = array.array("f", (float(value) for value in embedding))
-        if sys.byteorder == "big":  # pragma: no cover — no supported big-endian target
-            packed_f32.byteswap()
-        return _EMBEDDING_MAGIC_F32 + packed_f32.tobytes()
-    if dtype == "f16":
-        n = len(embedding)
-        if n == 0:
-            return _EMBEDDING_MAGIC_F16
-        return _EMBEDDING_MAGIC_F16 + struct.pack(
-            f"<{n}e", *(float(value) for value in embedding)
-        )
-    raise ValueError(f"unsupported embedding pack dtype: {dtype!r}")
+    if dtype not in _VECTOR_FORMATS:
+        raise ValueError(f"unsupported embedding pack dtype: {dtype!r}")
+    tag, code = _VECTOR_FORMATS[dtype]
+    fmt = f"<{len(embedding)}{code}"
+    try:
+        return tag + struct.pack(fmt, *embedding)
+    except struct.error:
+        # Older maintenance records can hold numeric strings.
+        return tag + struct.pack(fmt, *map(float, embedding))
+
+
+def _stored_array(blob):
+    if blob.startswith(_EMBEDDING_MAGIC_F32):
+        values = array.array("f")
+        values.frombytes(memoryview(blob)[8:])
+    else:
+        values = array.array("d", blob)
+    if sys.byteorder == "big":  # pragma: no cover — no supported big-endian target
+        values.byteswap()
+    return values
 
 
 def unpack_embedding(blob: bytes | None) -> list[float] | None:
-    """Inverse of :func:`pack_embedding`; supports raw f64 and tagged f32/f16 BLOBs."""
+    """Decode an on-disk vector or a row of the shared f64 scan buffer."""
     if blob is None:
         return None
-    if isinstance(blob, memoryview):  # a row of a shared packed f64 buffer
+    if isinstance(blob, memoryview):
         return list(blob.cast("d"))
-    if blob.startswith(_EMBEDDING_MAGIC_F32):
-        payload = blob[len(_EMBEDDING_MAGIC_F32) :]
-        unpacked_f32 = array.array("f")
-        unpacked_f32.frombytes(payload)
-        if sys.byteorder == "big":  # pragma: no cover — no supported big-endian target
-            unpacked_f32.byteswap()
-        return list(unpacked_f32)
     if blob.startswith(_EMBEDDING_MAGIC_F16):
-        payload = blob[len(_EMBEDDING_MAGIC_F16) :]
-        if not payload:
-            return []
-        if len(payload) % 2 != 0:
+        if len(blob) % 2:
             raise ValueError("truncated f16 embedding blob")
-        return list(struct.unpack(f"<{len(payload) // 2}e", payload))
-    unpacked = array.array("d")
-    unpacked.frombytes(blob)
-    if sys.byteorder == "big":  # pragma: no cover — no supported big-endian target
-        unpacked.byteswap()
-    return list(unpacked)
+        return list(struct.unpack_from(f"<{(len(blob) - 8) // 2}e", blob, 8))
+    return _stored_array(blob).tolist()
 
 
 def embedding_blob_to_f64_bytes(blob: bytes | None) -> bytes | None:
-    """Return raw little-endian f64 bytes for ``dense_scan_packed`` without copying f64 blobs."""
-    if blob is None:
-        return None
-    if isinstance(blob, memoryview):  # already a row of a shared packed f64 buffer
+    """Widen compact storage for dense scans, borrowing existing f64 buffers."""
+    if blob is None or isinstance(blob, memoryview):
         return blob
     if blob.startswith(_EMBEDDING_MAGIC_F32):
-        widened = array.array("d", array.array("f", blob[len(_EMBEDDING_MAGIC_F32) :]))
+        widened = array.array("d", _stored_array(blob))
         if sys.byteorder == "big":  # pragma: no cover — no supported big-endian target
             widened.byteswap()
         return widened.tobytes()
     if blob.startswith(_EMBEDDING_MAGIC_F16):
-        values = unpack_embedding(blob)
-        return pack_embedding(values, dtype="f64")
+        return pack_embedding(unpack_embedding(blob))
     return bytes(blob)
+
 
 # Experience records use the engine transaction and tenant database.
 LEARNING_TABLES = ("learning_receipts", "learning_episodes", "learning_credit",
@@ -838,6 +921,11 @@ _EVIDENCE_UPDATE_WHEN = (
     + " OR ".join(f"OLD.{c} IS NOT NEW.{c}" for c in _ddl_columns("evidence") if c not in {"metadata", "temporal_anchors", "anchor_version", "temporal_intervals"})
     + " OR CASE WHEN json_valid(OLD.metadata) AND json_valid(NEW.metadata) "
     f"THEN json_remove(OLD.metadata, {_ACCESS_PATHS}) IS NOT json_remove(NEW.metadata, {_ACCESS_PATHS}) "
+    # A first access creates the lifecycle object. No other field may appear in it.
+    "AND NOT (json_type(OLD.metadata, '$.lifecycle') IS NULL "
+    "AND json_type(NEW.metadata, '$.lifecycle') IS 'object' "
+    f"AND json_extract(json_remove(NEW.metadata, {_ACCESS_PATHS}), '$.lifecycle') IS '{{}}' "
+    "AND json(OLD.metadata) IS json_remove(NEW.metadata, '$.lifecycle')) "
     "ELSE OLD.metadata IS NOT NEW.metadata END "
 )
 _ASSERTION_UPDATE_WHEN = (
@@ -854,6 +942,16 @@ _UPDATE_WHEN = {
     "evidence": _EVIDENCE_UPDATE_WHEN,
     "assertions": _ASSERTION_UPDATE_WHEN,
 }
+# Pages are derived, so they must invalidate synthesized search without
+# becoming new mental-model sources. Each SQLite database has one tenant.
+for _operation in ("INSERT", "UPDATE", "DELETE"):
+    ENSURE_STATEMENTS.append(
+        f"CREATE TRIGGER IF NOT EXISTS memory_source_pages_{_operation.lower()} "
+        f"AFTER {_operation} ON knowledge_pages BEGIN "
+        "INSERT INTO meta(key, value) VALUES ('page_revision', '1') "
+        "ON CONFLICT(key) DO UPDATE SET value = value + 1; END"
+    )
+
 for _source_table in ("evidence", "assertions", "relations", "preferences", "observations"):
     for _operation in ("INSERT", "UPDATE", "DELETE"):
         _sides = ("OLD", "NEW") if _operation == "UPDATE" else (("OLD",) if _operation == "DELETE" else ("NEW",))
@@ -879,3 +977,8 @@ for _source_table in ("evidence", "assertions", "relations", "preferences", "obs
         ENSURE_STATEMENTS.append(
             f"CREATE TRIGGER IF NOT EXISTS memory_source_{_source_table}_{_operation.lower()} AFTER {_operation} ON {_source_table} {_when}BEGIN {' '.join(_body)} END"
         )
+
+
+# The engine installs FTS after migrating the evidence columns, before
+# recording the schema stamp. Keep the standalone DDL list complete.
+BASE_STATEMENTS = [s for s in ENSURE_STATEMENTS if s != _FTS_TABLE and s not in _FTS_TRIGGERS.values()]

@@ -25,6 +25,7 @@ Coverage:
 from __future__ import annotations
 
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 
@@ -346,6 +347,56 @@ def test_branch_normalizes_legacy_timestamp(tmp_path):
     ).fetchone()[0] == "2026-01-01T17:00:00Z"
 
 
+def test_nonexistent_parent_does_not_create_a_second_tenants_branch(engine):
+    tenant, other = (str(uuid4()) for _ in range(2))
+    engine.branch("private", tenant_id=tenant)
+    with pytest.raises(ValueError, match="unknown branch"):
+        engine.branch("scratch", frm="private", tenant_id=other)
+    assert not {"private", "scratch"}.intersection(engine.list_branches(other))
+    assert "private" in engine.list_branches(tenant)
+
+
+@pytest.mark.parametrize("operation", ["discard", "merge", "source", "fact", "relation"])
+def test_local_writes_reject_a_branch_owned_only_by_another_tenant(operation):
+    engine = LocalMemoryEngine()
+    engine.branch("private", tenant_id="red")
+    calls = {
+        "discard": lambda: engine.discard("private", tenant_id="blue"),
+        "merge": lambda: engine.merge("private", tenant_id="blue"),
+        "source": lambda: engine.append_evidence(_evidence("blue", "Other note"), "private"),
+        "fact": lambda: engine.upsert_assertion(Assertion("blue", "A", "is", "B"), "private"),
+        "relation": lambda: engine.add_relation(Relation("blue", "A", "is", "B"), "private"),
+    }
+    before = engine.export_all()
+    with pytest.raises(ValueError, match="unknown branch"):
+        calls[operation]()
+    assert engine.export_all() == before
+
+
+def test_local_legacy_receipts_use_the_specific_merge_even_after_reordering():
+    engine = LocalMemoryEngine()
+    results = {}
+    for tenant in ("red", "blue"):
+        engine.branch("draft", tenant_id=tenant)
+        engine.upsert_assertion(Assertion(tenant, "test", "is", tenant), "draft")
+        results[tenant] = engine.merge("draft", tenant_id=tenant).to_dict()
+    engine.merge_log = list(reversed(list(results.values())))  # Old reports carried no tenant.
+    engine.merge_log.append({**results["red"], "assertion_id_map": {"stray": "unverified"}})
+    for tenant, report in results.items():
+        assert engine.export_tenant(tenant)["merge_log"] == [report]
+    assert engine.export_tenant("unknown")["merge_log"] == []
+
+
+def test_one_merge_does_not_authorize_another_report_for_the_same_branch():
+    engine = LocalMemoryEngine()
+    report, _ = _merge_scenario(engine, TENANT)
+    old = report.to_dict()
+    # The only retained branch receipt is for the original. A second, unverifiable
+    # report cannot inherit its identity just because the other tenant is gone.
+    engine.merge_log = [old, {**old, "assertion_id_map": {"private": "unverified"}}]
+    assert engine.export_tenant(TENANT)["merge_log"] == [old]
+
+
 def test_branch_is_idempotent(tmp_path: Path) -> None:
     sqlite_engine, _ = _engines(tmp_path)
     sqlite_engine.append_evidence(_evidence(TENANT, "Main note."))
@@ -406,7 +457,7 @@ def test_branch_merge_discard_require_tenant_and_guard_main(tmp_path: Path) -> N
 def test_promotion_gate_reset_branch_smoke(tmp_path: Path) -> None:
     sqlite_engine, _ = _engines(tmp_path)
     sqlite_engine.append_evidence(_evidence(TENANT, "Base note."))
-    sqlite_engine.branch("cand", frm="main", tenant_id=TENANT)
+    sqlite_engine.branch("cand", frm="main", kind="canary", tenant_id=TENANT)
 
     # .branches is dict-shaped exactly like LocalMemoryEngine's registry.
     branches = sqlite_engine.branches
@@ -416,7 +467,7 @@ def test_promotion_gate_reset_branch_smoke(tmp_path: Path) -> None:
 
     gate = PromotionGate(sqlite_engine, cases=[])
     assert "cand" in sqlite_engine.branches
-    gate._reset_branch("cand", TENANT)  # dict path → discards the stale branch
+    gate._reset_branch("cand", TENANT)
     assert "cand" not in sqlite_engine.branches
     # _reset_branch on an absent branch is a no-op (does not raise).
     gate._reset_branch("cand", TENANT)

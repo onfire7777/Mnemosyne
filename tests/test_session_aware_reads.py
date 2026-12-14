@@ -23,7 +23,6 @@ import asyncio
 import json
 import os
 import re
-import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -254,7 +253,7 @@ def test_a_turn_held_in_both_planes_comes_back_once(engine_bundle: tuple[Any, st
 
 
 def test_a_session_search_is_never_served_from_the_result_cache(
-    engine_bundle: tuple[Any, str, str], monkeypatch: pytest.MonkeyPatch
+    engine_bundle: tuple[Any, str, str], monkeypatch: pytest.MonkeyPatch, expiry_clock
 ) -> None:
     monkeypatch.setenv("MNEMOSYNE_RETRIEVAL_RESULT_CACHE_SIZE", "8")
     engine, tenant, user = engine_bundle
@@ -276,10 +275,10 @@ def test_a_session_search_is_never_served_from_the_result_cache(
         content="Notes: the budget for the paddle is ninety dollars.",
         evidence_ids=[cids[1]],
         ttl_seconds=2,
-        created_at=datetime.now(UTC).isoformat(),
+        created_at=expiry_clock[0].isoformat(),
     )
     assert "ninety dollars" in _texts(tools.search(**ask))
-    time.sleep(2.2)
+    expiry_clock[0] += timedelta(seconds=2)
     after = tools.search(**ask)
     assert "ninety dollars" not in _texts(after)
     assert "retrieval_result_cache" not in after["explain"]

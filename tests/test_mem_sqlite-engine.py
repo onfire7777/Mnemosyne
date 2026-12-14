@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import sqlite3
 import struct
+import threading
 import time
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
 
 from mnemosyne.retrieval import HashingEmbeddingProvider
 from mnemosyne.engine import LocalMemoryEngine
-from mnemosyne.models import Assertion, Evidence
+from mnemosyne.models import Assertion, Evidence, Hit
 from mnemosyne.sqlite_engine import SqliteEngine
 
 TENANT = "tenant-mem-sqlite"
@@ -32,13 +34,13 @@ def _evidence(text: str, **kwargs) -> Evidence:
     )
 
 
-def _seed(engine, count: int = 12) -> list[str]:
-    return [
-        engine.append_evidence(
-            _evidence(f"Note {i}: the helios launch checklist item {i} covers topic{i % 4}.")
-        )
-        for i in range(count)
-    ]
+def _seed(engine, count: int = 12, *, embedded: bool = False) -> list[str]:
+    cids = []
+    for i in range(count):
+        text = f"Note {i}: the helios launch checklist item {i} covers topic{i % 4}."
+        vector = engine.adapters.embedding.embed(text) if embedded else None
+        cids.append(engine.append_evidence(_evidence(text, embedding=vector)))
+    return cids
 
 
 def _sig(hits) -> list[tuple]:
@@ -89,25 +91,83 @@ def test_contended_read_neither_stalls_nor_loses_access_marks(
         holder = sqlite3.connect(db_file, isolation_level=None)
         holder.execute("BEGIN IMMEDIATE")
         try:
+            returned = set()
             for _ in range(2):  # the second call proves no worker parks on the engine lock
                 started = time.monotonic()
                 result = engine.retrieve("helios launch checklist", TENANT)
                 assert result.hits
                 assert time.monotonic() - started < 1.0
+                returned.update(hit.id for hit in result.hits)
         finally:
             holder.rollback()
             holder.close()
         engine.flush_access_tracking()
         assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
-        counts = [
-            row[0]
-            for row in conn.execute(
-                "SELECT json_extract(metadata, '$.lifecycle.access_count') FROM evidence "
-                "WHERE json_extract(metadata, '$.lifecycle.access_count') IS NOT NULL"
-            )
-        ]
-        assert counts and set(counts) == {2}
+        counts = dict(conn.execute(
+            "SELECT cid, json_extract(metadata, '$.lifecycle.access_count') FROM evidence "
+            "WHERE json_extract(metadata, '$.lifecycle.access_count') IS NOT NULL"
+        ))
+        assert counts == dict.fromkeys(returned, 2)
         assert {row[0] for row in conn.execute("SELECT embedding FROM evidence")} == {blob}
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize("edit_after_return", [False, True])
+def test_async_access_counts_distinct_reads_of_original_sources(tmp_path, monkeypatch, edit_after_return):
+    monkeypatch.setenv("MNEMOSYNE_ASYNC_ACCESS_TRACKING", "1")
+    engine = SqliteEngine(tmp_path)
+    release = threading.Event()
+    worker = engine._async_access_worker_loop
+
+    def delayed(q):
+        release.wait(5)  # Force all three requests into one transaction.
+        worker(q)
+
+    monkeypatch.setattr(engine, "_async_access_worker_loop", delayed)
+    try:
+        a, b, other = _seed(engine, 3)
+        aid = engine.upsert_assertion(_assertion([a, b]))
+        direct = Hit(a, "evidence", TENANT, "main", "helios", 1., "lexical", [a])
+        derived = Hit(aid, "assertion", TENANT, "main", "tracks", 1., "lexical")
+        for request in ([direct, direct], [direct, derived, derived], [derived]):
+            engine._record_retrieval_access(request)
+        if edit_after_return:
+            direct.id = other
+            direct.provenance[:] = [other]
+            derived.id = "missing"
+        release.set()
+        engine.flush_access_tracking()
+        assert [
+            engine.get_evidence(TENANT, cid).metadata.get("lifecycle", {}).get("access_count", 0)
+            for cid in (a, b, other)
+        ] == [3, 2, 0]
+        assert engine._connect(TENANT).execute(
+            "SELECT access_count FROM assertions WHERE id=?", (aid,)
+        ).fetchone()[0] == 3
+    finally:
+        release.set()
+        engine.close()
+
+
+def test_timed_out_access_worker_cannot_reopen_closed_store(tmp_path, monkeypatch):
+    monkeypatch.setenv("MNEMOSYNE_ASYNC_ACCESS_TRACKING", "1")
+    engine = SqliteEngine(tmp_path)
+    cid, = _seed(engine, 1)
+    hits = engine.lexical_search("helios", 1, FILT)
+    try:
+        # Hold the database lock across shutdown and simulate the join timing out.
+        with engine._lock:
+            engine._record_retrieval_access(hits)
+            worker = engine._async_access_thread
+            join = worker.join
+            monkeypatch.setattr(worker, "join", lambda timeout: join(0))
+            engine.close()
+        join(5)
+        assert not worker.is_alive()
+        assert not engine._connections
+        assert engine.metrics.counters["sqlite.access_tracking.dropped"] == 1
+        assert "lifecycle" not in engine.get_evidence(TENANT, cid).metadata
     finally:
         engine.close()
 
@@ -171,6 +231,43 @@ def _dense_engine(root: Path) -> SqliteEngine:
     return engine
 
 
+def test_sparse_reads_match_cold_scans_after_insert_and_backfill(tmp_path, monkeypatch):
+    from mnemosyne import text
+
+    if not hasattr(text.NATIVE, "NativeHashingIndex"):
+        pytest.skip("requires native sparse index")
+    engine = SqliteEngine(tmp_path)
+
+    def compare():
+        hits = engine.vector_search("orbit checklist", 200, FILT)
+        with monkeypatch.context() as plain:
+            plain.setenv("MNEMOSYNE_CANDIDATE_MEMO", "0")
+            assert _sig(hits) == _sig(engine.vector_search("orbit checklist", 200, FILT))
+        assert hits
+        return hits
+
+    try:
+        cids = _seed(engine, 140)
+        compare()
+        assert not engine._scan_oracle(FILT)._packed_dense_cache
+        with monkeypatch.context() as check:
+            project = text.hashing_index_rows
+
+            def project_delta(rows, dims):
+                assert len(rows) == 1
+                return project(rows, dims)
+
+            check.setattr(text, "hashing_index_rows", project_delta)
+            extra = engine.append_evidence(_evidence("orbit checklist"))
+            assert compare()[0].id == extra
+        vec = engine.adapters.embedding.embed("orbit checklist")
+        assert engine.set_evidence_embedding(TENANT, cids[0], vec)
+        backfilled = compare()[0]
+        assert backfilled.id == cids[0] and backfilled.metadata["stored_embedding_used"]
+    finally:
+        engine.close()
+
+
 def test_filter_variants_share_one_packed_dense_buffer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -179,12 +276,14 @@ def test_filter_variants_share_one_packed_dense_buffer(
     if text_kernels.NATIVE is None:
         pytest.skip("packed dense cache is native-only")
     engine = _dense_engine(tmp_path)
-    _seed(engine, 30)
+    _seed(engine, 30, embedded=True)
     variants = [dict(FILT), {**FILT, "session_id": "s1"}, {**FILT, "session_id": "s2"},
                 {**FILT, "agent_id": "x"}]
     got = [_sig(engine.vector_search("helios checklist topic2", 10, f)) for f in variants]
+    assert all(len(hits) == 10 for hits in got)
     oracle = engine._scan_oracle(dict(FILT))
     buffers = {id(v[3]) for v in oracle._packed_dense_cache.values() if v[0] == "packed"}
+    assert all(len(v[3]) == 30 * 64 * 8 for v in oracle._packed_dense_cache.values())
     assert len(oracle._packed_dense_cache) == len(variants) and len(buffers) == 1
     engine.close()
     monkeypatch.setenv("MNEMOSYNE_CANDIDATE_MEMO", "0")
@@ -195,10 +294,39 @@ def test_filter_variants_share_one_packed_dense_buffer(
         fresh.close()
 
 
+@pytest.mark.parametrize("method", ["lexical_search", "vector_search"])
+def test_expiry_cannot_reuse_scores_from_a_discarded_candidate_list(
+    tmp_path, monkeypatch, expiry_clock, method,
+):
+    import mnemosyne.sqlite_engine as sqlite_module
+
+    monkeypatch.setattr(sqlite_module, "_FTS5_BYPASS_THRESHOLD", 1)
+    # Simulate the allocator reusing a list's address after its deadline passes.
+    monkeypatch.setattr(sqlite_module, "id", lambda x: 1 if isinstance(x, list) else id(x), raising=False)
+    engine = _dense_engine(tmp_path)
+    search = getattr(engine, method)
+    expires = expiry_clock[0] + timedelta(hours=1)
+    try:
+        for i, text in enumerate(["temporary material " * 50, "orchard", "trees", "soil", "fruit"]):
+            row = _evidence(text, embedding=engine.adapters.embedding.embed(text))
+            if i == 0:
+                row.access_policy["expires_at"] = expires.isoformat()
+            engine.append_evidence(row)
+        assert search("orchard", 5, FILT)
+        expiry_clock[0] = expires
+        after = search("orchard", 5, FILT)
+        monkeypatch.setenv("MNEMOSYNE_CANDIDATE_MEMO", "0")
+        fresh = search("orchard", 5, FILT)
+        assert fresh and fresh[0].text == "orchard"
+        assert _sig(after) == _sig(fresh)
+    finally:
+        engine.close()
+
+
 def test_sqlite_passage_search_clones_only_the_returned_hits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import mnemosyne.sqlite_engine as sqlite_module
+    import mnemosyne.engine as engine_module
 
     engine = SqliteEngine(tmp_path)
     try:
@@ -206,12 +334,12 @@ def test_sqlite_passage_search_clones_only_the_returned_hits(
         filt = {**FILT, "query_mode": "passages"}
         first = engine.lexical_search("helios launch checklist", 5, filt)
         clones = []
-        real_clone = sqlite_module._clone_candidate_hit
+        real_clone = engine_module._clone_candidate_hit
         monkeypatch.setattr(
-            sqlite_module, "_clone_candidate_hit", lambda hit: clones.append(hit) or real_clone(hit)
+            engine_module, "_clone_candidate_hit", lambda hit: clones.append(hit) or real_clone(hit)
         )
         again = engine.lexical_search("helios launch checklist", 5, filt)
-        assert first and len(clones) <= 5
+        assert len(clones) == len(again) == 5
         again[0].metadata["poisoned"] = True
         assert "poisoned" not in engine.lexical_search("helios launch checklist", 5, filt)[0].metadata
         assert _sig(again) == _sig(first)
@@ -285,15 +413,68 @@ def test_dense_match_skips_the_fts_prefilter_with_identical_scores(
         rare = engine.lexical_search("orchard", 10, dict(FILT))
         assert used and _sig(rare) == _sig(local.lexical_search("orchard", 10, dict(FILT)))
         oracle = engine._scan_oracle(dict(FILT))
-        assert any("orchard" in text for text in oracle._bm25_stats_cache)
+        assert any("orchard" in text for text in oracle._bm25_stats_cache.counts)
         erased_text = rare[0].text
-        assert any(erased_text in text for text in oracle._bm25_stats_cache)
+        assert any(erased_text in text for text in oracle._bm25_stats_cache.counts)
         engine.forget(TENANT, rare[0].id)
         engine.lexical_search("orchard", 10, dict(FILT))
         oracle = engine._scan_oracle(dict(FILT))
-        assert not any(erased_text in text for text in oracle._bm25_stats_cache)
+        assert not any(erased_text in text for text in oracle._bm25_stats_cache.counts)
     finally:
         engine.close()
+
+
+def test_warm_lexical_search_keeps_exact_scoped_scores_across_writes(tmp_path, monkeypatch):
+    from mnemosyne import text
+    from mnemosyne import sqlite_engine
+
+    # Cross both the native threshold and the FTS threshold with a small fixture.
+    monkeypatch.setattr(sqlite_engine, "_FTS5_BYPASS_THRESHOLD", 100)
+    db = SqliteEngine(tmp_path)
+    local = LocalMemoryEngine()
+    alice = dict(FILT, user_id="alice", principal="alice")
+    bob = dict(FILT, user_id="bob", principal="bob")
+
+    def append(note, owner):
+        row = _evidence(note)
+        row.access_policy["allow_principals"] = [owner]
+        cid = db.append_evidence(row)
+        assert local.append_evidence(row) == cid
+        return cid
+
+    def compare(query, scope, *, warm=False):
+        with monkeypatch.context() as pure:
+            pure.setattr(text, "NATIVE", None)
+            expected = local.lexical_search(query, 20, scope)
+        with monkeypatch.context() as check:
+            if warm and hasattr(text.NATIVE, "NativeBM25Index"):
+                check.setattr(text, "bm25_lexical_scan", lambda *a, **kw: pytest.fail("rescanned corpus"))
+            actual = db.lexical_search(query, 20, scope)
+        assert _sig(actual) == _sig(expected)
+        return [hit.id for hit in actual]
+
+    def cached_added_text():
+        stats = db._scan_oracle(alice)._bm25_stats_cache
+        return any("rareterm orchard" in key for keys in (stats.counts, stats.ids) for key in keys)
+
+    try:
+        for i in range(140):
+            append(f"Build {i} garden 東京 api_port " + "orchard " * (i % 4), "alice")
+        hidden = append("rareterm garden", "bob")
+        assert compare("orchard orchard", alice)
+        assert compare("rareterm", bob) == [hidden]
+        assert not compare("rareterm", alice)
+        assert compare("garden 東京 api_port", alice, warm=True)
+        added = append("rareterm orchard", "alice")
+        assert compare("rareterm", alice) == [added]
+        assert cached_added_text()
+        for engine in (local, db):
+            engine.forget(TENANT, added)
+        assert not compare("rareterm", alice)
+        assert not cached_added_text()
+        assert compare("rareterm", bob) == [hidden]
+    finally:
+        db.close()
 
 
 def _revision(conn) -> tuple[int, int]:
@@ -310,11 +491,12 @@ def test_access_marks_are_not_source_changes_but_real_updates_are(
     try:
         cids = _seed(engine)
         conn = engine._connect(TENANT)
+        before_read = _revision(conn)
         engine.retrieve("helios launch checklist", TENANT)  # first access adds the lifecycle key
-        after_first = _revision(conn)
+        assert _revision(conn) == before_read
         for _ in range(3):
             result = engine.retrieve("helios launch checklist", TENANT)
-        assert _revision(conn) == after_first
+        assert _revision(conn) == before_read
         hit = next(h for h in result.hits if h.kind == "evidence")
         assert hit.metadata["lifecycle"]["access_count"] == 3  # oracle exact: marks before this read
         stored = conn.execute(
@@ -336,6 +518,9 @@ def test_access_marks_are_not_source_changes_but_real_updates_are(
         assert hydrations == []
         # Real changes still count: re-embed, non-lifecycle metadata, malformed metadata, forget.
         rev = _revision(conn)
+        engine.update_evidence_metadata(TENANT, cids[0], {"lifecycle": {"tier": "verbatim", "must_keep": True}})
+        assert _revision(conn) > rev
+        rev = _revision(conn)
         engine.set_evidence_embedding(TENANT, cids[0], [0.1, 0.2, 0.3])
         assert _revision(conn) > rev
         rev = _revision(conn)
@@ -349,6 +534,50 @@ def test_access_marks_are_not_source_changes_but_real_updates_are(
         engine.close()
         if other is not None:
             other.close()
+
+
+def test_access_marks_preserve_old_readers_without_rereading_content_or_vectors(tmp_path, monkeypatch):
+    monkeypatch.delenv("MNEMOSYNE_ASYNC_ACCESS_TRACKING", raising=False)
+    engine = SqliteEngine(tmp_path)
+    try:
+        cids = _seed(engine, 40, embedded=True)
+        hits = engine.lexical_search("helios", 10, FILT)
+        assert len(hits) == 10
+        old = engine._scan_oracle(FILT)
+        conn = engine._connect(TENANT)
+        trace = []
+        conn.set_trace_callback(trace.append)
+        try:
+            for _ in range(2):
+                assert engine._record_retrieval_access(hits)["evidence"] == 10
+        finally:
+            conn.set_trace_callback(None)
+        new = engine._scan_oracle(FILT)
+        touched = {h.id for h in hits}
+        assert not any(h.metadata.get("lifecycle") for h in old._candidate_hits(FILT))
+        assert {h.id: h.metadata.get("lifecycle", {}).get("access_count", 0)
+                for h in new._candidate_hits(FILT)} == {cid: 2 * (cid in touched) for cid in cids}
+        reads = [sql for sql in trace if sql.startswith("SELECT") and "FROM evidence " in sql]
+        assert len(reads) == 2 and all("SELECT cid, metadata " in sql for sql in reads)
+    finally:
+        engine.close()
+
+
+def test_access_marks_respect_caller_rollback(tmp_path, monkeypatch):
+    monkeypatch.delenv("MNEMOSYNE_ASYNC_ACCESS_TRACKING", raising=False)
+    engine = SqliteEngine(tmp_path)
+    try:
+        cid, = _seed(engine, 1)
+        hits = engine.lexical_search("helios", 1, FILT)
+        conn = engine._connect(TENANT)
+        conn.execute("BEGIN IMMEDIATE")
+        assert engine._record_retrieval_access(hits) == {"assertions": 0, "evidence": 1}
+        assert conn.in_transaction
+        conn.rollback()
+        assert "lifecycle" not in engine.get_evidence(TENANT, cid).metadata
+        assert "lifecycle" not in engine.lexical_search("helios", 1, FILT)[0].metadata
+    finally:
+        engine.close()
 
 
 def test_unfiltered_source_update_triggers_are_replaced_on_open(tmp_path: Path) -> None:
@@ -398,7 +627,7 @@ def _caches(engine) -> list:
     templates = oracle._candidate_templates(dict(FILT))
     packed = [
         (v[1], v[2], v[3]) for k, v in oracle._packed_dense_cache.items()
-        if k[0] == id(templates) and v[0] == "packed"
+        if k[0] == templates.index_token and v[0] == "packed"
     ]
     return [[(t.id, t.kind, t.text, t.metadata) for t in templates], packed]
 
@@ -412,7 +641,8 @@ def _assertion(cids, obj="helios", predicate="tracks") -> Assertion:
 
 def _write(engine, case: str, cids: list[str]) -> str | None:
     if case == "evidence":
-        engine.append_evidence(_evidence("Fresh helios launch checklist topic1 addendum."))
+        text = "Fresh helios launch checklist topic1 addendum."
+        engine.append_evidence(_evidence(text, embedding=engine.adapters.embedding.embed(text)))
     elif case == "capture":
         cid = engine.append_evidence(_evidence("I own the helios launch checklist topic1 now."))
         engine.upsert_assertion(_assertion([cid]))
@@ -455,7 +685,7 @@ def test_insert_only_delta_carries_templates_and_packed_buffer_byte_identically(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     engine = _dense_engine(tmp_path)
-    cids = _seed(engine, 16)
+    cids = _seed(engine, 16, embedded=True)
     engine.upsert_assertion(_assertion(cids[:1], obj="topic1 owner", predicate="owns"))
     if case == "precited":
         probe = LocalMemoryEngine()
@@ -481,6 +711,7 @@ def test_insert_only_delta_carries_templates_and_packed_buffer_byte_identically(
     )
     _write(engine, case, cids)
     patched = _results(engine)
+    assert all(dense and lexical for dense, lexical in patched)
     if case not in {"precited", "forget", "width"}:
         assert len(packs) <= 2 * len(_VARIANTS)  # only the new rows were packed
     patched_caches = _caches(engine)
@@ -505,3 +736,19 @@ def test_insert_only_delta_carries_templates_and_packed_buffer_byte_identically(
         assert not any("Secret helios" in t[2] for t in patched_caches[0])
     if case == "precited":
         assert any(t[2] == "user noted precited fact" for t in patched_caches[0])
+
+
+def test_decoding_stored_vectors_does_not_force_another_candidate_scan(tmp_path, monkeypatch):
+    from mnemosyne import text
+
+    monkeypatch.setattr(text, "NATIVE", None)
+    engine = _dense_engine(tmp_path)
+    try:
+        cids = _seed(engine, 12, embedded=True)
+        oracle = engine._scan_oracle(FILT)
+        before = oracle._candidate_templates(FILT)
+        hits = engine.vector_search("helios launch", 12, FILT)
+        assert {h.id for h in hits if h.metadata.get("stored_embedding_used")} == set(cids)
+        assert oracle._candidate_templates(FILT) is before
+    finally:
+        engine.close()

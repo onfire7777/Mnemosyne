@@ -3,19 +3,21 @@
 from __future__ import annotations
 
 import json
-import copy
 import os
 import logging
 import weakref
 import threading
 from contextlib import nullcontext
 from collections import defaultdict, deque
+from functools import cached_property
 from math import ceil
 from pathlib import Path
 from typing import Any
 
+from mnemosyne._file_lock import exclusive_file_lock, file_stamp
 from mnemosyne.gate import RegressionCase
 from mnemosyne.learning import LearningSystem
+from mnemosyne.models import snapshot_value
 from mnemosyne.observability import MetricsRegistry
 from mnemosyne.queue import InProcessQueue
 from mnemosyne.user_model import LatentUserProfile, SupportStrategy, UserMistakeEvent, UserModel, UserModelEntry
@@ -58,35 +60,82 @@ def _support_strategy_threshold(value: Any) -> int:
     except (TypeError, ValueError):
         return 2
 
-def user_model_from_payload(user_data: dict[str, Any]) -> UserModel:
-    """The profile a runtime-state ``user_model`` section holds."""
-    model = UserModel(
-        support_strategy_threshold=_support_strategy_threshold(
-            user_data.get("support_strategy_threshold", 2)
-        )
-    )
-    for row in user_data.get("entries", []):
-        model.add_entry(UserModelEntry.from_dict(row))
-    for row in user_data.get("latent_profiles", []):
-        model.set_latent_profile(LatentUserProfile.from_dict(row))
-    model.mistake_events = [UserMistakeEvent.from_dict(row) for row in user_data.get("mistake_events", [])]
-    model.support_strategies = {
-        strategy.id: strategy
-        for strategy in (
-            SupportStrategy.from_dict(row) for row in user_data.get("support_strategies", [])
-        )
+
+def new_runtime_payload() -> dict[str, Any]:
+    return {
+        "user_model": {
+            "entries": [],
+            "latent_profiles": [],
+            "mistake_events": [],
+            "support_strategies": [],
+            "support_strategy_threshold": 2,
+        },
+        "learning": {"trajectories": [], "attributions": [], "lessons": [], "procedures": []},
+        "queue": {"order": [], "jobs": []},
+        "metrics": {"counters": {}, "gauges": {}, "samples": {}},
     }
+
+
+def _scoped_support(profile: dict[str, Any]) -> None:
+    """Keep only event links for this user, pattern and scope, on both read and write."""
+    def scope(row):
+        return row["user_id"], row["pattern"], row.get("scope", {})
+
+    events = {row["id"]: scope(row) for row in profile["mistake_events"]}
+    for strategy in profile["support_strategies"]:
+        expected = scope(strategy)
+        strategy["supporting_event_ids"] = [
+            key for key in strategy.get("supporting_event_ids", []) if events.get(key) == expected
+        ]
+
+
+def user_model_from_payload(user_data: dict[str, Any], *, tenant_id: str | None = None) -> UserModel:
+    """Restore the saved state. Replaying add_entry would corroborate or retire records again."""
+    def rows(key):
+        for row in user_data.get(key, []):
+            if tenant_id is None or row["tenant_id"] == tenant_id:
+                # The dataclass constructors take ownership of nested containers.
+                # Detach a row at a time so a live edit cannot change the saved baseline.
+                yield snapshot_value(row)
+
+    threshold = _support_strategy_threshold(user_data.get("support_strategy_threshold", 2))
+    model = UserModel(support_strategy_threshold=threshold)
+    for row in rows("entries"):
+        entry = UserModelEntry.from_dict(row)
+        model.entries[entry.id] = entry
+    for row in rows("latent_profiles"):
+        model.set_latent_profile(LatentUserProfile.from_dict(row))
+    support = {key: list(rows(key)) for key in ("mistake_events", "support_strategies")}
+    if tenant_id is not None:
+        _scoped_support(support)
+    model.mistake_events = [UserMistakeEvent.from_dict(row) for row in support["mistake_events"]]
+    for row in support["support_strategies"]:
+        strategy = SupportStrategy.from_dict(row)
+        model.support_strategies[strategy.id] = strategy
     return model
 
 
-def user_model_payload(model: UserModel) -> dict[str, Any]:
-    return {
-        "entries": [entry.to_dict() for entry in model.entries.values()],
-        "latent_profiles": [profile.to_dict() for profile in model.latent_profiles.values()],
-        "mistake_events": [event.to_dict() for event in model.mistake_events],
-        "support_strategies": [strategy.to_dict() for strategy in model.support_strategies.values()],
+def replace_live_profile(model: UserModel, payload: dict, *, tenant_id: str | None = None) -> None:
+    """Refresh in place without unbinding the live evidence authority."""
+    fresh = vars(user_model_from_payload(payload, tenant_id=tenant_id))
+    fresh.pop("_source_custody")
+    vars(model).update(fresh)
+
+
+def user_model_payload(model: UserModel, *, tenant_id: str | None = None) -> dict[str, Any]:
+    def rows(items):
+        return [item.to_dict() for item in items if tenant_id is None or item.tenant_id == tenant_id]
+
+    data = {
+        "entries": rows(model.entries.values()),
+        "latent_profiles": rows(model.latent_profiles.values()),
+        "mistake_events": rows(model.mistake_events),
+        "support_strategies": rows(model.support_strategies.values()),
         "support_strategy_threshold": model.support_strategy_threshold,
     }
+    if tenant_id is not None:
+        _scoped_support(data)
+    return data
 
 
 def migrate_legacy_learning(runtime, learning: LearningSystem, tenant_id: str) -> dict[str, int]:
@@ -150,24 +199,17 @@ class RuntimeState:
         self.path = Path(path).expanduser()
         # The tenant this runtime serves (as PostgresRuntimeState's): only it reads its own ``tenant_gate_cases``.
         self.tenant_id = tenant_id
-        self.data: dict[str, Any] = {
-            "user_model": {
-                "entries": [],
-                "latent_profiles": [],
-                "mistake_events": [],
-                "support_strategies": [],
-                "support_strategy_threshold": 2,
-            },
-            "learning": {"trajectories": [], "attributions": [], "lessons": [], "procedures": []},
-            "queue": {"order": [], "jobs": []},
-            "metrics": {"counters": {}, "gauges": {}, "samples": {}},
-        }
-        if self.path.exists():
-            self.data.update(json.loads(self.path.read_text(encoding="utf-8")))
-
-        self._baseline = copy.deepcopy(self.data)
+        self._baseline = new_runtime_payload()
+        self._state_stamp = self._profile_stamp = self._queue_stamp = file_stamp(self.path)
+        if self._state_stamp is not None:
+            self._baseline.update(json.loads(self.path.read_bytes()))
         self._metrics_baselines = weakref.WeakKeyDictionary()
         self._metrics_save_lock = threading.RLock()
+
+    @cached_property
+    def data(self) -> dict[str, Any]:
+        """Readers that only need a detached profile have no use for a second copy of all state."""
+        return vars(self).setdefault("data", snapshot_value(self._baseline))
 
     @classmethod
     def from_store_path(cls, store_path: str | Path | None, tenant_id: str | None = None) -> "RuntimeState | None":
@@ -179,19 +221,26 @@ class RuntimeState:
     def save(self) -> dict[str, Any]:
         # Merge independent writers under a short file lock; provider work has
         # already finished. Never resurrect a concurrently erased profile row.
-        from mnemosyne._file_lock import exclusive_file_lock
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with exclusive_file_lock(self.path.with_suffix(self.path.suffix + ".lock"), timeout=1.0):
-            # A file that lacks a section (hand-written, very old) did not delete it: read it as unchanged.
-            current = {**self._baseline, **json.loads(self.path.read_text())} if self.path.exists() else self._baseline
+            current = self._baseline
+            stamp = file_stamp(self.path)
+            if stamp is not None and stamp != self._state_stamp:
+                # Older files can lack sections. Missing sections remain unchanged.
+                current = {**current, **json.loads(self.path.read_bytes())}
             merged = _merge_state(self._baseline, self.data, current)
+            del current
             self._publish(merged)
             for key in ("gate_cases", "tenant_gate_cases"):  # read lazily from self.data, no live owner:
                 if key in merged:  # keep seeing other writers' cases
                     self.data[key] = merged[key]
             # Baseline = what THIS process wrote. The other sections are rebuilt from live objects that never
             # saw other writers' rows; adopting the merged file here would turn "never saw" into "deleted".
-            self._baseline = copy.deepcopy(self.data)
+            self._baseline = snapshot_value(self.data)
+            stamp = file_stamp(self.path)
+            self._state_stamp = stamp if merged == self.data else None
+            self._queue_stamp = stamp if merged.get("queue") == self.data.get("queue") else None
+            self._profile_stamp = stamp if merged.get("user_model") == self.data.get("user_model") else None
         return merged
 
     def _publish(self, data) -> None:
@@ -201,7 +250,7 @@ class RuntimeState:
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
             with os.fdopen(descriptor, "w") as stream:
-                json.dump(data, stream, indent=2, sort_keys=True)
+                stream.write(json.dumps(data, indent=2, sort_keys=True))
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(temporary, self.path)
@@ -210,22 +259,27 @@ class RuntimeState:
                 os.unlink(temporary)
 
     def load_user_model(self) -> UserModel:
-        return user_model_from_payload(self.data.get("user_model", {}))
+        return user_model_from_payload(vars(self).get("data", self._baseline).get("user_model", {}))
 
     def refresh_user_model(self, model: UserModel) -> None:
         """Fold the profile another process saved into a live model, in place: its holders keep the object."""
-        # shortcut: parses the whole file on every profile call, add an mtime check if that shows up in profiles
-        saved = json.loads(self.path.read_text(encoding="utf-8")).get("user_model") if self.path.exists() else None
-        if saved is None or saved == self._baseline["user_model"]:
+        stamp = file_stamp(self.path)
+        if stamp is None or stamp == self._profile_stamp:
             return
-        self.data["user_model"] = saved
-        self._baseline["user_model"] = copy.deepcopy(saved)
-        fresh = vars(self.load_user_model())
-        fresh.pop("_source_custody")
-        vars(model).update(fresh)
+        saved = json.loads(self.path.read_bytes()).get("user_model")
+        if saved is not None and saved != self._baseline["user_model"]:
+            replace_live_profile(model, saved)
+            if "data" in vars(self):
+                self.data["user_model"] = snapshot_value(saved)
+            self._baseline["user_model"] = saved
+        self._profile_stamp = stamp
 
     def save_user_model(self, model: UserModel) -> None:
-        self.data["user_model"] = user_model_payload(model)
+        payload = user_model_payload(model)
+        if (payload == self._baseline["user_model"] and vars(self).get("data", self._baseline) == self._baseline
+                and self._state_stamp is not None and self._state_stamp == file_stamp(self.path, private=True)):
+            return
+        self.data["user_model"] = payload
         self.save()
 
     def load_learning(self, learning: LearningSystem) -> LearningSystem:
@@ -279,20 +333,33 @@ class RuntimeState:
         self.save()
 
     def load_queue(self) -> InProcessQueue:
-        return InProcessQueue.from_dict(self.data.get("queue"))
+        saved = vars(self).get("data", self._baseline).get("queue")
+        return InProcessQueue.from_dict(snapshot_value(saved))
 
     def save_queue(self, queue: InProcessQueue) -> None:
-        self.data["queue"] = queue.to_dict()
-        if self.data == self._baseline:
-            return  # nothing to write: skip the lock, re-read and fsync on read-only calls
-        merged = self.save()["queue"]
+        if vars(self).get("data", self._baseline) == self._baseline and queue.matches(self._baseline["queue"]):
+            stamp = file_stamp(self.path)
+            if stamp is None or stamp == self._queue_stamp:
+                return
+            merged = json.loads(self.path.read_bytes()).get("queue", self._baseline["queue"])
+            if merged == self._baseline["queue"]:
+                self._queue_stamp = stamp
+                return
+        else:
+            self.data["queue"] = queue.to_dict()
+            merged = self.save()["queue"]
+            stamp = self._state_stamp
         # Adopt other processes' jobs in place (workers and pipelines hold this object), and the baseline
         # with them. This run's finished jobs stay in memory only, for its own report.
         fresh = InProcessQueue.from_dict(merged)
         done = {job.id: job for job in queue.jobs.values() if job.status == "complete"}
         queue.jobs, queue._order = {**done, **fresh.jobs}, fresh._order
-        self.data["queue"] = merged
-        self._baseline["queue"] = copy.deepcopy(merged)
+        # The live jobs own nested payloads from merged. Preserve each reader's private snapshot.
+        if "data" in vars(self) and self.data["queue"] != merged:
+            self.data["queue"] = snapshot_value(merged)
+        if self._baseline["queue"] != merged:
+            self._baseline["queue"] = snapshot_value(merged)
+        self._queue_stamp = stamp
 
     def load_metrics(self) -> MetricsRegistry:
         metrics = _PersistentMetricsRegistry(self.data.get("metrics"))
@@ -312,8 +379,6 @@ class RuntimeState:
             self._save_metrics(metrics)
 
     def _save_metrics(self, metrics: MetricsRegistry) -> None:
-        from mnemosyne._file_lock import exclusive_file_lock
-
         desired = metrics.snapshot().to_dict()
         base = self._metrics_baselines.get(metrics, {})
         pending = ({name: list(values) for name, values in metrics.pending_samples.items()}
@@ -322,11 +387,11 @@ class RuntimeState:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with exclusive_file_lock(self.path.with_suffix(self.path.suffix + ".lock"), timeout=1.0):
-                current = json.loads(self.path.read_text()) if self.path.exists() else copy.deepcopy(self._baseline)
+                current = json.loads(self.path.read_text()) if self.path.exists() else snapshot_value(self._baseline)
                 merged = _merge_metrics(base, desired, current.get("metrics", {}), pending, changed)
                 self._publish({**current, "metrics": merged})
-            self.data["metrics"] = copy.deepcopy(merged)
-            self._baseline["metrics"] = copy.deepcopy(merged)
+            self.data["metrics"] = snapshot_value(merged)
+            self._baseline["metrics"] = snapshot_value(merged)
             self._metrics_baselines[metrics] = desired
             if isinstance(metrics, _PersistentMetricsRegistry):
                 metrics.pending_samples.clear()
@@ -363,7 +428,7 @@ class RuntimeState:
 
 def _merge_metrics(base, desired, current, observations=None, changed_gauges=None):
     """Merge telemetry deltas, keeping strict conflict rules out of the data path."""
-    result = copy.deepcopy(current)
+    result = snapshot_value(current)
     counters = result.setdefault("counters", {})
     for name, value in desired.get("counters", {}).items():
         delta = value - base.get("counters", {}).get(name, 0)
@@ -397,9 +462,9 @@ def _merge_metrics(base, desired, current, observations=None, changed_gauges=Non
 def _merge_state(base, desired, current):
     """Three-way merge, rejecting simultaneous changes to the same value."""
     if desired == base:
-        return copy.deepcopy(current)
+        return snapshot_value(current)
     if current == base or current == desired:
-        return copy.deepcopy(desired)
+        return snapshot_value(desired)
     if all(isinstance(value, dict) for value in (base, desired, current)):
         result = {}
         missing = object()
@@ -408,7 +473,7 @@ def _merge_state(base, desired, current):
             if new is missing:
                 if old is missing:
                     if live is not missing:
-                        result[key] = copy.deepcopy(live)
+                        result[key] = snapshot_value(live)
                     continue
                 if live != old and live is not missing:
                     raise ValueError("concurrent runtime state conflict")
@@ -419,7 +484,7 @@ def _merge_state(base, desired, current):
             if old is missing:
                 if live is not missing and live != new:
                     raise ValueError("concurrent runtime state conflict")
-                result[key] = copy.deepcopy(new)
+                result[key] = snapshot_value(new)
             elif live is missing:
                 if new != old:
                     raise ValueError("concurrent runtime state conflict")
@@ -434,7 +499,7 @@ def _merge_state(base, desired, current):
         def key(row):
             if not isinstance(row, dict):
                 return None
-            return row.get("id") or (str(row.get("tenant_id")) + ":" + str(row["user_id"]) if row.get("user_id") else None)
+            return row.get("id") or ((row.get("tenant_id"), row["user_id"]) if row.get("user_id") else None)
         if all(key(row) is not None for rows in (base, desired, current) for row in rows):
             mappings = [{key(row): row for row in rows} for rows in (base, desired, current)]
             if all(len(mapping) == len(rows) for mapping, rows in zip(mappings, (base, desired, current))):

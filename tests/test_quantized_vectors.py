@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import json
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import numpy as np
 import pytest
 
 from mnemosyne.engine import LocalMemoryEngine
-from mnemosyne.models import Evidence
 from mnemosyne.quantized_vectors import (
     QuantizedVectorIndex,
     auto_local_retrieval_adapters,
@@ -23,6 +22,7 @@ from mnemosyne.retrieval import (
     LocalSimilarityReranker,
     RetrievalAdapters,
 )
+from tests.records import seed_evidence
 
 
 def test_quantized_index_recall_and_memory_compression():
@@ -76,8 +76,48 @@ def test_quantized_index_serialization_and_erasure():
     removed = idx.remove_ids(["cid-017", "nonexistent"])
     assert removed == 1
     assert "cid-017" not in idx.ids
+    assert idx._native is None  # The old vector buffer must be released before the next query.
     top_after = idx.search(q, k=10, mode="exact")
     assert all(doc_id != "cid-017" for doc_id, _ in top_after)
+
+
+@pytest.mark.parametrize("limit", ["max_sensitivity", "max_trust_tier", "embed_missing_on_read"])
+def test_warm_quantized_results_follow_current_policy(limit):
+    class Provider:
+        def embed(self, text):
+            return [1.0, 0.0] if text == "beacon" else [0.0, 1.0]
+
+    engine = LocalMemoryEngine(adapters=RetrievalAdapters(embedding=Provider()))
+    for i in range(66):
+        seed_evidence(engine, "t", "u", f"orchard {i}", trust_tier=1)
+    cid = seed_evidence(engine, "t", "u", "beacon", trust_tier=2, sensitivity=1,
+                        access_policy={"tenant": "t", "embed_ok": True})
+    filt = {"tenant_id": "t", "user_id": "u", "quantized_prefilter": True}
+    hit, = engine.vector_search("beacon", 3, filt)
+    assert hit.id == cid and hit.metadata["quantized_prefilter"] == "auto"
+    settings = engine.adapters, engine.policy
+    if limit == "embed_missing_on_read":
+        engine.adapters = replace(engine.adapters, embed_missing_on_read=False)
+    else:
+        engine.policy = replace(engine.policy, **{limit: 1 if limit == "max_trust_tier" else 0})
+    assert engine.vector_search("beacon", 3, filt) == []
+    engine.adapters, engine.policy = settings
+    assert engine.vector_search("beacon", 3, filt)[0].id == cid
+
+
+def test_small_quantized_fallback_embeds_each_candidate_once():
+    class Provider:
+        def embed(self, text):
+            calls.append(text)
+            return [1.0, 0.0]
+
+    calls = []
+    engine = LocalMemoryEngine(adapters=RetrievalAdapters(embedding=Provider()))
+    cid = seed_evidence(engine, "t", "u", "orchard")
+    calls.clear()
+    hits = engine.vector_search("fruit", 3, {"tenant_id": "t", "user_id": "u", "quantized_prefilter": True})
+    assert [h.id for h in hits] == [cid]
+    assert calls == ["fruit", "orchard"]
 
 
 def test_loopback_cross_encoder_discovery_and_logit_sigmoid(monkeypatch):
@@ -200,26 +240,15 @@ def test_engine_quantized_prefilter_custody_parity():
 
     eng = LocalMemoryEngine(adapters=RetrievalAdapters(embedding=DenseMockProvider()))
     for i in range(80):
-        eng.append_evidence(
-            Evidence(
-                tenant_id="t1",
-                user_id="u1",
-                actor="user",
-                source_type="note",
-                content=f"Document {i} about distributed database consensus raft paxos" if i == 42 else f"Filler note {i} gardening",
-                access_policy={"tenant": "t1", "allow_principals": ["u1"]},
-            )
+        seed_evidence(
+            eng, "t1", "u1",
+            f"Document {i} about distributed database consensus raft paxos" if i == 42 else f"Filler note {i} gardening",
+            source_type="note", access_policy={"tenant": "t1", "allow_principals": ["u1"]},
         )
     # Cross-tenant secret item must never leak through quantized prefilter
-    secret_cid = eng.append_evidence(
-        Evidence(
-            tenant_id="t2",
-            user_id="u2",
-            actor="user",
-            source_type="note",
-            content="distributed database consensus raft paxos secret",
-            access_policy={"tenant": "t2", "allow_principals": ["u2"]},
-        )
+    secret_cid = seed_evidence(
+        eng, "t2", "u2", "distributed database consensus raft paxos secret",
+        source_type="note", access_policy={"tenant": "t2", "allow_principals": ["u2"]},
     )
     hits_q = eng.vector_search(
         "distributed database consensus raft",

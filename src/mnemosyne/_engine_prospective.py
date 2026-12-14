@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import copy
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 
+from mnemosyne._callables import accepts_keywords
 from mnemosyne._engine_working_memory import normalize_working_json as _normalize_json_value
-from mnemosyne.ids import content_cid
+from mnemosyne.ids import content_cid, stable_uuid
 from mnemosyne.models import Evidence
 from mnemosyne.security import is_write_tainted
 
@@ -735,98 +736,78 @@ def _intention_request_receipt(
     return {"key_digest": key_digest, "request_digest": request_digest}, False
 
 
-def prepare_intention_update(
-    current: Intention,
-    *,
-    user_id: str,
-    agent_id: str,
-    session_id: str,
-    due_at: datetime | None,
-    action: dict[str, Any] | None,
-    recurrence_policy: dict[str, Any] | None,
-    expected_revision: str | None,
-    idempotency_key: str | None,
-    previous_diffs: list[dict[str, Any]],
-) -> tuple[Intention, dict[str, str] | None, bool]:
-    """Prepare a locked mutation/replay; caller checks provenance and commits its receipt."""
-    _authorize_intention_update(
-        current, user_id=user_id, agent_id=agent_id, session_id=session_id
-    )
-    if due_at is not None and (
-        not isinstance(due_at, datetime) or due_at.tzinfo is None
-    ):
-        raise ValueError("due_at must be timezone-aware")
-    receipt, replay = _intention_request_receipt(
-        current,
-        operation="update",
-        scope=dict(
-            tenant_id=current.tenant_id,
-            intention_id=current.intention_id,
-            user_id=user_id,
-            agent_id=agent_id,
-            session_id=session_id,
-        ),
-        patch={
-            "due_at": due_at.astimezone(UTC).isoformat()
-            if due_at is not None
-            else None,
-            "action": action,
-            "recurrence_policy": recurrence_policy,
-        },
-        expected_revision=expected_revision,
-        idempotency_key=idempotency_key,
-        previous_diffs=previous_diffs,
-    )
-    if replay:
-        return copy.deepcopy(current), None, True
-    updated = _updated_intention(
-        current,
-        user_id=user_id,
-        agent_id=agent_id,
-        session_id=session_id,
-        due_at=due_at,
-        action=action,
-        recurrence_policy=recurrence_policy,
-    )
-    if receipt is not None:
-        receipt["result_revision"] = intention_revision(updated)
-    return updated, receipt, False
+@dataclass(frozen=True, slots=True, kw_only=True)
+class IntentionChange:
+    """One owner check, revision check and receipt policy for every locked store."""
 
+    operation: Literal["update", "cancel"]
+    actor: str
+    session_id: str
+    expected_revision: str | None
+    idempotency_key: str | None
+    owner: str | None = None
+    agent_id: str | None = None
+    due_at: datetime | None = None
+    action: dict[str, Any] | None = None
+    recurrence_policy: dict[str, Any] | None = None
 
-def prepare_intention_cancel(
-    current: Intention,
-    *,
-    cancelled_by: str,
-    session_id: str,
-    expected_revision: str | None,
-    idempotency_key: str | None,
-    previous_diffs: list[dict[str, Any]],
-) -> tuple[Intention, dict[str, str] | None, bool]:
-    """Preserve cancellation authority and terminality for keyed retries."""
-    cancelled = _cancelled_intention(
-        current, cancelled_by=cancelled_by, session_id=session_id
-    )
-    receipt, replay = _intention_request_receipt(
-        current,
-        operation="cancel",
-        scope=dict(
-            tenant_id=current.tenant_id,
-            intention_id=current.intention_id,
-            cancelled_by=cancelled_by,
-            session_id=session_id,
-        ),
-        patch={},
-        expected_revision=expected_revision,
-        idempotency_key=idempotency_key,
-        previous_diffs=previous_diffs,
-    )
-    if replay:
-        if current.status != "cancelled":
-            raise ValueError("cancellation receipt conflicts with current state")
-        return copy.deepcopy(current), None, True
-    if receipt is not None:
-        receipt["result_revision"] = intention_revision(cancelled)
-    return cancelled, receipt, False
+    @property
+    def audit_op(self) -> str:
+        return self.operation + "_intention"
+
+    def prepare(
+        self, current: Intention, previous_diffs: list[dict[str, Any]], *, legacy_owner: bool = False,
+    ) -> tuple[Intention, dict[str, Any] | None]:
+        """Return the detached result and its audit diff, or no diff for a replay."""
+        principal = self.actor
+        if self.owner is not None and self.owner != current.user_id:
+            if not (legacy_owner and stable_uuid("user", self.owner) == current.user_id):
+                raise PermissionError("only the authenticated user's intentions may be cancelled")
+        if (
+            legacy_owner and principal != current.user_id
+            and (self.operation == "update" or principal != current.agent_id)
+            and isinstance(principal, str) and principal.strip()
+            and stable_uuid("user", principal) == current.user_id
+        ):
+            principal = current.user_id
+        scope = dict(tenant_id=current.tenant_id, intention_id=current.intention_id, session_id=self.session_id)
+        patch = {}
+        if self.operation == "cancel":
+            scope["cancelled_by"] = principal
+            updated = _cancelled_intention(current, cancelled_by=principal, session_id=self.session_id)
+        else:
+            _authorize_intention_update(
+                current, user_id=principal, agent_id=self.agent_id, session_id=self.session_id,
+            )
+            if self.due_at is not None and (not isinstance(self.due_at, datetime) or self.due_at.tzinfo is None):
+                raise ValueError("due_at must be timezone-aware")
+            scope.update(user_id=principal, agent_id=self.agent_id)
+            patch = {
+                "due_at": self.due_at.astimezone(UTC).isoformat() if self.due_at is not None else None,
+                "action": self.action, "recurrence_policy": self.recurrence_policy,
+            }
+        receipt, replay = _intention_request_receipt(
+            current, operation=self.operation, scope=scope, patch=patch,
+            expected_revision=self.expected_revision, idempotency_key=self.idempotency_key,
+            previous_diffs=previous_diffs,
+        )
+        if replay:
+            if self.operation == "cancel" and current.status != "cancelled":
+                raise ValueError("cancellation receipt conflicts with current state")
+            return current, None
+        if self.operation == "update":
+            updated = _updated_intention(
+                current, user_id=principal, agent_id=self.agent_id, session_id=self.session_id,
+                due_at=self.due_at, action=self.action,
+                recurrence_policy=self.recurrence_policy,
+            )
+        if receipt is None and updated == current:
+            return current, None
+        diff = intention_audit_diff(updated, status=updated.status)
+        if receipt is not None:
+            receipt["result_revision"] = intention_revision(updated)
+            diff[self.operation + "_request"] = receipt
+        return updated, diff
 
 
 def _updated_intention(
@@ -1153,6 +1134,15 @@ def _evaluate_trigger(
     raise ValueError(f"unsupported trigger_type: {intention.trigger_type!r}")
 
 
+def find_intention(engine, tenant_id: str, identifier: str | None) -> Intention | None:
+    """Read the same visible row on indexed engines and legacy adapters."""
+    if not identifier:
+        return None
+    read = engine.list_intentions
+    options = {"_identifier": identifier} if accepts_keywords(read, "_identifier", explicit=True) else {}
+    return next((i for i in read(tenant_id, **options) if i.intention_id == identifier), None)
+
+
 def canonicalize_intention(
     intention: Intention, *, require_scheduled: bool = False
 ) -> Intention:
@@ -1164,6 +1154,28 @@ def canonicalize_intention(
     if require_scheduled and normalized.status != "scheduled":
         raise ValueError("only scheduled intentions may be persisted")
     return normalized
+
+
+INTENTION_SOURCE_FIELDS = (
+    "user_id", "erased", "retired_at", "document_segment_id", "trust_tier", "capability_tags",
+)
+
+
+def intention_provenance(
+    intention: Intention, sources: Mapping[str, dict[str, Any]], max_trust_tier: int,
+) -> list[dict[str, Any]]:
+    """Check every citation against the current owner, including shared sources."""
+    checked = []
+    for cid in intention.evidence_ids:
+        row = sources.get(cid)
+        if row is None or row["retired_at"] is not None:
+            raise ValueError(f"evidence {cid!r} is missing or outside the intention tenant, erased, or retired")
+        validate_intention_provenance_claim(
+            intention, evidence_id=cid, user_id=row["user_id"], erased=row["erased"],
+            trust_tier=row["trust_tier"], capability_tags=row["capability_tags"], max_trust_tier=max_trust_tier,
+        )
+        checked.append(row)
+    return checked
 
 
 def validate_intention_provenance_claim(
@@ -1335,24 +1347,6 @@ def build_fire_audit_diff(
     return diff
 
 
-def build_cancel_audit_diff(
-    intention: Intention, receipt: dict[str, str] | None
-) -> dict[str, Any]:
-    diff = intention_audit_diff(intention, status="cancelled")
-    if receipt is not None:
-        diff["cancel_request"] = receipt
-    return diff
-
-
-def build_update_audit_diff(
-    updated: Intention, receipt: dict[str, str] | None
-) -> dict[str, Any]:
-    diff = intention_audit_diff(updated, status="scheduled")
-    if receipt is not None:
-        diff["update_request"] = receipt
-    return diff
-
-
 def evaluate_due_intentions_core(
     tenant_id: str,
     *,
@@ -1361,8 +1355,8 @@ def evaluate_due_intentions_core(
     operating_point: ProspectiveOperatingPoint,
     candidates: Sequence[Intention],
     tenant_intentions: dict[tuple[str, str], Intention],
-    has_retired_sources: Callable[[Intention], bool] | None = None,
-    load_provenance: Callable[[Intention], Sequence[Evidence | dict[str, Any]]],
+    load_sources: Callable[[Iterable[str]], Mapping[str, dict[str, Any]]],
+    max_trust_tier: int,
     apply_fire: Callable[
         [Intention, Intention, int, dict[str, Any], str, int, list[str]], bool
     ],
@@ -1370,32 +1364,38 @@ def evaluate_due_intentions_core(
 ) -> list[Intention]:
     """Shared candidate-selection, provenance-prevalidation, and firing loop."""
 
-    candidate_results: list[tuple[Intention, dict[str, Any]]] = []
-    for item in candidates:
-        if item.status != "scheduled" or _is_replayed_evaluation(item, evaluated_at_utc):
-            continue
-        if has_retired_sources is not None and has_retired_sources(item):
+    # Check the recurrence clock before excluding future items. A clock that
+    # moved backwards must fail even when the next occurrence is still ahead.
+    due = [
+        item for item in candidates
+        if item.status == "scheduled" and not _is_replayed_evaluation(item, evaluated_at_utc)
+        and (item.due_at <= evaluated_at_utc or item.trigger_type == "dependency_completion")
+    ]
+    if not due:
+        return []
+    sources = load_sources(cid for item in due for cid in item.evidence_ids)
+    ready = []
+    for item in due:
+        if any(
+            row is not None and (
+                row["retired_at"] is not None or (
+                    row["document_segment_id"] is not None and (row["erased"] or row["user_id"] != item.user_id)
+                )
+            )
+            for cid in item.evidence_ids for row in [sources.get(cid)]
+        ):
             continue
         fires, signal = _evaluate_trigger(
-            item,
-            evaluated_at=evaluated_at_utc,
-            context=trigger_context,
-            operating_point=operating_point,
-            tenant_intentions=tenant_intentions,
+            item, evaluated_at=evaluated_at_utc, context=trigger_context,
+            operating_point=operating_point, tenant_intentions=tenant_intentions,
         )
         if fires:
-            candidate_results.append((item, signal))
-    candidate_results.sort(
-        key=lambda result: (result[0].due_at, result[0].intention_id)
-    )
-    audit_contexts = [
-        intention_audit_context(load_provenance(intention))
-        for intention, _signal in candidate_results
-    ]
+            provenance = intention_provenance(item, sources, max_trust_tier)
+            ready.append((item, signal, intention_audit_context(provenance)))
+    # Validate the entire batch before recording even its first delivery.
+    ready.sort(key=lambda result: (result[0].due_at, result[0].intention_id))
     fired: list[Intention] = []
-    for (intention, signal), (trust_tier, capability_tags) in zip(
-        candidate_results, audit_contexts, strict=True
-    ):
+    for intention, signal, (trust_tier, capability_tags) in ready:
         occurrence = intention.recurrence_state["occurrence"]
         fired_occurrence, stored = _advance_intention_after_fire(
             intention, evaluated_at=evaluated_at_utc, matched_signal=signal

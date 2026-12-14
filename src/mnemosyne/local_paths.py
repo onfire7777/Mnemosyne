@@ -37,14 +37,12 @@ _PATH_TOKEN = re.compile(r"[\w.~/-]+")
 
 def missing_cited_paths(text, root, limit=8):
     """File paths a memory cites under ``root`` that no longer exist there; stat calls only."""
-    from mnemosyne.project_observations import _is_raw_repo_path
-
     missing, checked = [], 0
     for token in dict.fromkeys(_PATH_TOKEN.findall(str(text or ""))):
         token = token.rstrip(".")
         # A file name with a directory: prose like "and/or" and bare names are not checkable.
         if "/" not in token or "." not in os.path.basename(token) or token.startswith(("~", "..")) \
-                or not _is_raw_repo_path(token):
+                or not is_raw_repo_path(token):
             continue
         path = os.path.normpath(os.path.join(root, token))
         if os.path.commonpath([root, path]) != root:
@@ -58,3 +56,55 @@ def missing_cited_paths(text, root, limit=8):
         if checked >= limit:
             break
     return missing
+
+
+_REPO_PATH_PREFIXES = (
+    "./", "../", "~/", "src/", "test/", "tests/", "integrations/", "eval/",
+    "docs/", "doc/", "sql/", "infra/", "scripts/", "lib/", "app/", "pkg/",
+    "cmd/", "internal/", "config/", "configs/", ".github/", ".agents/",
+    "mnemosyne/", "a/", "b/",
+)
+_CODE_CONFIG_EXT_RE = re.compile(
+    r"\.(?:py|pyi|ts|tsx|js|jsx|mjs|cjs|rs|go|sql|md|rst|json|toml|yaml|yml|ini|cfg|sh|zsh|bash|c|cc|cpp|h|hpp|java|kt|swift|rb|php|css|scss|html|xml|lock|txt|csv|diff|patch)$",
+    re.I,
+)
+_BRAND_DOT_NAMES = frozenset({
+    "node.js", "next.js", "vue.js", "react.js", "nuxt.js", "three.js",
+    "d3.js", "express.js", "bun.sh", "angular.js", "backbone.js",
+    "ember.js", "svelte.js", "solid.js", "alpine.js", "chart.js",
+    "p5.js", "pixi.js", "babylon.js", "reveal.js", "pdf.js",
+    "meteor.js", "preact.js", "lit.js", "mithril.js", "koa.js",
+})
+
+
+def is_raw_repo_path(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    s = " ".join(value.split()).lstrip(" `'\"?!,;").rstrip(" `'\"?!,;:")
+    if s.endswith(".") and not s.endswith(".."):
+        s = s.rstrip(".")
+    if not s or "://" in s or s.startswith("git@") or not any(ch.isalnum() for ch in s):
+        return False
+    if any(ch.isspace() for ch in s):
+        tokens = s.split()
+        return 1 <= len(tokens) <= 5 and any(is_raw_repo_path(tok) for tok in tokens)
+    if "\\" in s:
+        return True
+    base = re.sub(r"(?::\d+(?::\d+)?|#[\w.-]+)$", "", s)
+    if "/" in base:
+        lower = base.casefold()
+        if base.startswith(("/", "./", "../", "~/")) or lower.startswith(_REPO_PATH_PREFIXES):
+            return True
+        if base.count("/") >= 2 or "_" in base:
+            return True
+        segs = [seg for seg in base.split("/") if seg]
+        for seg in segs:
+            seg_cf = seg.casefold()
+            if seg_cf in _BRAND_DOT_NAMES or re.fullmatch(r"v?\d+(?:\.\d+)+", seg, re.I):
+                continue
+            if seg.islower() or _CODE_CONFIG_EXT_RE.search(seg):
+                return True
+        return False
+    if _CODE_CONFIG_EXT_RE.search(base) and base.casefold() not in _BRAND_DOT_NAMES:
+        return not re.fullmatch(r"v?\d+(?:\.\d+)+", base, re.I)
+    return False

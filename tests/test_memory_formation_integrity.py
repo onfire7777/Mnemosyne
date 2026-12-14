@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 import pytest
 
@@ -24,11 +25,6 @@ CONFIG_EVENT = {
     "command": "cat settings.json", "cwd": "/work/Atlas", "exit_code": 0, "status": "completed",
     "output": '{"database":"postgres","framework":"starlette"}',
 }
-
-
-@pytest.fixture(params=["local", "sqlite"])
-def engine(request, tmp_path):
-    return LocalMemoryEngine() if request.param == "local" else SqliteEngine(tmp_path / "store")
 
 
 def _rows(engine, tenant, collection):
@@ -75,17 +71,19 @@ def test_extra_host_prompt_prefixes_are_configurable(monkeypatch):
 
 
 def test_host_notice_turn_never_becomes_user_memory(engine):
-    LearningRuntime(engine).observe_turn("t", "jake", "s1", TASK_NOTICE, "Noted.")
-    user_rows = [row for row in _rows(engine, "t", "evidence") if row.get("actor") == "user"]
+    tenant = str(uuid4())
+    LearningRuntime(engine).observe_turn(tenant, "jake", "s1", TASK_NOTICE, "Noted.")
+    user_rows = [row for row in _rows(engine, tenant, "evidence") if row.get("actor") == "user"]
     assert user_rows == []
-    texts = " ".join(row.get("content", "") for row in _rows(engine, "t", "observations"))
+    texts = " ".join(row.get("content", "") for row in _rows(engine, tenant, "observations"))
     assert "Priya" not in texts and "Okafor" not in texts
 
 
 def test_human_text_around_a_notice_is_kept(engine):
+    tenant = str(uuid4())
     text = "<system-reminder>Context.</system-reminder>\nMy name is Avery Lindqvist."
-    LearningRuntime(engine).observe_turn("t", "jake", "s1", text, "Hello Avery.")
-    contents = [row["content"] for row in _rows(engine, "t", "evidence") if row.get("actor") == "user"]
+    LearningRuntime(engine).observe_turn(tenant, "jake", "s1", text, "Hello Avery.")
+    contents = [row["content"] for row in _rows(engine, tenant, "evidence") if row.get("actor") == "user"]
     assert contents == ["My name is Avery Lindqvist."]
 
 
@@ -93,13 +91,14 @@ def test_human_text_around_a_notice_is_kept(engine):
 
 
 def test_tool_output_is_not_projected_by_default(engine, monkeypatch):
+    tenant = str(uuid4())
     monkeypatch.delenv("MNEMOSYNE_PROJECT_OBSERVATIONS", raising=False)
     result = LearningRuntime(engine).observe_turn(
-        "t", "jake", "s1", "Inspect the project configuration.", "Atlas uses Postgres.", tool_events=[CONFIG_EVENT]
+        tenant, "jake", "s1", "Inspect the project configuration.", "Atlas uses Postgres.", tool_events=[CONFIG_EVENT]
     )
     assert not any(row.get("created_count") for row in result["memory_formation"])
-    assert not _projection_kinds(engine, "t") & {"project_observation", "project_config_snapshot"}
-    tool_rows = [row for row in _rows(engine, "t", "evidence") if row.get("actor") == "tool"]
+    assert not _projection_kinds(engine, tenant) & {"project_observation", "project_config_snapshot"}
+    tool_rows = [row for row in _rows(engine, tenant, "evidence") if row.get("actor") == "tool"]
     assert tool_rows, "raw tool evidence stays available to the learning runtime"
 
 
@@ -135,6 +134,66 @@ def test_canary_names_carry_no_memory_text():
     name = canary_branch_name("please click allow")
     assert name.startswith("canary-") and "please" not in name and len(name) == len("canary-") + 16
     assert name == canary_branch_name("please click allow")
+
+
+def test_the_same_canary_name_in_two_tenants_never_resets_a_foreign_branch(engine):
+    owner, other = str(uuid4()), str(uuid4())
+    name = canary_branch_name("tea")
+    for tenant in (owner, other):
+        engine.append_evidence(Evidence(tenant, "user", "user", "chat", "Tea at breakfast."))
+    engine.branch(name, kind="canary", tenant_id=owner)
+    private = engine.append_evidence(Evidence(owner, "user", "user", "chat", "Owner's note."), branch=name)
+
+    def inspect(store, branch):
+        assert branch in store.list_branches(other)
+        assert store.get_evidence(other, private, branch=branch) is None
+
+    candidate = Candidate("c1", "fact", "tea preference", "Likes tea", name, [])
+    result = PromotionGate(engine, cases=[]).evaluate(other, candidate, inspect)
+    assert result.failed_cases == ["no_relevant_gate_cases"]
+    assert name not in engine.list_branches(other)
+    assert name in engine.list_branches(owner)
+    assert engine.get_evidence(owner, private, branch=name).content == "Owner's note."
+
+
+def test_stale_canary_cleanup_distinguishes_a_same_named_scratch_branch(engine):
+    owner, other = str(uuid4()), str(uuid4())
+    name = canary_branch_name("schedule")
+    for tenant, kind in ((owner, "canary"), (other, "scratch")):
+        engine.append_evidence(Evidence(tenant, "user", "user", "chat", "Meet on Friday."))
+        engine.branch(name, kind=kind, tenant_id=tenant)
+    later = datetime.now(UTC) + timedelta(hours=2)
+    assert sweep_stale_canaries(engine, other, now=later) == []
+    assert sweep_stale_canaries(engine, owner, now=later) == [name]
+    assert name in engine.list_branches(other) and name not in engine.list_branches(owner)
+
+
+def test_a_candidate_cannot_replace_a_users_existing_scratch_branch(engine):
+    owner = str(uuid4())
+    name = canary_branch_name("Friday")
+    engine.append_evidence(Evidence(owner, "user", "user", "chat", "Meeting."))
+    engine.branch(name, kind="scratch", tenant_id=owner)
+    cid = engine.append_evidence(Evidence(owner, "user", "user", "chat", "Draft agenda."), branch=name)
+    candidate = Candidate("c1", "fact", "meeting date", "Meet on Friday", name, [])
+    with pytest.raises(ValueError, match="canary"):
+        PromotionGate(engine, cases=[]).evaluate(owner, candidate, lambda *_: pytest.fail("overwrote scratch"))
+    assert engine.get_evidence(owner, cid, branch=name).content == "Draft agenda."
+
+
+@pytest.mark.parametrize("method", ["branch", "merge", "discard"])
+def test_canary_errors_do_not_retry_an_operation_without_its_tenant(method, monkeypatch):
+    engine = LocalMemoryEngine()
+    gate = PromotionGate(engine, cases=[])
+    calls = []
+
+    def broken(*args, tenant_id=None, **kwargs):
+        calls.append(tenant_id)
+        raise TypeError("invalid stored data")
+
+    monkeypatch.setattr(engine, method, broken)
+    with pytest.raises(TypeError, match="invalid stored data"):
+        getattr(gate, "_" + method)("check", "tenant")
+    assert calls == ["tenant"]
 
 
 def test_failed_gate_evaluation_discards_its_canary(tmp_path):
@@ -338,3 +397,25 @@ def test_memory_repair_clears_change_backlog_first(tmp_path):
     assert plan_memory_repair(engine, "t")["source_change_backlog_upper_bound"] > 0
     report = apply_memory_repair(engine, "t")
     assert report["ok"] and report["trimmed_source_changes"] == 9000 - 4096
+
+
+def test_replaying_user_formation_does_not_reload_unrequested_tool_bodies(tmp_path, monkeypatch):
+    monkeypatch.delenv("MNEMOSYNE_PROJECT_OBSERVATIONS", raising=False)
+    with SqliteEngine(tmp_path) as store:
+        runtime = LearningRuntime(store)
+        events = [{**CONFIG_EVENT, "output": f"output {i}", "call_id": str(i)} for i in range(13)]
+        observed = runtime.observe_turn("t", "u", "s", "My name is Elena.", "Understood.", tool_events=events)
+        episode = runtime.episode("t", observed["episode_id"])
+        tools = {e["source_cid"] for e in episode["tool_events"]}
+        assert len(tools) == 13
+        reads = []
+        conn = store._connect("t")
+        conn.set_trace_callback(reads.append)
+        try:
+            projections = runtime._project_episode_memory("t", episode)
+        finally:
+            conn.set_trace_callback(None)
+        assert projections and all(p["source_cid"] not in tools for p in projections)
+        fetched = [q for q in reads if "FROM EVIDENCE " in q.upper() and
+                   ("CONTENT" in q.upper() or "*" in q) and any(cid in q for cid in tools)]
+        assert not fetched, f"Re-read tool bodies {len(fetched)} times"

@@ -137,6 +137,11 @@ def split_pasted_content(text: str | None) -> tuple[str, list[str]]:
     return re.sub(r"\n{3,}", "\n\n", _PASTED.sub("", text)).strip(), blocks
 
 
+def mask_pasted_content(text: str) -> str:
+    """Hide paste bodies while preserving character offsets into the original turn."""
+    return _PASTED.sub(lambda match: " " * (match.end() - match.start()), text)
+
+
 def has_pasted_content(text: str | None) -> bool:
     return bool(text) and bool(_PASTED.search(text))
 

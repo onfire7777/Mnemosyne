@@ -936,3 +936,60 @@ def test_observe_turn_tags_requests_and_prepare_context_hydrates_exclusion(tmp_p
         assert "Check Atlas nightly builds proceed smoothly." in iter9_dec_texts
     finally:
         engine.close()
+
+
+@pytest.mark.parametrize("query,rows,answer,excluded", [
+    ("As of 2025-07-01, what was the dispatch office?", [
+        "As of 2025-12-04, the dispatch office was set to Lima.",
+        "As of 2025-01-20, the dispatch office was set to Oslo.",
+        "As of 2024-05-12, the dispatch office was set to London.",
+    ], "Oslo", ("London", "Lima")),
+    ("What does the current parcel insurance policy require?", [
+        "Updated policy effective 2025-03-01: the parcel insurance now requires a receipt.",
+        "Earlier policy: the parcel insurance requires a deposit (noted 2024-11-01).",
+        "Updated policy effective 2027-04-01: the parcel insurance now requires a witness.",
+    ], "receipt", ("deposit", "witness")),
+    ("Which project is led by the person Morgan reports to?", [
+        "Morgan reports to Rina.", "Project Reef is led by Rina.", "Morgan is assigned to project Harbor.",
+    ], "Reef", ("Harbor",)),
+])
+def test_focused_prompt_leaves_alternate_versions_and_unrelated_roles_in_search(engine, query, rows, answer, excluded):
+    from uuid import uuid4
+    from mnemosyne.models import parse_dt
+
+    tenant = f"delivery-{uuid4()}"
+    for text in rows:
+        engine.append_evidence(Evidence(
+            tenant, "u", "user", "note", text, created_at=parse_dt("2026-05-02T04:00:00Z"),
+            trust_tier=3 if text.startswith("Earlier policy") else 0,
+        ))
+    scope = {"user_id": "u", "query_timezone": "UTC", "evaluated_at": "2026-06-12T05:00:00Z"}
+    runtime = LearningRuntime(engine)
+    result = runtime.prepare_context(tenant, "u", "s", query, record=False, read_scope=scope)
+    text = result["_context_text"]
+    assert answer in text
+    assert all(word not in text for word in excluded)
+    if answer == "Reef":
+        assert "Morgan reports to Rina" in text
+    # Search preserves history, including the versions omitted from the focused prompt.
+    search = engine.retrieve(query, tenant, filt=scope, record_access=False)
+    assert {hit.text for hit in search.hits} == set(rows)
+
+
+def test_history_required_and_uncertain_versions_remain_available_in_context():
+    def version(name, outside):
+        return {"kind": "evidence", "id": name, "text": f"The dispatch office was set to {name}.",
+                "metadata": {"temporal_match": {"axis": "state", "basis": "effective"},
+                             "temporal_fallback": outside}}
+
+    def delivered(query, *rows):
+        context = compose_context(query, {"hits": rows}, 4000)
+        return {row["id"] for row in context["packet"]["hits"]}
+
+    old, new = version("Lima", True), version("Oslo", False)
+    query = "What is the current dispatch office?"
+    assert delivered(query, old, new) == {"Oslo"}
+    assert delivered(query, old) == {"Lima"}
+    assert delivered(query, {**old, "required": True}, new) == {"Oslo", "Lima"}
+    assert delivered("List all versions of the dispatch office", old, new) == {"Oslo", "Lima"}
+    assert delivered(query, old, new, version("Kyoto", False)) == {"Oslo", "Kyoto", "Lima"}

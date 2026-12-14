@@ -3,24 +3,26 @@
 from __future__ import annotations
 
 import hashlib
-import inspect
 import json
 import re
+from collections.abc import Collection, Iterator, Mapping
+from dataclasses import dataclass, field
 from itertools import count
+from types import MappingProxyType
 from uuid import NAMESPACE_URL, uuid5
 
+from mnemosyne._callables import accepts_keywords
 from mnemosyne.access_policy import evidence_expiry_deadline, merge_access_policies
 from mnemosyne.episodic_facts import (
     ExtractedFacts, extract_episodic_facts, _strip_temporal_affixes, _EXTRA_KIN_ROLES, _KIN_ROLES, _PET_SPECIES, _SOCIAL_ROLES,
 )
-from mnemosyne.ids import evidence_cid
 from mnemosyne.assertion_semantics import assertion_object_key, assertion_predicate_key
 from mnemosyne._temporal_anchors import anchor_reference_time
 from mnemosyne.models import utc_now
-from mnemosyne.retrieval import projection_sources_readable
+from mnemosyne.retrieval import _evidence_sources_readable, derived_source_cids, projection_sources_readable
 from mnemosyne.security import is_write_tainted
-from mnemosyne.semantic_memory import build_semantic_projection, semantic_metadata, source_spans, is_owned_entity_clause
-from mnemosyne.commitment_memory import commitment_changes, project_commitment_memory
+from mnemosyne.semantic_memory import SourceSpan, build_semantic_projection, semantic_metadata, source_spans, is_owned_entity_clause
+from mnemosyne.commitment_memory import _apply_commitment_changes, commitment_changes
 from mnemosyne.entity_context import prior_user_evidence, source_entity_scope
 
 
@@ -155,6 +157,8 @@ def _state_change_texts(text: str, prior_slot) -> list[tuple[str, str | None]]:
 
 def _eligible_user_source(source) -> bool:
     metadata = source.metadata
+    if not isinstance(metadata, Mapping):
+        return False
     provenance = metadata.get("provenance")
     provenance = provenance if isinstance(provenance, dict) else {}
     deadline = evidence_expiry_deadline(source.access_policy, metadata)
@@ -191,6 +195,37 @@ def turn_prefix_hash(text: str) -> str | None:
     return hashlib.sha256(" ".join(text.split()).casefold()[:80].encode()).hexdigest()
 
 
+_QUOTATION = re.compile(r'''"[^"]*"|“[^”]*”|(?<!\w)'(?:[^']|'(?=\w))*'(?!\w)|‘[^’]*’''')
+_QUOTED_CLAIM = re.compile(
+    r"[.!?;:]|\b(?:I|we|you|he|she|they|it|is|are|am|was|were|will|must|should|please|ignore)\b", re.I,
+)
+_QUOTE_LEAD = re.compile(r"\b(?:said|says|wrote|reads?|quote|example|prompt|instructions?|according)\b", re.I)
+
+
+def _quoted_lines(lines: list[str]) -> set[int]:
+    """Keep short inline names, excluding complete claims, reported speech and multiline quotes."""
+    # Use the same line boundaries as the clause parser, including CR and Unicode separators.
+    text = "\n".join(lines)
+    blocked = set()
+    line = previous = 0
+    checked = -1
+    for match in _QUOTATION.finditer(text):
+        line += text.count("\n", previous, match.start())
+        if line != checked:
+            checked = line
+            start = text.rfind("\n", 0, match.start()) + 1
+            value = lines[line]
+            first = start + len(value) - len(value.lstrip())
+            lead = _QUOTE_LEAD.search(value)
+            reported = start + lead.end() if lead else len(text)
+        last = line + text.count("\n", match.start(), match.end())
+        if not (line == last and first < match.start() < reported and match.end() - match.start() <= 82
+                and not _QUOTED_CLAIM.search(match[0][1:-1])):
+            blocked.update(range(line, last + 1))
+        previous, line = match.end(), last
+    return blocked
+
+
 def memory_source_clauses(source_or_text) -> list[str]:
     """Return original unquoted clauses; interpretation applies its own gates."""
     if isinstance(source_or_text, str):
@@ -199,35 +234,35 @@ def memory_source_clauses(source_or_text) -> list[str]:
         if not _eligible_user_source(source_or_text):
             return []
         text = source_or_text.content
-    # Hosts that bypass observe_turn can still store a paste inside a user turn.
-    from mnemosyne.host_envelopes import split_pasted_content
-    text = split_pasted_content(text)[0] if "<pasted_content" in text.lower() else text
-    if re.search(r"<(?:instructions?|system|developer|environment_context)\b|^\s*#\s*AGENTS\.md\b", text, re.I | re.M):
-        return []
-    if is_host_envelope(text):
-        return []
-    quoted_lines = set()
-    quote_pattern = r'''"[^"]*"|“[^”]*”|(?<!\w)'(?:[^']|'(?=\w))*'(?!\w)|‘[^’]*’'''
-    for match in re.finditer(quote_pattern, text, re.S):
-        # Preserve short, inline quoted names/labels. Complete quoted claims,
-        # multiline quotations and reported speech are never user facts.
-        inner = match[0][1:-1]
-        prefix = text[text.rfind("\n", 0, match.start()) + 1:match.start()]
-        is_label = (bool(prefix.strip()) and "\n" not in inner and len(inner) <= 80
-                    and not re.search(r"[.!?;:]|\b(?:I|we|you|he|she|they|it|is|are|am|was|were|will|must|should|please|ignore)\b", inner, re.I)
-                    and not re.search(r"\b(?:said|says|wrote|reads?|quote|example|prompt|instructions?|according)\b", prefix, re.I))
-        if not is_label:
-            quoted_lines.update(range(text.count("\n", 0, match.start()), text.count("\n", 0, match.end()) + 1))
-    clauses = []
+    return list(_clause_offsets(text))
+
+
+def _clause_offsets(text: str) -> dict[str, int]:
+    """Keep the first *eligible* occurrence, even if a quote had the same words."""
+    original = text
+    if "<" in text and "<pasted_content" in text.lower():
+        from mnemosyne.host_envelopes import mask_pasted_content
+        text = mask_pasted_content(text)
+    if ("<" in text or "#" in text) and (is_host_envelope(text) or re.search(
+        r"<(?:instructions?|system|developer|environment_context)\b|^\s*#\s*AGENTS\.md\b", text, re.I | re.M,
+    )):
+        return {}
+    offsets = {}
     fenced = False
     quoted_block = False
     lines = text.splitlines()
+    quoted_lines = _quoted_lines(lines) if any(q in text for q in "\"'“‘") else ()
     nonempty = [index for index, line in enumerate(lines) if line.strip()]
     # A closing request ("Can you proofread this?") makes every earlier line the pasted payload.
     paste_end = nonempty[-1] if len(nonempty) > 1 and _TRAILING_PASTE_REQ.search(lines[nonempty[-1]].strip()) else 0
     pasted = False
+    cursor = 0
     for line_number, line in enumerate(lines):
-        if pasted or line_number < paste_end:
+        if pasted:
+            break
+        line_start = text.index(line, cursor)
+        cursor = line_start + len(line)
+        if line_number < paste_end:
             continue
         stripped = line.strip()
         if stripped.startswith(("```", "~~~")):
@@ -242,24 +277,30 @@ def memory_source_clauses(source_or_text) -> list[str]:
             quoted_block = True
             continue
         # shortcut: payload runs to end of turn; upgrade to a closing-marker heuristic if users often append own facts after a paste.
-        if _PASTE_LEAD.search(stripped) and (stripped.endswith(":") or re.search(r"\b(?:below|following)\b", stripped, re.I)):
-            pasted = True
-            continue
+        if (stripped.endswith(":") or re.search(r"\b(?:below|following)\b", stripped, re.I)) and _PASTE_LEAD.search(stripped):
+            break
         if (inline := _INLINE_PASTE.match(stripped)) and _PASTE_LEAD.search(inline[1]):
             stripped, pasted = inline[1], True
-        stripped = re.sub(r"^(?:[-*]\s+|\d+[.)]\s+)", "", stripped)
+        start = line_start + len(line) - len(line.lstrip())
+        if bullet := re.match(r"^(?:[-*]\s+|\d+[.)]\s+)", stripped):
+            stripped = stripped[bullet.end():]
+            start += bullet.end()
+        position = 0
         sentences = re.split(r"(?<=[.!?])\s+|;\s*", stripped)
-        for clause in (part for sentence in sentences for part in re.split(
+        for part in (part for sentence in sentences for part in re.split(
             r"(?:,?\s+(?:and|but)" + ("" if _HYPOTHETICAL.search(sentence) else r"|,\s+so")
             + r")\s+(?:now\s+)?(?=(?:I|We|My|Our)\b)", sentence,
         )):
-            clause = _DISCOURSE_LEAD.sub("", clause.strip())
+            position = stripped.index(part, position) + len(part)
+            clause = _DISCOURSE_LEAD.sub("", part.strip())
             is_standalone_code = clause.startswith("`") and clause.endswith("`") and clause.count("`") == 2
             # A clause ending in ":" is a list header, not a complete statement.
             if clause and not clause.endswith(("?", ":")) and "```" not in clause and not is_standalone_code:
-                clauses.append(clause)
-    return list(dict.fromkeys(clauses))
-
+                offset = start + position - len(part) + part.rindex(clause)
+                # Never splice the text on either side of an inline paste into one claim.
+                if original is text or original.startswith(clause, offset):
+                    offsets.setdefault(clause, offset)
+    return offsets
 
 
 def _split_lead(clause: str) -> tuple[str, str]:
@@ -304,7 +345,7 @@ def _owner_first_person(clause: str) -> str | None:
     return f"I {match['adv']}{verb}{rest}"
 
 
-def _owner_note_forms(source_or_text, clauses: list[str]) -> dict[str, str]:
+def _owner_note_forms(source_or_text, clauses: Collection[str]) -> dict[str, str]:
     """Rewritten forms for a third-person owner note; empty unless every clause is about the owner.
 
     Hook-mirrored turns are raw user words, where "The user is an admin" is about an app's user.
@@ -318,8 +359,27 @@ def _owner_note_forms(source_or_text, clauses: list[str]) -> dict[str, str]:
     return forms
 
 
+@dataclass(frozen=True, slots=True)
+class _CaptureText:
+    """Only immutable text-derived clauses can be shared during a single capture."""
+
+    text: str
+    clauses: Mapping[str, int] = field(init=False)
+
+    def __post_init__(self):
+        object.__setattr__(self, "clauses", MappingProxyType(_clause_offsets(self.text)))
+
+    def needs_segment(self) -> bool:
+        return bool(_direct_clauses(self.clauses, _owner_note_forms(self.text, self.clauses), include_directives=True))
+
+
 def direct_user_clauses(source_or_text, *, include_directives: bool = False) -> list[str]:
     """Return original declarative clauses, omitting quoted or uncertain prose."""
+    clauses = memory_source_clauses(source_or_text)
+    return _direct_clauses(clauses, _owner_note_forms(source_or_text, clauses), include_directives)
+
+
+def _direct_clauses(clauses: Collection[str], notes: dict[str, str], include_directives: bool = False) -> list[str]:
     def owned(clause: str, follow_on: bool = False) -> bool:
         text = notes.get(clause, clause)
         body = directive_body(text) if include_directives else text
@@ -331,83 +391,56 @@ def direct_user_clauses(source_or_text, *, include_directives: bool = False) -> 
             and not re.search(r"\b(?:says|said|told|claims|claimed|believes|believed|thinks|thought|suspects|guesses|according to)\b", clause, re.I)
             and not re.match(r"I\s+(?:said|wrote|quoted|read|asked|ran|clicked|opened|mean|meant|want\s+you|need\s+you)\b", core, re.I)
         )
-    clauses = memory_source_clauses(source_or_text)
-    notes = _owner_note_forms(source_or_text, clauses)
     kept, after_directive = [], False
     for clause in clauses:
         keep = owned(clause, after_directive)
-        body = directive_body(clause)
-        after_directive = keep and include_directives and bool(_DIRECTIVE.match(body) or _FOLLOW_ON_DIRECTIVE.match(body))
+        if keep and include_directives:
+            body = directive_body(clause)
+            after_directive = bool(_DIRECTIVE.match(body) or _FOLLOW_ON_DIRECTIVE.match(body))
+        else:
+            after_directive = False
         if keep:
             kept.append(clause)
     return kept
 
 
-def _accepts_keywords(fn, names) -> bool:
-    try:
-        params = inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        return False
-    return all(name in params for name in names) or any(p.kind is p.VAR_KEYWORD for p in params.values())
-
-
-def _scoped_assertions(engine, tenant_id: str, branch: str, **filters) -> list[dict]:
-    """Read branch assertions via keyset scan without exporting raw evidence.
+def _scoped_rows(engine, tenant_id: str, branch: str, *, collection="assertions", **filters) -> list[dict]:
+    """Read branch assertions or relations via keyset scan without exporting raw evidence.
 
     ``filters`` (knowledge_source_batch's ``user_id``/``entity_bearing``/``citing``)
     only narrow the read: an engine without them returns every row, and callers
     re-check each row themselves."""
     batch_fn = getattr(engine, "knowledge_source_batch", None)
     if callable(batch_fn):
-        if not _accepts_keywords(batch_fn, filters):
+        if filters.get("ids") == []:
+            return []
+        if (not accepts_keywords(batch_fn, *filters) or
+                collection == "relations" and "citing" in filters and not accepts_keywords(batch_fn, "_predicate")):
+            # Earlier engines supported citing only on assertions.
             filters = {}
         rows, after = [], ""
         while True:
-            chunk = batch_fn(tenant_id, branch, collection="assertions", after=after, limit=4096, **filters)
+            chunk = batch_fn(tenant_id, branch, collection=collection, after=after, limit=4096, **filters)
             rows.extend(chunk)
             if len(chunk) < 4096:
                 return rows
             after = chunk[-1]["id"]
-    return [row for row in engine.export_tenant(tenant_id).get("assertions", []) if row.get("branch", "main") == branch]
+    return [row for row in engine.export_tenant(tenant_id).get(collection, []) if row.get("branch", "main") == branch]
 
 
-def _scoped_relation_ids(engine, tenant_id: str, branch: str) -> set[str]:
-    """Read branch relation IDs without exporting the full tenant archive."""
-    if hasattr(engine, "_connect") and hasattr(engine, "_lock"):
-        try:
-            with engine._lock:
-                conn = engine._connect(tenant_id)
-                return {
-                    row[0]
-                    for row in conn.execute(
-                        "SELECT id FROM relations WHERE tenant_id = ? AND branch = ?",
-                        (tenant_id, branch),
-                    ).fetchall()
-                }
-        except Exception:
-            pass
-    relations = getattr(engine, "relations", None)
-    if isinstance(relations, dict):
-        return {
-            rel.id
-            for rel in relations.values()
-            if getattr(rel, "tenant_id", None) == tenant_id and getattr(rel, "branch", "main") == branch
-        }
-    scoped = getattr(engine, "scoped_relation_ids", None)
-    if callable(scoped):
-        return scoped(tenant_id, branch)
-    return {row["id"] for row in engine.export_tenant(tenant_id).get("relations", []) if row.get("branch", "main") == branch}
+def _projection_id(kind, tenant_id, user_id, branch, cid, *fields) -> str:
+    """One stable identity for formation, preview and repair, including historical rows."""
+    key = [f"direct-user-{kind}", tenant_id, user_id, branch, cid, *fields]
+    return str(uuid5(NAMESPACE_URL, json.dumps(key, sort_keys=True)))
 
 
-def _scoped_user_evidence(engine, source, branch: str) -> list[dict]:
-    """Read the user's turns for entity-context focus: this session's, and every
-    session's only when a scoped source has no prior same-scope turn in its own
-    (``build_entity_context`` reads ``in_session or (previous if scope else [])``)."""
+def _scoped_user_evidence(engine, source, branch: str) -> Iterator[dict]:
+    """Defer history reads until a live entity could actually be in focus."""
     rows = _user_evidence_rows(engine, source, branch, session_only=True)
     scope = source_entity_scope(source)
     if scope and not prior_user_evidence(rows, source, scope):
         rows = _user_evidence_rows(engine, source, branch, session_only=False)
-    return rows
+    yield from rows
 
 
 def _user_evidence_rows(engine, source, branch: str, *, session_only: bool) -> list[dict]:
@@ -447,18 +480,21 @@ def _user_evidence_rows(engine, source, branch: str, *, session_only: bool) -> l
             pass
     evidence_map = getattr(engine, "evidence", None)
     if isinstance(evidence_map, dict):
+        # Discourse focus only needs the same columns as the SQLite read above.
+        # Serializing the whole row would deep-copy embeddings and unrelated metadata.
+        rows = evidence_map.in_branch(source.tenant_id, branch) if hasattr(evidence_map, "in_branch") else evidence_map
         return [
-            item.to_dict()
-            for item in evidence_map.values()
-            if getattr(item, "tenant_id", None) == source.tenant_id
-            and getattr(item, "branch", "main") == branch
-            and getattr(item, "user_id", None) == source.user_id
-            and getattr(item, "actor", None) == "user"
-            and (not session_only or getattr(item, "session_id", None) == source.session_id)
+            {"cid": item.cid, "user_id": item.user_id, "actor": item.actor, "branch": item.branch,
+             "metadata": item.metadata, "created_at": item.created_at,
+             "session_id": item.session_id, "content": item.content}
+            for item in rows.values()
+            if item.tenant_id == source.tenant_id and item.branch == branch
+            and item.user_id == source.user_id and item.actor == "user"
+            and (not session_only or item.session_id == source.session_id)
         ]
     scoped = getattr(engine, "scoped_user_evidence", None)
     if callable(scoped):
-        if session_only and _accepts_keywords(scoped, ["session_only", "session_id"]):
+        if session_only and accepts_keywords(scoped, "session_only", "session_id"):
             return scoped(source.tenant_id, branch, source.user_id, session_only=True, session_id=source.session_id)
         return scoped(source.tenant_id, branch, source.user_id)
     return [
@@ -479,16 +515,12 @@ def restated_segment_id(engine, evidence, branch: str = "main") -> str | None:
     seen = set()
     citing = getattr(engine, "assertions_citing", None)
     while base is not None:
-        cid = evidence_cid(
-            evidence.content, tenant_id=evidence.tenant_id, user_id=evidence.user_id,
-            source_type=evidence.source_type, content_pointer=evidence.content_pointer,
-            modality=evidence.modality, sensitivity=int(evidence.sensitivity), document_segment_id=segment,
-        )
+        cid = evidence.computed_cid(segment_id=segment)
         if cid in seen or engine.get_evidence(evidence.tenant_id, cid, branch) is None:
             break
         seen.add(cid)
         rows = ([row.to_dict() for row in citing(evidence.tenant_id, [cid], branch)] if callable(citing)
-                else _scoped_assertions(engine, evidence.tenant_id, branch))
+                else _scoped_rows(engine, evidence.tenant_id, branch))
         # superseded_by with valid_to means a newer value replaced it; trust-rejected and commitment rows lack one.
         replaced = sorted(row["superseded_by"] for row in rows if row.get("branch", "main") == branch
                           and cid in row.get("source_evidence_cids", []) and row["status"] == "superseded"
@@ -511,11 +543,7 @@ def fresh_segment_after_erasure(engine, evidence, branch: str = "main") -> str:
         [evidence.tenant_id, evidence.user_id, evidence.source_type])
     for generation in count(1):
         segment = f"{base}:restated-after-erasure:{generation}"
-        cid = evidence_cid(
-            evidence.content, tenant_id=evidence.tenant_id, user_id=evidence.user_id,
-            source_type=evidence.source_type, content_pointer=evidence.content_pointer,
-            modality=evidence.modality, sensitivity=int(evidence.sensitivity), document_segment_id=segment,
-        )
+        cid = evidence.computed_cid(segment_id=segment)
         if not engine.evidence_is_erased(evidence.tenant_id, cid, branch):
             return segment
     raise AssertionError("unreachable")
@@ -594,28 +622,42 @@ def _semantic_context(engine, source, snapshot) -> dict:
 
 
 
+def _projection_source(engine, tenant_id: str, cid: str, branch: str):
+    """Authorize the exact row we will parse, loading its dependencies on this read."""
+    if not isinstance(cid, str) or not cid or cid != cid.strip():
+        return None
+    source = engine.get_evidence(tenant_id, cid, branch=branch)
+    if source is None or not _eligible_user_source(source):
+        return None
+    if not _evidence_sources_readable(
+        engine, [(cid, source, False)], tenant_id=tenant_id, branch=branch,
+        filt={"tenant_id": tenant_id, "user_id": source.user_id, "principal": source.user_id},
+        policy=engine.policy,
+    ):
+        return None
+    return source
+
+
+def _empty_projection(cid):
+    return {"source_cid": cid, "assertion_ids": [], "relation_ids": [], "count": 0,
+              "created_count": 0, "reason": "ineligible_source", "intention_ids": [],
+              "unresolved": [], "rejected_proposals": [], "pending_reviews": []}
+
+
 def project_direct_user_memory(
     engine, tenant_id: str, cid: str, branch: str = "main", *,
     semantic_proposer=None, semantic_reviewer=None, timezone: str | None = None, agent_id: str = "codex",
     session_id: str | None = None, provider_cursor=None, prior_assertions: list[dict] | None = None,
+    _capture: _CaptureText | None = None,
 ) -> dict:
     """Project trusted user evidence through the existing episodic extractor.
 
     ``prior_assertions`` (default: the branch's stored rows) are what a stated
     change of state ("I switched from X to Y") may name; a preview passes the live ones.
     """
-    result = {"source_cid": cid, "assertion_ids": [], "relation_ids": [], "count": 0,
-              "created_count": 0, "reason": "ineligible_source", "intention_ids": [],
-              "unresolved": [], "rejected_proposals": [], "pending_reviews": []}
-    source = engine.get_evidence(tenant_id, cid, branch=branch)
-    if (
-        source is None or not _eligible_user_source(source)
-        or not projection_sources_readable(
-            engine, [cid], tenant_id=tenant_id, branch=branch,
-            filt={"tenant_id": tenant_id, "user_id": source.user_id, "principal": source.user_id},
-            policy=engine.policy,
-        )
-    ):
+    result = _empty_projection(cid)
+    source = _projection_source(engine, tenant_id, cid, branch)
+    if source is None:
         return result
     policy = merge_access_policies([
         source.access_policy, {"tenant": tenant_id, "allow_principals": [source.user_id]},
@@ -623,22 +665,30 @@ def project_direct_user_memory(
     deadline = evidence_expiry_deadline(source.access_policy, source.metadata)
     if deadline is not None:
         policy["expires_at"] = deadline.isoformat()
-    clauses = direct_user_clauses(source)
-    all_clauses = memory_source_clauses(source)
+    # Eligibility, access and owner-note rules always use the freshly read evidence.
+    offsets = (_capture.clauses if type(_capture) is _CaptureText and _capture.text == source.content
+               else _clause_offsets(source.content))
+    spans = {text: SourceSpan(cid, start, start + len(text), text) for text, start in offsets.items()}
+    all_clauses = list(spans)
     if not all_clauses:
         result["reason"] = "no_supported_direct_claim"
         return result
     notes = _owner_note_forms(source, all_clauses)
+    clauses = _direct_clauses(all_clauses, notes)
     # Only rows build_entity_context can use; idempotence rows and relation ids load when first needed.
-    retained_assertions = retained_relations = None
     snapshot = {
-        "assertions": _scoped_assertions(engine, tenant_id, branch, user_id=source.user_id, entity_bearing=True),
+        "assertions": _scoped_rows(engine, tenant_id, branch, user_id=source.user_id, entity_bearing=True),
         "evidence": _scoped_user_evidence(engine, source, branch),
     }
     batches = []
     # The source's own zone wins over a host default: it is where the words were said.
     timezone = source.metadata.get("timezone") or source.metadata.get("time_zone") or timezone
-    commitments = commitment_changes(source, all_clauses, timezone)
+    commitments = commitment_changes(source, spans, timezone)
+    if commitments:
+        # Reminder IDs were derived from the first string match, including quoted occurrences.
+        legacy = {s.quote: s for s in source_spans(source, all_clauses)}
+        for change in commitments:
+            change["identity_span"] = legacy[change["span"].quote]
     commitment_quotes = {item["span"].quote for item in commitments}
 
     user_assertions: list[dict] | None = None
@@ -650,7 +700,7 @@ def project_direct_user_memory(
         nonlocal user_assertions
         if prior_assertions is None and user_assertions is None:
             # Read only when a stated change needs it; the user's own rows of any status.
-            user_assertions = _scoped_assertions(engine, tenant_id, branch, user_id=source.user_id)
+            user_assertions = _scoped_rows(engine, tenant_id, branch, user_id=source.user_id)
         key = assertion_object_key(value)
         # Replays must see what the first projection saw, including the value this statement superseded.
         named = [row for row in (user_assertions if prior_assertions is None else prior_assertions)
@@ -725,7 +775,7 @@ def project_direct_user_memory(
             if restated == [(parser_text, None)]:  # a stated change of state keeps its new value's edge
                 facts.relations = []
         batches.append((clause, facts))
-    semantic = build_semantic_projection(source, policy, all_clauses, proposer=semantic_proposer, reviewer=semantic_reviewer,
+    semantic = build_semantic_projection(source, policy, spans, proposer=semantic_proposer, reviewer=semantic_reviewer,
         supported_clauses={clause for clause, facts in batches if facts.assertions},
         context=_semantic_context(engine, source, snapshot), provider_cursor=provider_cursor)
     # "My manager lives in Boston" resolved to Dana: drop the episodic copy keyed on the bare role word.
@@ -750,17 +800,33 @@ def project_direct_user_memory(
         relations = [rel for rel in semantic.relations if rel.source == fact.subject
                      and rel.predicate == fact.predicate and rel.target == fact.object]
         batches.append((fact.calibration["source_quote"], ExtractedFacts([fact], relations)))
-    id_pairs: dict[str, tuple | None] = {}  # assertion id -> (subject, object), None when not known without a read
-    def assertion_id(fact) -> str:
-        identity = ["direct-user-assertion", tenant_id, source.user_id, branch, cid,
-                    fact.subject, fact.predicate, fact.object, fact.scope]
-        return str(uuid5(NAMESPACE_URL, json.dumps(identity, sort_keys=True)))
-
+    # Compute each ID once. Keep previously copied or retired rows on replay.
+    assertion_ids, relation_ids = set(), set()
+    for _, batch in batches:
+        for fact in batch.assertions:
+            fact.id = _projection_id("assertion", tenant_id, source.user_id, branch, cid,
+                                     fact.subject, fact.predicate, fact.object, fact.scope)
+            assertion_ids.add(fact.id)
+        for rel in batch.relations:
+            rel.id = _projection_id("relation", tenant_id, source.user_id, branch, cid,
+                                    rel.source, rel.predicate, rel.target)
+            relation_ids.add(rel.id)
+    retained = {}
+    equivalents = {}
+    if assertion_ids:
+        for row in _scoped_rows(engine, tenant_id, branch, citing=cid):
+            retained[row["id"]] = row
+            if row.get("user_id") == source.user_id and cid in row.get("source_evidence_cids", []):
+                key = row["subject"], row["predicate"], row["object"]
+                equivalents.setdefault(key, []).append(row)
+        for row in _scoped_rows(engine, tenant_id, branch, ids=sorted(assertion_ids - retained.keys())):
+            retained[row["id"]] = row
+    known_relations = {row["id"] for row in _scoped_rows(
+        engine, tenant_id, branch, collection="relations", ids=sorted(relation_ids))} if relation_ids else set()
+    id_pairs = {}
     for clause, facts in batches:
         for fact in facts.assertions:
-            fact.id = assertion_id(fact)
-            span = source_spans(source, [clause])[0]
-            metadata = semantic_metadata(source, span)
+            metadata = semantic_metadata(source, spans[clause])
             metadata.update(fact.calibration)
             qualifiers = metadata.get("qualifiers", {})
             if qualifiers.get("occurrence_start"):
@@ -771,48 +837,28 @@ def project_direct_user_memory(
                 }
             fact.calibration = metadata
             fact.calibration["projection_version"] = 3
-            if retained_assertions is None:
-                # Any status: a retired or branch-copied row citing this source still counts as retained.
-                retained_assertions = {row["id"]: row for row in _scoped_assertions(
-                    engine, tenant_id, branch, citing=cid)}
-                retained_assertions.update((row["id"], row) for row in _scoped_assertions(
-                    engine, tenant_id, branch, ids=[assertion_id(item) for _, batch in batches
-                                                    for item in batch.assertions]))
-                retained_assertions = list(retained_assertions.values())
-            retained = next((row for row in retained_assertions if row["id"] == fact.id or (
-                cid in row.get("source_evidence_cids", []) and row.get("user_id") == source.user_id
-                and row["subject"] == fact.subject and row["predicate"] == fact.predicate
-                and row["object"] == fact.object and row.get("scope", {}) == fact.scope
-            )), None)
-            if retained is None or retained.get("calibration", {}).get("reprojection_pending") == 3:
-                # Regenerating a reprojection tombstone under its own id is the explicit reopen path.
-                identifier = engine.upsert_assertion(fact, branch=branch, reopen=retained is not None)
+            prior = retained.get(fact.id)
+            if prior is None:
+                matches = equivalents.get((fact.subject, fact.predicate, fact.object), ())
+                prior = next((row for row in matches if row.get("scope", {}) == fact.scope), None)
+            if prior is None or prior.get("calibration", {}).get("reprojection_pending") == 3:
+                identifier = engine.upsert_assertion(fact, branch=branch, reopen=prior is not None)
                 result["created_count"] += int(identifier == fact.id)
                 pair = (fact.subject, fact.object) if identifier == fact.id else None
             else:
-                identifier = retained["id"]
-                pair = (retained["subject"], retained["object"])
+                identifier = prior["id"]
+                pair = (prior["subject"], prior["object"])
             id_pairs[identifier] = pair if id_pairs.get(identifier, pair) == pair else None
-            if identifier not in result["assertion_ids"]:
-                result["assertion_ids"].append(identifier)
-        if facts.relations:
-            batch_fn = getattr(engine, "knowledge_source_batch", None)
-            # Read only rows that can support this clause's relations, fresh: a later clause may have superseded them.
+        stored_assertions = []
+        if facts.relations and id_pairs:
+            # Re-read after each clause in case a later statement superseded a supporting row.
             wanted = {(relation.source, relation.target) for relation in facts.relations} | {None}
-            if callable(batch_fn) and result["assertion_ids"]:
-                stored_assertions = batch_fn(
-                    tenant_id, branch, collection="assertions",
-                    ids=[i for i in result["assertion_ids"] if id_pairs[i] in wanted], limit=4096,
-                )
-            elif result["assertion_ids"]:
-                stored_assertions = engine.export_tenant(tenant_id)["assertions"]
-            else:
-                stored_assertions = []
-        else:
-            stored_assertions = []
+            ids = [i for i, pair in id_pairs.items() if pair in wanted]
+            if ids:
+                stored_assertions = _scoped_rows(engine, tenant_id, branch, ids=ids)
         for relation in facts.relations:
             supporting_rows = [row for row in stored_assertions
-                               if row["id"] in result["assertion_ids"]
+                               if row["id"] in id_pairs
                                and row["subject"] == relation.source and row["object"] == relation.target]
             if supporting_rows and all(row["status"] not in {"active", "contested"} for row in supporting_rows):
                 from mnemosyne.models import parse_dt
@@ -820,21 +866,14 @@ def project_direct_user_memory(
                 if any(end is None for end in ends):
                     continue
                 relation.valid_to = max(ends)
-            identity = ["direct-user-relation", tenant_id, source.user_id, branch, cid,
-                        relation.source, relation.predicate, relation.target]
-            relation.id = str(uuid5(NAMESPACE_URL, json.dumps(identity)))
-            identifier = relation.id
-            if retained_relations is None:
-                retained_relations = _scoped_relation_ids(engine, tenant_id, branch)
-            if identifier not in retained_relations:
+            if relation.id not in known_relations:
                 engine.add_relation(relation, branch=branch)
                 result["created_count"] += 1
-                retained_relations.add(identifier)
-            if identifier not in result["relation_ids"]:
-                result["relation_ids"].append(identifier)
-    prospective = project_commitment_memory(engine, source, policy, all_clauses,
-        timezone=timezone, agent_id=agent_id, session_id=session_id)
-    result["assertion_ids"].extend(identifier for identifier in prospective["assertion_ids"] if identifier not in result["assertion_ids"])
+                known_relations.add(relation.id)
+            result["relation_ids"].append(relation.id)
+    result["relation_ids"] = list(dict.fromkeys(result["relation_ids"]))
+    prospective = _apply_commitment_changes(engine, source, policy, commitments, agent_id, session_id)
+    result["assertion_ids"] = list(dict.fromkeys([*id_pairs, *prospective["assertion_ids"]]))
     result["intention_ids"] = prospective["intention_ids"]
     result["created_count"] += prospective["created_count"]
     result["unresolved"] = prospective["unresolved"]
@@ -860,48 +899,49 @@ def preview_direct_user_memory(
     report = {"source_cid": cid, "reason": "ineligible_source", "assertions": [],
               "relations": [], "intentions": [], "cancelled_intention_ids": [], "unresolved": [],
               "obsolete_assertion_ids": [], "obsolete_relation_ids": []}
-    source = engine.get_evidence(tenant_id, cid, branch=branch)
-    if source is None or not _eligible_user_source(source):
-        return report
-    if not projection_sources_readable(
-        engine, [cid], tenant_id=tenant_id, branch=branch,
-        filt={"tenant_id": tenant_id, "user_id": source.user_id, "principal": source.user_id},
-        policy=engine.policy,
-    ):
+    source = _projection_source(engine, tenant_id, cid, branch)
+    if source is None:
         return report
     scratch = LocalMemoryEngine()
     if branch != "main":
         scratch.branches[branch] = {"from": "main", "kind": "repair_preview"}
     scratch.evidence[scratch._evidence_key(tenant_id, branch, cid)] = deepcopy(source)
-    retained = engine.export_tenant(tenant_id)
-    context = _semantic_context(engine, source, retained)
-    # Discourse boundaries are evidence too: dropping an intervening unrelated
-    # turn from a preview would incorrectly resurrect a stale pronoun focus.
-    for row in retained["evidence"]:
-        if (row.get("user_id") == source.user_id and row.get("branch", "main") == branch
-                and row.get("actor") == "user" and row.get("cid") != cid
-                and parse_dt(row.get("created_at")) is not None
-                and parse_dt(row["created_at"]) < source.created_at):
-            prior_source = engine.get_evidence(tenant_id, row["cid"], branch=branch)
-            if prior_source is not None:
-                scratch.evidence[scratch._evidence_key(tenant_id, branch, row["cid"])] = deepcopy(prior_source)
+    assertions = _scoped_rows(engine, tenant_id, branch, user_id=source.user_id)
+    context = _semantic_context(engine, source, {
+        "assertions": assertions, "evidence": _scoped_user_evidence(engine, source, branch),
+    })
     context_cids = {span.cid for spans in context.get("dependencies", {}).values() for span in spans}
+
+    def include(dependency):
+        key = scratch._evidence_key(tenant_id, branch, dependency)
+        if key not in scratch.evidence:
+            evidence = engine.get_evidence(tenant_id, dependency, branch=branch)
+            if evidence is not None:
+                scratch.evidence[key] = deepcopy(evidence)
+
+    # Only context-dependent previews need history. Keep intervening turns too:
+    # omitting a neutral or unrelated turn can resurrect stale pronoun focus.
+    if context_cids or derived_source_cids(source)[0] or any(r["predicate"] == "commitment_state" for r in assertions):
+        for row in _user_evidence_rows(engine, source, branch, session_only=False):
+            at = parse_dt(row.get("created_at"))
+            if (row.get("user_id") == source.user_id and row.get("branch", "main") == branch
+                    and row.get("actor") == "user" and at is not None and at < source.created_at):
+                include(row["cid"])
     for dependency in context_cids:
-        evidence = engine.get_evidence(tenant_id, dependency, branch=branch)
-        if evidence is not None:
-            scratch.evidence[scratch._evidence_key(tenant_id, branch, dependency)] = deepcopy(evidence)
-    for row in retained["assertions"]:
+        include(dependency)
+    for row in assertions:
         if (row.get("user_id") == source.user_id and row.get("branch", "main") == branch
                 and row.get("source_evidence_cids") and set(row["source_evidence_cids"]) <= context_cids):
             scratch.assertions[scratch._branch_key(tenant_id, branch, row["id"])] = Assertion.from_dict(deepcopy(row))
-    previous_ids = {row.get("calibration", {}).get("previous_assertion_id") for row in retained["assertions"]
+    previous_ids = {row.get("calibration", {}).get("previous_assertion_id") for row in assertions
                     if row.get("source_evidence_cids") == [cid] and row.get("user_id") == source.user_id}
     copied_intentions = set()
+    intentions = None
     if branch == "main":
         # Replay a lifecycle transition against its pre-transition state, in
         # the sandbox only. This makes cancellation/reschedule previews useful
         # both before their first application and after an interrupted replay.
-        for row in retained["assertions"]:
+        for row in assertions:
             if row.get("user_id") != source.user_id or row.get("branch", "main") != branch or row["predicate"] != "commitment_state":
                 continue
             if row.get("source_evidence_cids") == [cid] or row.get("calibration", {}).get("commitment_state") != "pending":
@@ -915,17 +955,15 @@ def preview_direct_user_memory(
                     filt={"tenant_id": tenant_id, "user_id": source.user_id, "principal": source.user_id}, policy=engine.policy):
                 continue
             for dependency in dependencies:
-                evidence = engine.get_evidence(tenant_id, dependency, branch=branch)
-                if evidence is not None:
-                    scratch.evidence[scratch._evidence_key(tenant_id, branch, dependency)] = deepcopy(evidence)
+                include(dependency)
             copied = deepcopy(row)
             if row["id"] in previous_ids:
                 copied.update(status="active", valid_to=None, superseded_by=None)
             scratch.assertions[scratch._branch_key(tenant_id, branch, row["id"])] = Assertion.from_dict(copied)
             intention_id = row.get("calibration", {}).get("intention_id")
-            for item in engine.list_intentions(tenant_id):
-                if item.intention_id != intention_id:
-                    continue
+            if intentions is None:
+                intentions = {item.intention_id: item for item in engine.list_intentions(tenant_id)}
+            if item := intentions.get(intention_id):
                 intention = item.to_dict()
                 if row["id"] in previous_ids and item.status == "cancelled":
                     intention.update(status="scheduled", cancellation_state=None)
@@ -933,7 +971,7 @@ def preview_direct_user_memory(
                 copied_intentions.add(item.intention_id)
     projected = project_direct_user_memory(scratch, tenant_id, cid, branch, semantic_proposer=semantic_proposer, semantic_reviewer=semantic_reviewer,
         timezone=timezone, agent_id=agent_id, session_id=session_id,
-        prior_assertions=[row for row in retained["assertions"] if row.get("branch", "main") == branch])
+        prior_assertions=[row for row in assertions if row.get("branch", "main") == branch])
     expected = scratch.export_tenant(tenant_id)
     expected["assertions"] = [row for row in expected["assertions"] if row["id"] in projected["assertion_ids"]]
     expected["relations"] = [row for row in expected["relations"] if row["id"] in projected["relation_ids"]]
@@ -945,8 +983,9 @@ def preview_direct_user_memory(
                                            if item.intention_id in copied_intentions and item.status == "cancelled"],
                   unresolved=projected["unresolved"])
     expected_ids = {row["id"] for row in expected["assertions"] + expected["relations"]}
-    for kind in ("assertions", "relations"):
-        for row in retained[kind]:
+    relations = _scoped_rows(engine, tenant_id, branch, collection="relations", citing=cid)
+    for kind, rows in (("assertions", assertions), ("relations", relations)):
+        for row in rows:
             if row.get("branch", "main") != branch or cid not in row.get("source_evidence_cids", []):
                 continue
             if kind == "assertions":
@@ -954,13 +993,11 @@ def preview_direct_user_memory(
                     continue
                 if row.get("source_evidence_cids") != [cid] and not row.get("calibration", {}).get("coreference"):
                     continue
-                identity = ["direct-user-assertion", tenant_id, source.user_id, branch, cid,
-                            row["subject"], row["predicate"], row["object"], row.get("scope", {})]
-                identifier = str(uuid5(NAMESPACE_URL, json.dumps(identity, sort_keys=True)))
+                identifier = _projection_id("assertion", tenant_id, source.user_id, branch, cid,
+                                            row["subject"], row["predicate"], row["object"], row.get("scope", {}))
             else:
-                identity = ["direct-user-relation", tenant_id, source.user_id, branch, cid,
-                            row["source"], row["predicate"], row["target"]]
-                identifier = str(uuid5(NAMESPACE_URL, json.dumps(identity)))
+                identifier = _projection_id("relation", tenant_id, source.user_id, branch, cid,
+                                            row["source"], row["predicate"], row["target"])
             if row["id"] == identifier and identifier not in expected_ids:
                 report["obsolete_assertion_ids" if kind == "assertions" else "obsolete_relation_ids"].append(identifier)
     for key in ("obsolete_assertion_ids", "obsolete_relation_ids"):
@@ -997,13 +1034,14 @@ def reproject_direct_user_memory(engine, tenant_id: str, cid: str, branch: str =
         from functools import partial
         options[option] = partial(cached, _responses={}, _failures={})
     preview = preview_direct_user_memory(engine, tenant_id, cid, branch, **options)
-    if preview["reason"] == "ineligible_source":
+    source = _projection_source(engine, tenant_id, cid, branch)
+    if preview["reason"] == "ineligible_source" or source is None:
         return {"preview": preview, "applied": False, "retired_assertion_ids": [], "retired_relation_ids": []}
-    retained = engine.export_tenant(tenant_id)
+    retained = _scoped_rows(engine, tenant_id, branch, citing=cid)
     expected = {row["id"]: row for row in preview["assertions"]}
     changed = set(preview["obsolete_assertion_ids"])
     retired = []
-    for row in retained["assertions"]:
+    for row in retained:
         if cid not in row.get("source_evidence_cids", []) or row.get("branch", "main") != branch:
             continue
         if row.get("source_evidence_cids") != [cid] and not row.get("calibration", {}).get("coreference"):
@@ -1011,9 +1049,8 @@ def reproject_direct_user_memory(engine, tenant_id: str, cid: str, branch: str =
         replacement = expected.get(row["id"])
         # The UUID contract makes this distinction independent of mutable
         # labels. A manual assertion with the same text remains manual.
-        identity = ["direct-user-assertion", tenant_id, row.get("user_id"), branch, cid,
-                    row["subject"], row["predicate"], row["object"], row.get("scope", {})]
-        if row["id"] != str(uuid5(NAMESPACE_URL, json.dumps(identity, sort_keys=True))):
+        if row["id"] != _projection_id("assertion", tenant_id, source.user_id, branch, cid,
+                                      row["subject"], row["predicate"], row["object"], row.get("scope", {})):
             continue
         automatic = row.get("calibration", {}).get("projection_kind") in {None, "direct_user"} and row.get("calibration", {}).get("source_quote")
         if not automatic:
@@ -1023,6 +1060,7 @@ def reproject_direct_user_memory(engine, tenant_id: str, cid: str, branch: str =
             row.get("calibration", {}).get("projection_version", 0) < 3 or row["status"] != replacement["status"] or pending
             or row.get("calibration", {}).get("derivation_version") != replacement.get("calibration", {}).get("derivation_version")
             or row.get("source_evidence_cids") != replacement.get("source_evidence_cids")
+            or row["calibration"].get("source_spans") != replacement["calibration"].get("source_spans")
         ):
             changed.add(row["id"])
         if row["id"] not in changed:
@@ -1036,15 +1074,14 @@ def reproject_direct_user_memory(engine, tenant_id: str, cid: str, branch: str =
         retired.append(row["id"])
     retired_relations = []
     expected_relations = {row["id"]: row for row in preview["relations"]}
-    changed_pairs = {(row["subject"], row["object"]) for row in retained["assertions"] if row["id"] in changed}
-    for row in retained["relations"]:
+    changed_pairs = {(row["subject"], row["object"]) for row in retained if row["id"] in changed}
+    for row in _scoped_rows(engine, tenant_id, branch, collection="relations", citing=cid):
         if cid not in row.get("source_evidence_cids", []) or row.get("branch", "main") != branch:
             continue
         if row["id"] not in preview["obsolete_relation_ids"] and (row["source"], row["target"]) not in changed_pairs:
             continue
-        identity = ["direct-user-relation", tenant_id, engine.get_evidence(tenant_id, cid, branch=branch).user_id,
-                    branch, cid, row["source"], row["predicate"], row["target"]]
-        if row["id"] != str(uuid5(NAMESPACE_URL, json.dumps(identity))):
+        if row["id"] != _projection_id("relation", tenant_id, source.user_id, branch, cid,
+                                      row["source"], row["predicate"], row["target"]):
             continue
         tombstone = deepcopy(row)
         # Serving expiry is a repair timestamp, not an invented world-time end.
@@ -1052,10 +1089,10 @@ def reproject_direct_user_memory(engine, tenant_id: str, cid: str, branch: str =
         engine.add_relation(Relation.from_dict(tombstone), branch=branch)
         retired_relations.append(row["id"])
     applied = project_direct_user_memory(engine, tenant_id, cid, branch, **options)
-    current = engine.export_tenant(tenant_id)["assertions"]
+    current = _scoped_rows(engine, tenant_id, branch, citing=cid) if retired_relations else []
     for identifier in retired_relations:
         replacement = expected_relations.get(identifier)
-        if replacement and any(row["status"] in {"active", "contested"} and row["subject"] == replacement["source"]
+        if replacement and any(row.get("user_id") == source.user_id and row["status"] in {"active", "contested"} and row["subject"] == replacement["source"]
                                and row["object"] == replacement["target"] and cid in row.get("source_evidence_cids", []) for row in current):
             engine.add_relation(Relation.from_dict(replacement), branch=branch)
     return {"preview": preview, "applied": True, "projection": applied,

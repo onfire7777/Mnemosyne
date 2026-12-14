@@ -37,7 +37,6 @@ from mnemosyne.context_composer import (
 from mnemosyne.episodic_facts import extract_episodic_facts, extract_open_domain_facts
 from mnemosyne.experience.runtime import LearningRuntime, _is_high_confidence_hit
 from mnemosyne.hosts.codex import CodexAdapter
-from mnemosyne.models import Hit
 from mnemosyne.policy import OperatingPolicy
 from mnemosyne.quantized_vectors import discover_local_reranker
 from mnemosyne.retrieval import (
@@ -45,6 +44,7 @@ from mnemosyne.retrieval import (
     LocalSimilarityReranker,
     RetrievalAdapters,
 )
+from tests.records import sample_hit
 from tests.e2e_mnemosyne.harness import (
     DeterministicReranker,
     LoopbackRerankerServer,
@@ -556,13 +556,8 @@ def test_f4_t1_discover_local_reranker_and_http_reranker_emit_rerank_is_neural(
     assert reranker.score_kind == "logit"
 
     hits = [
-        Hit(
-            id="cid-1",
-            kind="evidence",
-            tenant_id="t1",
-            branch="main",
-            text="PostgreSQL advisory lock ordering prevents deadlocks.",
-            score=0.5,
+        sample_hit(
+            "cid-1", "PostgreSQL advisory lock ordering prevents deadlocks.", 0.5, tenant_id="t1",
             channel="dense",
         )
     ]
@@ -821,15 +816,7 @@ def test_f4_t2_local_similarity_reranker_fallback_does_not_claim_rerank_is_neura
     assert isinstance(rr_closed, LocalSimilarityReranker)
 
     hits = [
-        Hit(
-            id="cid-sim",
-            kind="evidence",
-            tenant_id="t1",
-            branch="main",
-            text="PostgreSQL uses MVCC.",
-            score=0.4,
-            channel="dense",
-        )
+        sample_hit("cid-sim", "PostgreSQL uses MVCC.", 0.4, tenant_id="t1", channel="dense")
     ]
     reranked = rr_closed.rerank("PostgreSQL MVCC", hits, 1)
     assert len(reranked) == 1
@@ -1211,6 +1198,11 @@ def test_f5_t1_compact_delivery_token_footprint_strictly_smaller_than_raw_json_f
     )
     additional = out["hookSpecificOutput"]["additionalContext"]
     assert _HEX64_RE.search(additional) is None
+
+    for idx in range(len(cids)):
+        assert f"Atlas service module {idx} uses PostgreSQL schema shard_{idx} for durability." in additional
+        assert f"[S{idx + 1}]" in additional
+        assert f"[M{idx + 1}]" in additional
 
     raw_json_baseline = json.dumps(
         {

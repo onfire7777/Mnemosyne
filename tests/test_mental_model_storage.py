@@ -2,9 +2,9 @@
 
 import json
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+import os
 from threading import Barrier, Event
-from types import SimpleNamespace
+from uuid import uuid4
 from typing import Any
 
 import pytest
@@ -14,11 +14,17 @@ from mnemosyne.mental_model_storage import MentalModelConflict
 from mnemosyne.models import Evidence
 from mnemosyne.postgres_engine import PostgresEngine
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.records import trace_sql
 
 
 @pytest.fixture(params=["local", "sqlite"])
 def engine(request: Any, tmp_path: Any):
-    value = LocalMemoryEngine(store_path=tmp_path / "store.json") if request.param == "local" else SqliteEngine(tmp_path / "store")
+    if request.param == "postgres":
+        if not (dsn := os.environ.get("MNEMOSYNE_POSTGRES_DSN")):
+            pytest.skip("MNEMOSYNE_POSTGRES_DSN is not set")
+        value = PostgresEngine(dsn)
+    else:
+        value = LocalMemoryEngine(store_path=tmp_path / "store.json") if request.param == "local" else SqliteEngine(tmp_path / "store")
     yield value
     value.close()
 
@@ -84,23 +90,32 @@ def test_non_json_values_are_rejected(engine: Any, value: Any):
     assert engine.get_mental_model_record("t", "m") is None
 
 
-def test_only_one_concurrent_update_wins(engine: Any):
-    engine.save_mental_model_record("t", "m", record())
-    ready = Barrier(2)
+@pytest.mark.parametrize("engine", ["local", "sqlite", "postgres"], indirect=True)
+@pytest.mark.parametrize("version", [None, 1], ids=["create", "update"])
+def test_only_one_concurrent_model_publication_wins(engine, version):
+    tenant = f"model-race-{uuid4()}"
+    if version:
+        engine.save_mental_model_record(tenant, "m", record(tenant))
+    ready = Barrier(2, timeout=10)
 
-    def update(name: str) -> bool:
-        source = record()
-        source["name"] = name
+    def publish(name):
         ready.wait()
         try:
-            engine.save_mental_model_record("t", "m", source, expected_version=1)
-            return True
+            engine.save_mental_model_record(tenant, "m", {**record(tenant), "name": name}, expected_version=version)
+            return name
         except MentalModelConflict:
-            return False
+            return None
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        assert sorted(pool.map(update, ["one", "two"])) == [False, True]
-    assert engine.get_mental_model_record("t", "m")["version"] == 2
+        winner, = filter(None, pool.map(publish, ["one", "two"]))
+    row = engine.get_mental_model_record(tenant, "m")
+    assert (row["name"], row["version"]) == (winner, (version or 0) + 1)
+    row["scope"]["tags"].clear()
+    with trace_sql(engine, tenant) as statements, pytest.raises(MentalModelConflict):
+        engine.save_mental_model_record(tenant, "m", record(tenant), expected_version=version)
+    assert not any(sql.lstrip().upper().startswith(("UPDATE MENTAL_MODELS", "INSERT INTO MENTAL_MODELS",
+                                                  "DELETE FROM MENTAL_MODELS")) for sql in statements)
+    assert engine.get_mental_model_record(tenant, "m") == {**row, "scope": {"tags": ["launch"]}}
 
 
 def test_records_are_raw_export_only_and_never_retrieved(engine: Any):
@@ -116,20 +131,39 @@ def test_records_are_raw_export_only_and_never_retrieved(engine: Any):
     assert engine.export_all()["mental_models"][0]["model_id"] == "m"
 
 
-def test_forget_removes_answer_and_invalidates_old_writer(engine: Any):
-    cid = engine.append_evidence(Evidence(tenant_id="t", user_id="owner", actor="user", source_type="episode", content="source"))
-    source = record()
-    source["source_evidence_cids"] = [cid]
-    engine.save_mental_model_record("t", "m", source)
-    engine.forget("t", cid)
-    saved = engine.get_mental_model_record("t", "m")
-    assert saved["answer"] is None
-    assert saved["status"] == "stale"
-    assert saved["corpus_fingerprint"] is None
-    assert saved["version"] == 2
-    assert "silver raven destination" not in json.dumps(engine.export_tenant("t"))
+@pytest.mark.parametrize("engine", ["local", "sqlite", "postgres"], indirect=True)
+@pytest.mark.parametrize("partial", [False, True], ids=["published", "legacy-claim"])
+def test_forget_removes_answer_and_invalidates_old_writer(engine, partial):
+    tenant = f"mental-{uuid4()}"
+    def add(text):
+        return engine.append_evidence(Evidence(tenant, "owner", "user", "episode", text))
+
+    cid, other = add("source"), add("other")
+    source = record(tenant)
+    source.update(source_evidence_cids=[other] if partial else [other, cid],
+                  dependent_cids=[] if partial else [cid], dependent_entities=["raven"],
+                  dependent_predicates=["travels"], source_revision=2, policy_sha256="policy")
+    source["answer"]["claims"] = [{"spans": [{"cid": cid, "quote": "source"}]}]
+    engine.save_mental_model_record(tenant, "m", source)
+    engine.forget(tenant, cid)
     with pytest.raises(MentalModelConflict):
-        engine.save_mental_model_record("t", "m", source, expected_version=1)
+        engine.save_mental_model_record(tenant, "m", source, expected_version=1)
+    saved = engine.get_mental_model_record(tenant, "m")
+    assert saved["version"] == 2
+    replayed = engine.save_mental_model_record(tenant, "m", source, expected_version=2)
+    assert replayed["version"] == 3 and engine.get_mental_model_record(tenant, "m") == replayed
+    for row in (saved, replayed):
+        assert row["answer"] is None and row["status"] == "stale"
+        assert row["corpus_fingerprint"] is None and not row.get("source_revision") and not row.get("policy_sha256")
+        assert all(text not in json.dumps(row) for text in (cid, "raven", "travels"))
+    assert "silver raven destination" not in json.dumps(engine.export_tenant(tenant))
+
+
+@pytest.mark.parametrize("invalid", [42, "cid", [""], [None], [["nested"]]])
+def test_invalid_model_dependencies_fail_before_write(engine, invalid):
+    with pytest.raises(ValueError, match="dependent_cids"):
+        engine.save_mental_model_record("t", "m", {**record(), "dependent_cids": invalid})
+    assert engine.get_mental_model_record("t", "m") is None
 
 
 def test_discard_purges_only_branch_records(engine: Any):
@@ -246,49 +280,6 @@ def test_erasure_is_durable_and_preserves_other_tenant(tmp_path: Any, backend: s
         restored.close()
 
 
-def _postgres_with_results(results: list[Any]) -> tuple[Any, list[tuple[str, Any]]]:
-    """Exercise adapter conflict handling without a PostgreSQL service."""
-    statements: list[tuple[str, Any]] = []
-    pending = iter(results)
-    cursor = SimpleNamespace(
-        execute=lambda query, params: statements.append((query, params)),
-        fetchone=lambda: next(pending),
-    )
-    connection = SimpleNamespace(cursor=lambda **kwargs: nullcontext(cursor))
-    engine = PostgresEngine.__new__(PostgresEngine)
-    engine._psycopg = SimpleNamespace(rows=SimpleNamespace(dict_row=None))
-    engine._jsonb = lambda value: value
-    engine.connect = lambda: nullcontext(connection)
-    engine.ensure_tenant_and_branch = lambda *args: None
-    return engine, statements
-
-
-def test_postgres_concurrent_create_conflict_is_not_an_overwrite():
-    engine, statements = _postgres_with_results([None, None])
-    with pytest.raises(MentalModelConflict):
-        engine.save_mental_model_record("t", "m", record())
-    writes = [query for query, _ in statements if query.startswith("INSERT")]
-    assert len(writes) == 1 and "DO NOTHING" in writes[0]
-    assert not any(query.startswith("UPDATE") for query, _ in statements)
-
-
-def test_postgres_stale_revision_does_not_issue_a_write():
-    stored = {**record(), "version": 2}
-    engine, statements = _postgres_with_results([{"record": stored}])
-    with pytest.raises(MentalModelConflict):
-        engine.save_mental_model_record("t", "m", stored, expected_version=1)
-    assert not any(query.startswith(("UPDATE", "INSERT", "DELETE")) for query, _ in statements)
-
-
-def test_postgres_read_detaches_json_from_driver():
-    stored = {**record(), "version": 1}
-    engine, statements = _postgres_with_results([{"record": stored}])
-    result = engine.get_mental_model_record("t", "m")
-    result["scope"]["tags"].clear()
-    assert stored["scope"] == {"tags": ["launch"]}
-    assert statements[-1][1][1:] == ("main", "m")
-
-
 def test_model_guard_keeps_source_snapshot_stable_through_publication(engine: Any, tmp_path: Any):
     """A final source read and publication exclude competing source writes."""
     cid = engine.append_evidence(Evidence(tenant_id="t", user_id="owner", actor="user", source_type="episode", content="source"))
@@ -359,3 +350,115 @@ def test_sqlite_model_guard_does_not_adopt_unrelated_transaction(tmp_path: Any):
         assert engine.get_mental_model_record("t", "m")["version"] == 1
     finally:
         engine.close()
+
+
+@pytest.mark.parametrize("corrupt", [{"claims": 9}, {"claims": [{"evidence_cids": False, "spans": 3}]}])
+def test_malformed_legacy_claim_does_not_block_forget(engine, corrupt):
+    cid = engine.append_evidence(Evidence("t", "owner", "user", "episode", "source"))
+    source = {**record(), "answer": corrupt, "source_evidence_cids": [cid]}
+    engine.save_mental_model_record("t", "m", source)
+    engine.forget("t", cid)
+    assert engine.get_mental_model_record("t", "m")["answer"] is None
+
+
+@pytest.mark.parametrize("engine", ["local", "sqlite", "postgres"], indirect=True)
+def test_model_mutations_change_public_watermark_without_invalidating_sources(engine):
+    from mnemosyne.mental_models import AnswerReadContext, MentalModelService
+
+    tenant = f"model-token-{uuid4()}"
+    context = AnswerReadContext(tenant, user_id="owner", role="agent")
+    service = MentalModelService(engine)
+    model_id = service.create(context, "Launch", "When is the launch?")["model_id"]
+    published = service.mutation_watermark(context)
+    revision = engine.mental_model_source_revision(tenant)
+    assert service.mutation_watermark(context) == published
+    service.update(context, model_id, name="Deployment")
+    updated = service.mutation_watermark(context)
+    assert updated != published
+    service.delete(context, model_id)
+    assert service.mutation_watermark(context) not in (published, updated)
+    assert engine.mental_model_source_revision(tenant) == revision
+
+
+@pytest.mark.parametrize("engine", ["local", "sqlite", "postgres"], indirect=True)
+def test_default_tool_list_loads_only_the_owner_once_and_respects_saved_ceilings(engine, monkeypatch):
+    from mnemosyne.mcp_tools import MemoryTools
+    from mnemosyne.mental_models import AnswerReadContext, MentalModelService
+
+    tenant = f"model-owner-{uuid4()}"
+    service, tools = MentalModelService(engine), MemoryTools(engine)
+    def create(title, owner="alice", **scope):
+        ctx = AnswerReadContext(tenant, user_id=owner, role="agent", **scope)
+        return service.create(ctx, title, "Where is the launch?")["model_id"]
+
+    tight = create("restricted", max_trust_tier=0)
+    default = create("default")
+    standard = create("standard", max_trust_tier=1)
+    create("research", purpose=("research",))
+    create("not Alice", owner="bob")
+    scans = []
+    read = engine.list_mental_model_records
+
+    def tracked(tenant, branch, *, owner_id=None):
+        rows = read(tenant, branch) if owner_id is None else read(tenant, branch, owner_id=owner_id)
+        scans.append([row["owner_id"] for row in rows])
+        return rows
+
+    monkeypatch.setattr(engine, "list_mental_model_records", tracked)
+    visible = tools.mental_model_list(tenant, "alice")
+    assert [row["model_id"] for row in visible] == [default, tight, standard]
+    assert scans == [["alice"] * 4]
+    assert [r["model_id"] for r in tools.mental_model_list(tenant, "alice", max_trust_tier=0)] == [tight]
+    assert tools.mental_model_list(tenant, "unknown") == [] and scans[-1] == []
+
+
+def test_scoped_listing_does_not_scan_another_owners_models(tmp_path):
+    with SqliteEngine(tmp_path) as engine:
+        own = engine.save_mental_model_record("t", "m", record())
+        conn = engine._connect("t")
+
+        def cost():
+            steps = 0
+
+            def progress():
+                nonlocal steps
+                steps += 1
+                return 0
+
+            conn.set_progress_handler(progress, 1)
+            try:
+                assert engine.list_mental_model_records("t", owner_id="owner") == [own]
+            finally:
+                conn.set_progress_handler(None, 0)
+            return steps
+
+        before = cost()
+        with conn:
+            conn.executemany(
+                "INSERT INTO mental_models(tenant_id,branch,model_id,version,record) VALUES('t','main',?,1,?)",
+                ((str(i), json.dumps({**own, "model_id": str(i), "owner_id": "other"})) for i in range(500)),
+            )
+        assert cost() <= before + 50
+
+
+def test_owner_filter_survives_upgrade_on_the_same_publication_connection():
+    from mnemosyne.postgres_engine import bind_tenant
+
+    if not (dsn := os.environ.get("MNEMOSYNE_POSTGRES_ADMIN_DSN")):
+        pytest.skip("A schema owner is required to create a temporary legacy table")
+    tenant = f"model-upgrade-{uuid4()}"
+    own = {**record(tenant), "version": 1}
+    with PostgresEngine(dsn) as engine, engine.mental_model_guard(tenant):
+        with engine._active_mental_model_connection(tenant).cursor() as cur:
+            db_tenant = bind_tenant(cur, tenant, create=True)
+            # Simulate the migration in a private, transaction-local table.
+            cur.execute("CREATE TEMP TABLE mental_models (tenant_id UUID, branch TEXT, model_id TEXT, record JSONB) "
+                        "ON COMMIT DROP")
+            for row in (own, {**own, "owner_id": "elsewhere", "model_id": "m2"}):
+                cur.execute("INSERT INTO pg_temp.mental_models VALUES (%s, 'main', %s, %s)",
+                            (db_tenant, row["model_id"], engine._jsonb(row)))
+            assert engine.list_mental_model_records(tenant, owner_id="owner") == [own]
+            cur.execute("ALTER TABLE pg_temp.mental_models ADD COLUMN model_owner text "
+                        "GENERATED ALWAYS AS (record->>'owner_id') STORED")
+            assert engine.list_mental_model_records(tenant, owner_id="owner") == [own]
+            assert engine.list_mental_model_records(tenant, owner_id="missing") == []

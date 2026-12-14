@@ -12,6 +12,7 @@ import shlex
 from types import SimpleNamespace
 
 from mnemosyne.experience.receipts import digest
+from mnemosyne.experience.utility import independent_event
 from mnemosyne.local_paths import normalize_workspace
 
 
@@ -147,7 +148,7 @@ def _read_observation(contract, event):
 
 
 def _check(contract, event):
-    if (event.get('source') != 'tool' or event.get('evidence_rejected')
+    if (event.get('source') != 'tool' or not independent_event(event)
             or not event.get('call_id') or not event.get('check_id')
             or event.get('status') not in {None, 'completed', 'complete', 'success', 'succeeded', 'failed', 'failure'}):
         return None

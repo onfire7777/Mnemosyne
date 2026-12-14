@@ -6,9 +6,10 @@ Exposure alone and an assistant's confidence never create utility.
 
 from __future__ import annotations
 
-import math
 import os
 import shlex
+
+from mnemosyne._ranking_metrics import ndcg_at_k
 
 from .receipts import digest
 
@@ -23,12 +24,13 @@ _MEMORY_READ_TOOL_SUFFIXES = frozenset({
 })
 
 
-def _is_memory_read_tool(event: dict) -> bool:
-    name = str(event.get("name", "")).strip().lower()
-    if not name:
+def independent_event(event: dict) -> bool:
+    """Recalled claims, rejected results and self-grades cannot verify a memory."""
+    if event.get("evidence_rejected") or event.get("source") in _EXCLUDED_CITATION_SOURCES:
         return False
-    leaf = name.rsplit(".", 1)[-1].rsplit("__", 1)[-1]
-    return leaf in _MEMORY_READ_TOOL_SUFFIXES or name.startswith("mnemosyne.")
+    name = str(event.get("name", "")).strip().lower().removeprefix("mcp__").replace("__", ".")
+    return (not name.startswith(("mnemosyne.", "mnemosyne-personal."))
+            and name.rsplit(".", 1)[-1] not in _MEMORY_READ_TOOL_SUFFIXES)
 
 
 def _event_file_paths(event: dict, cwd: str | None) -> set[str]:
@@ -74,10 +76,6 @@ def _event_file_paths(event: dict, cwd: str | None) -> set[str]:
 
 def _event_matches_contract(event: dict, contract: dict) -> bool:
     """Return True only when an external tool execution matches a frozen contract."""
-    if event.get("source") != "tool" or event.get("evidence_rejected"):
-        return False
-    if _is_memory_read_tool(event):
-        return False
     status = event.get("status")
     if status not in {None, "ok", "completed", "complete", "success", "succeeded", "failed", "failure"}:
         return False
@@ -130,7 +128,7 @@ def cited_memory_ids(events, receipts, source_is_live):
     }
     cited = set()
     for event in events:
-        if not isinstance(event, dict) or event.get("source") in _EXCLUDED_CITATION_SOURCES:
+        if not isinstance(event, dict) or not independent_event(event):
             continue
         allowed = by_receipt.get(event["receipt_id"], set()) if "receipt_id" in event else served
         if not allowed:
@@ -142,7 +140,7 @@ def cited_memory_ids(events, receipts, source_is_live):
                 if not isinstance(cids, list):
                     continue
                 cited.update(cid for cid in cids if isinstance(cid, str) and cid in allowed)
-        if event.get("source") == "tool" and not event.get("evidence_rejected") and not _is_memory_read_tool(event):
+        if event.get("source") == "tool":
             for field in ("referenced_cids", "cited_cids"):
                 refs = event.get(field)
                 if isinstance(refs, list):
@@ -309,10 +307,6 @@ def shadow_replay(state):
     versus served-but-uncited items. Routes have no randomized control, so
     this ledger is correlational until replay shows it helps.
     """
-    def ndcg(order, cited):
-        ideal = sum(1 / math.log2(rank + 2) for rank in range(min(len(cited), len(order))))
-        return sum(1 / math.log2(rank + 2) for rank, item in enumerate(order) if item in cited) / ideal
-
     frozen, weighted, routes = [], [], {}
     for episode in state["episodes"].values():
         if episode.get("status") != "resolved":
@@ -320,18 +314,23 @@ def shadow_replay(state):
         cited = set(episode.get("cited_cids", []))
         passed = {key for key, row in episode.get("target_outcomes", {}).items() if row.get("value", 0) > 0}
         verified = any(row.get("kind") in {"verifier", "tests"} for row in episode.get("signals", []))
-        for receipt_id in episode.get("receipt_ids", []):
+        for receipt_id in dict.fromkeys(episode.get("receipt_ids", [])):
             receipt = state["receipts"].get(receipt_id, {})
             exposed = [row for row in receipt.get("selection_exposures", []) if row.get("kind") == "item"]
             if cited & {row["item_id"] for row in exposed}:
                 for orders, weight in ((frozen, lambda row: 1.0), (weighted, lambda row: row.get("utility", 1.0))):
                     ranked = sorted(exposed, key=lambda row: -row.get("selection_score", 0) * weight(row))
-                    orders.append(ndcg([row["item_id"] for row in ranked], cited))
+                    orders.append(ndcg_at_k([row["item_id"] for row in ranked], cited, len(ranked)))
+            counted = set()
             for item in receipt.get("items", []) if verified else []:
                 if item.get("kind") != "item" or (item["item_id"] in cited) != (item["item_id"] in passed):
                     continue
                 field = "cited_verified" if item["item_id"] in cited else "uncited"
                 for route in item.get("routes", []):
+                    key = item["item_id"], route
+                    if key in counted:
+                        continue
+                    counted.add(key)
                     ledger = routes.setdefault(episode["task_class"], {}).setdefault(
                         route, {"cited_verified": 0, "uncited": 0})
                     ledger[field] += 1

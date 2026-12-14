@@ -4,23 +4,18 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from mnemosyne.models import Hit
 from mnemosyne.passages import rank_passages
 from mnemosyne.pipeline import _fit_budget, _trim_hit_window
 from mnemosyne.retrieval import query_support
+from tests.records import sample_hit
 
 
 def test_dynamic_corpus_idf_weighting():
     """Verify that rare terms in the active candidate set receive higher dynamic weights than common terms."""
     # Hit texts where 'common' appears in all 4 docs, but 'platypus' appears in 0 docs
     hits = [
-        Hit(
-            id=f"h{i}",
-            kind="evidence",
-            text=f"This is a common daily entry number {i} discussing ordinary routine work.",
-            score=1.0,
-            tenant_id="t",
-            branch="main",
+        sample_hit(
+            f"h{i}", f"This is a common daily entry number {i} discussing ordinary routine work.", 1.0,
             channel="c",
         )
         for i in range(4)
@@ -38,15 +33,7 @@ def test_dynamic_window_trimming_adapted_to_budget():
     """Verify that _fit_budget dynamically sizes per_hit_budget based on budget // needed_sessions."""
     long_text = "Alice discussed the research paper on neural network quantization in deep learning. " * 30
     hits = [
-        Hit(
-            id=f"h{i}",
-            kind="evidence",
-            text=f"Session {i}: {long_text}",
-            score=1.0 - i * 0.05,
-            tenant_id="t",
-            branch="main",
-            channel="c",
-        )
+        sample_hit(f"h{i}", f"Session {i}: {long_text}", 1.0 - i * 0.05, channel="c")
         for i in range(5)
     ]
 
@@ -69,15 +56,7 @@ def test_trim_hit_window_preserves_query_focal_content():
     part3 = "Unrelated concluding filler about evening dinner and walking the dog. " * 15
     full_text = f"{part1}\n\n{part2}\n\n{part3}"
 
-    hit = Hit(
-        id="h_test",
-        kind="evidence",
-        text=full_text,
-        score=1.0,
-        tenant_id="t",
-        branch="main",
-        channel="c",
-    )
+    hit = sample_hit("h_test", full_text, 1.0, channel="c")
 
     trimmed = _trim_hit_window(hit, query="Harbor Credit Union credit card approved limit", max_tokens=250)
     assert "Harbor Credit Union" in trimmed.text
@@ -97,26 +76,14 @@ def test_query_intent_adaptive_currency_promotion():
     dt_new = datetime(2023, 6, 20, 15, 0, tzinfo=timezone.utc)
 
     # Older session with slightly higher BM25 keyword repetition
-    cand_old = Hit(
-        id="cand_old",
-        kind="evidence",
-        text="French press coffee brewing: I use a French press coffee-to-water ratio of 1 to 15. French press coffee.",
-        score=1.0,
-        tenant_id="t",
-        branch="main",
-        channel="test",
-        metadata={"created_at": dt_old},
+    cand_old = sample_hit(
+        "cand_old", "French press coffee brewing: I use a French press coffee-to-water ratio of 1 to 15. French press coffee.", 1.0,
+        channel="test", metadata={"created_at": dt_old},
     )
     # Newer session with updated fact
-    cand_new = Hit(
-        id="cand_new",
-        kind="evidence",
-        text="French press coffee update: I switched my French press coffee ratio to 1 to 17 for a lighter cup.",
-        score=1.0,
-        tenant_id="t",
-        branch="main",
-        channel="test",
-        metadata={"created_at": dt_new},
+    cand_new = sample_hit(
+        "cand_new", "French press coffee update: I switched my French press coffee ratio to 1 to 17 for a lighter cup.", 1.0,
+        channel="test", metadata={"created_at": dt_new},
     )
 
     # 1. Update/switch query: newer session MUST outrank older session
@@ -133,15 +100,7 @@ def test_query_intent_adaptive_currency_promotion():
 def test_conjunctive_nominal_abstention_grounding():
     """Verify that query with nominal conjunction 'X and Y' requires grounding for BOTH X and Y."""
     text_only_lamp = "I purchased a new brass desk lamp last Friday for $45."
-    hit = Hit(
-        id="h1",
-        kind="evidence",
-        text=text_only_lamp,
-        score=1.0,
-        tenant_id="t",
-        branch="main",
-        channel="c",
-    )
+    hit = sample_hit("h1", text_only_lamp, 1.0, channel="c")
 
     # 1. Query asks for both desk lamp AND ottoman: one conjunct missing
     res = query_support("How much did I pay for the desk lamp and the ottoman?", [hit])
@@ -157,15 +116,7 @@ def test_conjunctive_nominal_abstention_grounding():
     assert res_both["score"] <= 0.35
 
     # 3. Co-hyponym leakage prevention: Italian in text cannot satisfy Mexican in 'Mexican and Italian'
-    hit_italian = Hit(
-        id="h2",
-        kind="evidence",
-        text="I went to a great Italian restaurant.",
-        score=1.0,
-        tenant_id="t",
-        branch="main",
-        channel="c",
-    )
+    hit_italian = sample_hit("h2", "I went to a great Italian restaurant.", 1.0, channel="c")
     res_cuisines = query_support("Where can I buy Mexican and Italian food?", [hit_italian])
     assert res_cuisines["anchor_grounding"]["satisfied"] is False
     assert any("Mexican" in err or "mexican" in err for err in res_cuisines["anchor_grounding"]["missing_conjunctions"])
@@ -183,14 +134,8 @@ def test_temporal_premise_event_axis_interval_overlap():
     from mnemosyne.retrieval import TimeWindow
 
     # Conversation created in November 2026, but the event occurred in December 2026
-    h = Hit(
-        id="h_event",
-        kind="evidence",
-        text="Attended the annual scientific conference in San Diego.",
-        score=1.0,
-        tenant_id="t",
-        branch="main",
-        channel="c",
+    h = sample_hit(
+        "h_event", "Attended the annual scientific conference in San Diego.", 1.0, channel="c",
         metadata={
             "created_at": datetime(2026, 11, 1, tzinfo=timezone.utc),
             "event_start": datetime(2026, 12, 15, tzinfo=timezone.utc),

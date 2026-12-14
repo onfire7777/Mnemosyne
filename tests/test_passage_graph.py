@@ -26,6 +26,7 @@ from mnemosyne.passages import (  # noqa: E402
     phrase_key,
 )
 from mnemosyne.retrieval import RetrievalAdapters  # noqa: E402
+from tests.records import seed_evidence
 
 TENANT = "graph-tenant"
 
@@ -178,11 +179,9 @@ def _setup(tmp_path, *, read_only: bool = False):
     engine = LocalMemoryEngine(adapters=RetrievalAdapters(passage_graph=graph))
     cids = {}
     for text in PASSAGES:
-        cids[text.split("\n")[0]] = engine.append_evidence(
-            Evidence(
-                tenant_id=TENANT, user_id="u", actor="user", source_type="document",
-                content=text, access_policy={"tenant": TENANT},
-            )
+        cids[text.split("\n")[0]] = seed_evidence(
+            engine, TENANT, "u", text,
+            source_type="document", access_policy={"tenant": TENANT},
         )
     return engine, graph, chat, cids
 
@@ -236,18 +235,14 @@ def test_graph_reaches_the_second_hop_passage(tmp_path) -> None:
 def test_unreadable_passages_are_never_indexed_or_returned(tmp_path) -> None:
     engine, graph, chat, _cids = _setup(tmp_path)
     secret = "Secret ledger\nErmengarde of Tours kept a secret ledger."
-    engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT, user_id="u", actor="user", source_type="document", content=secret,
-            sensitivity=3, access_policy={"tenant": TENANT},
-        )
+    seed_evidence(
+        engine, TENANT, "u", secret,
+        source_type="document", sensitivity=3, access_policy={"tenant": TENANT},
     )
     other = "Other tenant\nErmengarde of Tours appears in another tenant."
-    engine.append_evidence(
-        Evidence(
-            tenant_id="someone-else", user_id="u", actor="user", source_type="document", content=other,
-            access_policy={"tenant": "someone-else"},
-        )
+    seed_evidence(
+        engine, "someone-else", "u", other,
+        source_type="document", access_policy={"tenant": "someone-else"},
     )
     MemoryTools(engine).index_passages(TENANT)
     assert chat.openie_calls == len(PASSAGES)
@@ -258,11 +253,9 @@ def test_unreadable_passages_are_never_indexed_or_returned(tmp_path) -> None:
 def test_a_passage_the_index_never_saw_is_still_found(tmp_path) -> None:
     engine, graph, _chat, _cids = _setup(tmp_path)
     MemoryTools(engine).index_passages(TENANT)
-    engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT, user_id="u", actor="user", source_type="document",
-            content="Late note\nThe archive of Lotharingia reopened in spring.", access_policy={"tenant": TENANT},
-        )
+    seed_evidence(
+        engine, TENANT, "u", "Late note\nThe archive of Lotharingia reopened in spring.",
+        source_type="document", access_policy={"tenant": TENANT},
     )
     result = engine.retrieve(
         "archive of Lotharingia", tenant_id=TENANT, filt={"query_mode": "passages", "role": "reader"},
@@ -436,11 +429,10 @@ def test_a_passage_forgotten_mid_index_is_not_written_back(tmp_path) -> None:
 
 def test_default_search_keeps_unreadable_passages_out(tmp_path) -> None:
     engine, graph, _chat, _cids = _setup(tmp_path)
-    engine.append_evidence(Evidence(
-        tenant_id=TENANT, user_id="u", actor="user", source_type="document",
-        content="Secret ledger\nErmengarde of Tours kept a secret ledger.", sensitivity=3,
-        access_policy={"tenant": TENANT},
-    ))
+    seed_evidence(
+        engine, TENANT, "u", "Secret ledger\nErmengarde of Tours kept a secret ledger.",
+        source_type="document", sensitivity=3, access_policy={"tenant": TENANT},
+    )
     MemoryTools(engine).index_passages(TENANT)
     titles, _explain = _default_ranked(engine, "Ermengarde of Tours secret ledger")
     assert "Secret ledger" not in titles

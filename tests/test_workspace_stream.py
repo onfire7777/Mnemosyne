@@ -388,3 +388,25 @@ def test_shadow_workspace_service_tick_invokes_dreamer_once_per_service_window()
         not cycle["specialist_invocations"]
         for cycle in reports[-1]["stream"]["cycles"][1:]
     )
+
+
+def test_workspace_export_redacts_before_copy_and_detaches_nested_values():
+    from dataclasses import replace
+
+    class PrivateText(str):
+        def __deepcopy__(self, memo):
+            raise AssertionError("raw text must be removed before copying the trace")
+
+    stream = ShadowWorkspaceController(max_workspace_items=1, max_cycles=1).run_shadow_stream(
+        tenant_id="t", item_ticks=[[WorkspaceItem(id="focus", priority=0.9, content="Atlas")]],
+    )
+    selected = {"id": "focus", "content": PrivateText("private"), "metadata": {"tags": ["origin"]}}
+    cycle = replace(stream.cycles[0], selected_items=(selected,))
+    stream = replace(stream, cycles=(cycle,), heartbeat_safety={"items": ["ready"]})
+    payload = stream.to_dict()
+    wire_item = payload["cycles"][0]["selected_items"][0]
+    assert "content" not in wire_item and wire_item["content_chars"] == 7
+    wire_item["metadata"]["tags"].clear()
+    payload["heartbeat_safety"]["items"].clear()
+    assert selected["metadata"] == {"tags": ["origin"]}
+    assert stream.heartbeat_safety == {"items": ["ready"]}

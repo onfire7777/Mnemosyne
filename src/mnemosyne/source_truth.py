@@ -13,7 +13,6 @@ from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from mnemosyne.ids import evidence_cid
 from mnemosyne.assertion_semantics import assertion_predicate_key
 from mnemosyne.models import Assertion, Evidence, dt_to_json, parse_dt
 from mnemosyne.privacy import ErasureMode
@@ -217,11 +216,7 @@ def apply_markdown_git_source(
             sensitivity=block.sensitivity,
             access_policy={"tenant": tenant_id},
         )
-        cid = evidence_cid(
-            ev.content, tenant_id=ev.tenant_id, user_id=ev.user_id, source_type=ev.source_type,
-            content_pointer=ev.content_pointer, modality=ev.modality, sensitivity=int(ev.sensitivity),
-            document_segment_id=ev.document_segment_id,
-        )
+        cid = ev.computed_cid()
         entry = prior.get(key)
         if entry and cid in entry["cids"] and not (entry["live_cids"] - {cid}):
             # Already synced and not since replaced by another version of this block:
@@ -395,11 +390,7 @@ def _apply_exported_blocks(
             block, targets[0] if len(targets) == 1 else record, tenant_id=tenant_id, user_id=user_id,
             git_sha=git_sha, git_branch=git_branch, root=root, source_trust_tier=source_trust_tier,
         )
-        cid = evidence_cid(
-            ev.content, tenant_id=ev.tenant_id, user_id=ev.user_id, source_type=ev.source_type,
-            content_pointer=ev.content_pointer, modality=ev.modality, sensitivity=int(ev.sensitivity),
-            document_segment_id=ev.document_segment_id,
-        )
+        cid = ev.computed_cid()
         if not targets:
             if (record.get("status") == "superseded" and _block_matches(block, record)) or cid in edited_from:
                 # Untouched (or already applied) block whose fact changed since: never re-assert it.

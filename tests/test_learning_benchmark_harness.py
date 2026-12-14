@@ -20,11 +20,12 @@ from eval.learning.runner import load_manifest, reserve_sealed_run
 from eval.learning.simulator import ScriptedAgent
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.lifecycle import FidelityTier, LifecycleState, decayed_salience
-from mnemosyne.models import Evidence, Hit
+from mnemosyne.models import Hit
 from mnemosyne.observations import compute_dynamic_salience, compute_dynamic_standing
 from mnemosyne.policy import OperatingPolicy
 from mnemosyne.retrieval import apply_activation_scores
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.records import seed_evidence
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -97,15 +98,9 @@ def test_deferred_assistant_storage_cannot_become_source_provenance(
         LocalMemoryEngine(store_path=path) if backend == "local" else SqliteEngine(path)
     )
     engine.policy.self_generation_budget_max_events = 1
-    engine.append_evidence(
-        Evidence(
-            tenant_id="t",
-            user_id="u",
-            actor="assistant",
-            source_type="note",
-            content="Exhaust the self-generation budget.",
-            metadata={"reality_class": "self_generated"},
-        )
+    seed_evidence(
+        engine, "t", "u", "Exhaust the self-generation budget.",
+        actor="assistant", source_type="note", metadata={"reality_class": "self_generated"},
     )
     runtime = LearningRuntime(engine)
     events = [
@@ -295,18 +290,13 @@ def test_f23_reads_leave_rank_salience_confidence_unchanged(tmp_path, backend):
         LocalMemoryEngine() if backend == "local" else SqliteEngine(tmp_path / "db")
     )
     tenant = "f23"
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id="u",
-            actor="user",
-            content="The calibration device is called Helios.",
-            source_type="note",
-            metadata={
-                "lifecycle": {"salience": 0.5, "importance": 0.2, "access_count": 0}
-            },
-            access_policy={"tenant": tenant},
-        )
+    cid = seed_evidence(
+        engine, tenant, "u", "The calibration device is called Helios.",
+        source_type="note",
+        metadata={
+            "lifecycle": {"salience": 0.5, "importance": 0.2, "access_count": 0}
+        },
+        access_policy={"tenant": tenant},
     )
     first = engine.retrieve("calibration device Helios", tenant, record_access=False)
     before = engine.get_evidence(tenant, cid).metadata["lifecycle"].copy()

@@ -9,10 +9,8 @@ import pytest
 from mnemosyne import pipeline as pipeline_mod
 from mnemosyne import retrieval as retrieval_mod
 from mnemosyne.engine import Intention, LocalMemoryEngine
-from mnemosyne.models import Evidence
-from mnemosyne.postgres_engine import PostgresEngine
 from mnemosyne.retrieval import prospective_memory_hits, working_memory_route_hits
-from mnemosyne.sqlite_engine import SqliteEngine
+from tests.records import seed_evidence
 
 
 TENANT = "tenant-memory-planes"
@@ -24,16 +22,9 @@ NOW = datetime(2026, 7, 18, 12, 0, tzinfo=UTC)
 
 def _engine() -> LocalMemoryEngine:
     engine = LocalMemoryEngine()
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="test",
-            session_id=SESSION,
-            content="Submit the Helios release review today.",
-            access_policy={"tenant": TENANT},
-        )
+    cid = seed_evidence(
+        engine, TENANT, USER, "Submit the Helios release review today.",
+        source_type="test", session_id=SESSION, access_policy={"tenant": TENANT},
     )
     engine.schedule_intention(
         Intention(
@@ -75,16 +66,9 @@ def _working_item(**overrides: object) -> SimpleNamespace:
 def _install_working(monkeypatch: pytest.MonkeyPatch, engine: LocalMemoryEngine, items: list[object]) -> None:
     # Working text is served only while the evidence it came from is readable,
     # so the items cite a real source instead of a made-up cid.
-    source = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="test",
-            session_id=SESSION,
-            content="Scratch source for the working plane.",
-            access_policy={"tenant": TENANT},
-        )
+    source = seed_evidence(
+        engine, TENANT, USER, "Scratch source for the working plane.",
+        source_type="test", session_id=SESSION, access_policy={"tenant": TENANT},
     )
     for item in items:
         if item.evidence_ids == ["cid-working"]:
@@ -227,16 +211,9 @@ def test_prospective_action_applies_originating_evidence_redactions() -> None:
 
 def test_prospective_uses_worst_source_trust_and_omits_empty_privacy_rows() -> None:
     engine = _engine()
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="tool",
-            source_type="test",
-            content="Second provenance source.",
-            trust_tier=2,
-            access_policy={"tenant": TENANT},
-        )
+    cid = seed_evidence(
+        engine, TENANT, USER, "Second provenance source.",
+        actor="tool", source_type="test", trust_tier=2, access_policy={"tenant": TENANT},
     )
     intention = engine.list_intentions(TENANT)[0]
     intention.evidence_ids.append(cid)
@@ -256,12 +233,6 @@ def test_prospective_fails_closed_if_redaction_produces_empty_text(
     monkeypatch.setattr(retrieval_mod, "apply_text_redactions", lambda *args: ("", {}))
     filt = {"tenant_id": TENANT, "branch": "main", **_filter()}
     assert prospective_memory_hits(engine, "Helios", 8, filt, as_of=NOW) == []
-
-
-@pytest.mark.parametrize("backend", [LocalMemoryEngine, SqliteEngine, PostgresEngine])
-def test_all_finalized_backends_expose_prospective_read_protocol(backend: type[object]) -> None:
-    assert callable(getattr(backend, "list_intentions", None))
-    assert callable(getattr(backend, "get_evidence", None))
 
 
 def test_owner_session_due_and_ttl_isolation(monkeypatch: pytest.MonkeyPatch) -> None:

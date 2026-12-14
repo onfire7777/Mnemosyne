@@ -363,19 +363,6 @@ def test_bench_sqlite_dense_scan_end_to_end(benchmark, tmp_path):
     )
 
 
-def _seed_one(tools: MemoryTools, content: str) -> None:
-    # Canonical public capture path, same shape as the minimal capture call in
-    # tests/test_engine_contract.py (test_hybrid_retrieval_returns_provenance...).
-    tools.capture(
-        tenant_id="bench-tenant",
-        user_id="bench-user",
-        actor="user",
-        source_type="chat",
-        content=content,
-        trust_tier=0,
-    )
-
-
 def test_fast_path_retrieve_absolute_budget():
     if os.environ.get("MNEMOSYNE_BENCH_ABSOLUTE") != "1":
         pytest.skip("absolute §22.5 budget runs on the reference machine only")
@@ -383,13 +370,22 @@ def test_fast_path_retrieve_absolute_budget():
 
     engine = LocalMemoryEngine()
     tools = MemoryTools(engine)
-    # Seed 1000 items through the public capture path.
-    for i in range(1000):
-        _seed_one(tools, f"doc {i}: " + _text(30))
+    # Time authorized searches, including distinct queries with known sources.
+    docs = [f"doc {i}: " + _text(30) for i in range(1000)]
+    cids = [
+        tools.capture("bench-tenant", "bench-user", "user", "chat", doc, trust_tier=0)["cid"]
+        for doc in docs
+    ]
+    queries = [QUERY, *(" ".join(doc.split()[2:14]) for doc in docs[1:20])]
     start = time.perf_counter()
-    for _ in range(20):
-        engine.retrieve(QUERY, tenant_id="bench-tenant")
-    p_mean_ms = (time.perf_counter() - start) / 20 * 1000
+    results = [
+        engine.retrieve(query, tenant_id="bench-tenant", filt={"user_id": "bench-user"})
+        for query in queries
+    ]
+    p_mean_ms = (time.perf_counter() - start) / len(queries) * 1000
+    assert all(result.hits and result.hits[0].provenance for result in results)
+    for i, result in enumerate(results[1:], 1):
+        assert cids[i] in result.hits[0].provenance
     assert p_mean_ms <= 400, f"fast path {p_mean_ms:.0f} ms exceeds §22.5 budget"
 
 
@@ -439,11 +435,11 @@ def test_sqlite_retrieve_pushdown_10k_absolute_budget(tmp_path):
     # _candidate_hits (the exact seam retrieve() drives).
     def _hydrate(filt):
         oracle = engine._scan_oracle(dict(filt))
-        oracle._candidate_hits(dict(filt))
+        return oracle._candidate_hits(dict(filt))
 
     for _ in range(3):  # warm the connection / caches
-        _hydrate(restrictive)
-        _hydrate(permissive)
+        assert len(_hydrate(restrictive)) == selective
+        assert len(_hydrate(permissive)) == n_rows
     reps = 20
     t = time.perf_counter()
     for _ in range(reps):
@@ -454,13 +450,19 @@ def test_sqlite_retrieve_pushdown_10k_absolute_budget(tmp_path):
         _hydrate(restrictive)
     pushdown_ms = (time.perf_counter() - t) / reps * 1000
 
-    # End-to-end retrieve p-mean under the selective ceiling (the shipped path).
+    # Match the seeded words, then check the permitted rows and their provenance.
+    query = "postgres memory evidence graph"
     for _ in range(3):
-        engine.retrieve(QUERY, tenant_id=tenant, filt=dict(restrictive))
+        engine.retrieve(query, tenant_id=tenant, filt=dict(restrictive))
     t = time.perf_counter()
-    for _ in range(reps):
-        engine.retrieve(QUERY, tenant_id=tenant, filt=dict(restrictive))
+    results = [
+        engine.retrieve(query, tenant_id=tenant, filt=dict(restrictive))
+        for _ in range(reps)
+    ]
     retrieve_ms = (time.perf_counter() - t) / reps * 1000
+    for result in results:
+        assert result.hits
+        assert all(int(hit.id, 16) < selective and hit.id in hit.provenance for hit in result.hits)
 
     print(
         f"\n[task7-bench] sqlite retrieve on {n_rows} rows: "

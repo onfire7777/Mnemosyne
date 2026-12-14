@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Iterable, Mapping
+from typing import TYPE_CHECKING, Any, Iterable, Mapping, Sequence
 
 if TYPE_CHECKING:
     from mnemosyne.models import Evidence
@@ -446,22 +446,24 @@ def source_backed_summary(
     remains self-generated for authority, corroboration, and answer grounding.
     Missing, erased, cross-scope, or derived sources never grant the exemption.
     """
-    if evidence.source_type != "consolidation-summary":
-        return False
-    sources = evidence.metadata.get("source_evidence_cids")
-    if not isinstance(sources, list) or not sources:
-        return False
-    for cid in sources:
-        if not isinstance(cid, str):
-            return False
+    def grounded(cid):
         source = lookup(cid)
-        if (
-            source is None or source.erased
-            or source.tenant_id != evidence.tenant_id or source.branch != (branch or evidence.branch)
-            or classify(source) != "grounded"
-        ):
-            return False
-    return True
+        return (
+            source is not None and not source.erased and source.tenant_id == evidence.tenant_id
+            and source.branch == (branch or evidence.branch) and classify(source) == "grounded"
+        )
+
+    sources = summary_sources(evidence.source_type, evidence.metadata)
+    return bool(sources) and all(map(grounded, sources))
+
+
+def summary_sources(source_type: str, metadata: Mapping[str, Any]) -> Sequence[str]:
+    """Only a well-formed consolidation summary can qualify for the sourced exemption."""
+    if source_type == "consolidation-summary" and isinstance(metadata, Mapping):
+        sources = metadata.get("source_evidence_cids")
+        if isinstance(sources, list) and all(isinstance(cid, str) and cid for cid in sources):
+            return sources
+    return ()
 
 
 def self_generation_budget_report(

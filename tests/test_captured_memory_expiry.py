@@ -33,19 +33,9 @@ def engine(request, tmp_path):
 
 
 @pytest.fixture
-def clock(monkeypatch):
-    instant = [datetime.now(UTC)]
-
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return instant[0].astimezone(tz) if tz else instant[0].replace(tzinfo=None)
-
-    monkeypatch.setattr("mnemosyne.access_policy.datetime", Clock)
-    monkeypatch.setattr("mnemosyne.engine.utc_now", lambda: instant[0])
-    monkeypatch.setattr("mnemosyne.retrieval.utc_now", lambda: instant[0])
+def clock(expiry_clock, monkeypatch):
     monkeypatch.setenv("MNEMOSYNE_RETRIEVAL_RESULT_CACHE_SIZE", "16")
-    return instant
+    return expiry_clock
 
 
 def capture(tools, metadata):

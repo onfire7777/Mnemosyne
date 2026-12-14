@@ -89,10 +89,8 @@ def build_owner_sdk_server(
             )
         tool_specs = []
         schemas = {}
-        for spec in facade.tool_specs:
+        for spec in facade._published_tools(frozenset(_FIELDS)):
             name = spec["name"]
-            if name not in _FIELDS:
-                continue
             base = spec["inputSchema"]
             fields = ("query",) if resource_url and name == "search" else _FIELDS[name]
             schema = {
@@ -177,7 +175,7 @@ def build_owner_sdk_server(
             }
 
         async def list_tools(_ctx: Any, _params: Any) -> Any:
-            return types.ListToolsResult(tools=tool_specs)
+            return types.ListToolsResult(tools=[tool.model_copy(deep=True) for tool in tool_specs])
 
         async def call_tool(ctx: Any, params: Any) -> Any:
             name = params.name

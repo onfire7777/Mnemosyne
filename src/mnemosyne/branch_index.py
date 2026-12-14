@@ -13,8 +13,9 @@ that also maintains ordered sub-views:
 * ``of_tenant(tenant)``          items of one tenant on every branch;
 * ``peers(*key)``                assertions sharing tenant/branch/subject/predicate key
                                  (``assertion_group_key``: every spelling and polarity of one
-                                 attribute, the set one upsert can revise), or relations
-                                 sharing tenant/branch/source/predicate/target.
+                                 attribute, the set one upsert can revise), relations sharing
+                                 tenant/branch/source/predicate/target, or preferences sharing
+                                 tenant/user/category and a possible statement match.
 
 Every view lists its items in the SAME relative order as iterating the full dict and
 filtering, so replacing a filtered scan with a view is byte-for-byte equivalent. Index keys
@@ -28,14 +29,98 @@ while iterating.
 from __future__ import annotations
 
 import copy
-from collections.abc import Iterable, Mapping
+import json
+from bisect import bisect_right
+from collections.abc import Iterable, Iterator, Mapping
 from typing import Any
+from weakref import WeakValueDictionary
 
 from mnemosyne.assertion_semantics import assertion_predicate_key
-from mnemosyne.cid_lists import bump_evidence_epoch, track_evidence, untrack_evidence
+from mnemosyne.cid_lists import (
+    bump_evidence_epoch, visibility_epoch, evidence_caching_safe, track_evidence, untrack_evidence,
+)
 
 _MISSING = object()
 _EMPTY: dict[str, Any] = {}
+
+
+def scope_of(meta, tenant):
+    """Single-owner and older global branches keep their compact registry format."""
+    return meta.get("scopes", {}).get(tenant, meta)
+
+
+def change_scope(meta, tenant, details=None):
+    """Keep a separate fork time, parent and kind for each tenant sharing a name."""
+    scopes = dict(meta.get("scopes", {}))
+    if not scopes:
+        for key in meta.get("tenants") or ():
+            scopes[key] = {k: v for k, v in meta.items() if k != "tenants"}
+    if details is None:
+        scopes.pop(tenant, None)
+    else:
+        scopes[tenant] = details
+    if not scopes:
+        return None
+    base = {**next(iter(scopes.values())), "tenants": sorted(scopes)}
+    if len(scopes) > 1:
+        base["scopes"] = scopes
+    return base
+
+
+def restore_branch_scopes(registry, audits):
+    """Old shared names kept the first fork's metadata. Recover the others from their own receipts."""
+    missing = {name: meta for name, meta in registry.items()
+               if not meta.get("scopes") and len(meta.get("tenants") or ()) > 1 and name != "main"}
+    if not missing:
+        return
+    forks = {(row["target_id"], row.get("tenant_id")): row for row in audits
+             if row.get("op") == "branch" and row.get("actor") == "engine"
+             and row.get("target_id") in missing and isinstance(row.get("diff"), dict)}
+    for name, meta in missing.items():
+        scopes = {}
+        for tenant in meta["tenants"]:
+            row = forks.get((name, tenant), {})
+            diff = row.get("diff", {})
+            scopes[tenant] = {"from": diff.get("from"), "kind": diff.get("kind") or "scratch",
+                              "created_at": row.get("at") or meta.get("created_at")}
+        meta["scopes"] = scopes
+
+
+def branch_rows(registry, owners):
+    for name, meta in registry.items():
+        tenants = set(meta.get("tenants") or ()) | owners.get(name, set())
+        for tenant in sorted(tenants) or [None]:
+            info = scope_of(meta, tenant)
+            yield {"tenant_id": tenant, "name": name, "from_branch": info.get("from"),
+                   "kind": info.get("kind"), "head": None, "created_at": info.get("created_at")}
+
+
+def merge_payload(report):
+    return {k: v for k, v in report.items() if k != "tenant_id"}
+
+
+def merge_receipts(reports, audits):
+    """Match legacy reports to one audit event each. Branch names alone are not tenant identifiers."""
+    def signature(row):
+        return json.dumps({key: value for key, value in row.items()
+                           if key not in {"source", "merged_at", "tenant_id", "_postgres_native"}},
+                          sort_keys=True, separators=(",", ":"))
+
+    index = {}
+    if reports:
+        for audit in reversed(audits):
+            diff = audit.get("diff")
+            if audit.get("op") == "merge" and isinstance(diff, dict) and isinstance(audit.get("target_id"), str):
+                index.setdefault((audit["target_id"], signature(diff)), []).append(audit)
+    for row in reports:
+        name = row.get("from_branch")
+        candidates = index.get((name, signature(row))) if isinstance(name, str) else None
+        if candidates and row.get("tenant_id"):
+            match = next((i for i in range(len(candidates) - 1, -1, -1)
+                          if candidates[i].get("tenant_id") == row["tenant_id"]), None)
+            yield candidates.pop(match) if match is not None else None
+        else:
+            yield candidates.pop() if candidates else None
 
 
 def assertion_group_key(predicate: Any) -> Any:
@@ -55,7 +140,17 @@ def _relation_peer(item: Any) -> tuple[Any, ...]:
     return (item.tenant_id, item.branch, item.source, item.predicate, item.target)
 
 
-_PEER_KEYS = {"assertion": _assertion_peer, "relation": _relation_peer, "evidence": None, None: None}
+def preference_group(item: Any) -> tuple[Any, ...]:
+    # Keep no extra reference to the text after erasure. The replay check compares actual values.
+    return item.tenant_id, item.user_id, item.category, hash(item.statement)
+
+
+def contradiction_group(item: Any) -> tuple[str, str, str]:
+    return item.tenant_id, min(item.a, item.b), max(item.a, item.b)
+
+
+_PEER_KEYS = {"contradiction": contradiction_group, "assertion": _assertion_peer, "relation": _relation_peer, "preference": preference_group,
+              "evidence": None, None: None}
 
 
 def _rebuild(kind: str | None, items: list[tuple[str, Any]]) -> "BranchIndexedStore":
@@ -65,11 +160,15 @@ def _rebuild(kind: str | None, items: list[tuple[str, Any]]) -> "BranchIndexedSt
 class BranchIndexedStore(dict):
     """A ``dict`` of engine items that keeps ordered per-branch, per-tenant and peer views."""
 
-    __slots__ = ("_kind", "_peer_of", "_branch", "_branch_any", "_tenant", "_peer", "_where")
+    __slots__ = (
+        "_kind", "_peer_of", "_branch", "_branch_any", "_tenant", "_peer", "_where", "_erased",
+        "_copies", "_ordered", "__weakref__",
+    )
 
     def __init__(self, items: Mapping[str, Any] | Iterable[tuple[str, Any]] = (), *, kind: str | None = None):
         super().__init__()
         self._kind = kind
+        self._copies: WeakValueDictionary[int, BranchIndexedStore] | None = None
         self._peer_of = _PEER_KEYS[kind]
         self._branch: dict[tuple[Any, Any], dict[str, Any]] = {}
         self._branch_any: dict[Any, dict[str, Any]] = {}
@@ -77,6 +176,8 @@ class BranchIndexedStore(dict):
         self._peer: dict[tuple[Any, ...], dict[str, Any]] = {}
         # key -> the index slots it sits in, recorded at insertion.
         self._where: dict[str, tuple[Any, ...]] = {}
+        self._ordered: dict[tuple[Any, Any], list[Any]] = {}
+        self._erased: dict[tuple[Any, Any], tuple[int, tuple[str, ...]]] = {}
         source = items.items() if isinstance(items, Mapping) else items
         for key, item in source:
             self[key] = item
@@ -102,6 +203,8 @@ class BranchIndexedStore(dict):
 
     def _drop(self, key: str, where: tuple[Any, ...]) -> None:
         tenant, branch, peer = where
+        self._erased.pop((tenant, branch), None)
+        self._ordered.pop((tenant, branch), None)
         for table, slot in ((self._branch, (tenant, branch)), (self._branch_any, branch), (self._tenant, tenant),
                             (self._peer, peer)):
             if slot is None and table is self._peer:
@@ -122,23 +225,31 @@ class BranchIndexedStore(dict):
 
     # ------------------------------------------------------------------ dict protocol
 
+    def _unique(self, key: str, item: Any) -> bool:
+        """Structural copies share one registration until the last copy drops the row."""
+        return self._copies is None or len(self._copies) == 1 or all(
+            other is self or other.get(key, _MISSING) is not item for other in self._copies.values()
+        )
+
     def __setitem__(self, key: str, item: Any) -> None:
         where = self._slots_for(item)
         old = self._where.get(key)
         if self._kind == "evidence":
             # Evidence changes invalidate per-list caches (mnemosyne.cid_lists).
             previous = dict.get(self, key, _MISSING)
+            if getattr(item, "erased", False) or getattr(previous, "erased", False):
+                self._erased.pop(where[:2], None)
             if previous is not item:
-                if previous is not _MISSING:
+                if previous is not _MISSING and self._unique(key, previous):
                     untrack_evidence(previous)
-                track_evidence(item)
+                if self._unique(key, item):
+                    track_evidence(item)
             bump_evidence_epoch()
         dict.__setitem__(self, key, item)
         self._where[key] = where
-        if old is None:
-            for bucket in self._buckets(where):
-                bucket[key] = item
-        elif old == where:
+        if self._ordered:
+            self._ordered.pop(where[:2], None)
+        if old is None or old == where:
             for bucket in self._buckets(where):
                 bucket[key] = item  # existing key: keeps its position, like the dict
         else:
@@ -152,7 +263,8 @@ class BranchIndexedStore(dict):
         dict.__delitem__(self, key)
         self._drop(key, self._where.pop(key))
         if self._kind == "evidence":
-            untrack_evidence(item)
+            if self._unique(key, item):
+                untrack_evidence(item)
             bump_evidence_epoch()
 
     def pop(self, key: str, default: Any = _MISSING) -> Any:
@@ -168,17 +280,19 @@ class BranchIndexedStore(dict):
         key, item = dict.popitem(self)
         self._drop(key, self._where.pop(key))
         if self._kind == "evidence":
-            untrack_evidence(item)
+            if self._unique(key, item):
+                untrack_evidence(item)
             bump_evidence_epoch()
         return key, item
 
     def clear(self) -> None:
         if self._kind == "evidence":
-            for item in dict.values(self):
-                untrack_evidence(item)
+            for key, item in dict.items(self):
+                if self._unique(key, item):
+                    untrack_evidence(item)
             bump_evidence_epoch()
         dict.clear(self)
-        for table in (self._branch, self._branch_any, self._tenant, self._peer, self._where):
+        for table in (self._branch, self._branch_any, self._tenant, self._peer, self._where, self._erased, self._ordered):
             table.clear()
 
     def setdefault(self, key: str, default: Any = None) -> Any:
@@ -206,8 +320,10 @@ class BranchIndexedStore(dict):
         clone._tenant = {slot: dict(bucket) for slot, bucket in self._tenant.items()}
         clone._peer = {slot: dict(bucket) for slot, bucket in self._peer.items()}
         if self._kind == "evidence":
-            for item in dict.values(self):
-                track_evidence(item)  # each row now also sits in the clone
+            if self._copies is None:
+                self._copies = WeakValueDictionary({id(self): self})
+            clone._copies = self._copies
+            self._copies[id(clone)] = clone
             bump_evidence_epoch()
         return clone
 
@@ -227,6 +343,34 @@ class BranchIndexedStore(dict):
 
     def in_branch(self, tenant_id: Any, branch: Any) -> Mapping[str, Any]:
         return self._branch.get((tenant_id, branch), _EMPTY)
+
+    def after(self, tenant_id: str, branch: str | None, cursor: str) -> Iterator[Any]:
+        """Seek a page of maintenance records. Keep only row references, until the next mutation."""
+        scope = tenant_id, branch
+        field = "cid" if self._kind == "evidence" else "id"
+
+        def identifier(row):
+            return getattr(row, field) or ""
+
+        rows = self._ordered.get(scope)
+        if rows is None:
+            rows = sorted(self.in_branch(*scope).values(), key=identifier)
+            if rows:
+                self._ordered[scope] = rows
+        for i in range(bisect_right(rows, cursor, key=identifier), len(rows)):
+            yield rows[i]
+
+    def tombstone_keys(self, tenant_id: str, branch: str) -> tuple[str, ...]:
+        """Keep insertion order. Live appends do not change a branch's replay fence."""
+        scope = tenant_id, branch
+        epoch = visibility_epoch()
+        cached = self._erased.get(scope)
+        if cached is not None and cached[0] == epoch and evidence_caching_safe():
+            return cached[1]
+        keys = tuple(k for k, ev in self.in_branch(*scope).items() if ev.erased)
+        if evidence_caching_safe():
+            self._erased[scope] = epoch, keys
+        return keys
 
     def in_any_branch(self, branch: Any) -> Mapping[str, Any]:
         return self._branch_any.get(branch, _EMPTY)

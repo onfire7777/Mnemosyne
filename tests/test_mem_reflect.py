@@ -13,6 +13,7 @@ from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.models import Evidence
 from mnemosyne.observations import Observation, ProofQuote
 from mnemosyne.providers.extractive_decomposer import ExtractiveQueryDecomposer
+from tests.records import seed_evidence
 
 
 class RecordingReader:
@@ -30,10 +31,7 @@ class RecordingReader:
 
 
 def _observe(engine, text: str, subject: str) -> str:
-    cid = engine.append_evidence(Evidence(
-        tenant_id="t", user_id="u", actor="user", source_type="chat", content=text,
-        access_policy={"tenant": "t", "allow_principals": ["u"]},
-    ))
+    cid = seed_evidence(engine, "t", "u", text, access_policy={"tenant": "t", "allow_principals": ["u"]})
     engine.observation_upsert(Observation(
         tenant_id="t", user_id="u", subject=subject, topic="note", content=text,
         branch="main", proof_quotes=[ProofQuote(cid=cid, quote=text, start=0, end=len(text))],
@@ -78,10 +76,7 @@ def test_hierarchy_observation_needs_reader_validation_and_is_capped():
 
 
 def _seed(engine, text: str, user: str = "u") -> str:
-    return engine.append_evidence(Evidence(
-        tenant_id="t", user_id=user, actor="user", source_type="chat", content=text,
-        access_policy={"tenant": "t", "allow_principals": [user]},
-    ))
+    return seed_evidence(engine, "t", user, text, access_policy={"tenant": "t", "allow_principals": [user]})
 
 
 def test_assembly_uses_the_question_and_truncates_instead_of_failing_on_busy_stores():
@@ -137,12 +132,11 @@ def test_reflect_without_a_configured_reader_returns_a_dated_evidence_pack(monke
     engine = LocalMemoryEngine()
     visits = []
     for day in (20, 3, 11):
-        visits.append(engine.append_evidence(Evidence(
-            tenant_id="t", user_id="u", actor="user", source_type="chat",
-            content=f"I visited the climbing gym on March {day}.",
+        visits.append(seed_evidence(
+            engine, "t", "u", f"I visited the climbing gym on March {day}.",
             created_at=datetime(2026, 3, day, tzinfo=UTC),
             access_policy={"tenant": "t", "allow_principals": ["u"]},
-        )))
+        ))
     _seed(engine, "Other user's climbing gym visit.", user="other")
 
     result = MemoryTools(engine).reflect("t", "How many times did I visit the climbing gym?", user_id="u")

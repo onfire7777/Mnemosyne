@@ -180,12 +180,19 @@ def test_out_of_order_projection_does_not_create_current_positive_edge(engine):
     capture(engine, "I do not like coffee.", day=2)
     capture(engine, "I like coffee.", day=0)
     relations = engine.export_tenant("t")["relations"]
-    assert all(r["valid_to"] == "2026-01-03T00:00:00Z" for r in relations if r["predicate"] == "like")
+    assert sorted((r["predicate"], r["target"], r["valid_to"]) for r in relations) == [
+        ("do_not_like", "coffee", None),
+        ("like", "coffee", "2026-01-03T00:00:00Z"),
+    ]
 
 
 def test_preview_supported_projection_is_deterministic(engine):
     cid, _ = capture(engine, "I am a software engineer.")
-    assert preview_direct_user_memory(engine, "t", cid) == preview_direct_user_memory(engine, "t", cid)
+    first = preview_direct_user_memory(engine, "t", cid)
+    assert first["reason"] == "projected" and first["source_cid"] == cid
+    [row] = first["assertions"]
+    assert (row["predicate"], row["object"]) == ("is_a", "software engineer")
+    assert preview_direct_user_memory(engine, "t", cid) == first
 
 
 def test_correction_outranks_and_labels_the_statement_it_replaced(engine):

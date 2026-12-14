@@ -41,7 +41,7 @@ import copy
 import os
 from collections import OrderedDict
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
 
@@ -204,7 +204,7 @@ class CanaryOverlayMixin:
                 snapshot = snapshots[group] = self._overlay_group_snapshot(tenant_id, "main", group)
             own = snapshot.pop(key, None)
             self._overlay_replay(item if own is None else own, "main", now=state.time, audit=False,
-                                 persist=False, owned=own is not None)
+                                 persist=False)
         state.pending = False
         state.replayed_groups = set()
 
@@ -219,25 +219,21 @@ class CanaryOverlayMixin:
             if key not in born:
                 own = snapshot.get(key)
                 self._overlay_replay(item if own is None else own, "main", now=state.time, audit=False,
-                                     persist=False, owned=own is not None)
+                                     persist=False)
         self._overlay_forget_projections(key for key, _ in members)
         state.replayed_groups.add(group)
         self.overlay_stats["group_flushes"] += 1
 
     def _overlay_replay(self, source: Any, into: str, *, now: datetime | None, audit: bool = True,
-                        persist: bool = True, owned: bool = False, forked_at: Any = None) -> str:
-        """Exactly the legacy merge's replay of one assertion: copy, re-branch, upsert.
+                        persist: bool = True, forked_at: Any = None) -> str:
+        from mnemosyne._engine_common import AssertionReplay
 
-        ``owned`` means ``source`` is already a private copy nobody else holds.
-        """
-        from mnemosyne._engine_common import keep_target_reopen, merge_carries_reopen
-
-        cloned = source if owned else copy.deepcopy(source)
-        cloned.branch = into
-        stored = dict.get(self._assertion_items, self._branch_key(cloned.tenant_id, into, cloned.id))
-        keep_target_reopen(cloned, stored, forked_at)
-        return self._upsert_assertion_core(cloned, into, now=now, audit=audit, persist=persist,
-                                           reopen=merge_carries_reopen(cloned, stored))
+        replaced = (source.calibration or {}).get("replaces_assertion_id")
+        prior = (self._assertion_items.get(self._branch_key(source.tenant_id, source.branch, replaced))
+                 if isinstance(replaced, str) else None)
+        replay = AssertionReplay.from_source(source, prior, forked_at)
+        # The upsert owns its incoming copy. Keep the source branch for provenance and stored vectors.
+        return self._upsert_assertion_core(source, into, now=now, audit=audit, persist=persist, replay=replay)
 
     def _overlay_materialize(self, name: str) -> None:
         """Build the physical branch legacy ``branch()`` would have built, in legacy order."""
@@ -259,11 +255,7 @@ class CanaryOverlayMixin:
                     del store[key]
                     store[key] = existing
                 else:
-                    clone = copy.deepcopy(item)
-                    clone.branch = name
-                    store[key] = clone
-                    if store is self._assertion_items:
-                        self._copy_assertion_embedding(tenant_id, overlay.parent, name, ident)
+                    self._copy_branch_item(store, item, key, name)
             for key, item in local:
                 if key not in copied and dict.get(store, key) is item:
                     del store[key]
@@ -285,14 +277,10 @@ class CanaryOverlayMixin:
             or (self.store_path is not None and not self._persistence_defer_depth)
         ):
             return False
-        with self._lock, self._overlay_context():
-            self._require_branch(frm)
-            branch_meta = self.branches.setdefault(
-                name,
-                {"from": frm, "kind": kind, "created_at": self._overlay_now().isoformat(), "tenants": []},
-            )
-            branch_meta["tenants"] = sorted(set(branch_meta.get("tenants") or []) | {tenant_id})
-            self._overlays[name] = CanaryOverlay(tenant_id=tenant_id, parent=frm)
+        with self._lock, self._overlay_context(), self._memory_write() as stage:
+            stage(self.branches, name, {"from": frm, "kind": kind, "created_at": self._overlay_now().isoformat(),
+                                        "tenants": [tenant_id]})
+            stage(self._overlays, name, CanaryOverlay(tenant_id=tenant_id, parent=frm))
             self._audit(tenant_id, "engine", "branch", name, {"from": frm, "kind": kind})
             self._persist()
         self.overlay_stats["created"] += 1
@@ -320,10 +308,7 @@ class CanaryOverlayMixin:
         for item in members:
             key = self._branch_key(tenant_id, name, item.id)
             if dict.get(self._assertion_items, key) is None:
-                clone = copy.deepcopy(item)
-                clone.branch = name
-                self._assertion_items[key] = clone
-                self._copy_assertion_embedding(tenant_id, overlay.parent, name, item.id)
+                self._copy_branch_item(self._assertion_items, item, key, name)
         # Superseding a canary assertion also closes its relations. Detach only
         # those peers so that this write cannot alter the parent's graph. The
         # superseded member names its relations by its own spelling.
@@ -334,9 +319,7 @@ class CanaryOverlayMixin:
                 continue
             key = self._branch_key(tenant_id, name, item.id)
             if dict.get(self._relation_items, key) is None:
-                clone = copy.deepcopy(item)
-                clone.branch = name
-                self._relation_items[key] = clone
+                self._copy_branch_item(self._relation_items, item, key, name)
 
     def evidence_rows_for_reading(self) -> Any:
         """The evidence map for code that only READS rows (no settling, no copies).
@@ -432,14 +415,18 @@ class CanaryOverlayMixin:
     # ------------------------------------------------------------------ merge and discard
 
     def _merge_overlay(self, frm: str, into: str, tenant_id: str | None) -> Any:
-        from mnemosyne.engine import MergeReport, _merge_relation_overlap_component, new_id, strip_erased_relation_sources
+        from mnemosyne._engine_common import clone_record, remap_assertion_links
+        from mnemosyne.models import MergeReport
 
         overlay = self._overlays[frm]
         tenant = overlay.tenant_id
-        with self._lock, self._overlay_context():
-            self._require_branch(frm)
-            self._require_branch(into)
-            state = self._overlay_states.setdefault(tenant, TenantMergeState())
+        with self._lock, self._overlay_context(), self._memory_write(batch=True) as stage:
+            self._require_branch(frm, tenant)
+            self._require_branch(into, tenant)
+            state = self._overlay_states.get(tenant)
+            state = (replace(state, unstable=state.unstable.copy(), multi_relations=state.multi_relations.copy(),
+                             replayed_groups=state.replayed_groups.copy()) if state else TenantMergeState())
+            stage(self._overlay_states, tenant, state)
             now = self._overlay_now()
             report = MergeReport(frm, into, 0, 0, 0, 0, [])
             evidence, assertions, relations = self._evidence_items, self._assertion_items, self._relation_items
@@ -450,9 +437,7 @@ class CanaryOverlayMixin:
                     continue
                 target_key = self._evidence_key(ev.tenant_id, into, ev.cid)
                 if target_key not in evidence:
-                    cloned = copy.deepcopy(ev)
-                    cloned.branch = into
-                    evidence[target_key] = cloned
+                    self._copy_branch_item(evidence, ev, target_key, into, stage)
                     report.evidence_added += 1
 
             # Assertions: canary copies of main facts, then facts new on the canary.
@@ -485,16 +470,16 @@ class CanaryOverlayMixin:
                 for item in (*assertions.peers(tenant, into, *group).values(), *canary_members.get(group, ())):
                     relation_groups |= _relation_group_keys(item.subject, item.predicate)
             relation_snapshots = {
-                item.id: copy.deepcopy(item)
+                item.id: clone_record(item)
                 for item in relations.in_branch(tenant, into).values()
                 if (item.source.strip().lower(), item.predicate.strip().lower()) in relation_groups
             }
             id_map: dict[str, str] = {}
             added_keys: list[str] = []
 
-            def replay(source: Any, owned: bool = False) -> None:
+            def replay(source: Any) -> None:
                 before = len(assertions)
-                actual = self._overlay_replay(source, into, now=now, owned=owned,
+                actual = self._overlay_replay(source, into, now=now,
                                               forked_at=self.branches.get(frm, {}).get("created_at"))
                 id_map[source.id] = actual
                 if len(assertions) > before:
@@ -511,27 +496,16 @@ class CanaryOverlayMixin:
                             else self._overlay_group_snapshot(tenant, into, group))
                 for key, member in members:
                     touched_keys_main.append(key)
-                    canary_copy = copies.get(member.id)
-                    if canary_copy is not None:
-                        replay(canary_copy)
-                    elif key in snapshot:
-                        replay(snapshot[key], owned=True)
-                    else:
-                        replay(member)
+                    replay(copies.get(member.id) or snapshot.get(key) or member)
             for item in new_items:
                 replay(item)
             self._overlay_forget_projections(touched_keys_main + added_keys)
             report.assertions_merged = sources_total - report.assertions_added
 
-            # Superseded-by chains through an absorbed id: the legacy pass, run only when needed.
-            if any(source_id != dest_id for source_id, dest_id in id_map.items()):
-                added = set(added_keys)
-                sources = [item for key, item in main_view.items() if key not in added] + new_items
-                source_ids = {item.id for item in sources}
-                for source in sources:
-                    dest = dict.get(assertions, self._branch_key(tenant, into, id_map.get(source.id, source.id)))
-                    if dest is not None and dest.superseded_by in source_ids:
-                        dest.superseded_by = id_map.get(dest.superseded_by, dest.superseded_by)
+            absorbed = {key: value for key, value in id_map.items() if key != value}
+            if absorbed:
+                for dest in main_view.values():
+                    remap_assertion_links(stage.watch(dest), absorbed)
                 self._overlay_forget_projections()
             report.assertion_id_map = id_map
 
@@ -553,42 +527,18 @@ class CanaryOverlayMixin:
             added_rel_keys: list[str] = []
 
             def replay_relation(rel: Any) -> None:
-                if erased := self._erased_on(rel.tenant_id, into, rel.source_evidence_cids):
-                    rel = copy.deepcopy(rel)
-                    if strip_erased_relation_sources(rel, erased):
-                        return  # every source it cites is erased on ``into``: nothing of it lands
-                peers = [
-                    item
-                    for item in relations.peers(rel.tenant_id, into, rel.source, rel.predicate, rel.target).values()
-                    if item.tenant_id == rel.tenant_id and item.branch == into and item.source == rel.source
-                    and item.predicate == rel.predicate and item.target == rel.target
-                ]
-                winner, redundant = _merge_relation_overlap_component(rel, peers)
-                if winner is not None:
-                    for peer in redundant:
-                        relations.pop(self._branch_key(peer.tenant_id, into, peer.id), None)
-                    return
-                cloned = copy.deepcopy(rel)
-                cloned.branch = into
-                target_key = self._branch_key(cloned.tenant_id, into, cloned.id)
-                if target_key in relations:
-                    cloned.id = new_id()
-                    target_key = self._branch_key(cloned.tenant_id, into, cloned.id)
-                relations[target_key] = cloned
-                report.relations_added += 1
-                added_rel_keys.append(target_key)
+                if key := self._merge_relation(rel, into, stage, report):
+                    added_rel_keys.append(key)
 
             for key3 in rel_keys:
                 for member in list(relations.peers(tenant, into, *key3).values()):
                     source = canary_relation_copies.get(member.id, relation_snapshots.get(member.id, member))
-                    replay_relation(copy.deepcopy(source))
+                    replay_relation(clone_record(source))
             for rel in canary_relations:
                 if rel.id not in canary_relation_copies:
                     replay_relation(rel)
 
-            self.merge_log.append(report.to_dict())
-            self._audit(tenant_id or "*", "engine", "merge", frm, report.to_dict())
-            self._persist()
+            self._record_merge(tenant, report)
 
             # What the next merge needs to know.
             new_groups = [_group_of(item) for key in added_keys
@@ -617,53 +567,19 @@ class CanaryOverlayMixin:
             self.overlay_stats["merged"] += 1
 
             # The merged canary is bookkeeping: drop it (approved contract).
-            self._overlay_drop(frm, tenant)
+            self._overlay_drop(frm, tenant, stage)
             return report
 
-    def _overlay_drop(self, name: str, tenant_id: str) -> None:
+    def _overlay_drop(self, name, tenant_id, stage):
         for store in (self._evidence_items, self._assertion_items, self._relation_items):
-            for key in list(store.in_branch(tenant_id, name)):
-                del store[key]
-        self.branches.pop(name, None)
-        del self._overlays[name]
-
-    def _discard_overlay(self, branch: str, tenant_id: str | None) -> None:
-        overlay = self._overlays[branch]
-        tenant = overlay.tenant_id
-        if tenant_id is not None and tenant_id != tenant:
-            # Another tenant's discard of this name: legacy semantics on the physical branch.
-            self._overlay_settle(reset=True)
-            return self.discard(branch, tenant_id)
-        with self._lock, self._overlay_context():
-            self._require_branch(branch)
-            local_ids = {item.id for item in self._assertion_items.in_branch(tenant, branch).values()}
-            for store in (self._evidence_items, self._assertion_items, self._relation_items):
-                for key in list(store.in_branch(tenant, branch)):
-                    del store[key]
-            # Inherited ids are main's own ids and survive; only ids new on the canary can be
-            # orphaned, exactly as with the legacy full branch.
-            surviving = {item.id for item in self._assertion_items.of_tenant(tenant).values()} if local_ids else set()
-            orphaned = local_ids - surviving
-            if orphaned:
-                self.justifications = {
-                    key: item
-                    for key, item in self.justifications.items()
-                    if item.tenant_id != tenant
-                    or (item.assertion_id not in orphaned and not (set(item.dependency_ids) & orphaned))
-                }
-                self.contradictions = {
-                    key: item
-                    for key, item in self.contradictions.items()
-                    if item.tenant_id != tenant or (item.a not in orphaned and item.b not in orphaned)
-                }
-            self.branches.pop(branch, None)
-            del self._overlays[branch]
-            self._audit(tenant_id or "*", "engine", "discard", branch, {})
-            self._persist()
-        self.overlay_stats["discarded"] += 1
-        return None
-
-    # ------------------------------------------------------------------ reads on an overlay
+            for key, item in list(store.in_branch(tenant_id, name).items()):
+                if store is self._assertion_items:
+                    self._invalidate_item_vector(stage, ("assertion", tenant_id, name, item.id))
+                elif store is self._evidence_items:
+                    stage(self._segment_vectors, (tenant_id, name, item.cid), None)
+                stage(store, key, None)
+        stage(self.branches, name, None)
+        stage(self._overlays, name, None)
 
     def _overlay_parent_row(self, store: Any, tenant_id: str, branch: str, ident: str, *, evidence: bool) -> Any:
         overlay = (self._overlays or {}).get(branch)
@@ -703,7 +619,7 @@ class CanaryOverlayMixin:
             self._overlay_projection.move_to_end(context)
         evidence_cache, assertion_cache = cached
         out = _CandidateTemplates(branch_override=branch, engine=self, tenant_id=tenant)
-        source_custody: dict[tuple[Any, str, int], tuple[Any, bool]] = {}
+        source_custody: dict[tuple[Any, ...], tuple[Any, Any]] = {}
         with self._overlay_context():
             for key, ev in self._evidence_items.in_branch(tenant, overlay.parent).items():
                 entry = evidence_cache.get(key)

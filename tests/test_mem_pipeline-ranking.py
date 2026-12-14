@@ -321,3 +321,35 @@ def test_currency_boost_needs_a_whole_word_cue_and_the_same_subject():
     assert _schema_fast_path_reasons(query, [old_fact, new_fact])
     assert _current_currency_hit_id(query, [old_fact, chatter]) is None
     assert _current_currency_hit_id(query, [old_fact, new_fact, chatter]) == "new"
+
+
+def test_recent_lower_trust_note_cannot_outvote_current_policy():
+    from mnemosyne.retrieval import _schema_fast_path_reasons
+
+    earlier = hit("archive", "The dispatch policy requires a text message.", created_at="2026-11-15")
+    earlier.trust_tier = 3
+    active = hit("active", "The updated dispatch policy requires a phone call.", created_at="2026-11-01")
+    active.trust_tier = 1
+    reasons = _schema_fast_path_reasons("What does the current dispatch policy require?", [earlier, active])
+    assert set(reasons) == {"active"}
+    assert not _schema_fast_path_reasons("What is the current parking policy?", [active])
+
+
+@pytest.mark.parametrize("query,rows", [
+    ("Which project is led by the person Lee reports to?", [
+        "Lee reports to Jo.", "Project Reef is led by Jo.",
+        "Leena reports to Jo.", "Project Coral is led by Joel.",
+    ]),
+    ("What is the deadline of the project Sal is assigned to?", [
+        "Sal is assigned to project Red.", "Project Red has a delivery deadline of May 9.",
+        "Sally is assigned to project Red.", "Project Redbird has a delivery deadline of June 1.",
+    ]),
+])
+def test_relation_boost_must_follow_the_exact_two_entities(query, rows):
+    from mnemosyne.retrieval import _schema_fast_path_reasons
+
+    hits = [hit(str(i), text) for i, text in enumerate(rows)]
+    assert set(_schema_fast_path_reasons(query, hits)) == {"0", "1"}
+    # The right names also have to occupy the right roles in the sentence.
+    wrong = [hit("other", f"{rows[0].split()[0]} heard that {rows[2]}"), *hits[1:]]
+    assert not _schema_fast_path_reasons(query, wrong)

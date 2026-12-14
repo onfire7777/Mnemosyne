@@ -159,7 +159,24 @@ changes from the memory-formation work moved the dumps:
 * forget also blanks the subject and topic of an observation it retracts, in the row and in
   that observation's audit records (two audit rows each in growth and conflicts).
 
-To reproduce the original historical baseline instead:
+On 14 Dec 2026 we redacted the metadata patches of sources later forgotten in the same
+tenant. The migration used only the saved fixtures. It changed three audit diffs and
+their content labels (growth row 299, conflicts rows 303 and 304). Two independent
+runs in each branch mode matched those exact results, including all retrieval scores.
+
+A separate 14 Dec change weights confidence below the support threshold by evidence
+quality. Only the three confidence values and their aliases changed for the four
+abstentions at query indices 0, 2, 4 and 8 in synthetic-growth. An independent
+calculation from the prior hits matched within two floating-point steps. Thin and full
+runs matched exactly, including the original hit lists, decisions and stored state.
+
+Erasure also clears the original source label on append. Following the later
+forget receipts in the saved fixtures identified three sources and one derived
+summary. Only their audit diffs and IDs changed (growth row 199 and conflicts
+rows 284, 285 and 300). Two runs per branch mode matched those edits exactly.
+Retrieval and unrelated records stayed identical.
+
+To reproduce the original historical baseline, run
 
     python eval/perf/golden_equivalence.py dump --scenario NAME --src <737a1ef8 checkout>/src --out x.json
 """
@@ -176,6 +193,23 @@ from eval.perf.golden_equivalence import diff, run
 from mnemosyne.canary_overlay import THIN_CANARIES_ENV
 
 GOLDEN = Path(__file__).resolve().parents[1] / "eval" / "perf" / "golden"
+
+
+def test_dump_rejects_a_receipt_assigned_to_the_wrong_tenant(tmp_path):
+    from eval.perf.golden_equivalence import _main_state
+    from mnemosyne.engine import LocalMemoryEngine
+
+    path = tmp_path / "memory.json"
+    with LocalMemoryEngine(store_path=path) as engine:
+        for tenant in ("first", "second"):
+            engine.branch("draft", tenant_id=tenant)
+            engine.merge("draft", tenant_id=tenant)
+    assert len(_main_state(path, "first")["merges"]) == 2
+    store = json.loads(path.read_text(encoding="utf-8"))
+    store["merge_log"][1]["tenant_id"] = "first"
+    path.write_text(json.dumps(store), encoding="utf-8")
+    with pytest.raises(AssertionError, match="merge owner"):
+        _main_state(path, "first")
 
 
 @pytest.mark.parametrize("thin", ["1", "0"], ids=["thin-canaries", "full-branches"])

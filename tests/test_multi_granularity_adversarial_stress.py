@@ -22,6 +22,7 @@ from mnemosyne.passages import (
     rank_passages,
     retrieve_passages,
 )
+from tests.records import sample_hit
 
 
 def _generate_long_session(
@@ -121,40 +122,24 @@ def test_long_session_5000_words_needle_buried_at_middle():
     assert words >= 5000, f"Expected 5,000+ words, got {words}"
 
     long_cid = f"cid_long_session_{uuid.uuid4().hex[:8]}"
-    long_hit = Hit(
-        id=long_cid,
-        kind="evidence",
-        tenant_id="test_tenant",
-        branch="main",
-        text=text,
-        score=1.0,
-        channel="evidence",
+    long_hit = sample_hit(
+        long_cid, text, 1.0, tenant_id="test_tenant", channel="evidence",
         metadata={"created_at": datetime(2023, 1, 1, tzinfo=UTC)},
     )
 
     # Distractor 1: Short session mentioning passcode and emergency
     distractor_short_cid = f"cid_distractor_short_{uuid.uuid4().hex[:8]}"
-    distractor_short = Hit(
-        id=distractor_short_cid,
-        kind="evidence",
-        tenant_id="test_tenant",
-        branch="main",
-        text="User: How do I change my emergency passcode?\nAssistant: Go to security settings to change your emergency passcode.",
-        score=1.0,
-        channel="evidence",
+    distractor_short = sample_hit(
+        distractor_short_cid, "User: How do I change my emergency passcode?\nAssistant: Go to security settings to change your emergency passcode.", 1.0,
+        tenant_id="test_tenant", channel="evidence",
         metadata={"created_at": datetime(2023, 1, 1, tzinfo=UTC)},
     )
 
     # Distractor 2: Medium session discussing emergency procedures
     distractor_med_cid = f"cid_distractor_med_{uuid.uuid4().hex[:8]}"
-    distractor_med = Hit(
-        id=distractor_med_cid,
-        kind="evidence",
-        tenant_id="test_tenant",
-        branch="main",
-        text="User: What is the emergency protocol for server outages?\nAssistant: In an emergency, activate the secondary failover cluster immediately and verify that passcodes are valid across nodes.",
-        score=1.0,
-        channel="evidence",
+    distractor_med = sample_hit(
+        distractor_med_cid, "User: What is the emergency protocol for server outages?\nAssistant: In an emergency, activate the secondary failover cluster immediately and verify that passcodes are valid across nodes.", 1.0,
+        tenant_id="test_tenant", channel="evidence",
         metadata={"created_at": datetime(2023, 1, 1, tzinfo=UTC)},
     )
 
@@ -211,24 +196,12 @@ def test_needle_buried_at_boundaries():
 
     cid_start = "cid_needle_start"
     cid_end = "cid_needle_end"
-    hit_start = Hit(
-        id=cid_start,
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text=text_start,
-        score=1.0,
-        channel="evidence",
+    hit_start = sample_hit(
+        cid_start, text_start, 1.0, channel="evidence",
         metadata={"created_at": datetime(2023, 2, 1, tzinfo=UTC)},
     )
-    hit_end = Hit(
-        id=cid_end,
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text=text_end,
-        score=1.0,
-        channel="evidence",
+    hit_end = sample_hit(
+        cid_end, text_end, 1.0, channel="evidence",
         metadata={"created_at": datetime(2023, 2, 1, tzinfo=UTC)},
     )
 
@@ -266,14 +239,8 @@ def test_markdown_bold_formatting():
         needle_asst="Assistant: The CelestronNexStar8 has excellent aperture and optics.",
         speaker_format="markdown",
     )
-    hit = Hit(
-        id="cid_markdown_session",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text=text,
-        score=1.0,
-        channel="evidence",
+    hit = sample_hit(
+        "cid_markdown_session", text, 1.0, channel="evidence",
         metadata={"created_at": datetime(2023, 3, 1, tzinfo=UTC)},
     )
     res = rank_passages(
@@ -296,14 +263,8 @@ def test_bracketed_speaker_formatting():
         needle_asst="Assistant: Verified encryption key SapphireKraken33.",
         speaker_format="brackets",
     )
-    hit = Hit(
-        id="cid_brackets_session",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text=text,
-        score=1.0,
-        channel="evidence",
+    hit = sample_hit(
+        "cid_brackets_session", text, 1.0, channel="evidence",
         metadata={"created_at": datetime(2023, 3, 1, tzinfo=UTC)},
     )
     res = rank_passages(object(), "archive encryption key SapphireKraken33", [hit], k=1)
@@ -324,14 +285,8 @@ def test_human_ai_speaker_formatting():
         needle_asst="Assistant: WindDancer is a graceful name for a sailboat.",
         speaker_format="human",
     )
-    hit = Hit(
-        id="cid_human_session",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text=text,
-        score=1.0,
-        channel="evidence",
+    hit = sample_hit(
+        "cid_human_session", text, 1.0, channel="evidence",
         metadata={"created_at": datetime(2023, 3, 1, tzinfo=UTC)},
     )
     res = rank_passages(object(), "sailboat name WindDancer", [hit], k=1)
@@ -353,14 +308,8 @@ def test_untagged_multi_paragraph_prose():
     )
     prose_text = "\n\n".join(paragraphs)
 
-    hit = Hit(
-        id="cid_prose_session",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text=prose_text,
-        score=1.0,
-        channel="evidence",
+    hit = sample_hit(
+        "cid_prose_session", prose_text, 1.0, channel="evidence",
         metadata={"created_at": datetime(2023, 3, 1, tzinfo=UTC)},
     )
     res = rank_passages(
@@ -409,35 +358,11 @@ def test_multiline_conversation_turns():
 
 def test_empty_and_whitespace_sessions():
     """Verify PassageIndex and rank_passages safely handle empty and whitespace-only text."""
-    empty_hit = Hit(
-        id="cid_empty",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text="",
-        score=1.0,
-        channel="evidence",
-        metadata={},
-    )
-    whitespace_hit = Hit(
-        id="cid_whitespace",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text="   \n\n\t   \n",
-        score=1.0,
-        channel="evidence",
-        metadata={},
-    )
-    normal_hit = Hit(
-        id="cid_normal",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text="User: I enjoy playing chess online.\nAssistant: Chess is a great tactical game.",
-        score=1.0,
-        channel="evidence",
-        metadata={},
+    empty_hit = sample_hit("cid_empty", "", 1.0, channel="evidence", metadata={})
+    whitespace_hit = sample_hit("cid_whitespace", "   \n\n\t   \n", 1.0, channel="evidence", metadata={})
+    normal_hit = sample_hit(
+        "cid_normal", "User: I enjoy playing chess online.\nAssistant: Chess is a great tactical game.", 1.0,
+        channel="evidence", metadata={},
     )
 
     candidates = [empty_hit, whitespace_hit, normal_hit]
@@ -451,14 +376,8 @@ def test_empty_and_whitespace_sessions():
 
 def test_zero_match_query():
     """Verify zero matching terms gracefully returns empty list without exception."""
-    hit = Hit(
-        id="cid_test",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text="User: Hello there.\nAssistant: General Kenobi.",
-        score=1.0,
-        channel="evidence",
+    hit = sample_hit(
+        "cid_test", "User: Hello there.\nAssistant: General Kenobi.", 1.0, channel="evidence",
         metadata={},
     )
     ranked = rank_passages(object(), "qwertyasdfghjkllkjhgfdsazxcvbnm", [hit], k=10)
@@ -469,39 +388,16 @@ def test_empty_candidates_and_non_passages():
     """Verify empty candidate list and non-passage evidence kinds return empty lists."""
     assert rank_passages(object(), "query", [], k=5) == []
 
-    non_passage = Hit(
-        id="cid_obs",
-        kind="observation",
-        tenant_id="t",
-        branch="main",
-        text="Some observation text",
-        score=1.0,
-        channel="observation",
-        metadata={},
+    non_passage = sample_hit(
+        "cid_obs", "Some observation text", 1.0, kind="observation", channel="observation", metadata={},
     )
     assert rank_passages(object(), "query", [non_passage], k=5) == []
 
 
 def test_extreme_k_values():
     """Verify rank_passages handles k=0, negative k, and k much larger than corpus."""
-    hit1 = Hit(
-        id="c1",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text="User: apples\nAssistant: bananas",
-        score=1.0,
-        channel="evidence",
-    )
-    hit2 = Hit(
-        id="c2",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text="User: cherries\nAssistant: dates",
-        score=1.0,
-        channel="evidence",
-    )
+    hit1 = sample_hit("c1", "User: apples\nAssistant: bananas", 1.0, channel="evidence")
+    hit2 = sample_hit("c2", "User: cherries\nAssistant: dates", 1.0, channel="evidence")
 
     # k = 0
     assert rank_passages(object(), "apples", [hit1, hit2], k=0) == []
@@ -522,15 +418,7 @@ def test_extreme_fusion_weights():
         needle_user="User: Unique code is DiamondPanther11.",
         needle_asst="Assistant: DiamondPanther11 acknowledged.",
     )
-    hit_long = Hit(
-        id="c_long",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text=long_text,
-        score=1.0,
-        channel="evidence",
-    )
+    hit_long = sample_hit("c_long", long_text, 1.0, channel="evidence")
 
     # alpha=0, beta=0: score should equal session score
     res_zero = rank_passages(
@@ -570,14 +458,9 @@ def test_hit_id_never_corrupted_across_diverse_cids():
     ]
 
     candidates = [
-        Hit(
-            id=cid,
-            kind="evidence",
-            tenant_id="tenant_x",
-            branch="main",
-            text=f"User: Message for session {idx}.\nAssistant: Acknowledged message {idx}.",
-            score=1.0,
-            channel="evidence",
+        sample_hit(
+            cid, f"User: Message for session {idx}.\nAssistant: Acknowledged message {idx}.", 1.0,
+            tenant_id="tenant_x", channel="evidence",
             metadata={
                 "source_cid": cid,
                 "created_at": datetime(2023, 1, 1 + idx, tzinfo=UTC),
@@ -629,14 +512,8 @@ def test_needle_rank_lift_quantified():
         needle_user=f"User: The project codename is {needle_kw}.",
         needle_asst=f"Assistant: Tracking project codename {needle_kw}.",
     )
-    long_hit = Hit(
-        id="cid_target_needle_long",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text=long_text,
-        score=1.0,
-        channel="evidence",
+    long_hit = sample_hit(
+        "cid_target_needle_long", long_text, 1.0, channel="evidence",
         metadata={"created_at": datetime(2023, 5, 1, tzinfo=UTC)},
     )
 
@@ -701,25 +578,13 @@ def test_cache_reuse_across_consecutive_queries():
     """Verify that reusing the same owner across queries preserves Hit.id and updates receipts."""
     owner = object()
 
-    hit_a = Hit(
-        id="cid_session_A",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text="User: I love gardening and planting roses.\nAssistant: Roses require pruning in early spring.",
-        score=1.0,
-        channel="evidence",
-        metadata={"created_at": datetime(2023, 1, 1, tzinfo=UTC)},
+    hit_a = sample_hit(
+        "cid_session_A", "User: I love gardening and planting roses.\nAssistant: Roses require pruning in early spring.", 1.0,
+        channel="evidence", metadata={"created_at": datetime(2023, 1, 1, tzinfo=UTC)},
     )
-    hit_b = Hit(
-        id="cid_session_B",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text="User: I am building a wooden coffee table.\nAssistant: Sanding the surface thoroughly gives a smooth finish.",
-        score=1.0,
-        channel="evidence",
-        metadata={"created_at": datetime(2023, 1, 1, tzinfo=UTC)},
+    hit_b = sample_hit(
+        "cid_session_B", "User: I am building a wooden coffee table.\nAssistant: Sanding the surface thoroughly gives a smooth finish.", 1.0,
+        channel="evidence", metadata={"created_at": datetime(2023, 1, 1, tzinfo=UTC)},
     )
 
     candidates = [hit_a, hit_b]
@@ -738,15 +603,9 @@ def test_cache_reuse_across_consecutive_queries():
     )
 
     # Query 3: Incremental addition of a 3rd session
-    hit_c = Hit(
-        id="cid_session_C",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text="User: My cat is named Whiskers.\nAssistant: Whiskers is a cute cat name.",
-        score=1.0,
-        channel="evidence",
-        metadata={"created_at": datetime(2023, 1, 1, tzinfo=UTC)},
+    hit_c = sample_hit(
+        "cid_session_C", "User: My cat is named Whiskers.\nAssistant: Whiskers is a cute cat name.", 1.0,
+        channel="evidence", metadata={"created_at": datetime(2023, 1, 1, tzinfo=UTC)},
     )
     candidates_expanded = [hit_a, hit_b, hit_c]
     res3 = rank_passages(owner, "cat Whiskers", candidates_expanded, k=3)
@@ -790,42 +649,19 @@ def test_sweep_needle_rank_lift(
     )
     assert total_w >= min_words, f"Expected at least {min_words} words, got {total_w}"
 
-    target_hit = Hit(
-        id="target_needle",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text=text,
-        score=1.0,
-        channel="evidence",
-    )
+    target_hit = sample_hit("target_needle", text, 1.0, channel="evidence")
 
     # 3 distractors with high term frequency in short transcripts
-    d1 = Hit(
-        id="dist_short_1",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text="User: What is the master encryption key?\nAssistant: Use a 256-bit AES master encryption key.",
-        score=1.0,
+    d1 = sample_hit(
+        "dist_short_1", "User: What is the master encryption key?\nAssistant: Use a 256-bit AES master encryption key.", 1.0,
         channel="evidence",
     )
-    d2 = Hit(
-        id="dist_short_2",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text="User: How do I generate an encryption key?\nAssistant: An encryption key can be generated using openssl rand master.",
-        score=1.0,
+    d2 = sample_hit(
+        "dist_short_2", "User: How do I generate an encryption key?\nAssistant: An encryption key can be generated using openssl rand master.", 1.0,
         channel="evidence",
     )
-    d3 = Hit(
-        id="dist_med_1",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text="User: Tell me about falcon birds.\nAssistant: The peregrine falcon is a bird of prey known for its speed.",
-        score=1.0,
+    d3 = sample_hit(
+        "dist_med_1", "User: Tell me about falcon birds.\nAssistant: The peregrine falcon is a bird of prey known for its speed.", 1.0,
         channel="evidence",
     )
 
@@ -857,15 +693,7 @@ def test_special_query_characters_and_emojis():
         "User: Secret key [Project *.*] is 🔑 Falcon-99 (alpha|beta)?\n"
         "Assistant: Noted the 🔑 Falcon-99 key for [Project *.*]."
     )
-    hit = Hit(
-        id="cid_special",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text=text,
-        score=1.0,
-        channel="evidence",
-    )
+    hit = sample_hit("cid_special", text, 1.0, channel="evidence")
 
     # Query with unescaped regex characters
     res = rank_passages(
@@ -894,29 +722,13 @@ def test_defect_stale_session_ids_when_texts_are_identical():
     owner = OwnerWithDict()
 
     # Query 1: session with CID_ALPHA
-    h1 = Hit(
-        id="CID_ALPHA",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text="User: hello world\nAssistant: hello there",
-        score=1.0,
-        channel="evidence",
-    )
+    h1 = sample_hit("CID_ALPHA", "User: hello world\nAssistant: hello there", 1.0, channel="evidence")
     res1 = rank_passages(owner, "hello", [h1], k=1)
     assert res1[0].id == "CID_ALPHA"
     assert res1[0].metadata["multi_granularity"]["best_round_id"] == "CID_ALPHA:round:0"
 
     # Query 2: session with identical text but different CID (CID_BETA)
-    h2 = Hit(
-        id="CID_BETA",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text="User: hello world\nAssistant: hello there",
-        score=1.0,
-        channel="evidence",
-    )
+    h2 = sample_hit("CID_BETA", "User: hello world\nAssistant: hello there", 1.0, channel="evidence")
     res2 = rank_passages(owner, "hello", [h2], k=1)
     # The Hit.id of res2[0] is CID_BETA, but the subpassage receipt must also reference CID_BETA!
     assert (

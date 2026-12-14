@@ -690,11 +690,7 @@ def _mark_consolidated(engine: Any, tenant_id: str, branch: str, rows: list[dict
                     "WHERE tenant_id = ? AND branch = ? AND id = ?",
                     [(json_text(CONSOLIDATION_PROVENANCE), tenant_id, branch, item) for item in ids])
     elif kind == "PostgresEngine":
-        from mnemosyne.ids import stable_uuid
-
-        db_tenant_id = str(stable_uuid("tenant", tenant_id))
-        with engine.connect() as conn, conn.cursor() as cur:
-            engine._set_tenant(cur, db_tenant_id)
+        with engine._tenant_cursor(tenant_id, write=True) as (cur, db_tenant_id):
             cur.execute("UPDATE assertions SET calibration = calibration || %s "
                         "WHERE tenant_id = %s AND branch = %s AND id::text = ANY(%s)",
                         (engine._jsonb(CONSOLIDATION_PROVENANCE), db_tenant_id, branch, ids))

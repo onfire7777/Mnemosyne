@@ -9,6 +9,7 @@ from copy import deepcopy
 from collections import Counter
 
 from .receipts import digest
+from .utility import independent_event
 
 VERIFIED_KINDS = frozenset({"verifier", "tests", "critic", "rating"})
 OUTCOME_VERSION = 4
@@ -89,11 +90,7 @@ def signal(kind: str, value: float, evidence: str = "") -> dict:
 def tool_signals(events: list[dict]) -> list[dict]:
     result = []
     for event in events:
-        if event.get("source") in {
-            "assistant",
-            "self_generated",
-            "provider_self_grade",
-        }:
+        if not independent_event(event):
             continue
         before = len(result)
         counts = None
@@ -117,9 +114,9 @@ def tool_signals(events: list[dict]) -> list[dict]:
             and isinstance(event.get("success"), bool)
         ):
             verdict = event.get("verdict", event.get("success"))
-            if verdict in (True, "pass", "passed", "success"):
+            if verdict is True or verdict in ("pass", "passed", "success"):
                 result.append(signal("verifier", 1, event.get("evidence", "")))
-            elif verdict in (False, "fail", "failed", "failure"):
+            elif verdict is False or verdict in ("fail", "failed", "failure"):
                 result.append(signal("verifier", -1, event.get("evidence", "")))
         elif (type(event.get("exit_code")) is int and event["exit_code"] != 0
               and event.get("outcome_scope") == "task" and event.get("final") is True):
@@ -378,16 +375,41 @@ def current_signals(episode: dict) -> list[dict]:
     return _repaired_signals(episode, reparse_retained_events(episode.get("tool_events", [])))
 
 
-_COMPACT_RAW_OUTPUT_KEYS = frozenset({"output", "stdout", "stderr", "aggregated_output"})
-_COMPACT_META_KEYS = frozenset({"source_cid", "output_sha256", "excerpt_512"})
+_OUTPUT_FIELDS = ("output", "stdout", "stderr", "aggregated_output")
 
 
 def _raw_tool_output(event: dict) -> str | None:
-    for key in ("output", "stdout", "stderr", "aggregated_output"):
+    for key in _OUTPUT_FIELDS:
         value = event.get(key)
         if isinstance(value, str) and value:
             return value
     return None
+
+
+def _compact_tool_observation(event: dict, source_content: str) -> dict:
+    """Reference only exact duplicates. An independent stderr is still evidence."""
+    raw = _raw_tool_output(event)
+    start = source_content.find(raw) if raw else -1
+    if start < 0:
+        return deepcopy(event)
+    compact = {k: deepcopy(v) for k, v in event.items() if k not in _OUTPUT_FIELDS or v != raw}
+    compact["output_span"] = [start, start + len(raw)]
+    return compact
+
+
+def _compact_episode_tool_event(event: dict, source_cid: str | None) -> dict:
+    """Keep short traces directly usable and larger ones recoverable by digest."""
+    raw = _raw_tool_output(event)
+    compact = deepcopy(event)
+    if source_cid:
+        compact["source_cid"] = source_cid
+    if raw:
+        compact["output_sha256"] = hashlib.sha256(raw.encode()).hexdigest()
+        compact["excerpt_512"] = raw[:512]
+        for key in _OUTPUT_FIELDS:
+            if event.get(key) == raw and (len(raw) > 512 or key != "output" and event.get("output") == raw):
+                compact.pop(key)
+    return compact
 
 
 def same_tool_event(retained: dict, incoming: dict) -> bool:
@@ -396,57 +418,44 @@ def same_tool_event(retained: dict, incoming: dict) -> bool:
         return True
     if not isinstance(retained, dict) or not isinstance(incoming, dict):
         return False
-    if "output_sha256" not in retained and "source_cid" not in retained:
+    if any(k in incoming and incoming[k] != retained.get(k) for k in ("source_cid", "output_sha256", "excerpt_512")):
         return False
-    retained_base = {
-        k: v for k, v in retained.items()
-        if k not in _COMPACT_RAW_OUTPUT_KEYS and k not in _COMPACT_META_KEYS
-    }
-    incoming_base = {
-        k: v for k, v in incoming.items()
-        if k not in _COMPACT_RAW_OUTPUT_KEYS and k not in _COMPACT_META_KEYS
-    }
-    if retained_base != incoming_base:
-        return False
-    retained_sha = retained.get("output_sha256")
-    incoming_sha = incoming.get("output_sha256")
-    if incoming_sha is None:
-        raw = _raw_tool_output(incoming)
-        if raw is not None:
-            incoming_sha = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-    return retained_sha == incoming_sha
+    # Recreate the stored form from the actual streams, including independent
+    # diagnostics. A late writer's supplied checksum is not proof of equality.
+    return retained == _compact_episode_tool_event(incoming, retained.get("source_cid"))
 
 
-def _hydrate_compacted_events(events: list[dict], source_lookup) -> list[dict]:
-    """Temporarily restore full output from live evidence for parser repair."""
+def retained_output(text: str, metadata: dict | None) -> str:
+    """Resolve both pre-compaction duplicates and exact character spans."""
+    obs = metadata.get("tool_observation") if isinstance(metadata, dict) else None
+    if isinstance(obs, dict):
+        span = obs.get("output_span")
+        if (isinstance(span, (list, tuple)) and len(span) == 2 and all(type(x) is int for x in span)
+                and 0 <= span[0] < span[1] <= len(text)):
+            return text[slice(*span)]
+        if (raw := _raw_tool_output(obs)) and raw in text:
+            return raw
+    return text
+
+
+def _hydrate_compacted_events(episode: dict, source_lookup) -> list[dict]:
+    """Reparse only the original output linked to this episode. Never persist the expanded copy."""
+    events = episode.get("tool_events", [])
     if source_lookup is None:
         return events
+    cids = set(episode.get("source_cids", ()))
     hydrated = []
     for event in events:
-        if (
-            isinstance(event, dict)
-            and "output" not in event
-            and isinstance(event.get("source_cid"), str)
-            and event.get("source_cid")
-        ):
-            source = source_lookup(event["source_cid"])
-            if source is not None and not source.erased and isinstance(source.content, str):
-                span = (
-                    source.metadata.get("tool_observation", {}).get("output_span")
-                    if isinstance(source.metadata, dict)
-                    else None
-                )
-                if (
-                    isinstance(span, (list, tuple))
-                    and len(span) == 2
-                    and all(type(x) is int for x in span)
-                    and 0 <= span[0] <= span[1] <= len(source.content)
-                ):
-                    text = source.content[span[0]:span[1]]
-                else:
-                    text = source.content
-                hydrated.append({**event, "output": text})
-                continue
+        cid = event.get("source_cid") if isinstance(event, dict) else None
+        if isinstance(cid, str) and cid in cids and "output" not in event and event.get("output_sha256"):
+            source = source_lookup(cid)
+            if (source is not None and not source.erased and source.retired_at is None
+                    and source.actor == "tool" and source.source_type == "learning_tool_result"
+                    and source.cid == cid and isinstance(source.content, str)
+                    and all(getattr(source, key) == episode.get(key) for key in ("tenant_id", "user_id", "session_id"))):
+                text = retained_output(source.content, source.metadata)
+                if hashlib.sha256(text.encode()).hexdigest() == event["output_sha256"]:
+                    event = {**event, "output": text}
         hydrated.append(event)
     return hydrated
 
@@ -514,17 +523,16 @@ def reprocessed_episode(episode: dict, artifacts: dict, receipts: dict, *,
     encrypted audit. Erased and imported histories are never reconstructed.
     """
     amended = bool(amendment_cids)
-    if not amended and episode.get("status") not in {"resolved", "unknown"}:
+    current = episode.get("outcome_version", 1) >= OUTCOME_VERSION
+    if not amended and (episode.get("status") not in {"resolved", "unknown"}
+                        or current and episode.get("event_parser_version", 0) >= 2):
         return deepcopy(episode)
     from mnemosyne.hosts.codex import reparse_retained_events
     updated = _append_host_evidence(episode, amendment_cids, source_lookup, receipts) if amended else deepcopy(episode)
-    original_events = _hydrate_compacted_events(episode.get("tool_events", []), source_lookup)
-    hydrated_updated = _hydrate_compacted_events(updated.get("tool_events", []), source_lookup)
-    events = reparse_retained_events(hydrated_updated)
-    if not amended and episode.get("outcome_version", 1) >= OUTCOME_VERSION and (
-        episode.get("event_parser_version", 0) >= 2 or events == original_events
-    ):
-        return deepcopy(episode)
+    retained = _hydrate_compacted_events(updated, source_lookup)
+    events = reparse_retained_events(retained)
+    if not amended and current and events == retained:
+        return updated
     updated["signals"] = _repaired_signals(episode, events)
     updated["outcome_version"] = OUTCOME_VERSION
     updated["event_parser_version"] = 2

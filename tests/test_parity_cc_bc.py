@@ -58,8 +58,9 @@ from mnemosyne.lifecycle import (
     sole_support_requires_abstention,
     validate_forgetting_policy_cases,
 )
-from mnemosyne.models import Assertion, Evidence, Relation
+from mnemosyne.models import Assertion
 from mnemosyne.policy import OperatingPolicy
+from tests.records import seed_evidence, seed_relation
 
 TENANT = "tenant-bc"
 USER = "user-bc"
@@ -221,16 +222,9 @@ def test_classify_marks_update_when_new_evidence_arrives_at_equal_confidence() -
     engine = LocalMemoryEngine()
     core = BeliefRevisionCore(engine)
     first = core.revise(mk_assertion("db", "is", "Postgres", confidence=0.8))
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="doc",
-            content="Confirms Postgres again from a second source.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    cid = seed_evidence(
+        engine, TENANT, USER, "Confirms Postgres again from a second source.",
+        source_type="doc", trust_tier=0, access_policy={"tenant": TENANT},
     )
     second = core.revise(mk_assertion("db", "is", "Postgres", confidence=0.8, cids=[cid]))
     assert first.operation == "ADD"
@@ -395,17 +389,9 @@ def test_consolidation_forgetter_uses_policy_actr_decay() -> None:
             "cold", FidelityTier.VERBATIM, 0.8, 0.0, 1000, now,
             last_outcome_at=now - timedelta(days=180),
         )
-        cid = engine.append_evidence(
-            Evidence(
-                tenant_id=TENANT,
-                user_id=USER,
-                actor="user",
-                source_type="chat",
-                content="A cold memory with lifecycle metadata.",
-                metadata={"lifecycle": state.to_dict()},
-                trust_tier=0,
-                access_policy={"tenant": TENANT},
-            )
+        cid = seed_evidence(
+            engine, TENANT, USER, "A cold memory with lifecycle metadata.",
+            metadata={"lifecycle": state.to_dict()}, trust_tier=0, access_policy={"tenant": TENANT},
         )
         worker = ConsolidationWorker(engine, [], consolidation_min_steps=0)
         worker.run_queue_payload(
@@ -590,23 +576,17 @@ def test_validate_forgetting_policy_cases_passes_and_fails() -> None:
 
 def test_local_graph_adapter_is_a_pure_delegation_seam() -> None:
     engine = LocalMemoryEngine()
-    for source, target in (("A", "B"), ("B", "C"), ("C", "D")):
-        engine.add_relation(
-            Relation(
-                tenant_id=TENANT,
-                source=source,
-                predicate="links",
-                target=target,
-                source_evidence_cids=[],
-                access_policy={"tenant": TENANT},
-            )
-        )
+    cid = seed_evidence(engine, TENANT, USER, "Amber links to Blue. Blue links to Cyan.")
+    ids = [seed_relation(engine, TENANT, a, "links", b, source_evidence_cids=[cid])
+           for a, b in (("Amber", "Blue"), ("Blue", "Cyan"))]
     adapter = LocalRelationGraphAdapter(engine)
-    assert adapter.name == "local-relation-ppr"
-    direct = engine.graph_ppr(["A"], 5, tenant_id=TENANT)
-    via_adapter = adapter.ppr(["A"], 5, tenant_id=TENANT)
-    assert [hit.id for hit in via_adapter] == [hit.id for hit in direct]
-    assert len(adapter.ppr(["A"], 1, tenant_id=TENANT)) <= 1
+    direct = engine.graph_ppr(["Amber"], 5, tenant_id=TENANT)
+    assert [h.id for h in direct if h.kind == "relation"] == ids
+    assert adapter.ppr(["Amber"], 5, tenant_id=TENANT) == direct
+    assert adapter.ppr(["Amber"], 1, tenant_id=TENANT) == direct[:1]
+    result = benchmark_graph_adapter(adapter, [["Amber"], ["missing"], ["Cyan"]], k=1)
+    assert (result.adapter, result.query_count, result.total_hits) == ("local-relation-ppr", 3, 2)
+    assert 0 <= result.p50_ms <= result.p95_ms <= result.max_ms
 
 
 def test_graph_benchmark_handles_empty_query_set() -> None:
@@ -626,16 +606,9 @@ def test_graph_benchmark_handles_empty_query_set() -> None:
 
 def test_consolidation_worker_blocks_promotion_on_unsatisfiable_protected_case() -> None:
     engine = LocalMemoryEngine()
-    evidence_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="episode",
-            content="An unrelated episodic note about the deployment window.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    evidence_cid = seed_evidence(
+        engine, TENANT, USER, "An unrelated episodic note about the deployment window.",
+        source_type="episode", trust_tier=0, access_policy={"tenant": TENANT},
     )
     worker = ConsolidationWorker(
         engine,
@@ -669,16 +642,9 @@ def test_consolidation_worker_blocks_promotion_on_unsatisfiable_protected_case()
 
 def test_consolidation_corroboration_gate_requires_distinct_sources() -> None:
     engine = LocalMemoryEngine()
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="episode",
-            content="The deploy window is Friday.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    cid = seed_evidence(
+        engine, TENANT, USER, "The deploy window is Friday.",
+        source_type="episode", trust_tier=0, access_policy={"tenant": TENANT},
     )
     gate_case = RegressionCase(
         id="deploy-window",
@@ -709,16 +675,9 @@ def test_consolidation_corroboration_gate_requires_distinct_sources() -> None:
     )
 
     # A second independent source satisfies §23.3 corroboration -> promotes.
-    cid2 = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="chat",
-            content="Deploy is confirmed for Friday.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    cid2 = seed_evidence(
+        engine, TENANT, USER, "Deploy is confirmed for Friday.",
+        trust_tier=0, access_policy={"tenant": TENANT},
     )
     corroborated = worker.run_job(job([cid, cid2]))
     assert corroborated.promoted is True
@@ -728,16 +687,9 @@ def test_consolidation_default_corroboration_is_single_source() -> None:
     # §7 #17 G-consol: default floor aligns with min_external_corroboration_for_fact=2.
     # Single-source facts fail closed via evaluate_fact_external_corroboration.
     engine = LocalMemoryEngine()
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="episode",
-            content="The cache TTL is sixty seconds.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    cid = seed_evidence(
+        engine, TENANT, USER, "The cache TTL is sixty seconds.",
+        source_type="episode", trust_tier=0, access_policy={"tenant": TENANT},
     )
     gate_case = RegressionCase(
         id="cache-ttl",
@@ -765,27 +717,13 @@ def test_consolidation_default_corroboration_is_single_source() -> None:
 
 def test_consolidation_cadence_throttles_rapid_resignature() -> None:
     engine = LocalMemoryEngine()
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="episode",
-            content="The build server is online.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    cid = seed_evidence(
+        engine, TENANT, USER, "The build server is online.",
+        source_type="episode", trust_tier=0, access_policy={"tenant": TENANT},
     )
-    cid_b = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="chat",
-            content="Second source: the build server is online.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    cid_b = seed_evidence(
+        engine, TENANT, USER, "Second source: the build server is online.",
+        trust_tier=0, access_policy={"tenant": TENANT},
     )
     gate_case = RegressionCase(
         id="build-server",

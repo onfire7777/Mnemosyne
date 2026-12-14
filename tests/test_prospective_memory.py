@@ -2489,3 +2489,61 @@ def test_dependency_does_not_cascade_from_a_firing_in_the_same_batch() -> None:
 
     assert [item.intention_id for item in first] == ["dependency"]
     assert [item.intention_id for item in second] == ["dependent"]
+
+
+def test_sqlite_keyed_reminders_skip_unrelated_audit_payloads(tmp_path, monkeypatch):
+    import json
+
+    from mnemosyne._engine_prospective import intention_revision
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    with SqliteEngine(tmp_path / "store") as engine:
+        row = _intention(evidence_id=_originating_episode(engine), due_at=EVALUATED_AT)
+        engine.record_audit_event(TENANT_ID, USER_ID, "unrelated", row.intention_id, {"tag": "unused_payload"})
+        for op in ("schedule_intention", "update_intention", "cancel_intention"):
+            engine.record_audit_event(TENANT_ID, USER_ID, op, "other", {"tag": "unused_payload"})
+        decoded = []
+        loads = json.loads
+
+        def observe(data, *args, **kwargs):
+            if isinstance(data, str) and "unused_payload" in data:
+                decoded.append(data)
+            return loads(data, *args, **kwargs)
+
+        monkeypatch.setattr(json, "loads", observe)
+        tenant, key = TENANT_ID, engine.schedule_intention(row, idempotent=True)
+        update = dict(
+            user_id=USER_ID, agent_id=AGENT_ID, session_id="s", due_at=EVALUATED_AT + timedelta(days=1),
+            idempotency_key="move", expected_revision=intention_revision(row),
+        )
+        moved = engine.update_intention(tenant, key, **update)
+        cancel = dict(
+            cancelled_by=USER_ID, session_id="s", idempotency_key="stop", expected_revision=intention_revision(moved),
+        )
+        engine.cancel_intention(tenant, key, **cancel)
+        engine.cancel_intention(tenant, key, **cancel)
+        assert engine.schedule_intention(row, idempotent=True) == key
+        assert engine.update_intention(tenant, key, **update).status == "cancelled"
+        assert not decoded
+
+
+def test_sqlite_idle_evaluation_skips_completed_actions(tmp_path, monkeypatch):
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    with SqliteEngine(tmp_path / "store") as engine:
+        cid = _originating_episode(engine)
+        for index in range(8):
+            item = _intention(evidence_id=cid, due_at=EVALUATED_AT, intention_id=f"ready-{index}")
+            engine.schedule_intention(item)
+        args = dict(evaluated_at=EVALUATED_AT, trigger_context=_context(), operating_point=OPERATING_POINT)
+        assert len(engine.evaluate_due_intentions(TENANT_ID, **args)) == 8
+        decoded = []
+        load = Intention.from_dict
+
+        def observe(row):
+            decoded.append(row["intention_id"])
+            return load(row)
+
+        monkeypatch.setattr(Intention, "from_dict", staticmethod(observe))
+        assert engine.evaluate_due_intentions(TENANT_ID, **args) == []
+        assert decoded == []

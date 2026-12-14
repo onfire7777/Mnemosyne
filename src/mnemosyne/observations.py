@@ -16,7 +16,7 @@ import math
 from typing import Any, Iterable, Literal
 
 from mnemosyne.ids import new_id
-from mnemosyne.models import dt_to_json, parse_dt, utc_now
+from mnemosyne.models import dt_to_json, parse_dt, snapshot_value, utc_now
 from mnemosyne.standing import (
     AUTHORITY_THRESHOLD,
     GROUNDED_FLOOR,
@@ -230,12 +230,8 @@ class Observation:
     updated_at: datetime = field(default_factory=utc_now)
 
     def __post_init__(self) -> None:
-        if self.proof_quotes:
-            self.proof_quotes = [ProofQuote.from_dict(q) for q in self.proof_quotes]
-        if self.contradiction_history:
-            self.contradiction_history = [
-                ContradictionSnapshot.from_dict(c) for c in self.contradiction_history
-            ]
+        self.proof_quotes = [ProofQuote.from_dict(q) for q in self.proof_quotes or ()]
+        self.contradiction_history = [ContradictionSnapshot.from_dict(c) for c in self.contradiction_history or ()]
 
     @property
     def authority(self) -> bool:
@@ -267,7 +263,7 @@ class Observation:
             "freshness_watermark": self.freshness_watermark,
             "trust_tier": self.trust_tier,
             "sensitivity": self.sensitivity,
-            "access_policy": dict(self.access_policy),
+            "access_policy": snapshot_value(self.access_policy),
             "created_at": dt_to_json(self.created_at),
             "updated_at": dt_to_json(self.updated_at),
         }
@@ -275,13 +271,9 @@ class Observation:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Observation:
         copy_data = dict(data)
-        copy_data["proof_quotes"] = [
-            ProofQuote.from_dict(q) for q in copy_data.get("proof_quotes", [])
-        ]
-        copy_data["contradiction_history"] = [
-            ContradictionSnapshot.from_dict(c)
-            for c in copy_data.get("contradiction_history", [])
-        ]
+        copy_data["access_policy"] = snapshot_value(data.get("access_policy") or {})
+        copy_data["source_evidence_cids"] = list(data.get("source_evidence_cids") or [])
+        # __post_init__ decodes nested quotes and contradiction snapshots.
         copy_data["created_at"] = parse_dt(copy_data.get("created_at")) or utc_now()
         copy_data["updated_at"] = parse_dt(copy_data.get("updated_at")) or utc_now()
         copy_data["last_accessed_at"] = parse_dt(copy_data.get("last_accessed_at"))

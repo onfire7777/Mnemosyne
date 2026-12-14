@@ -25,9 +25,11 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
+from itertools import batched
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -194,6 +196,27 @@ class MnemoCLI:
             args.append("--consolidate")
         return self.run("capture-batch", *args).json
 
+    def _run_batches(self, rows, run_batch):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rows.jsonl"
+            for batch in batched(rows, 256):
+                path.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in batch), encoding="utf-8")
+                yield from run_batch(path)["results"]
+
+    def capture_rows(self, rows: list[dict[str, Any]]) -> list[str]:
+        """Seed a suite through the CLI and reject silent deferrals or partial loads."""
+        if self.backend == "local" and len(rows) > 1 and not self.global_flags:
+            results = list(self._run_batches(rows, self.capture_batch))
+        else:
+            results = [self.capture(**row) for row in rows]
+        if len(results) != len(rows) or any(
+            result.get("deferred") or not isinstance(result.get("cid"), str) or not result["cid"].strip()
+            or (result.get("created") is not True and result.get("idempotent") is not True)
+            for result in results
+        ):
+            raise ValueError("not every evaluation capture was acknowledged")
+        return [result["cid"] for result in results]
+
     def install_consolidation_gate_case(self, content: str) -> dict[str, Any]:
         """Install a corpus-derived smoke case without using benchmark labels."""
 
@@ -235,6 +258,17 @@ class MnemoCLI:
         flags = ["--include-derivation"] if include_derivation else []
         return self.run("eval-answer-batch", "--input-jsonl", str(input_jsonl), *flags).json
 
+    def search_rows(self, tenant: str, queries: list[dict], *, user: str) -> list[dict]:
+        """Run independent queries against the same frozen local snapshot."""
+        if self.backend != "local" or self.global_flags or len(queries) < 2:
+            return [self.search(tenant, q["query"], user=user) for q in queries]
+        rows = [{"question_id": str(q["qid"]), "tenant": tenant, "user": user, "query": q["query"]} for q in queries]
+        reader = replace(self, global_flags=["--evaluation-read-only"])
+        results = list(self._run_batches(rows, reader.eval_query_batch))
+        if [r["question_id"] for r in results] != [row["question_id"] for row in rows]:
+            raise ValueError("evaluation search results must match every query in order")
+        return [r["search"] for r in results]
+
     def search(
         self,
         tenant: str,
@@ -246,6 +280,23 @@ class MnemoCLI:
         max_sensitivity: int | None = None,
         user: str | None = None,
     ) -> dict[str, Any]:
+        return self.timed_search(
+            tenant, query, user=user, branch=branch, min_trust_tier=min_trust_tier,
+            max_trust_tier=max_trust_tier, max_sensitivity=max_sensitivity,
+        )[0]
+
+    def timed_search(
+        self,
+        tenant: str,
+        query: str,
+        *,
+        branch: str | None = None,
+        min_trust_tier: int | None = None,
+        max_trust_tier: int | None = None,
+        max_sensitivity: int | None = None,
+        user: str | None = None,
+    ) -> tuple[dict[str, Any], float]:
+        """Use identical filters for timing and ordinary reads. Includes CLI startup."""
         args = ["--tenant", tenant, "--query", query]
         if user:  # captures are owner-scoped: read as the person they were captured for
             args += ["--user", user]
@@ -257,22 +308,6 @@ class MnemoCLI:
             args += ["--max-trust-tier", str(max_trust_tier)]
         if max_sensitivity is not None:
             args += ["--max-sensitivity", str(max_sensitivity)]
-        return self.run("search", *args).json
-
-    def timed_search(self, tenant: str, query: str, **kwargs: Any) -> tuple[dict[str, Any], float]:
-        """Run a search and also return the wall-clock latency in ms.
-
-        Used by the fast-path P95 latency SLO test (blueprint §16). Note: this
-        includes Python interpreter + process startup, so it is a *conservative
-        upper bound* on the engine's own fast-path latency. The latency report
-        records and labels this explicitly.
-        """
-        args = ["--tenant", tenant, "--query", query]
-        branch = kwargs.get("branch")
-        if branch:
-            args += ["--branch", branch]
-        if kwargs.get("max_trust_tier") is not None:
-            args += ["--max-trust-tier", str(kwargs["max_trust_tier"])]
         res = self.run("search", *args)
         return res.json, res.wall_ms
 

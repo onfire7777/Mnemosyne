@@ -368,3 +368,54 @@ def test_related_topic_link_resolves_the_owners_page_not_another_owners_at_the_s
     atlas = next(p for p in engine.knowledge_page_list('tenant', user_id='alice') if p.title == 'Atlas')
     assert borealis.path in atlas.content_markdown
     assert [p['title'] for p in read_knowledge_context(engine, context, 'Atlas runs Debian')] == ['Atlas']
+
+
+@pytest.mark.parametrize("change", ["metadata", "retire", "privacy", "trust", "embedding", "segments"])
+def test_failed_local_source_write_preserves_page_and_both_vector_indexes(change, monkeypatch, tmp_path, context):
+    path = tmp_path / "store.json"
+    with LocalMemoryEngine(path) as store:
+        (cid, _), _ = seed(store)
+        assert store.set_evidence_embedding("tenant", cid, [0, 1], space="m")
+        assert store.set_evidence_segment_vectors("tenant", cid, [(0, 10, [0, 1])], space="m")
+        assert KnowledgeMaintenanceWorker(store, context).run_once()["created"] == 1
+        page = store.knowledge_page_list("tenant")[0]
+        assert store.set_knowledge_page_embedding("tenant", page.page_id, [1, 0], space="m")
+        page = store.knowledge_page_list("tenant")[0]
+        before = store.export_all(), path.read_bytes()
+        segments = store._segment_vectors.copy()
+        vectors = store._item_embeddings.copy(), store._item_embedding_spaces.copy()
+        write = {
+            "metadata": lambda: store.update_evidence_metadata("tenant", cid, {"revoked": True}),
+            "retire": lambda: store.retire_evidence("tenant", cid),
+            "privacy": lambda: store.backfill_evidence_privacy("tenant", cid, ["email"]),
+            "trust": lambda: store.retier_evidence_trust(
+                "tenant", cid, 2, expected_trust_tier=1, actor="owner", source="review", reason="reassessed"),
+            "embedding": lambda: store.set_evidence_embedding("tenant", cid, [1, 0], space="other"),
+            "segments": lambda: store.set_evidence_segment_vectors("tenant", cid, [(3, 9, [1, 0])], space="m"),
+        }[change]
+
+        def fail(*args):
+            raise OSError("replace failed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(type(path), "replace", fail)
+            with pytest.raises(OSError, match="replace failed"):
+                write()
+        assert (store.export_all(), path.read_bytes()) == before
+        assert store.knowledge_page_list("tenant") == [page]
+        assert store._segment_vectors == segments
+        assert (store._item_embeddings, store._item_embedding_spaces) == vectors
+        assert write()
+
+
+def test_source_embedding_model_change_preserves_verified_topic_until_revocation(engine, context):
+    (cid, _), _ = seed(engine)
+    worker = KnowledgeMaintenanceWorker(engine, context)
+    assert worker.run_once()["created"] == 1
+    page = engine.knowledge_page_list("tenant")[0]
+    for space in ("first-model", "second-model"):
+        assert engine.set_evidence_embedding("tenant", cid, [0, 1], space=space)
+        assert engine.knowledge_page_list("tenant") == [page]
+        assert worker.run_once()["unchanged"] == 1
+    assert engine.retire_evidence("tenant", cid)
+    assert read_knowledge_context(engine, context, "Atlas") == []

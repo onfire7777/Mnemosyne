@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import os
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
 import pytest
+
+from tests.records import assert_pg_blocked, observe_backend_pids
 
 from mnemosyne.models import Evidence
 from mnemosyne.postgres_engine import PostgresEngine
@@ -44,30 +45,21 @@ def test_concurrent_metadata_patches_preserve_both_updates(
 ):
     first, second, tenant, cid = metadata_engines
     first_updated = threading.Event()
-    second_started = threading.Event()
     release_first = threading.Event()
     pids = []
-    second_pids = []
+    second_pids = observe_backend_pids(monkeypatch, second)
     real_audit = first._audit
-    real_set_tenant = second._set_tenant
 
     def hold_first_transaction(cur, *args, **kwargs):
-        real_audit(cur, *args, **kwargs)
-        cur.execute("SELECT pg_backend_pid()")
-        pids.append(cur.fetchone()["pg_backend_pid"])
+        result = real_audit(cur, *args, **kwargs)
+        pids.append(cur.connection.info.backend_pid)
         first_updated.set()
         if not release_first.wait(10):
             raise RuntimeError("test timed out waiting to release first metadata writer")
 
+        return result
+
     monkeypatch.setattr(first, "_audit", hold_first_transaction)
-
-    def identify_second_writer(cur, *args, **kwargs):
-        real_set_tenant(cur, *args, **kwargs)
-        cur.execute("SELECT pg_backend_pid()")
-        second_pids.append(cur.fetchone()["pg_backend_pid"])
-        second_started.set()
-
-    monkeypatch.setattr(second, "_set_tenant", identify_second_writer)
     with ThreadPoolExecutor(max_workers=2) as executor:
         if first_operation.startswith("privacy"):
             one = executor.submit(
@@ -82,24 +74,7 @@ def test_concurrent_metadata_patches_preserve_both_updates(
                 two = executor.submit(second.backfill_evidence_privacy, tenant, cid, ["email"])
             else:
                 two = executor.submit(second.update_evidence_metadata, tenant, cid, {"indexed": True})
-            assert second_started.wait(10), "second writer never started its transaction"
-            # Observe the actual second transaction waiting on the first, rather
-            # than relying on scheduling or a fixed delay. Before the fix it
-            # waits in UPDATE after reading stale metadata; afterward its SELECT
-            # waits and reads the newly committed metadata before merging.
-            deadline = time.monotonic() + 10
-            with first._psycopg.connect(first.dsn) as observer:
-                while True:
-                    blocked = observer.execute(
-                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity "
-                        "WHERE pid = %s AND %s = ANY(pg_blocking_pids(pid)))",
-                        (second_pids[0], pids[0]),
-                    ).fetchone()[0]
-                    if blocked:
-                        break
-                    assert not two.done(), "second writer finished without the intended lock conflict"
-                    assert time.monotonic() < deadline, "second writer did not wait for the first"
-                    time.sleep(0.01)
+            assert_pg_blocked(first, second_pids, two, blocker=pids[0])
         finally:
             release_first.set()
         assert one.result(timeout=10) is True

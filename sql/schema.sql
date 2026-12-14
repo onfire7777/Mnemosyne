@@ -83,6 +83,7 @@ CREATE INDEX IF NOT EXISTS evidence_embedding_none_btree ON evidence (tenant_id,
 CREATE INDEX IF NOT EXISTS evidence_null_embedding_fallback_idx ON evidence (tenant_id, branch, created_at DESC, cid) WHERE embedding IS NULL AND embedding_partition <> 'none' AND erased = false;
 -- Every append probes erased rows to refuse replay; without this it scans the whole tenant.
 CREATE INDEX IF NOT EXISTS evidence_erased_idx ON evidence (tenant_id, branch) WHERE erased;
+CREATE INDEX IF NOT EXISTS evidence_owner_lookup ON evidence (tenant_id, user_id, created_at, cid);
 
 CREATE TABLE IF NOT EXISTS assertions (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -122,8 +123,39 @@ CREATE TABLE IF NOT EXISTS assertions (
 CREATE INDEX IF NOT EXISTS assertions_embedding_public_hnsw ON assertions USING hnsw (embedding vector_cosine_ops) WHERE embedding_partition = 'public';
 CREATE INDEX IF NOT EXISTS assertions_embedding_private_hnsw ON assertions USING hnsw (embedding vector_cosine_ops) WHERE embedding_partition = 'private';
 CREATE INDEX IF NOT EXISTS assertions_embedding_none_btree ON assertions (tenant_id, branch, status, valid_from DESC, id) WHERE embedding_partition = 'none';
+-- Only out-of-policy rows need a vector repair on the next write.
+-- Match the predicates in postgres_engine._vector_repair, including opt-outs.
+CREATE INDEX IF NOT EXISTS evidence_vector_repair_idx ON evidence (tenant_id)
+    WHERE embedding_partition IS NULL OR embedding_partition NOT IN ('public', 'private', 'none')
+        OR (embedding_partition <> 'none' AND (erased OR sensitivity >= 4 OR access_policy ? 'unknown'
+        OR access_policy->'restricted' = 'true'::jsonb OR access_policy->'hold' = 'true'::jsonb
+        OR access_policy->'embed_ok' = 'false'::jsonb
+        OR access_policy ? 'redact_fields' OR access_policy ? 'min_role_for_raw'))
+        OR (embedding_partition = 'public' AND (sensitivity >= 2 OR COALESCE(access_policy->>'data_class', '') NOT IN ('', 'standard')))
+        OR (embedding_partition = 'none' AND embedding IS NOT NULL);
+CREATE INDEX IF NOT EXISTS assertions_vector_repair_idx ON assertions (tenant_id)
+    WHERE embedding_partition IS NULL OR embedding_partition NOT IN ('public', 'private', 'none')
+        OR (embedding_partition <> 'none' AND (status NOT IN ('active', 'candidate', 'contested') OR sensitivity >= 4 OR access_policy ? 'unknown'
+        OR access_policy->'restricted' = 'true'::jsonb OR access_policy->'hold' = 'true'::jsonb
+        OR access_policy->'embed_ok' = 'false'::jsonb
+        OR access_policy ? 'redact_fields' OR access_policy ? 'min_role_for_raw'))
+        OR (embedding_partition = 'public' AND (sensitivity >= 2 OR COALESCE(access_policy->>'data_class', '') NOT IN ('', 'standard')))
+        OR (embedding_partition = 'none' AND embedding IS NOT NULL);
 CREATE INDEX IF NOT EXISTS assertions_lexeme_gin ON assertions USING gin (lexeme);
+CREATE INDEX IF NOT EXISTS assertions_redaction_lookup ON assertions (tenant_id, branch)
+    WHERE access_policy ? 'redact_fields';
 CREATE INDEX IF NOT EXISTS assertions_current ON assertions (tenant_id, subject, predicate, branch, status, valid_from DESC);
+CREATE INDEX IF NOT EXISTS assertions_owner_entities ON assertions (tenant_id, branch, user_id, id)
+    WHERE status IN ('active', 'superseded') AND calibration->>'epistemic_class' = 'direct_user'
+    AND (predicate = 'entity_alias' OR calibration ? 'entity_mentions');
+CREATE INDEX IF NOT EXISTS assertions_owner_commitments ON assertions (tenant_id, branch, user_id, id)
+    WHERE predicate = 'commitment_state';
+-- Citations on a result page. These expressions remain indexable for the tenant-scoped role.
+CREATE INDEX IF NOT EXISTS assertions_source_first ON assertions (tenant_id, branch, (source_evidence_cids[1]))
+  WHERE source_evidence_cids[1] IS NOT NULL;
+CREATE INDEX IF NOT EXISTS assertions_source_second ON assertions (tenant_id, branch, (source_evidence_cids[2]))
+  WHERE source_evidence_cids[2] IS NOT NULL;
+CREATE INDEX IF NOT EXISTS assertions_source_tail ON assertions (tenant_id, branch, (source_evidence_cids[3]));
 
 CREATE TABLE IF NOT EXISTS justifications (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -205,6 +237,8 @@ CREATE TABLE IF NOT EXISTS contradictions (
   resolution TEXT
 );
 
+CREATE INDEX IF NOT EXISTS contradictions_open ON contradictions (tenant_id, a, b) WHERE status = 'open';
+
 CREATE TABLE IF NOT EXISTS procedures (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
@@ -252,6 +286,15 @@ CREATE TABLE IF NOT EXISTS preferences (
   status TEXT NOT NULL DEFAULT 'active',
   superseded_by UUID
 );
+
+CREATE INDEX IF NOT EXISTS preferences_replay ON preferences USING hash (statement) WHERE status = 'active';
+-- The application role must be able to use this index under tenant RLS.
+-- Python checks the full candidate text, including the Unicode fallback bucket.
+ALTER TABLE preferences ADD COLUMN IF NOT EXISTS statement_prefix TEXT COLLATE "C"
+    GENERATED ALWAYS AS (CASE WHEN statement COLLATE "C" ~ '[^ -~]' THEN ''
+        ELSE lower(left(btrim(statement), 32) COLLATE "C") END) STORED;
+CREATE INDEX IF NOT EXISTS preferences_normalized ON preferences (tenant_id, user_id, statement_prefix)
+    WHERE status = 'active';
 
 CREATE TABLE IF NOT EXISTS user_latent (
   tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
@@ -328,11 +371,24 @@ CREATE TABLE IF NOT EXISTS deletion_log (
 CREATE TABLE IF NOT EXISTS conformal_calibration (
   tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
   memory_type TEXT NOT NULL,
-  scores REAL[] NOT NULL DEFAULT '{}',
-  target_coverage REAL NOT NULL,
+  scores DOUBLE PRECISION[] NOT NULL DEFAULT '{}',
+  target_coverage DOUBLE PRECISION NOT NULL,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   PRIMARY KEY (tenant_id, memory_type)
 );
+
+-- Preserve the decimal scores returned by older clients. Widening REAL
+-- directly can change the quantile index for a coverage such as 0.9.
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_attribute
+             WHERE attrelid = 'conformal_calibration'::regclass
+             AND attname = 'scores' AND atttypid = 'real[]'::regtype) THEN
+    ALTER TABLE conformal_calibration
+      ALTER COLUMN scores TYPE DOUBLE PRECISION[] USING scores::text::double precision[],
+      ALTER COLUMN target_coverage TYPE DOUBLE PRECISION USING target_coverage::text::double precision;
+  END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS isotonic_calibrators (
   tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
@@ -397,6 +453,29 @@ CREATE TABLE IF NOT EXISTS runtime_jobs (
 
 CREATE INDEX IF NOT EXISTS runtime_jobs_tenant_status_kind_idx
   ON runtime_jobs(tenant_id, status, kind, created_at);
+-- Explicit JSON null must not fall through to score. Keep parity with _job_priority.
+CREATE OR REPLACE FUNCTION mnemosyne_job_priority(body JSONB) RETURNS DOUBLE PRECISION
+LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE SET search_path = pg_catalog AS $$
+DECLARE
+  v JSONB := COALESCE(body #> '{write_priority,effective_score}', body #> '{write_priority,score}');
+  s TEXT := v #>> '{}';
+  score DOUBLE PRECISION;
+BEGIN
+  IF v = 'true'::jsonb THEN RETURN 1; END IF;
+  IF s IS NULL OR s ~* '^[[:space:]]*[+-]?0[xob]' THEN RETURN 0; END IF;
+  IF NOT pg_input_is_valid(s, 'double precision') THEN
+    IF NOT pg_input_is_valid(s, 'numeric') THEN RETURN 0; END IF;
+    s := GREATEST(0, LEAST(1, s::numeric))::text;
+    IF NOT pg_input_is_valid(s, 'double precision') THEN RETURN 0; END IF;
+  END IF;
+  score := s::double precision;
+  RETURN CASE WHEN score = 'NaN'::float8 THEN 0 ELSE GREATEST(0, LEAST(1, score)) END;
+END;
+$$;
+CREATE INDEX IF NOT EXISTS runtime_jobs_priority
+  ON runtime_jobs(tenant_id, mnemosyne_job_priority(payload) DESC, created_at, id) WHERE status IN ('queued','retry');
+CREATE INDEX IF NOT EXISTS runtime_jobs_kind_priority
+  ON runtime_jobs(tenant_id, kind, mnemosyne_job_priority(payload) DESC, created_at, id) WHERE status IN ('queued','retry');
 
 -- Advisory question/answer views never enter the evidence or assertion plane.
 CREATE TABLE IF NOT EXISTS mental_models (
@@ -408,6 +487,12 @@ CREATE TABLE IF NOT EXISTS mental_models (
   PRIMARY KEY (tenant_id, branch, model_id),
   FOREIGN KEY (tenant_id, branch) REFERENCES branches(tenant_id, name) ON DELETE CASCADE
 );
+
+-- Direct column equality lets the tenant-scoped role use the index under RLS.
+-- A hash index also accepts long external owner identifiers.
+ALTER TABLE mental_models ADD COLUMN IF NOT EXISTS model_owner TEXT COLLATE "C"
+    GENERATED ALWAYS AS (record->>'owner_id') STORED;
+CREATE INDEX IF NOT EXISTS mental_model_owner ON mental_models USING hash (model_owner);
 
 CREATE TABLE IF NOT EXISTS runtime_state (
   tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
@@ -843,6 +928,11 @@ ALTER TABLE branches ADD COLUMN IF NOT EXISTS copy_origins_recorded BOOLEAN NOT 
 CREATE INDEX IF NOT EXISTS assertions_branch_origin ON assertions (tenant_id, branch, branch_origin_id)
   WHERE branch_origin_id IS NOT NULL;
 
+-- Keep caller-facing owners even when an assertion or preference has no evidence.
+-- Existing UUIDs remain authoritative. Readers can recover older labels from evidence.
+ALTER TABLE assertions ADD COLUMN IF NOT EXISTS external_user_id TEXT;
+ALTER TABLE preferences ADD COLUMN IF NOT EXISTS external_user_id TEXT;
+
 -- intentions: retain the caller-facing user identifier alongside the stable
 -- UUID used for relational ownership checks. Existing deployments predate the
 -- external identifier; preserve their usable identity with the UUID text.
@@ -876,6 +966,8 @@ END $$;
 ALTER TABLE evidence ADD COLUMN IF NOT EXISTS lexeme TSVECTOR
   GENERATED ALWAYS AS (to_tsvector('english', left(coalesce(content, ''), 300000))) STORED;
 CREATE INDEX IF NOT EXISTS evidence_lexeme_gin ON evidence USING gin (lexeme);
+CREATE INDEX IF NOT EXISTS evidence_redaction_lookup ON evidence (tenant_id, branch)
+    WHERE access_policy ? 'redact_fields';
 ALTER TABLE evidence ADD COLUMN IF NOT EXISTS temporal_lexeme TSVECTOR;
 CREATE INDEX IF NOT EXISTS evidence_temporal_lexeme_gin ON evidence USING gin (temporal_lexeme);
 -- Per-row temporal resolver version; rows an older release wrote stay 0 and are re-derived.
@@ -931,6 +1023,8 @@ CREATE INDEX IF NOT EXISTS observations_tenant_subject_idx
   ON observations (tenant_id, branch, subject, status);
 CREATE INDEX IF NOT EXISTS observations_tenant_topic_idx
   ON observations (tenant_id, branch, topic, status);
+CREATE INDEX IF NOT EXISTS observations_by_time
+  ON observations (tenant_id, branch, status, created_at, observation_id);
 
 -- ===========================================================================
 -- Knowledge Pages: Living wiki-style projections with markdown and inline citations
@@ -971,6 +1065,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS knowledge_pages_tenant_branch_user_path_unique
 DROP INDEX IF EXISTS knowledge_pages_tenant_branch_path_unique;
 CREATE UNIQUE INDEX IF NOT EXISTS knowledge_pages_tenant_branch_page_id_unique
   ON knowledge_pages (tenant_id, branch, page_id);
+CREATE INDEX IF NOT EXISTS knowledge_pages_by_path
+  ON knowledge_pages (tenant_id, branch, status, path COLLATE "C", page_id);
 
 -- Zero-DELETE Enforcement Triggers
 CREATE OR REPLACE FUNCTION mnemosyne_observations_zero_delete()
@@ -1190,43 +1286,94 @@ CREATE POLICY memory_source_changes_tenant ON memory_source_changes
 CREATE OR REPLACE FUNCTION mnemosyne_record_source_change()
 RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
-  source_row JSONB;
-  source_rows JSONB[];
+  source_row RECORD;
+  source_branch TEXT;
+  ignored CONSTANT JSONB := '{"embedding":null,"lexeme":null,"temporal_lexeme":null,"embedding_space":null,
+                             "embedding_partition":null,"anchor_version":null,"access_count":null,
+                             "last_accessed":null,"last_accessed_at":null,"salience":null}';
+  batch_size BIGINT;
+  removed TEXT[];
   next_revision BIGINT;
   source_tenant UUID;
   source_id TEXT;
   source_collection TEXT;
-  old_cmp JSONB;
-  new_cmp JSONB;
+  old_cmp RECORD;
+  new_cmp RECORD;
 BEGIN
   IF TG_OP = 'UPDATE' THEN
-    old_cmp := to_jsonb(OLD) - ARRAY['embedding', 'embedding_space', 'embedding_partition', 'lexeme', 'temporal_lexeme', 'anchor_version', 'access_count', 'last_accessed', 'last_accessed_at', 'salience'];
-    new_cmp := to_jsonb(NEW) - ARRAY['embedding', 'embedding_space', 'embedding_partition', 'lexeme', 'temporal_lexeme', 'anchor_version', 'access_count', 'last_accessed', 'last_accessed_at', 'salience'];
-    -- evidence access counters live in metadata.lifecycle; a recall is not a source change.
-    -- object guard: #- with a text key raises on an array lifecycle
-    IF jsonb_typeof(old_cmp #> '{metadata,lifecycle}') = 'object' THEN
-      old_cmp := old_cmp #- '{metadata,lifecycle,access_count}' #- '{metadata,lifecycle,last_accessed}';
+    -- Compare native values. Mask derived columns only, so new source fields
+    -- automatically invalidate caches without serializing bodies and vectors.
+    old_cmp := jsonb_populate_record(OLD, ignored);
+    new_cmp := jsonb_populate_record(NEW, ignored);
+    IF TG_TABLE_NAME = 'evidence' THEN
+      IF jsonb_typeof(old_cmp.metadata->'lifecycle') = 'object' THEN
+        old_cmp.metadata := old_cmp.metadata #- '{lifecycle,access_count}' #- '{lifecycle,last_accessed}';
+      END IF;
+      IF jsonb_typeof(new_cmp.metadata->'lifecycle') = 'object' THEN
+        new_cmp.metadata := new_cmp.metadata #- '{lifecycle,access_count}' #- '{lifecycle,last_accessed}';
+        IF new_cmp.metadata->'lifecycle' = '{}'::jsonb AND NOT old_cmp.metadata ? 'lifecycle' THEN
+          new_cmp.metadata := new_cmp.metadata - 'lifecycle';
+        END IF;
+      END IF;
     END IF;
-    IF jsonb_typeof(new_cmp #> '{metadata,lifecycle}') = 'object' THEN
-      new_cmp := new_cmp #- '{metadata,lifecycle,access_count}' #- '{metadata,lifecycle,last_accessed}';
+    IF old_cmp IS NOT DISTINCT FROM new_cmp THEN RETURN NULL; END IF;
+  ELSIF TG_LEVEL = 'STATEMENT' THEN
+    IF TG_TABLE_NAME='evidence' THEN
+      SELECT tenant_id, branch, cid INTO source_row FROM mnemosyne_source_rows;
+    ELSIF TG_TABLE_NAME='preferences' THEN
+      SELECT tenant_id, id INTO source_row FROM mnemosyne_source_rows;
+    ELSE
+      SELECT tenant_id, branch, id INTO source_row FROM mnemosyne_source_rows;
     END IF;
-    IF old_cmp = new_cmp THEN
+    IF NOT FOUND THEN RETURN NULL; END IF;
+    IF EXISTS (SELECT FROM mnemosyne_source_rows OFFSET 1) THEN
+      -- Reserve once per tenant. Updating the same counter for every row in a
+      -- large import repeatedly walks its own uncommitted tuple chain.
+      -- Only these fixed expressions vary by table. No row values become SQL.
+      FOR source_tenant, batch_size IN
+        SELECT tenant_id, count(*) FROM mnemosyne_source_rows GROUP BY tenant_id ORDER BY tenant_id
+      LOOP
+        INSERT INTO memory_source_revisions(tenant_id, revision) VALUES (source_tenant, batch_size)
+          ON CONFLICT (tenant_id) DO UPDATE SET revision = memory_source_revisions.revision + EXCLUDED.revision
+          RETURNING revision INTO next_revision;
+        IF TG_OP = 'DELETE' THEN
+          IF TG_TABLE_NAME = 'evidence' THEN
+            SELECT array_agg(encode(cid, 'hex')) INTO removed FROM mnemosyne_source_rows WHERE tenant_id=source_tenant;
+          ELSE
+            SELECT array_agg(id::text) INTO removed FROM mnemosyne_source_rows WHERE tenant_id=source_tenant;
+          END IF;
+          DELETE FROM memory_source_changes WHERE tenant_id=source_tenant
+            AND collection=TG_TABLE_NAME AND item_id=ANY(removed);
+          INSERT INTO memory_source_changes(tenant_id, revision, collection, branch, item_id)
+            SELECT source_tenant, n, '*', '*', '*'
+            FROM generate_series(next_revision - batch_size + 1, next_revision) n;
+        ELSE
+          EXECUTE format($batch$
+            INSERT INTO memory_source_changes(tenant_id, revision, collection, branch, item_id)
+            SELECT tenant_id, $2 + row_number() OVER (), $3, %s, %s
+            FROM mnemosyne_source_rows WHERE tenant_id=$1
+          $batch$, CASE WHEN TG_TABLE_NAME='preferences' THEN quote_literal('*') ELSE 'branch' END,
+                   CASE WHEN TG_TABLE_NAME='evidence' THEN 'encode(cid,''hex'')' ELSE 'id::text' END)
+          USING source_tenant, next_revision - batch_size, TG_TABLE_NAME::text;
+        END IF;
+      END LOOP;
       RETURN NULL;
     END IF;
   END IF;
-  IF TG_OP = 'UPDATE' THEN
-    source_rows := ARRAY[to_jsonb(OLD), to_jsonb(NEW)];
-  ELSIF TG_OP = 'DELETE' THEN
-    source_rows := ARRAY[to_jsonb(OLD)];
-  ELSE
-    source_rows := ARRAY[to_jsonb(NEW)];
-  END IF;
-  FOREACH source_row IN ARRAY source_rows LOOP
-    source_tenant := (source_row->>'tenant_id')::uuid;
-    IF TG_TABLE_NAME = 'evidence' THEN
-      source_id := encode((source_row->>'cid')::bytea, 'hex');
-    ELSE
-      source_id := source_row->>'id';
+  -- Single changes avoid converting source contents or embeddings to JSON.
+  -- Preserve the before and after identities of a changed row.
+  FOR side IN 1..(CASE WHEN TG_OP='UPDATE' THEN 2 ELSE 1 END) LOOP
+    IF TG_LEVEL='ROW' THEN
+      IF TG_OP='DELETE' OR (TG_OP='UPDATE' AND side=1) THEN source_row := OLD;
+      ELSE source_row := NEW;
+      END IF;
+    END IF;
+    source_tenant := source_row.tenant_id;
+    IF TG_TABLE_NAME = 'evidence' THEN source_id := encode(source_row.cid, 'hex');
+    ELSE source_id := source_row.id::text;
+    END IF;
+    IF TG_TABLE_NAME = 'preferences' OR TG_OP='DELETE' THEN source_branch := '*';
+    ELSE source_branch := source_row.branch;
     END IF;
     source_collection := TG_TABLE_NAME;
     IF TG_OP = 'DELETE' THEN
@@ -1240,7 +1387,7 @@ BEGIN
       RETURNING revision INTO next_revision;
     INSERT INTO memory_source_changes(tenant_id, revision, collection, branch, item_id)
       VALUES (source_tenant, next_revision, source_collection,
-              CASE WHEN TG_OP = 'DELETE' THEN '*' ELSE COALESCE(source_row->>'branch', '*') END, source_id);
+              source_branch, source_id);
   END LOOP;
   RETURN NULL;
 END;
@@ -1250,8 +1397,14 @@ DO $$
 DECLARE source_table TEXT;
 BEGIN
   FOREACH source_table IN ARRAY ARRAY['evidence', 'assertions', 'relations', 'preferences'] LOOP
-    EXECUTE format('DROP TRIGGER IF EXISTS memory_source_change ON %I', source_table);
-    EXECUTE format('CREATE TRIGGER memory_source_change AFTER INSERT OR UPDATE OR DELETE ON %I FOR EACH ROW EXECUTE FUNCTION mnemosyne_record_source_change()', source_table);
+    EXECUTE format('CREATE OR REPLACE TRIGGER memory_source_change AFTER UPDATE ON %I
+                    FOR EACH ROW EXECUTE FUNCTION mnemosyne_record_source_change()', source_table);
+    EXECUTE format('CREATE OR REPLACE TRIGGER memory_source_insert AFTER INSERT ON %I
+                    REFERENCING NEW TABLE AS mnemosyne_source_rows
+                    FOR EACH STATEMENT EXECUTE FUNCTION mnemosyne_record_source_change()', source_table);
+    EXECUTE format('CREATE OR REPLACE TRIGGER memory_source_delete AFTER DELETE ON %I
+                    REFERENCING OLD TABLE AS mnemosyne_source_rows
+                    FOR EACH STATEMENT EXECUTE FUNCTION mnemosyne_record_source_change()', source_table);
   END LOOP;
 END;
 $$;
@@ -1319,7 +1472,8 @@ DROP TRIGGER IF EXISTS evidence_segment_vectors_drop ON evidence;
 CREATE TRIGGER evidence_segment_vectors_drop
   AFTER UPDATE OF embedding, content, erased ON evidence
   FOR EACH ROW
-  WHEN (OLD.embedding IS DISTINCT FROM NEW.embedding OR OLD.content IS DISTINCT FROM NEW.content OR NEW.erased)
+  WHEN (OLD.embedding IS DISTINCT FROM NEW.embedding OR OLD.content IS DISTINCT FROM NEW.content
+        OR OLD.metadata->>'embedding_space' IS DISTINCT FROM NEW.metadata->>'embedding_space' OR NEW.erased)
   EXECUTE FUNCTION mnemosyne_drop_evidence_segment_vectors();
 
 -- Existing installations apply this after roles.sql: the erasure cascade and

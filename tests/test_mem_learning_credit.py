@@ -217,9 +217,17 @@ def test_shadow_replay_measures_utility_order_and_changes_nothing():
                                 "selection_exposures": [
                                     {"kind": "item", "item_id": "a", "selection_score": 1.0, "utility": 0.9},
                                     {"kind": "item", "item_id": "b", "selection_score": 0.95, "utility": 1.1}]}}}
-    frozen = deepcopy(state)
-    result = shadow_replay(state)
-    assert state == frozen
-    assert result["receipts"] == 1 and result["utility_ndcg"] == 1.0 > result["frozen_ndcg"]
-    assert result["routes"] == {"x": {"lexical": {"cited_verified": 1, "uncited": 1},
-                                      "graph": {"cited_verified": 1, "uncited": 0}}}
+    import math
+
+    for copies in (1, 2):
+        # A replayed receipt or repeated exposure must not manufacture more credit.
+        state["episodes"]["e"]["receipt_ids"] = ["r"] * copies
+        for field in ("items", "selection_exposures"):
+            state["receipts"]["r"][field] *= copies
+        frozen = deepcopy(state)
+        result = shadow_replay(state)
+        assert state == frozen
+        assert result["receipts"] == 1 and result["utility_ndcg"] == 1.0
+        assert result["frozen_ndcg"] == 1 / math.log2(copies + 2)
+        assert result["routes"] == {"x": {"lexical": {"cited_verified": 1, "uncited": 1},
+                                          "graph": {"cited_verified": 1, "uncited": 0}}}

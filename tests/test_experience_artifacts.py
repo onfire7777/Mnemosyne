@@ -77,9 +77,10 @@ def test_ab_requires_eight_per_side_and_retains_incumbent_at_forty():
     assert ab_decision(8, 8, 0, 8) == "promote"
     assert ab_decision(0, 8, 8, 8) == "revert"
     assert ab_decision(20, 20, 20, 20) == "inconclusive"
-    assert ab_assignment("t", "deploy", "e", "parent") == ab_assignment(
-        "t", "deploy", "e", "parent"
-    )
+    # Trial assignments must stay stable across retries and restarts.
+    assert [ab_assignment("t", "deploy", key, "parent") for key in ("e", "f", "e")] == [
+        "candidate", "incumbent", "candidate",
+    ]
 
 
 def test_child_demotion_propagates_but_pin_is_preserved():

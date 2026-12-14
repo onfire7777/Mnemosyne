@@ -5,7 +5,6 @@ from pathlib import Path
 
 from eval.g0.standing_parity import run_standing_parity_eval
 from mnemosyne.engine import LocalMemoryEngine
-from mnemosyne.models import Evidence
 from mnemosyne.standing import (
     AUTHORITY_THRESHOLD,
     GROUNDED_FLOOR,
@@ -14,6 +13,7 @@ from mnemosyne.standing import (
     standing,
     standing_from_authority_state,
 )
+from tests.records import seed_evidence
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -113,18 +113,11 @@ def test_standing_mirrors_authority_state() -> None:
 def test_local_retrieval_exposes_standing_without_decision_divergence() -> None:
     engine = LocalMemoryEngine()
     tenant = "standing-parity-local-retrieval"
-    engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id="test",
-            actor="system",
-            source_type="workspace-reflection",
-            source_identity="test:standing-parity",
-            content="Standing mirror retrieval abstention alpha was self generated.",
-            metadata={"reality_class": "self_generated", "confidence": 0.2},
-            trust_tier=5,
-            access_policy={"tenant": tenant},
-        )
+    seed_evidence(
+        engine, tenant, "test", "Standing mirror retrieval abstention alpha was self generated.",
+        actor="system", source_type="workspace-reflection", source_identity="test:standing-parity",
+        metadata={"reality_class": "self_generated", "confidence": 0.2}, trust_tier=5,
+        access_policy={"tenant": tenant},
     )
 
     result = engine.retrieve("Standing mirror retrieval abstention alpha", tenant, filt={"max_trust_tier": 5})

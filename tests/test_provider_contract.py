@@ -9,8 +9,8 @@ from typing import Any
 
 import pytest
 
-from mnemosyne.models import Hit
 from mnemosyne.retrieval import HttpEmbeddingProvider, HttpReranker
+from tests.records import sample_hit
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTRACT_PATH = ROOT / "tests" / "fixtures" / "provider_contract.json"
@@ -105,15 +105,7 @@ def test_http_adapters_satisfy_shared_provider_contract(
     batch_vectors = embedding.embed_many(contract["embedding"]["batch"]["request"]["input"])
 
     hits = [
-        Hit(
-            id=f"doc-{index}",
-            kind="evidence",
-            tenant_id="contract",
-            branch="main",
-            text=document,
-            score=0.1,
-            channel="contract",
-        )
+        sample_hit(f"doc-{index}", document, 0.1, tenant_id="contract", channel="contract")
         for index, document in enumerate(contract["rerank"]["request"]["documents"])
     ]
     ranked = HttpReranker(

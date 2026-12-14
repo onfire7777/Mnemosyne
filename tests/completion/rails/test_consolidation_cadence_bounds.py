@@ -29,7 +29,7 @@ from mnemosyne.self_optimization import validate_policy_ops_bundle
 
 from .conftest import TENANT, USER, fresh_engine
 
-from mnemosyne.models import Evidence
+from tests.records import seed_evidence
 
 
 def _bundle_with_cadence(window_hours: float, updates_per_day: int) -> dict:
@@ -96,16 +96,9 @@ def _run_one_pass(worker: ConsolidationWorker, cid: str, *, step: int | None = N
 
 def test_back_to_back_consolidation_passes_are_rate_limited_to_five_steps():
     engine = fresh_engine()
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="episode",
-            content="A recurring workflow that should consolidate on a bounded cadence.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    cid = seed_evidence(
+        engine, TENANT, USER, "A recurring workflow that should consolidate on a bounded cadence.",
+        source_type="episode", trust_tier=0, access_policy={"tenant": TENANT},
     )
     worker = ConsolidationWorker(engine, gate_cases=[])
 
@@ -124,16 +117,9 @@ def test_back_to_back_consolidation_passes_are_rate_limited_to_five_steps():
 
 def test_stale_consolidation_pass_is_allowed_after_twenty_four_hours():
     engine = fresh_engine()
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="episode",
-            content="A stale workflow should consolidate even when the step count is low.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    cid = seed_evidence(
+        engine, TENANT, USER, "A stale workflow should consolidate even when the step count is low.",
+        source_type="episode", trust_tier=0, access_policy={"tenant": TENANT},
     )
     worker = ConsolidationWorker(engine, gate_cases=[])
     first = datetime(2026, 6, 23, 12, 0, tzinfo=UTC)

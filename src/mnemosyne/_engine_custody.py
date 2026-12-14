@@ -3,34 +3,67 @@
 from __future__ import annotations
 
 import copy
+import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
-from typing import Any
+from contextlib import closing
+from dataclasses import dataclass, fields, replace
+from datetime import datetime
+from functools import lru_cache
+from heapq import heappop, heappush
+from types import SimpleNamespace
+from typing import Any, Literal
 
 from mnemosyne.access_policy import (
+    AccessDecision,
+    apply_text_redactions,
+    evidence_expiry_deadline,
     may_embed_item,
+    may_read_item,
     merge_access_policies,
     validate_access_policy,
     vector_partition_for_item,
 )
 from mnemosyne.cid_lists import intern_cids
+from mnemosyne.erasure_ids import (
+    audit_custody_names, audit_source_key, build_erasure_placeholder_map, erasure_deletion_record_id,
+    redact_erased_cids, rekey_audit_custody, redact_source_audit_payload, PAGE_AUDIT_OPS,
+)
+from mnemosyne.ids import new_id, uuid_or_none
 from mnemosyne.knowledge_pages import (
+    AcyclicCustodyViolation,
+    CustodyInvalidError,
     CustodyNotFoundError,
     KnowledgePage,
     KnowledgePageConflict,
+    page_visible_to,
     render_knowledge_page_markdown,
-    verify_knowledge_page_acyclic_custody,
+    knowledge_page_sources,
+    scrub_automatic_pages,
+    validate_knowledge_page_path,
 )
-from mnemosyne.models import Relation, dt_to_json, utc_now
+from mnemosyne.mental_model_storage import cited_cids, invalidate_record, record_affected
+from mnemosyne.models import Hit, Relation, dt_to_json, iso_utc, parse_dt, utc_now
 from mnemosyne.observations import (
     Observation,
     ObservationConflict,
     compute_dynamic_standing,
     compute_independent_source_count,
+    reconcile_observation,
     verify_observation_proof_quotes,
 )
-from mnemosyne.retrieval import derived_source_cids, trim_derived_source_cids
-from mnemosyne.standing import SELF_GENERATED_CEILING
+from mnemosyne.privacy import ErasureMode
+from mnemosyne._measurements import finite_vector as _finite_vector
+from mnemosyne.retrieval import (
+    EVIDENCE_LINEAGE_KEYS,
+    EmbeddingScope,
+    derived_source_cids,
+    is_retired_summary_metadata,
+    projection_sources_readable,
+    source_embedding_partition,
+    stored_vector_stale,
+    trim_derived_source_cids,
+)
+from mnemosyne.standing import SELF_GENERATED_CEILING, standing_erasure_cascade_report
 
 
 def _int_or_default(value: Any, *, default: int) -> int:
@@ -41,7 +74,7 @@ def _int_or_default(value: Any, *, default: int) -> int:
 
 
 def metadata_source_cids(metadata: Mapping[str, Any]) -> set[str]:
-    sources, _ = derived_source_cids({"metadata": dict(metadata or {})})
+    sources, _ = derived_source_cids({"metadata": metadata})
     return set(sources)
 
 
@@ -100,65 +133,169 @@ def derived_evidence_forget_plan(
     *,
     legal_blind: bool = False,
     source_types: Mapping[str, str] | None = None,
+    byte_keys: bool = False,
 ) -> tuple[list[str], dict[str, dict[str, Any]]]:
     """Compute transitive derived-evidence erasure and surviving-source metadata trims."""
-    candidate_list = [(str(item_cid), dict(meta or {})) for item_cid, meta in candidates]
+    # Walk in storage order. Only revisit earlier dependents when a parent disappears.
+    # A heap keeps the original sweep order of the public erasure receipt even for cycles.
+    types = source_types or {}
     affected = {cid}
-    erased_cids: list[str] = []
-    retained: dict[str, dict[str, Any]] = {}
-    changed = True
-    while changed:
-        changed = False
-        for candidate_cid, metadata in candidate_list:
-            if candidate_cid in affected:
-                continue
-            sources = metadata_source_cids(metadata)
-            if not affected.intersection(sources):
-                continue
-            surviving_sources = sources - affected
+    malformed: set[str] = set()
+    aliases: dict[str, str] = {}
+    erased = []
+    retained = {}
+    children: dict[str, list[int]] = {}
+    waiting: list[tuple[str, Mapping[str, Any]]] = []
+    remaining: list[int] = []
+    pending: list[tuple[int, int]] = []
+
+    def revoke(key, metadata, has_support, sweep, position):
+        # Verbatim digests and jointly ratified proposals cannot lose even one input.
+        if has_support and not legal_blind and key not in malformed and types.get(key) != "ratified-proposal":
             summary = metadata.get("summary")
-            # A session digest quotes its turns verbatim: trimming its lineage would keep the erased words.
-            verbatim = isinstance(summary, Mapping) and summary.get("kind") == "session_digest"
-            # A ratified proposal quotes one source and is vouched for by the other: losing either erases it.
-            joint = (source_types or {}).get(candidate_cid) == "ratified-proposal"
-            if surviving_sources and not legal_blind and not verbatim and not joint:
-                retained[candidate_cid] = trim_metadata_source_cids(
-                    metadata,
-                    affected,
-                    source_type=(source_types or {}).get(candidate_cid, ""),
-                )
+            if not (isinstance(summary, Mapping) and summary.get("kind") == "session_digest"):
+                retained[key] = metadata
+                return
+        affected.add(key)
+        erased.append(key)
+        retained.pop(key, None)
+        for index in children.pop(key, ()):
+            remaining[index] -= 1
+            heappush(pending, (sweep + (index <= position), index))
+
+    for item, metadata in candidates:
+        key = str(item)
+        parents, valid = derived_source_cids({"metadata": metadata}, for_erasure=True)
+        if key in affected or not parents:
+            continue
+        if not valid:
+            malformed.add(key)
+        sources = set(parents)
+        if byte_keys:
+            # PostgreSQL stores binary ids but historical JSON can cite the same
+            # bytes in upper case or with a cidv1 prefix. Count that parent once.
+            for parent in parents:
+                raw = cid_bytes_or_none(parent)
+                if raw is not None and (canonical := raw.hex()) != parent:
+                    aliases[parent] = canonical
+                    sources.discard(parent)
+                    sources.add(canonical)
+        if not affected.isdisjoint(sources):
+            sources.difference_update(affected)
+            revoke(key, metadata, bool(sources), 0, len(waiting))
+            if key in affected:
                 continue
-            affected.add(candidate_cid)
-            retained.pop(candidate_cid, None)
-            erased_cids.append(candidate_cid)
-            changed = True
-    return erased_cids, retained
+        for parent in sources:
+            children.setdefault(parent, []).append(len(waiting))
+        waiting.append((key, metadata))
+        remaining.append(len(sources))
+    while pending:
+        sweep, index = heappop(pending)
+        key, metadata = waiting[index]
+        if key not in affected:
+            revoke(key, metadata, remaining[index] > 0, sweep, index)
+    if aliases and retained:
+        affected.update(alias for alias, parent in aliases.items() if parent in affected)
+    return erased, {key: trim_metadata_source_cids(meta, affected, source_type=types.get(key, ""))
+                    for key, meta in retained.items()}
 
 
-def derived_evidence_forget_plan_bytes(
-    cid: str,
-    candidates: Iterable[tuple[bytes, Mapping[str, Any]]],
-    *,
-    legal_blind: bool = False,
-    source_types: Mapping[str, str] | None = None,
-    bytes_to_cid: Callable[[bytes | memoryview], str],
-) -> tuple[list[bytes], list[str], dict[bytes, dict[str, Any]]]:
-    """Byte-keyed adapter for PostgresEngine backwards compatibility."""
-    by_cid: dict[str, bytes] = {}
-    str_candidates: list[tuple[str, Mapping[str, Any]]] = []
-    for raw_bytes, metadata in candidates:
-        cand_cid = bytes_to_cid(raw_bytes)
-        by_cid[cand_cid] = raw_bytes
-        str_candidates.append((cand_cid, metadata))
-    erased_cids, retained_by_cid = derived_evidence_forget_plan(
-        cid,
-        str_candidates,
-        legal_blind=legal_blind,
-        source_types=source_types,
+def prepare_evidence_erasure(
+    cid: str, candidates: Iterable[tuple[str, dict, str]], mode: ErasureMode, requested_by: str,
+    *, byte_keys: bool = False,
+):
+    """Plan cascades and audit exactly the records changed, in storage order."""
+    rows, types = {}, {}
+    for key, metadata, source_type in candidates:
+        if isinstance(metadata, dict) and not EVIDENCE_LINEAGE_KEYS.isdisjoint(metadata):
+            rows[key], types[key] = metadata, source_type
+    erased, retained = derived_evidence_forget_plan(
+        cid, rows.items(), legal_blind=mode is ErasureMode.HARD_DELETE_LEGAL and requested_by == "legal",
+        source_types=types, byte_keys=byte_keys,
     )
-    erased_bytes = [by_cid[item] for item in erased_cids]
-    retained_bytes = {by_cid[item]: meta for item, meta in retained_by_cid.items()}
-    return erased_bytes, erased_cids, retained_bytes
+    cascade = standing_erasure_cascade_report(
+        source_cid=cid, erasure_mode=mode.value, affected_cids={cid, *erased, *retained},
+        erased_derived_cids=erased,
+        retained_metadata_by_cid={key: {**meta, "source_type": types[key]} for key, meta in retained.items()},
+        metadata_by_cid={key: {**rows[key], "source_type": types[key]} for key in (*erased, *retained)},
+    )
+    return erased, retained, cascade
+
+
+class ErasureLog:
+    """Keep one set of placeholders per hard delete. The caller gets the original propagation report."""
+
+    def __init__(self, tenant, owner, cid, affected, propagated, branch, mode):
+        self.affected = affected
+        self.branch = branch
+        self.projections = {ident for key in (
+            "retracted_assertions", "trimmed_assertions", "expired_relations", "trimmed_relations",
+            "retracted_preferences", "trimmed_preferences",
+        ) for ident in propagated[key]}
+        self.observations = set(propagated["retracted_observations"])
+        self.pages = set(propagated["erased_knowledge_pages"])
+        self.record_cid = self.target = cid
+        self.propagated = propagated
+        self.placeholders = {}
+        if mode is ErasureMode.HARD_DELETE_LEGAL:
+            self.placeholders = build_erasure_placeholder_map(affected, tenant)
+            self.propagated = redact_erased_cids(propagated, self.placeholders)
+            self.target = self.placeholders[cid]
+            self.record_cid = erasure_deletion_record_id(cid, tenant, owner or "")
+
+    def audit_keys(self):
+        """Lossless prefilter for small cascades of hex IDs. Otherwise inspect the full history.
+
+        SQL stores must also inspect escaped JSON and normalize whitespace and case
+        for byte-key aliases. The parsed record always decides whether to redact.
+        """
+        keys = self.affected | self.projections | self.observations | self.pages
+        if len(keys) > 12 or any(not isinstance(k, str) or not k or k.strip("0123456789abcdefABCDEF-") for k in keys):
+            return ()
+        return tuple(k.lower() for k in keys)
+
+    def scrub(self, row):
+        diff = row.get("diff") or {}
+        original = diff.get("_migrated_record")
+        event = original if isinstance(original, Mapping) else row
+        op = event.get("op", "")
+        if op == "forget" or event.get("branch", self.branch) != self.branch or diff.get("branch", self.branch) != self.branch:
+            return row
+        target = str(event.get("target_id") or diff.get("target_id") or "")
+        if op in PAGE_AUDIT_OPS:
+            hit = event.get("page_id", target) in self.pages
+        elif "observation" in op:
+            hit = event.get("observation_id", target) in self.observations
+        elif op.startswith("append_evidence") or op in {
+            "update_evidence_metadata", "backfill_evidence_privacy", "retier_evidence_trust",
+        }:
+            hit = audit_source_key(target, self.affected) in self.affected
+        else:
+            hit = target in self.projections
+        if hit and ("observation" in op or op in PAGE_AUDIT_OPS):
+            fields = ("subject", "topic", "title", "path", "reason")
+            if any(key in row for key in fields):
+                row = {key: value for key, value in row.items() if key not in fields}
+        # Local observations can have just envelope fields, with no previous payload.
+        if not diff and "observation_id" in row:
+            return row if row.get("diff") == {} else {**row, "diff": {}}
+        clean = redact_source_audit_payload(diff, self.affected, target_affected=hit, branch=self.branch)
+        return row if clean is diff or clean == row.get("diff") else {**row, "diff": clean}
+
+    def redact(self, row, *, audit=False):
+        cleaned = self.scrub(row) if audit else row
+        if not self.placeholders:
+            return cleaned
+        redacted = redact_erased_cids(cleaned, self.placeholders, rekey=new_id)
+        # Erasing a working snapshot also erases the evidence list used to identify its digests.
+        if cleaned is not row and audit_custody_names(row, self.placeholders):
+            redacted = rekey_audit_custody(redacted, new_id())
+        return row if redacted == row else redacted
+
+    def entry(self, tenant, actor, mode):
+        return {"id": new_id(), "tenant_id": tenant, "evidence_cid": self.record_cid,
+                "requested_by": actor, "erasure_mode": mode.value, "propagated": self.propagated,
+                "at": utc_now().isoformat()}
 
 
 def relation_windows_overlap(left: Relation, right: Relation) -> bool:
@@ -203,7 +340,9 @@ def merge_relation_overlap_component(
     union_sources: Callable[[Any, Any], list[Any]] | None = None,
 ) -> tuple[Relation | None, list[Relation]]:
     """Fold every transitively overlapping peer into one deterministic winner."""
-    remaining = sorted(peers, key=lambda item: (item.valid_from, item.id))
+    # A later expiry or a different justification cannot stand in for the older edge.
+    remaining = sorted((p for p in peers if p.status == incoming.status and p.expired_at == incoming.expired_at
+                        and p.justification_id == incoming.justification_id), key=lambda item: (item.valid_from, item.id))
     component: list[Relation] = []
     expanded = copy.deepcopy(incoming)
     while remaining:
@@ -400,6 +539,8 @@ def normalize_observation_arg(
             else observation_or_tenant
         )
         tenant_id = obs.tenant_id
+    if obs.tenant_id != tenant_id:
+        raise ValueError("tenant_id does not match the record")
     if branch == "main" and getattr(obs, "branch", None):
         branch = obs.branch
     else:
@@ -411,15 +552,341 @@ def observation_cited_cids(obs: Observation) -> list[str]:
     return list(dict.fromkeys([*obs.source_evidence_cids, *(q.cid for q in obs.proof_quotes)]))
 
 
+def _visible_projection(
+    engine: Any, item: Any, context: Mapping[str, Any], *, management: bool = False,
+) -> bool:
+    if (item is None or item.tenant_id != context["tenant_id"]
+            or not page_visible_to(item.user_id, context.get("user_id"))
+            or item.trust_tier > int(context.get("max_trust_tier", engine.policy.max_trust_tier))):
+        return False
+    # An owner can inspect history. Search and indirect citations still require live rows.
+    status = item.status
+    if management and (
+        (isinstance(item, KnowledgePage) and status in {"draft", "archived", "retired", "stale"})
+        or (isinstance(item, Observation) and status in {"superseded", "retracted", "contested"})
+    ):
+        status = "active"
+    decision = may_read_item(
+        item_tenant_id=item.tenant_id, sensitivity=item.sensitivity, access_policy=item.access_policy,
+        context=context, policy_max_sensitivity=engine.policy.max_sensitivity, status=status,
+    )
+    return decision.allowed and not decision.redacted
+
+
+def _readable_citations(
+    engine: Any, context: Mapping[str, Any], branch: str, direct: Sequence[str],
+    observations: Sequence[str] = (), assertions: Sequence[str] = (), *, embedding: EmbeddingScope | None = None,
+) -> list[str] | None:
+    """Resolve both layers before scoring or disclosure. None means a denied dependency."""
+    tenant = context["tenant_id"]
+    sources = list(direct)
+    for oid in observations:
+        obs = engine.observation_get(tenant, oid, branch=branch, validate_custody=False)
+        if not _visible_projection(engine, obs, context):
+            return None
+        if embedding is not None:
+            embedding.include(obs)
+        sources.extend(observation_cited_cids(obs))
+    for aid in assertions:
+        fact = engine._get_projection_for_adapter(tenant, branch, "assertion", aid)
+        if not _visible_projection(engine, fact, context):
+            return None
+        if embedding is not None:
+            embedding.include(fact)
+        sources.extend(fact.source_evidence_cids)
+    if not projection_sources_readable(
+        engine, sources, tenant_id=tenant, branch=branch, filt=context, policy=engine.policy, embedding=embedding,
+    ):
+        return None
+    return list(dict.fromkeys(sources))
+
+
+def projection_readable(
+    engine: Any, item: Any, context: Mapping[str, Any], branch: str, *, management: bool = False,
+) -> bool:
+    if not _visible_projection(engine, item, context, management=management):
+        return False
+    if isinstance(item, KnowledgePage):
+        return _readable_citations(
+            engine, context, branch, item.source_evidence_cids,
+            item.source_observation_ids, item.source_assertion_ids,
+        ) is not None
+    if isinstance(item, Observation):
+        cids = observation_cited_cids(item)
+    elif hasattr(item, "evidence_ids"):  # Working items always cite evidence on main.
+        cids = item.evidence_ids
+        branch = "main"
+    else:
+        cids = item.source_evidence_cids
+    return _readable_citations(engine, context, branch, cids) is not None
+
+
+def readable_projections(
+    engine: Any, method: Callable[..., list[Any]] | None, context: Mapping[str, Any],
+    branch: str, limit: int, *, management: bool = False, **filters: Any,
+) -> list[Any]:
+    """Fill the requested window after access checks. Expand only if denied rows took slots."""
+    if method is None or limit <= 0:
+        return []
+    size = limit
+    while True:
+        rows = method(context["tenant_id"], user_id=context["user_id"], branch=branch, limit=size, **filters)
+        visible = []
+        for item in rows:
+            if projection_readable(engine, item, context, branch, management=management):
+                visible.append(item)
+                if len(visible) == limit:
+                    return visible
+        if len(rows) < size:
+            return visible
+        size *= 2
+
+
+def citation_ids(row: Mapping[str, Any], field: str) -> list[str]:
+    """Represent malformed references as an unresolved dependency, never a free-standing row."""
+    values = row.get(field, ())
+    if not isinstance(values, (list, tuple)) or any(not isinstance(v, str) or not v.strip() for v in values):
+        return [""]
+    return list(values)
+
+
+def direct_citations(row: Mapping[str, Any]) -> list[str]:
+    cids = citation_ids(row, "source_evidence_cids")
+    quotes = row.get("proof_quotes", ())
+    if not isinstance(quotes, (list, tuple)):
+        return [""]
+    for quote in quotes:
+        if not isinstance(quote, Mapping):
+            return [""]
+        cid = quote.get("cid") or quote.get("source_evidence_cid")
+        if not isinstance(cid, str) or not cid.strip():
+            return [""]
+        cids.append(cid)
+    return list(dict.fromkeys(cids)) if quotes else cids
+
+
+def synthesized_candidate(
+    engine: Any, row: Mapping[str, Any], kind: Literal["observation", "knowledge_page"],
+    context: Mapping[str, Any], branch: str, max_trust: int, max_sensitivity: int,
+    fallback_id: str = "",
+) -> tuple[Hit, AccessDecision] | None:
+    """Build the same scoped, source-backed candidate for all storage and search routes."""
+    tenant = context["tenant_id"]
+    status = str(row.get("status") or "active")
+    trust = int(row.get("trust_tier") or 0)
+    sensitivity = int(row.get("sensitivity") or 0)
+    if (status != "active" or trust > max_trust or sensitivity > max_sensitivity
+            or not page_visible_to(row.get("user_id"), context.get("user_id"))):
+        return None
+    policy = row.get("access_policy")
+    decision = may_read_item(
+        item_tenant_id=tenant, sensitivity=sensitivity, access_policy=policy,
+        context=context, policy_max_sensitivity=engine.policy.max_sensitivity, status=status,
+    )
+    if not decision.allowed:
+        return None
+    scope = EmbeddingScope()
+    cids = _readable_citations(
+        engine, context, branch, direct_citations(row), row.get("source_observation_ids") or (),
+        row.get("source_assertion_ids") or (), embedding=scope,
+    )
+    if cids is None:
+        return None
+    metadata: dict[str, Any]
+    if kind == "observation":
+        item_id = str(row.get("observation_id") or fallback_id)
+        subject, topic = str(row.get("subject") or ""), str(row.get("topic") or "")
+        raw = str(row.get("content") or f"{subject} {topic}".strip())
+        metadata = {
+            "subject": "" if decision.redacted else subject,
+            "topic": "" if decision.redacted else topic,
+            "standing": float(row.get("standing") or 0.51),
+            "salience": float(row.get("salience") or 0.5),
+            "contradiction_history": [] if decision.redacted else list(row.get("contradiction_history") or []),
+        }
+    else:
+        item_id = str(row.get("page_id") or fallback_id)
+        title, body = str(row.get("title") or ""), str(row.get("content_markdown") or "")
+        raw = f"{title}\n{body}".strip() if title and body else (title or body)
+        metadata = {
+            "page_id": item_id,
+            "path": "" if decision.redacted else str(row.get("path") or ""),
+            "title": "" if decision.redacted else title,
+            "version": int(row.get("version") or 1),
+            "tags": [] if decision.redacted else list(row.get("tags") or []),
+        }
+    text, privacy = apply_text_redactions(raw, policy, decision)
+    metadata.update(
+        status=status, memory_type=kind, privacy=privacy,
+        embedding_partition=scope.for_item(sensitivity, policy),
+    )
+    for key in ("created_at", "updated_at"):
+        stamp = row.get(key)
+        metadata[key] = iso_utc(stamp) if isinstance(stamp, datetime) else str(stamp or "")
+    return Hit(
+        id=item_id, kind=kind, tenant_id=tenant, branch=branch, text=text, score=0.0, channel="candidate",
+        provenance=cids, trust_tier=trust, sensitivity=sensitivity, metadata=metadata,
+    ), decision
+
+
+# This is the complete evidence projection needed for quote checks and independent-source counts.
+OBSERVATION_SOURCES = "cid, actor, source_identity, session_id, content, metadata, erased, retired_at"
+
+
+def observation_source(row, cid: str, *, postgres=False):
+    metadata = (row["metadata"] or {}) if postgres else json.loads(row["metadata"])
+    session = row["session_id"]
+    if postgres and session:
+        session = str(metadata.get("_external_session_id") or session)
+    return SimpleNamespace(cid=cid, actor=row["actor"], source_identity=row["source_identity"], session_id=session,
+                           content=row["content"] or "", metadata=metadata, erased=bool(row["erased"]),
+                           retired_at=row["retired_at"])
+
+
+def observation_changes(incoming, existing, load_sources):
+    """Prepare both sides of a correction against one view of their evidence."""
+    ids = observation_cited_cids(incoming)
+    if existing:
+        ids.extend(observation_cited_cids(existing))
+    sources = load_sources(list(dict.fromkeys(ids))) if ids else {}
+    erased = {cid for cid, row in sources.items() if row is not None and row.erased}
+    items = []
+    conflict = False
+    if existing:
+        incoming, conflict = reconcile_observation(existing, incoming, evidence_getter=sources.get)
+        if conflict:
+            if incoming.observation_id == existing.observation_id:
+                incoming.observation_id = new_id()
+            existing.status = "superseded"
+            existing.superseded_by = incoming.observation_id
+            items.append(existing)
+    items.append(incoming)
+    for item in items:
+        prepare_observation_for_upsert(item, sources.get, erased)
+    return items, conflict
+
+
+def revise_observation(obs: Observation, old, expected: int | None, *, embedded: bool) -> bool:
+    """Assign a version under the write lock and tell the store whether to discard its vector."""
+    current = int(old["version"]) if old else 0
+    if expected is not None and expected != current:
+        raise ObservationConflict(f"Version conflict: expected {expected}, got {current}")
+    if old is None:
+        obs.version = obs.version or 1
+        return False
+    obs.version = current + 1
+    obs.created_at = parse_dt(old["created_at"]) or utc_now()
+    obs.updated_at = utc_now()
+    if not embedded:
+        return False
+    fields = {k: json.loads(old[k]) if isinstance(old[k], str) else old[k]
+              for k in ("access_policy", "source_evidence_cids", "proof_quotes")}
+    return (obs.content != old["content"] or obs.user_id != old["user_id"] or obs.status != "active"
+            or obs.sensitivity > old["sensitivity"] or obs.access_policy != fields["access_policy"]
+            or set(observation_cited_cids(obs)) != set(direct_citations(fields)))
+
+
+_OBSERVATION_KEYS = ("tenant_id", "branch", "observation_id", "created_at")
+_OBSERVATION_COLUMNS = tuple(f.name for f in fields(Observation) if f.name not in _OBSERVATION_KEYS)
+_OBSERVATION_FIELDS = _OBSERVATION_KEYS + _OBSERVATION_COLUMNS
+_PAGE_FIELDS = tuple(f.name for f in fields(KnowledgePage))
+OBSERVATION_SELECT = ", ".join(_OBSERVATION_FIELDS)
+PAGE_SELECT = ", ".join(_PAGE_FIELDS)
+
+
+def projection_from_row(row, cls, tenant=None, *, maintenance=None):
+    """Decode persisted model fields, excluding private database ids and ranking vectors."""
+    page = cls is KnowledgePage
+    names = _PAGE_FIELDS if page else _OBSERVATION_FIELDS
+    if not isinstance(row, dict):  # SQLite stores structured values as text.
+        row = dict(row)
+    data = {name: row[name] for name in names if name in row}
+    data["tenant_id"] = tenant or str(row.get("tenant_name") or row["tenant_id"])
+    data["user_id"] = str(row.get("user_id") or "")
+    for name in ("created_at", "updated_at"):
+        data[name] = parse_dt(row.get(name)) or utc_now()
+    if page:
+        if maintenance is not None:
+            data["maintenance"] = maintenance
+        elif isinstance(data.get("maintenance"), str):
+            data["maintenance"] = json.loads(data["maintenance"])
+        else:
+            data["maintenance"] = dict(data.get("maintenance") or {})
+        arrays = ("source_evidence_cids", "source_observation_ids", "source_assertion_ids", "tags")
+    else:
+        data["last_accessed_at"] = parse_dt(row.get("last_accessed_at"))
+        data["freshness_watermark"] = dt_to_json(row.get("freshness_watermark"))
+        arrays = ("source_evidence_cids", "proof_quotes", "contradiction_history")
+    for name in arrays:
+        value = row.get(name)
+        data[name] = json.loads(value) if isinstance(value, str) else list(value or ())
+    policy = row.get("access_policy")
+    data["access_policy"] = json.loads(policy) if isinstance(policy, str) else dict(policy or {})
+    return cls(**data)
+
+
+@lru_cache
+def _observation_sql(postgres, update, clear):
+    slot = "%s" if postgres else "?"
+    if not update:
+        names = _OBSERVATION_FIELDS
+        return f"INSERT INTO observations ({', '.join(names)}) VALUES ({', '.join([slot] * len(names))})"
+    assignments = [f"{name} = {slot}" for name in _OBSERVATION_COLUMNS]
+    assignments.extend(f"{name} = NULL" for name in clear)
+    return (f"UPDATE observations SET {', '.join(assignments)} "
+            f"WHERE tenant_id = {slot} AND branch = {slot} AND observation_id = {slot}")
+
+
+def write_observations(cur, tenant, obs, *, reconcile, expected, postgres, load_sources, decode, encode, audit):
+    """The caller holds the tenant write lock and owns commit or rollback, including audit rows."""
+    def lookup(where, args):
+        sql = "SELECT * FROM observations WHERE tenant_id = ? AND branch = ? AND " + where
+        return cur.execute(sql.replace("?", "%s") + " FOR UPDATE" if postgres else sql,
+                           (tenant, obs.branch, *args)).fetchone()
+
+    existing = None
+    if reconcile:
+        row = lookup("subject = ? AND topic = ? AND user_id = ? AND status = 'active'",
+                     (obs.subject, obs.topic, obs.user_id))
+        if row:
+            existing = decode(row)
+    items, conflict = observation_changes(obs, existing, load_sources)
+    for item in items:
+        old = lookup("observation_id = ?", (item.observation_id,))
+        vectors = tuple(name for name in ("embedding", "embedding_space") if old and name in old.keys())
+        clear = vectors if revise_observation(item, old, expected, embedded=any(old[k] is not None for k in vectors)) else ()
+        data = item.to_dict()
+        for key in ("access_policy", "proof_quotes", "contradiction_history"):
+            data[key] = encode(data[key])
+        if postgres:
+            for key in ("freshness_watermark", "last_accessed_at", "updated_at", "created_at"):
+                data[key] = parse_dt(data[key])
+        else:
+            data["source_evidence_cids"] = encode(data["source_evidence_cids"])
+            data["freshness_watermark"] = dt_to_json(item.freshness_watermark)
+        values = [data[name] for name in _OBSERVATION_COLUMNS]
+        keys = [tenant, item.branch, item.observation_id]
+        args = [*values, *keys] if old else [*keys, data["created_at"], *values]
+        cur.execute(_observation_sql(postgres, old is not None, clear), args)
+        audit(cur, tenant, item.user_id, "upsert_observation", item.observation_id,
+              {"op": "update" if old else "create", "version": item.version, "branch": item.branch,
+               "subject": item.subject, "topic": item.topic},
+              source=item.user_id, trust_tier=item.trust_tier)
+    saved = items[-1]
+    if existing:
+        audit(cur, tenant, obs.user_id or "system", "observation_reconcile", saved.observation_id,
+              {"is_contradiction": conflict, "status": saved.status}, source="reconcile")
+    return saved, conflict
+
+
 def prepare_observation_for_upsert(
     obs: Observation, get_evidence: Callable[[str], Any], erased: Iterable[str] = ()
 ) -> Observation:
     # ``erased``: cited cids tombstoned on the target branch. A stale copy citing one lands as forget's blank.
     erase_observation_for_sources(obs, set(erased))
     verify_observation_proof_quotes(obs, get_evidence)
-    ev_rows = [get_evidence(cid) for cid in obs.source_evidence_cids]
     obs.independent_source_count = compute_independent_source_count(
-        r for r in ev_rows if r is not None
+        row for cid in obs.source_evidence_cids if (row := get_evidence(cid)) is not None
     )
     obs.standing = compute_dynamic_standing(
         independent_source_count=obs.independent_source_count,
@@ -433,7 +900,7 @@ def prepare_observation_for_upsert(
 def observation_lost_custody(
     obs: Observation, get_evidence: Callable[[str], Any]
 ) -> bool:
-    for cid in obs.source_evidence_cids:
+    for cid in observation_cited_cids(obs):
         ev = get_evidence(cid)
         if (
             ev is None
@@ -448,15 +915,21 @@ def observation_lost_custody(
 CUSTODY_RETRACTED_STANDING = min(SELF_GENERATED_CEILING, 0.20)
 
 
-def retract_observation_for_custody(obs: Observation) -> dict[str, Any]:
-    obs.status = "retracted"
-    obs.standing = CUSTODY_RETRACTED_STANDING
-    obs.updated_at = utc_now()
-    return {
-        "reason": "transitive_custody_erasure",
-        "status": "retracted",
-        "standing": obs.standing,
-    }
+def retract_observation_sql(cur, tenant, obs, actor, reason, custody, *, audit, postgres=False, clear=None):
+    """A late read must never retract a newer observation."""
+    if clear is None:
+        clear = ", embedding = NULL, embedding_space = NULL"
+    sql = (f"UPDATE observations SET status = 'retracted', standing = ?, version = ?, updated_at = ?{clear} "
+           "WHERE tenant_id = ? AND branch = ? AND observation_id = ? AND version = ?")
+    cur.execute(sql.replace("?", "%s") if postgres else sql,
+                (obs.standing, obs.version, obs.updated_at if postgres else dt_to_json(obs.updated_at),
+                 tenant, obs.branch, obs.observation_id, obs.version - 1))
+    if not cur.rowcount:
+        return False
+    audit(cur, tenant, actor, "retract_observation", obs.observation_id,
+          {"reason": reason, "standing": obs.standing, "status": obs.status, "version": obs.version},
+          source="transitive_custody" if custody else actor)
+    return True
 
 
 def erase_observation_for_sources(obs: Observation, affected_cids: set[str]) -> bool:
@@ -481,35 +954,223 @@ def erase_observation_for_sources(obs: Observation, affected_cids: set[str]) -> 
     return True
 
 
+def cid_bytes_or_none(cid: str | None) -> bytes | None:
+    if not cid or not isinstance(cid, str):
+        return None
+    try:
+        return bytes.fromhex(cid.removeprefix("cidv1:"))
+    except ValueError:
+        return None
+
+
+def projection_impact(changed: set[str], projections, load_metadata) -> set[str]:
+    """Follow only the sources of existing projections. A summary can itself cite another summary."""
+    affected = set(changed)
+    pending = {cid for record in projections for cid in cited_cids(record)} - affected
+    seen = set(affected)
+    children = {}
+    while pending:
+        seen.update(pending)
+        rows = load_metadata(pending)
+        current, pending = pending, set()
+        for cid in current:
+            parents, valid = derived_source_cids({"metadata": rows.get(cid)})
+            if not valid or cid not in rows:
+                affected.add(cid)  # Missing or corrupt lineage cannot keep a stored answer live.
+            for parent in parents:
+                children.setdefault(parent, []).append(cid)
+                if parent not in seen:
+                    pending.add(parent)
+    stack = list(affected)
+    while stack:
+        for child in children.pop(stack.pop(), ()):
+            if child not in affected:
+                affected.add(child)
+                stack.append(child)
+    return affected
+
+
+def _projection_metadata(cur, tenant, branch, ids, postgres):
+    if postgres:
+        keys = {raw: cid for cid in ids if (raw := cid_bytes_or_none(cid)) is not None}
+        cur.execute("SELECT cid, metadata FROM evidence WHERE tenant_id = %s AND branch = %s AND NOT erased "
+                    "AND cid = ANY(%s::bytea[])", (tenant, branch, list(keys)))
+        return {keys[bytes(row["cid"])]: row["metadata"] for row in cur}
+    cur.execute("SELECT cid, metadata FROM evidence WHERE tenant_id = ? AND branch = ? AND erased = 0 "
+                "AND cid IN (SELECT value FROM json_each(?))", (tenant, branch, json.dumps(list(ids))))
+    return {row["cid"]: json.loads(row["metadata"]) for row in cur}
+
+
+def _overlaps(column: str, postgres: bool) -> str:
+    if postgres:
+        return f"{column} && %s::text[]"
+    return f"EXISTS (SELECT 1 FROM json_each({column}) WHERE value IN (SELECT value FROM json_each(?)))"
+
+
+def erase_observations_sql(cur, tenant, branch, cids, *, postgres=False, clear=", embedding = NULL, embedding_space = NULL"):
+    """Revoke direct and proof-only dependents in every state. Do not read unrelated vectors or text."""
+    cited = _overlaps("source_evidence_cids", postgres)
+    if postgres:
+        proof = ("EXISTS (SELECT FROM jsonb_array_elements(proof_quotes) "
+                 "WHERE COALESCE(NULLIF(value->>'cid', ''), value->>'source_evidence_cid') = ANY(%s::text[]))")
+        refs = list(cids)
+        cur.execute(
+            "UPDATE observations SET status = 'retracted', standing = 0.0, subject = '[erased]', topic = 'erased', "
+            "content = '[erased]', proof_quotes = '[]', contradiction_history = '[]', source_evidence_cids = '{}', "
+            f"independent_source_count = 0, version = version + 1, updated_at = now(){clear} "
+            f"WHERE tenant_id = %s AND branch = %s AND ({cited} OR {proof}) RETURNING observation_id",
+            (tenant, branch, refs, refs),
+        )
+        return [row["observation_id"] for row in cur.fetchall()]
+    proof = ("EXISTS (SELECT 1 FROM json_each(proof_quotes) WHERE "
+             "COALESCE(NULLIF(json_extract(value, '$.cid'), ''), json_extract(value, '$.source_evidence_cid')) "
+             "IN (SELECT value FROM json_each(?)))")
+    refs = json.dumps(list(cids))
+    cur.execute(
+        f"SELECT observation_id FROM observations WHERE tenant_id = ? AND branch = ? AND ({cited} OR {proof}) ORDER BY rowid",
+        (tenant, branch, refs, refs),
+    )
+    ids = [row["observation_id"] for row in cur.fetchall()]
+    erase_observation_ids_sqlite(cur, tenant, branch, ids)
+    return ids
+
+
+def erase_observation_ids_sqlite(cur, tenant, branch, ids):
+    if ids:
+        cur.execute(
+            "UPDATE observations SET status = 'retracted', standing = 0.0, subject = '[erased]', topic = 'erased', "
+            "content = '[erased]', proof_quotes = '[]', contradiction_history = '[]', source_evidence_cids = '[]', "
+            "independent_source_count = 0, version = version + 1, updated_at = ?, embedding = NULL, embedding_space = NULL "
+            "WHERE tenant_id = ? AND branch = ? AND observation_id IN (SELECT value FROM json_each(?))",
+            (dt_to_json(utc_now()), tenant, branch, json.dumps(ids)),
+        )
+
+
+def _manual_page_dependencies(cids, propagated):
+    return {
+        "source_evidence_cids": cids,
+        "source_observation_ids": set(propagated["retracted_observations"]),
+        "source_assertion_ids": set(propagated["retracted_assertions"]).union(propagated["trimmed_assertions"]),
+    }
+
+
+def erase_pages_sql(cur, tenant, branch, cids, propagated=None, *, models=False, postgres=False,
+                    clear=", embedding = NULL, embedding_space = NULL"):
+    """Read only the link graph for automatic pages or matching hand-written pages' references."""
+    if not cids:
+        return
+    automatic = propagated is None
+    slot = "%s" if postgres else "?"
+    scope = f"tenant_id = {slot} AND branch = {slot}"
+    answers = []
+    if models:
+        lock = " FOR UPDATE" if postgres else ""
+        cur.execute(f"SELECT record FROM mental_models WHERE {scope}{lock}", (tenant, branch))
+        answers = [r["record"] if postgres else json.loads(r["record"]) for r in cur]
+    schema = "maintenance->>'schema'" if postgres else "json_extract(maintenance, '$.schema')"
+    condition = f"COALESCE({schema}, '') {'=' if automatic else '<>'} 'mnemosyne.automatic-knowledge/v1'"
+    args = [tenant, branch]
+    if automatic:
+        fields = ["source_evidence_cids", "maintenance"]
+    else:
+        dependencies = _manual_page_dependencies(cids, propagated)
+        fields = list(dependencies)
+        filters = []
+        for name, ids in dependencies.items():
+            if ids:
+                filters.append(_overlaps(name, postgres))
+                args.append(list(ids) if postgres else json.dumps(list(ids)))
+        condition += " AND (" + " OR ".join(filters) + ")"
+    order = "FOR UPDATE" if postgres else "ORDER BY rowid"
+    cur.execute(f"SELECT page_id, path, status, version, {', '.join(fields)} FROM knowledge_pages "
+                f"WHERE {scope} AND {condition} {order}", args)
+    rows = [dict(row) for row in cur.fetchall()]
+    if not postgres:
+        for row in rows:
+            for name in fields:
+                row[name] = json.loads(row[name])
+    if automatic:
+        cids = projection_impact(cids, [*rows, *answers],
+                                 lambda ids: _projection_metadata(cur, tenant, branch, ids, postgres))
+        for record in answers:
+            if record_affected(record, cids):
+                saved = invalidate_record(record)
+                data = "%s::jsonb" if postgres else "?"
+                cur.execute(f"UPDATE mental_models SET version = {slot}, record = {data} "
+                            f"WHERE {scope} AND model_id = {slot}",
+                            (saved["version"], json.dumps(saved), tenant, branch, saved["model_id"]))
+        pages = scrub_automatic_pages(rows, cids)
+    else:
+        pages = erase_manual_knowledge_pages(rows, cids, propagated)
+    if not pages:
+        return
+    if automatic:
+        _erase_topic_receipts(cur, tenant, branch, [p["page_id"] for p in pages], postgres)
+    clock = "now()" if postgres else "?"
+    metadata = "%s::jsonb" if postgres else "?"
+    sql = (f"UPDATE knowledge_pages SET title = {slot}, path = {slot}, content_markdown = '', maintenance = {metadata}, "
+           f"source_evidence_cids = {slot}, source_observation_ids = {slot}, source_assertion_ids = {slot}, "
+           f"version = {slot}, status = {slot}, updated_at = {clock}{clear} WHERE {scope} AND page_id = {slot}")
+    for page in pages:
+        sources = [page[name] for name in ("source_evidence_cids", "source_observation_ids", "source_assertion_ids")]
+        if not postgres:
+            sources = [json.dumps(values, separators=(",", ":")) for values in sources]
+        cur.execute(sql, (page["title"], page["path"], json.dumps(page["maintenance"]), *sources,
+                          page["version"], page["status"], *(() if postgres else (page["updated_at"],)),
+                          tenant, branch, page["page_id"]))
+        if not automatic:
+            propagated["erased_knowledge_pages"].append(page["page_id"])
+
+
+def _erase_topic_receipts(cur, tenant, branch, ids, postgres):
+    """Remove title and path when source links disappear, including retirement before forget."""
+    if postgres:
+        cur.execute(
+            """UPDATE audit_log SET diff = '{"source_payload_erased":true}'::jsonb
+               WHERE tenant_id = %s AND op = ANY(%s::text[]) AND COALESCE(diff->>'branch', %s) = %s
+               AND COALESCE(target_id::text, diff->>'target_id', diff#>>'{_migrated_record,page_id}') = ANY(%s::text[])""",
+            (tenant, list(PAGE_AUDIT_OPS), branch, branch, ids),
+        )
+    else:
+        cur.execute(
+            """UPDATE audit_log SET record = json_set(json_remove(record,'$.title','$.path','$.reason'),
+                                                       '$.diff',json('{"source_payload_erased":true}'))
+               WHERE tenant_id = ? AND json_extract(record,'$.op') IN (SELECT value FROM json_each(?))
+               AND COALESCE(json_extract(record,'$.diff.branch'), json_extract(record,'$.branch'), ?) = ?
+               AND COALESCE(json_extract(record,'$.target_id'),json_extract(record,'$.page_id'))
+                   IN (SELECT value FROM json_each(?))""",
+            (tenant, json.dumps(PAGE_AUDIT_OPS), branch, branch, json.dumps(ids)),
+        )
+
+
 def erase_manual_knowledge_pages(
     records: list[dict[str, Any]],
     affected_cids: set[str],
-    retracted_observation_ids: set[str],
+    propagated: Mapping[str, Any],
 ) -> list[dict[str, Any]]:
-    """Blank hand-made pages citing an erased source or retracted observation.
+    """Blank hand-made pages citing an erased source, observation or assertion.
 
     Free-form markdown cannot be trimmed by source, so the page is blanked even
     when other sources survive; it stays (stale) so the owner can see a page
     existed. Automatic pages go through ``scrub_automatic_pages``.
     """
+    dependencies = _manual_page_dependencies(affected_cids, propagated)
     result = []
     for original in records:
         if (original.get("maintenance") or {}).get("schema") == "mnemosyne.automatic-knowledge/v1":
             continue
-        cids = list(original.get("source_evidence_cids") or [])
-        obs_ids = list(original.get("source_observation_ids") or [])
-        if not (affected_cids.intersection(cids) or retracted_observation_ids.intersection(obs_ids)):
+        if all(ids.isdisjoint(original.get(key) or ()) for key, ids in dependencies.items()):
             continue
-        row = copy.deepcopy(original)
+        row = dict(original)
         row.update(
             title="Unavailable page", content_markdown="", maintenance={},
-            source_evidence_cids=[c for c in cids if c not in affected_cids],
-            source_observation_ids=[o for o in obs_ids if o not in retracted_observation_ids],
+            **{key: [value for value in original.get(key) or () if value not in ids]
+               for key, ids in dependencies.items()},
             version=int(row.get("version", 1)) + 1, updated_at=dt_to_json(utc_now()),
         )
         if row.get("status") not in {"archived", "retired"}:
             row["status"] = "stale"
-        result.append(row)
+        result.append(copy.deepcopy(row))
     return result
 
 
@@ -528,6 +1189,9 @@ def normalize_knowledge_page_arg(
             else page_or_tenant
         )
         tenant_id = kp.tenant_id
+    if kp.tenant_id != tenant_id:
+        raise ValueError("tenant_id does not match the record")
+    kp.path = validate_knowledge_page_path(kp.path)
     if branch == "main" and getattr(kp, "branch", None):
         branch = kp.branch
     else:
@@ -555,82 +1219,275 @@ def resolve_knowledge_page_lookup(
     return actual_branch, actual_page_id, actual_path
 
 
-def filter_knowledge_pages(
-    pages: list[KnowledgePage],
-    *,
-    engine: Any,
-    path_prefix: str | None = None,
-    folder: str | None = None,
-    tags: list[str] | None = None,
-    status: str = "active",
-) -> list[KnowledgePage]:
-    prefix = folder or path_prefix
-    filtered = list(pages)
-    if prefix is not None:
-        norm_prefix = prefix.strip().lower().rstrip("/") + "/"
-        exact_prefix = prefix.strip().lower()
-        filtered = [
-            p
-            for p in filtered
-            if p.path.lower().startswith(norm_prefix) or p.path.lower() == exact_prefix
-        ]
-    if tags:
-        tag_set = set(tags)
-        filtered = [p for p in filtered if tag_set.issubset(set(p.tags))]
-    if status == "active":
+@dataclass(frozen=True, slots=True)
+class ProjectionList:
+    tenant: str
+    branch: str
+    user_id: str | None
+    status: str
+    pages: bool = False
+    subject: str | None = None
+    topic: str | None = None
+    prefix: str | None = None
+    tags: tuple[str, ...] = ()
+
+    def sql(self, tenant, after, size, *, postgres=False):
+        """Filter before paging. A stable cursor survives retraction of earlier rows."""
+        table = "knowledge_pages" if self.pages else "observations"
+        columns = PAGE_SELECT if self.pages else OBSERVATION_SELECT
+        if self.pages and not postgres:
+            columns += ", embedding"  # SQLite separates the page's maintenance embedding on disk.
+        sql = f"SELECT {columns} FROM {table} WHERE tenant_id = ? AND branch = ?"
+        params = [tenant, self.branch]
+        for column, value in (("subject", self.subject), ("topic", self.topic),
+                              ("status", None if self.status == "all" else self.status)):
+            if value is not None:
+                sql += f" AND {column} = ?"
+                params.append(value)
+        if self.user_id is not None:
+            sql += " AND user_id IN (?, '')" if self.pages else " AND user_id = ?"
+            params.append(self.user_id)
+        if self.tags and postgres:
+            # Same containment test as @>. Under RLS the operator's selectivity
+            # estimate can turn a limited page lookup into a tenant-wide sort.
+            sql += " AND jsonb_contains(tags, ?::jsonb)"
+            params.append(json.dumps(self.tags))
+        elif self.tags:
+            for tag in self.tags:
+                sql += " AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)"
+                params.append(tag)
+        if self.pages:
+            path = 'path COLLATE "C"' if postgres else "path"
+            fields = (path, "page_id")
+            if self.prefix is not None:
+                # In byte order '0' follows '/'. Match the exact page or the range of its descendants.
+                root = self.prefix.rstrip("/")
+                start = root if self.prefix == root else root + "/"
+                sql += f" AND {path} >= ? AND {path} < ? AND ({path} = ? OR {path} >= ?)"
+                params.extend((start, root + "0", self.prefix, root + "/"))
+        elif postgres:
+            fields = ("created_at", "observation_id")
+        else:
+            from mnemosyne.sqlite_schema import OBSERVATION_CLOCK
+            fields = (OBSERVATION_CLOCK, "observation_id")
+        if after is not None:
+            op = ">" if self.pages else "<"
+            sql += f" AND ({fields[0]}, {fields[1]}) {op} (?, ?)"
+            if self.pages:
+                params.extend((after.path, after.page_id))
+            else:
+                clock = after.created_at
+                if not postgres:
+                    clock = clock.replace(tzinfo=None).isoformat(" ", timespec="microseconds")
+                params.extend((clock, after.observation_id))
+        direction = "ASC" if self.pages else "DESC"
+        sql += f" ORDER BY {fields[0]} {direction}, {fields[1]} {direction} LIMIT ?"
+        params.append(size)
+        return (sql.replace("?", "%s") if postgres else sql), tuple(params)
+
+
+def _page_lookups(engine, pages, tenant, branch):
+    """One read per kind of parent, even when many pages cite the same records."""
+    observations = {key for page in pages for key in page.source_observation_ids}
+    assertions = {key for page in pages for key in page.source_assertion_ids}
+    if not observations and not assertions:
+        return {}
+    obs, facts = engine._page_parents(tenant, branch, observations, assertions)
+    return {"get_observation": obs.get, "get_assertion": facts.get}
+
+
+def read_page_parents(cur, tenant, branch, observations, assertions, *, postgres=False):
+    """Select only custody fields. Missing IDs stay missing in the returned maps."""
+    obs, facts = {}, {}
+    for table, column, keys, target in (
+        ("observations", "observation_id", observations, obs),
+        ("assertions", "id", assertions, facts),
+    ):
+        if not keys:
+            continue
+        proof = ", proof_quotes" if table == "observations" else ""
+        sql = f"SELECT {column}, status, source_evidence_cids{proof} FROM {table}"
+        if postgres:
+            keys = [uuid_or_none(k) for k in keys] if not proof else list(keys)
+            kind = "text" if proof else "uuid"
+            cur.execute(sql + f" WHERE tenant_id = %s AND branch = %s AND {column} = ANY(%s::{kind}[])",
+                        (tenant, branch, keys))
+        else:
+            cur.execute(sql + f" WHERE tenant_id = ? AND branch = ? AND {column} IN (SELECT value FROM json_each(?))",
+                        (tenant, branch, json.dumps(list(keys))))
+        for row in cur:
+            sources = row["source_evidence_cids"]
+            refs = row["proof_quotes"] if proof else []
+            if not postgres:
+                sources = json.loads(sources)
+                refs = json.loads(refs) if proof else []
+            elif not proof:
+                sources = [bytes(cid).hex() for cid in sources]
+            target[str(row[column])] = {"status": row["status"], "source_evidence_cids": sources, "proof_quotes": refs}
+    if postgres:
+        facts = {key: facts.get(uuid_or_none(key)) for key in assertions}
+    return obs, facts
+
+
+def _check_page_sources(engine, page):
+    lookups = _page_lookups(engine, [page], page.tenant_id, page.branch)
+    cids = knowledge_page_sources(page, engine, page.branch, **lookups)
+    if cids:
+        live = engine.evidence_created_at_many(page.tenant_id, list(cids), branch=page.branch)
+        for cid in cids:
+            if cid not in live:
+                raise CustodyInvalidError(f"Source evidence CID {cid} is missing, erased, or retired.")
+
+
+def prepare_page_write(engine, page, old, action, expected):
+    """Validate the saved version and decide whether its vector still describes this page."""
+    if action == "create" and old:
+        raise KnowledgePageConflict(f"KnowledgePage already exists with page_id {page.page_id!r}")
+    if not old and action != "create":
+        raise CustodyNotFoundError(f"KnowledgePage {page.page_id!r} not found")
+    if expected is not None and expected != old.version:
+        raise KnowledgePageConflict(f"Version conflict: expected {expected}, got {old.version}")
+    if action in ("archive", "stale"):
+        # Keep all fields from the locked record, including any concurrent redaction.
+        page = replace(old, status="archived" if action == "archive" else "stale")
+    else:
+        _check_page_sources(engine, page)
+    page = replace(page, maintenance=dict(page.maintenance))
+    if old:
+        page.version = old.version + (action != "stale")
+        page.created_at = old.created_at
+        page.updated_at = utc_now()
+
+    prior = old.maintenance if old else {}
+    same = "embedding" not in page.maintenance or page.maintenance["embedding"] == prior.get("embedding")
+    changed = old and any(getattr(page, key) != getattr(old, key) for key in (
+        "title", "content_markdown", "user_id", "access_policy", "sensitivity",
+        "source_observation_ids", "source_assertion_ids", "source_evidence_cids",
+    ))
+    if page.status != "active" or (changed and same):
+        page.maintenance.pop("embedding_space", None)
+        page.maintenance.pop("embedding", None)
+        if page.maintenance.get("schema") == "mnemosyne.automatic-knowledge/v1":
+            page.maintenance["embedding"] = []
+        return page, False
+    if same and old:
+        for key in ("embedding", "embedding_space"):
+            if key in prior:
+                page.maintenance[key] = prior[key]
+        return page, True
+    # An explicitly replaced vector cannot inherit the previous model's stamp.
+    if old and page.maintenance.get("embedding_space") == prior.get("embedding_space"):
+        page.maintenance.pop("embedding_space", None)
+    return page, False
+
+
+def read_page_sql(cur, tenant, branch, key, path, user, *, postgres, lock=False):
+    slot = "%s" if postgres else "?"
+    columns = PAGE_SELECT if postgres else PAGE_SELECT + ", embedding"
+    sql = f"SELECT {columns} FROM knowledge_pages WHERE tenant_id = {slot} AND branch = {slot}"
+    params = [tenant, branch]
+    if key is not None:
+        sql += f" AND page_id = {slot}"
+        params.append(key)
+    else:
+        sql += f" AND path = {slot} AND status != 'retired' AND status != 'archived'"
+        params.append(path)
+    if user is not None:
+        sql += f" AND user_id IN ({slot}, '')"
+        params.append(user)
+        if key is None:
+            sql += " ORDER BY user_id = ''"
+    cur.execute(sql + " LIMIT 1" + (" FOR UPDATE" if postgres and lock else ""), params)
+    return cur.fetchone()
+
+
+def write_page_sql(engine, cur, tenant, page, action, expected, actor, reason, *,
+                   postgres, decode, encode, audit, split_embedding=None):
+    key = (tenant, page.branch, page.page_id)
+    old = None
+    if action != "create":
+        row = read_page_sql(cur, *key, None, None, postgres=postgres, lock=True)
+        if row is not None:
+            old = decode(row)
+    page, keep = prepare_page_write(engine, page, old, action, expected)
+    data = page.to_dict()
+    data.update(tenant_id=tenant)
+    if postgres:
+        data.update(created_at=page.created_at, updated_at=page.updated_at)
+    else:
+        for field in ("source_observation_ids", "source_assertion_ids", "source_evidence_cids"):
+            data[field] = encode(data[field])
+        data["maintenance"], blob, _ = split_embedding(page.maintenance)
+        if not keep:
+            data["embedding"] = blob
+            data["embedding_space"] = None
+    for field in ("tags", "access_policy", "maintenance"):
+        data[field] = encode(data[field])
+    slot = "%s" if postgres else "?"
+    if old:
+        for field in ("tenant_id", "branch", "page_id", "created_at"):
+            del data[field]
+        if postgres and not keep and engine._column_exists(cur, "knowledge_pages", "embedding"):
+            data["embedding"] = None
+        assignments = ", ".join(f"{field} = {slot}" for field in data)
+        cur.execute(f"UPDATE knowledge_pages SET {assignments} WHERE tenant_id = {slot} AND branch = {slot} "
+                    f"AND page_id = {slot} AND version = {slot}", (*data.values(), *key, old.version))
+    else:
+        slots = ", ".join([slot] * len(data))
+        cur.execute(f"INSERT INTO knowledge_pages ({', '.join(data)}) VALUES ({slots}) ON CONFLICT DO NOTHING",
+                    tuple(data.values()))
+    if cur.rowcount != 1:
+        raise KnowledgePageConflict(f"KnowledgePage conflict for {page.page_id!r} at path {page.path!r}")
+    if action != "stale":
+        info = ({"status": "archived", "reason": reason} if action == "archive"
+                else {"path": page.path, "title": page.title})
+        actor = actor or page.user_id or "system"
+        audit(cur, tenant, actor, f"{action}_knowledge_page", page.page_id, {**info, "version": page.version, "branch": page.branch},
+              source=actor, trust_tier=None if action == "archive" else page.trust_tier)
+    return page
+
+
+def _grounded_records(engine, query, rows):
+    """Validate live citations together, with the full retraction path only for lost custody."""
+    if query.status != "active":
+        return rows
+    if query.pages:
         from mnemosyne.knowledge_maintenance import automatic_page_current
 
-        filtered = [
-            p for p in filtered
-            if automatic_page_current(engine, p) and _manual_page_custody_holds(engine, p)
-        ]
-    return filtered
-
-
-def _manual_page_custody_holds(engine: Any, page: KnowledgePage) -> bool:
-    if page.maintenance.get("schema") == "mnemosyne.automatic-knowledge/v1":
-        return True
-    try:
-        verify_knowledge_page_acyclic_custody(
-            page,
-            get_observation=lambda oid: engine.observation_get(
-                page.tenant_id, oid, branch=page.branch, validate_custody=False
-            ),
-            get_evidence=lambda cid: engine.get_evidence(page.tenant_id, cid, branch=page.branch),
-        )
-    except Exception:
-        return False
-    return True
-
-
-def drop_lost_custody_observations(
-    engine: Any, tenant_id: str, branch: str, observations: list[Observation], status: str
-) -> list[Observation]:
-    """Active listings re-check custody the way ``observation_get`` does (retracting lazily)."""
-    if status != "active":
-        return observations
+        lookups = _page_lookups(engine, rows, query.tenant, query.branch)
+    candidates, sources = [], set()
+    for item in rows:
+        if not query.pages:
+            ids = observation_cited_cids(item)
+        elif item.maintenance.get("schema") == "mnemosyne.automatic-knowledge/v1":
+            if not automatic_page_current(engine, item):
+                continue
+            ids = ()
+        else:
+            try:
+                ids = knowledge_page_sources(item, engine, query.branch, **lookups)
+            except Exception:
+                continue
+        sources.update(ids)
+        candidates.append((item, ids))
+    if not sources:
+        return [row for row, _ in candidates]
+    live = engine.evidence_created_at_many(query.tenant, list(sources), branch=query.branch)
     kept = []
-    for obs in observations:
-        live = engine.observation_get(tenant_id, obs.observation_id, branch=branch)
-        if live is not None and live.status == "active":
-            kept.append(obs)
+    for item, ids in candidates:
+        if all(cid in live for cid in ids):
+            kept.append(item)
+        elif not query.pages:
+            engine.observation_get(query.tenant, item.observation_id, branch=query.branch)
     return kept
 
 
 def sources_allow_embedding(
     source_cids: Sequence[str], get_evidence: Callable[[str], Any]
 ) -> bool:
-    for cid in source_cids:
-        ev = get_evidence(cid)
-        if ev is None:
-            continue
-        if bool(getattr(ev, "erased", False)) or not may_embed_item(
-            sensitivity=int(getattr(ev, "sensitivity", 0) or 0),
-            access_policy=getattr(ev, "access_policy", None),
-            erased=bool(getattr(ev, "erased", False)),
-        ):
-            return False
-    return True
+    return source_embedding_partition(
+        lambda ids: {cid: get_evidence(cid) for cid in ids}, source_cids,
+    ) != "none"
 
 
 def check_embedding_policy(
@@ -654,84 +1511,565 @@ def check_embedding_policy(
     return True
 
 
+_EMBEDDING_KINDS = {
+    "evidence": "evidence",
+    "evidence_segments": "evidence_segment",
+    "assertions": "assertion",
+    "observations": "observation",
+    "preferences": "preference",
+    "knowledge_pages": "knowledge_page",
+}
+
+
+# Used by both SQL stores. Only the fixed identifiers here can enter SQL.
+_PROJECTION_TEXT = {
+    "assertions": ("id", "subject", "predicate", "object"),
+    "observations": ("observation_id", "subject", "topic", "content"),
+    "preferences": ("id", "category", "statement"),
+    "knowledge_pages": ("page_id", "path", "title", "content_markdown"),
+}
+
+
+def _projection_fields(table: str, pg: bool, with_text: bool) -> str:
+    if table == "preferences" and not pg:
+        return "record"
+    fields = "status, access_policy, source_evidence_cids"
+    if table != "preferences":
+        fields += ", sensitivity" + ("" if with_text else ", trust_tier")
+    if table == "observations":
+        fields += ", proof_quotes"
+    elif table == "knowledge_pages":
+        fields += ", maintenance, source_observation_ids, source_assertion_ids"
+    if with_text:
+        fields += ", user_id, " + ", ".join(_PROJECTION_TEXT[table])
+    return fields
+
+
+def projection_scans(*, pg: bool = False):
+    """Use the same text and dependencies when selecting work and checking it at commit."""
+    for table, (key, *_) in _PROJECTION_TEXT.items():
+        fields = _projection_fields(table, pg, True)
+        where = "status = 'active'"
+        if table == "assertions":
+            where = "status IN ('active', 'contested')"
+        elif table == "preferences" and not pg:
+            where = "COALESCE(json_extract(record, '$.status'), 'active') = 'active'"
+        elif table == "knowledge_pages" and not pg:
+            fields += ", embedding_space"
+        yield table, key, fields, where
+
+
+def projection_record(table: str, item) -> dict[str, Any]:
+    """Local assertions and preferences are slotted records, not SQL rows."""
+    return {
+        **{key: getattr(item, key) for key in _PROJECTION_TEXT[table]},
+        "user_id": item.user_id, "status": item.status, "sensitivity": getattr(item, "sensitivity", 0),
+        "trust_tier": getattr(item, "trust_tier", None), "access_policy": item.access_policy,
+        "source_evidence_cids": item.source_evidence_cids,
+    }
+
+
+def projection_selection(table: str, tenant: str, branch: str, item_id: str, *, pg: bool = False, with_text=False):
+    key = _PROJECTION_TEXT[table][0]
+    marker = "%s" if pg else "?"
+    suffix = "::uuid" if pg and key == "id" else ""
+    fields = _projection_fields(table, pg, with_text)
+    params = [tenant]
+    where = f"tenant_id = {marker}"
+    if table != "preferences":
+        where += f" AND branch = {marker}"
+        params.append(branch)
+    return fields, f"{where} AND {key} = {marker}{suffix}", (*params, item_id)
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectionEmbedding:
+    """One vector update. Resolve every reference inside the store's write transaction."""
+    table: str
+    tenant_id: str
+    branch: str
+    item_id: str
+    embedding: list[float] | None
+    actor: str
+    source: str
+    only_if_missing: bool
+    space: str | None
+    expected: Mapping[str, Any] | None = None
+
+    @property
+    def kind(self) -> str:
+        return _EMBEDDING_KINDS[self.table]
+
+    def applies(self, row, embedded: bool, stamp: str | None) -> bool:
+        if self.embedding is None:
+            return True  # A revoked or inactive row can still be cleared.
+        # Provider I/O runs outside the lock. Never attach an earlier text's
+        # vector to a row that was edited, moved or restricted in the meantime.
+        if self.expected is not None and format_unembedded_target(self.kind, row) != self.expected:
+            return False
+        status = row.get("status", "active")
+        if self.kind == "knowledge_page":
+            if status in {"archived", "retired"}:
+                return False
+            maintenance = row.get("maintenance") or {}
+            legacy = maintenance.get("embedding")
+            if not embedded and isinstance(legacy, list) and legacy:
+                embedded, stamp = True, maintenance.get("embedding_space")
+        elif status != "active" and not (self.kind == "assertion" and status == "contested"):
+            return False
+        return not (self.only_if_missing and embedded and (self.space is None or stamp == self.space))
+
+    def partition(self, row, lookup, sources) -> str:
+        """Inherit the strictest rule of the row, its projections and all evidence roots."""
+        scope = EmbeddingScope()
+        cids = []
+        now = utc_now()
+
+        def include(record):
+            if record is None:
+                return False
+            policy = record.get("access_policy")
+            deadline = evidence_expiry_deadline(policy, None)
+            if deadline is not None and deadline <= now:
+                return False
+            scope.include(record)
+            cids.extend(direct_citations(record))
+            return scope.partition != "none"
+
+        if not include(row):
+            return "none"
+        for table, field in (("observations", "source_observation_ids"), ("assertions", "source_assertion_ids")):
+            for key in dict.fromkeys(citation_ids(row, field)):
+                ref = lookup(table, key) if key else None
+                if not ref or ref.get("status") != "active" or not include(ref):
+                    return "none"
+        return sources(cids, scope.partition)
+
+    def audit(self, write, *prefix, tier=None, partition="none", operation=None):
+        op = operation or f"set_{self.kind}_embedding"
+        diff = {} if self.kind == "preference" else {"branch": self.branch}
+        if partition == "none":
+            op += ".blocked_policy"
+            diff["reason"] = "embedding_not_allowed"
+        else:
+            diff["embedding_dims"] = len(self.embedding)
+            if self.kind == "assertion":
+                diff["embedding_partition"] = partition
+        write(*prefix, self.actor, op, self.item_id, diff, source=self.source, trust_tier=tier)
+
+
+class EmbeddingTargets:
+    """Collect a bounded window of eligible rows per kind, in the store's rotation order."""
+
+    def __init__(self, limit: int, space: str | None, restamp_unstamped: bool) -> None:
+        self.limit = max(0, int(limit))
+        self.space = space
+        self.restamp = restamp_unstamped
+        self.rows: dict[str, list[dict[str, Any]]] = {key: [] for key in _EMBEDDING_KINDS}
+
+    def full(self, group: str) -> bool:
+        return len(self.rows[group]) >= self.limit
+
+    def add(self, group: str, row: Mapping[str, Any]) -> None:
+        status = row.get("status", "active")
+        if status != "active" and not (group == "assertions" and status == "contested"):
+            return
+        if is_retired_summary_metadata(row.get("metadata")) or not may_embed_item(
+            sensitivity=int(row.get("sensitivity") or 0), access_policy=row.get("access_policy"), status=status,
+        ):
+            return
+        if group == "knowledge_pages":
+            # Older stores kept the page vector in maintenance instead of the vector column.
+            maint = row.get("maintenance")
+            if isinstance(maint, dict) and isinstance(maint.get("embedding"), list) and maint["embedding"]:
+                stamp = row.get("embedding_space") or maint.get("embedding_space")
+                if not stored_vector_stale(stamp, self.space, self.restamp):
+                    return
+        self.rows[group].append(format_unembedded_target(_EMBEDDING_KINDS[group], row))
+
+
 def format_unembedded_target(kind: str, data: Mapping[str, Any]) -> dict[str, Any]:
+    user_id = str(data.get("user_id") or "")
+    if kind == "evidence_segment":
+        return {"cid": str(data["cid"]), "user_id": user_id, "source_type": str(data.get("source_type") or "")}
+    # The worker needs the original policy to select the public or sensitive provider.
+    # Never let a caller mutate the store's nested permission lists through a target.
+    policy = copy.deepcopy(data.get("access_policy") or {})
+    sensitivity = int(data.get("sensitivity") or 0)
+    content = str(data.get("content") or "")
     if kind == "evidence":
-        content = str(data.get("content") or "")
         return {
-            "cid": str(data["cid"]),
-            "user_id": str(data.get("user_id") or ""),
-            "content": content,
-            "text": content,
-            "source_type": str(data.get("source_type") or ""),
-            "sensitivity": int(data.get("sensitivity", 0) or 0),
-            "access_policy": dict(data.get("access_policy") or {}),
+            "cid": str(data["cid"]), "user_id": user_id, "content": content, "text": content,
+            "source_type": str(data.get("source_type") or ""), "sensitivity": sensitivity, "access_policy": policy,
         }
-    if kind == "assertion":
-        subject = str(data.get("subject") or "")
-        predicate = str(data.get("predicate") or "")
-        obj = str(data.get("object") or "")
-        return {
-            "id": str(data["id"]),
-            "user_id": str(data.get("user_id") or ""),
-            "subject": subject,
-            "predicate": predicate,
-            "object": obj,
-            "text": f"{subject} {predicate} {obj}".strip(),
-            "source_evidence_cids": list(data.get("source_evidence_cids") or []),
-            "sensitivity": int(data.get("sensitivity", 0) or 0),
-            "access_policy": dict(data.get("access_policy") or {}),
-        }
-    if kind == "observation":
-        content = str(data.get("content") or "")
-        return {
-            "observation_id": str(data["observation_id"]),
-            "user_id": str(data.get("user_id") or ""),
-            "subject": str(data.get("subject") or ""),
-            "topic": str(data.get("topic") or ""),
-            "statement": content,
-            "content": content,
-            "text": content,
-            "source_evidence_cids": list(data.get("source_evidence_cids") or []),
-            "status": str(data.get("status") or "active"),
-        }
+    shared = {
+        "user_id": user_id,
+        "source_evidence_cids": direct_citations(data),
+        "access_policy": policy,
+    }
     if kind == "preference":
         statement = str(data.get("statement") or "")
         return {
-            "id": str(data["id"]),
-            "user_id": str(data.get("user_id") or ""),
-            "category": str(data.get("category") or ""),
-            "statement": statement,
-            "text": statement,
-            "source_evidence_cids": list(data.get("source_evidence_cids") or []),
-            "access_policy": dict(data.get("access_policy") or {}),
+            **shared, "id": str(data["id"]), "category": str(data.get("category") or ""),
+            "statement": statement, "text": statement,
+        }
+    shared["sensitivity"] = sensitivity
+    subject = str(data.get("subject") or "")
+    if kind == "assertion":
+        predicate = str(data.get("predicate") or "")
+        obj = str(data.get("object") or "")
+        return {
+            **shared, "id": str(data["id"]), "subject": subject, "predicate": predicate,
+            "object": obj, "text": f"{subject} {predicate} {obj}".strip(),
+        }
+    shared["status"] = str(data.get("status") or "active")
+    if kind == "observation":
+        return {
+            **shared, "observation_id": str(data["observation_id"]), "subject": subject,
+            "topic": str(data.get("topic") or ""), "statement": content, "content": content, "text": content,
         }
     if kind == "knowledge_page":
         title = str(data.get("title") or "")
         body = str(data.get("content_markdown") or "")
-        page_text = f"{title}\n{body}".strip() if title and body else (title or body)
-        maint = data.get("maintenance") or {}
-        summary = (
-            maint.get("summary")
-            if isinstance(maint, dict) and maint.get("summary")
-            else title
-        )
+        maint = data.get("maintenance")
+        summary = maint.get("summary") if isinstance(maint, dict) else None
         return {
-            "page_id": str(data["page_id"]),
-            "user_id": str(data.get("user_id") or ""),
-            "path": str(data.get("path") or ""),
-            "title": title,
-            "summary": str(summary or ""),
-            "body": body,
-            "content_markdown": body,
-            "text": page_text,
-            "source_evidence_cids": list(data.get("source_evidence_cids") or []),
-            "status": str(data.get("status") or "active"),
+            **shared, "page_id": str(data["page_id"]), "path": str(data.get("path") or ""),
+            "source_assertion_ids": citation_ids(data, "source_assertion_ids"),
+            "source_observation_ids": citation_ids(data, "source_observation_ids"),
+            "title": title, "summary": str(summary or title), "body": body, "content_markdown": body,
+            "text": f"{title}\n{body}".strip() if title and body else (title or body),
         }
     raise ValueError(f"unsupported unembedded target kind: {kind!r}")
 
 
+@dataclass(frozen=True, slots=True)
+class _SourceStatus:
+    """One of two guarded transitions on a live row. A tier change requires a matching old tier."""
+
+    actor: str
+    source: str
+    diff: dict
+    expected: int | None = None
+    target: int | None = None
+
+    @property
+    def retiring(self):
+        return self.target is None
+
+    def audit(self, write, *prefix, cid, tier, tags):
+        operation = "retire_evidence" if self.retiring else "retier_evidence_trust"
+        write(*prefix, self.actor, operation, cid, self.diff, source=self.source,
+              trust_tier=tier, capability_tags=tags)
+
+
+@dataclass(slots=True)
+class _EvidenceVectors:
+    """One parent embedding or its complete set of segment vectors, validated against the locked row."""
+
+    cid: str
+    branch: str
+    actor: str
+    source: str
+    space: str | None
+    embedding: list[float] | None = None
+    segments: Sequence[tuple[int, int, list[float]]] | None = None
+    only_if_missing: bool = False
+    expected_content: str | None = None
+
+    def applies(self, metadata, width, chars=None) -> bool:
+        if not isinstance(metadata, dict):
+            raise ValueError("stored evidence metadata must be an object")
+        stamp = metadata.get("embedding_space")
+        if self.segments is None:
+            if self.only_if_missing and width and (self.space is None or stamp == self.space):
+                return False
+            return bool(self.embedding) and _finite_vector(self.embedding)
+        return bool(
+            width and chars and self.segments and (not self.space or stamp in (None, "", self.space))
+            and all(type(start) is int and type(end) is int and 0 <= start < end <= chars
+                    and len(vector) == width and _finite_vector(vector)
+                    for start, end, vector in self.segments)
+        )
+
+    def stamped(self, current, partition):
+        metadata = {**current, "embedding_partition": partition}
+        if self.space:
+            metadata["embedding_space"] = self.space
+        else:
+            metadata.pop("embedding_space", None)
+        return metadata
+
+    def rows(self, key, encode):
+        return ((*key, i, start, end, encode(vector)) for i, (start, end, vector) in enumerate(self.segments))
+
+    def audit(self, write, *prefix, partition, source_type, tier, tags):
+        if self.segments is not None:
+            op = "set_evidence_segment_vectors"
+            diff = {"segments": len(self.segments), "embedding_dims": len(self.segments[0][2])}
+        elif partition == "none":
+            op = "set_evidence_embedding.blocked_policy"
+            diff = {"source_type": source_type, "reason": "embedding_not_allowed"}
+        else:
+            op = "set_evidence_embedding"
+            diff = {"source_type": source_type, "embedding_dims": len(self.embedding)}
+        write(*prefix, self.actor, op, self.cid, {"branch": self.branch, **diff},
+              source=self.source, trust_tier=tier, capability_tags=tags)
+
+
 class _EngineCustodyMixin:
-    """Shared observation-record and knowledge-page-record orchestration."""
+    """Source changes, observations and knowledge pages shared by the native stores."""
+
+    def retire_evidence(
+        self, tenant_id: str, cid: str, branch: str = "main", *, actor: str = "agent"
+    ) -> bool:
+        """Close a live source's transaction time. Its text stays readable as history."""
+        with self._source_operation(tenant_id, branch):
+            change = _SourceStatus(actor, "evidence_revision", {"branch": branch})
+            return self._change_source_status(tenant_id, cid, branch, change)
+
+    def retier_evidence_trust(
+        self, tenant_id: str, cid: str, trust_tier: int, branch: str = "main", *,
+        expected_trust_tier: int, actor: str, source: str, reason: str,
+    ) -> bool:
+        """Record a trust correction only if the live row still has the expected tier."""
+        with self._source_operation(tenant_id, branch):
+            target = validate_retier(trust_tier, expected_trust_tier)
+            diff = retier_audit_diff(branch, expected_trust_tier, target, reason)
+            change = _SourceStatus(actor, source, diff, expected_trust_tier, target)
+            if not self._change_source_status(tenant_id, cid, branch, change):
+                return False
+            self._revoke_snapshots(tenant_id)
+            return True
+
+    def backfill_evidence_privacy(
+        self, tenant_id: str, cid: str, pii_tags: list[str], branch: str = "main", *,
+        pii_sensitivity: int = 3, actor: str = "privacy_backfill", source: str = "privacy_backfill",
+        owner_principal: str | None = None,
+    ) -> bool:
+        """Apply the privacy decision to the row locked for update and revoke cached projections."""
+        with self._source_operation(tenant_id, branch):
+            tags = normalise_privacy_tags(pii_tags)
+            if tags and int(pii_sensitivity) < 3:
+                raise ValueError("pii_sensitivity must be at least 3 for detected PII")
+
+            def prepare(sensitivity, policy, metadata, source_type):
+                if not isinstance(metadata, dict) or not isinstance(policy, dict):
+                    raise ValueError("evidence metadata and access policy must be objects")
+                return prepare_privacy_backfill_plan(
+                    tenant_id=tenant_id, branch=branch, source_type=source_type,
+                    current_sensitivity=int(sensitivity), current_access_policy=policy, current_metadata=metadata,
+                    tags=tags, pii_sensitivity=int(pii_sensitivity), owner_principal=owner_principal,
+                )
+
+            if not self._backfill_source_privacy(tenant_id, cid, branch, actor, source, prepare):
+                return False
+            self._revoke_snapshots(tenant_id)
+            return True
+
+    def observation_upsert(
+        self, observation_or_tenant: Observation | dict[str, Any] | str,
+        observation: Observation | dict[str, Any] | None = None, branch: str = "main",
+    ) -> str:
+        _, obs, _ = normalize_observation_arg(observation_or_tenant, observation, branch)
+        saved, _ = self._store_observation(obs)
+        return saved.observation_id
+
+    def observation_reconcile(
+        self, tenant_id: str, branch: str = "main", *, observation: Observation | dict[str, Any],
+    ) -> tuple[Observation, bool]:
+        _, obs, _ = normalize_observation_arg(tenant_id, observation, branch)
+        return self._store_observation(obs, reconcile=True)
+
+    def observation_get(
+        self, tenant_id: str, observation_id: str, branch: str = "main", *, validate_custody: bool = True,
+    ) -> Observation | None:
+        return self._current_observation(tenant_id, observation_id, branch, validate_custody)
+
+    def observation_retract(
+        self, tenant_id: str, observation_id: str, branch: str = "main", *,
+        reason: str = "user_retraction", actor: str = "system",
+    ) -> bool:
+        return self._current_observation(tenant_id, observation_id, branch, True, (actor, reason)) is not None
+
+    def _current_observation(self, tenant, key, branch, validate, retract=None):
+        # Retry a raced version with its own citations instead of reusing the old custody decision.
+        for _ in range(3):
+            obs = self._read_observation(tenant, key, branch)
+            if not obs or not validate:
+                return obs
+            if retract is None:
+                if obs.status != "active":
+                    return obs
+                ids = observation_cited_cids(obs)
+                if not ids or len(self.evidence_created_at_many(tenant, ids, branch)) == len(ids):
+                    return obs
+            obs.status = "retracted"
+            obs.standing = 0.0 if retract else CUSTODY_RETRACTED_STANDING
+            obs.version += 1
+            obs.updated_at = utc_now()
+            actor, reason = retract or ("system", "transitive_custody_erasure")
+            if self._retract_observation(obs, actor, reason, custody=retract is None):
+                return obs
+        raise ObservationConflict("Observation changed during retraction")
+
+    def observation_list(
+        self, tenant_id: str, branch: str = "main", *, subject: str | None = None, topic: str | None = None,
+        user_id: str | None = None, status: str = "active", limit: int = 100,
+    ) -> list[Observation]:
+        query = ProjectionList(tenant_id, branch, user_id, status, subject=subject, topic=topic)
+        return self._projection_list(query, limit)
+
+    def knowledge_page_create(
+        self, page_or_tenant: KnowledgePage | dict[str, Any] | str, page: KnowledgePage | dict[str, Any] | None = None,
+        branch: str = "main",
+    ) -> str:
+        _, page, _ = normalize_knowledge_page_arg(page_or_tenant, page, branch)
+        return self._store_page(page, "create").page_id
+
+    def knowledge_page_update(
+        self, page_or_tenant: KnowledgePage | dict[str, Any] | str, page: KnowledgePage | dict[str, Any] | None = None,
+        branch: str = "main", *, expected_version: int | None = None,
+    ) -> KnowledgePage:
+        _, page, _ = normalize_knowledge_page_arg(page_or_tenant, page, branch)
+        return self._store_page(page, "update", expected_version)
+
+    def knowledge_page_get(
+        self, tenant_id: str, page_id_or_path_or_branch: str | None = None, branch: str = "main", *,
+        page_id: str | None = None, path: str | None = None, validate_custody: bool = True,
+        user_id: str | None = None,
+    ) -> KnowledgePage | None:
+        branch, key, path = resolve_knowledge_page_lookup(
+            page_id_or_path_or_branch, branch=branch, page_id=page_id, path=path,
+        )
+        if key is None:
+            if path is None:
+                return None
+            path = validate_knowledge_page_path(path)
+        page = self._read_page(tenant_id, branch, key, path, user_id)
+        if not page or not validate_custody:
+            return page
+        if page.maintenance.get("schema") == "mnemosyne.automatic-knowledge/v1":
+            from mnemosyne.knowledge_maintenance import automatic_page_current
+            from mnemosyne.knowledge_pages import scrub_automatic_pages
+
+            if not automatic_page_current(self, page):
+                return KnowledgePage.from_dict(scrub_automatic_pages([page.to_dict()])[0])
+        if page.status == "active":
+            try:
+                _check_page_sources(self, page)
+            except (CustodyNotFoundError, CustodyInvalidError, AcyclicCustodyViolation):
+                return self._store_page(page, "stale", page.version)
+        return page
+
+    def knowledge_page_archive(
+        self, tenant_id: str, page_id_or_path_or_branch: str | None = None, branch: str = "main", *,
+        page_id: str | None = None, path: str | None = None, reason: str = "archived", actor: str = "system",
+        user_id: str | None = None,
+    ) -> bool:
+        page = self.knowledge_page_get(tenant_id, page_id_or_path_or_branch, branch=branch, page_id=page_id,
+                                       path=path, validate_custody=False, user_id=user_id)
+        if not page:
+            return False
+        self._store_page(page, "archive", page.version, actor, reason)
+        return True
+
+    def knowledge_page_list(
+        self, tenant_id: str, branch: str = "main", *, path_prefix: str | None = None, folder: str | None = None,
+        tags: list[str] | None = None, status: str = "active", limit: int = 100, user_id: str | None = None,
+    ) -> list[KnowledgePage]:
+        prefix = folder or path_prefix
+        query = ProjectionList(tenant_id, branch, user_id, status, pages=True, tags=tuple(tags or ()),
+                               prefix=prefix.strip().lower() if prefix is not None else None)
+        return self._projection_list(query, limit)
+
+    def _projection_windows(self, query: ProjectionList, size: int):
+        after = None
+        while True:
+            rows = self._projection_window(query, after, size)
+            yield rows
+            if len(rows) < size:
+                return
+            after = rows[-1]
+            size = min(256, max(8, 2 * size))
+
+    def _projection_list(self, query: ProjectionList, limit: int):
+        """Only records with current sources consume the caller's limit."""
+        if limit <= 0:
+            return []
+        kept = []
+        with closing(self._projection_windows(query, min(limit, 256))) as windows:
+            for rows in windows:
+                kept.extend(_grounded_records(self, query, rows))
+                if len(kept) >= limit:
+                    del kept[limit:]
+                    break
+        return kept
+
+    def set_evidence_embedding(
+        self, tenant_id: str, cid: str, embedding: list[float], branch: str = "main", *,
+        actor: str = "consolidation", source: str = "embedder", only_if_missing: bool = False,
+        space: str | None = None, _expected_content: str | None = None,
+    ) -> bool:
+        with self._source_operation(tenant_id, branch):
+            update = _EvidenceVectors(cid, branch, actor, source, space, embedding=embedding,
+                                      only_if_missing=only_if_missing, expected_content=_expected_content)
+            return self._write_evidence_vectors(tenant_id, update)
+
+    def set_evidence_segment_vectors(
+        self, tenant_id: str, cid: str, segments: Sequence[tuple[int, int, list[float]]], branch: str = "main", *,
+        actor: str = "consolidation", source: str = "embedder", space: str | None = None,
+    ) -> bool:
+        """Replace all spans of a live text row, using offsets in characters and its current model."""
+        with self._source_operation(tenant_id, branch):
+            update = _EvidenceVectors(cid, branch, actor, source, space, segments=segments)
+            return self._write_evidence_vectors(tenant_id, update)
+
+    def set_assertion_embedding(
+        self, tenant_id: str, assertion_id: str, embedding: list[float] | None, branch: str = "main",
+        *, actor: str = "consolidation", source: str = "embedder", only_if_missing: bool = False,
+        space: str | None = None, _expected: Mapping[str, Any] | None = None,
+    ) -> bool:
+        return self._write_projection_embedding(ProjectionEmbedding(
+            "assertions", tenant_id, branch, assertion_id, embedding, actor, source, only_if_missing, space, _expected,
+        ))
+
+    def set_observation_embedding(
+        self, tenant_id: str, observation_id: str, embedding: list[float] | None, branch: str = "main",
+        *, actor: str = "consolidation", source: str = "embedder", only_if_missing: bool = False,
+        space: str | None = None, _expected: Mapping[str, Any] | None = None,
+    ) -> bool:
+        return self._write_projection_embedding(ProjectionEmbedding(
+            "observations", tenant_id, branch, observation_id, embedding, actor, source, only_if_missing, space, _expected,
+        ))
+
+    def set_preference_embedding(
+        self, tenant_id: str, pref_id: str, embedding: list[float] | None,
+        *, actor: str = "consolidation", source: str = "embedder", only_if_missing: bool = False,
+        space: str | None = None, _expected: Mapping[str, Any] | None = None,
+    ) -> bool:
+        return self._write_projection_embedding(ProjectionEmbedding(
+            "preferences", tenant_id, "main", pref_id, embedding, actor, source, only_if_missing, space, _expected,
+        ))
+
+    def set_knowledge_page_embedding(
+        self, tenant_id: str, page_id: str, embedding: list[float] | None, branch: str = "main",
+        *, actor: str = "consolidation", source: str = "embedder", only_if_missing: bool = False,
+        space: str | None = None, _expected: Mapping[str, Any] | None = None,
+    ) -> bool:
+        return self._write_projection_embedding(ProjectionEmbedding(
+            "knowledge_pages", tenant_id, branch, page_id, embedding, actor, source, only_if_missing, space, _expected,
+        ))
+
+    def list_unembedded_targets(
+        self: Any, tenant_id: str, branch: str = "main", *, limit: int = 128, start: str = "",
+        space: str | None = None, restamp_unstamped: bool = False, _user_id: str | None = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Rotate at start, limiting each kind after exclusions. Workers can scope the scan by owner."""
+        targets = EmbeddingTargets(limit, space, restamp_unstamped)
+        if targets.limit:
+            self._collect_embedding_targets(tenant_id, branch, targets, start, _user_id)
+        return targets.rows
 
     def get_observation_record(
         self: Any, tenant_id: str, observation_id: str, branch: str = "main"
@@ -770,19 +2108,8 @@ class _EngineCustodyMixin:
         branch: str = "main",
         expected_version: int | None = None,
     ) -> dict[str, Any]:
-        existing = self.observation_get(tenant_id, observation_id, branch=branch)
-        if expected_version is not None:
-            current_ver = existing.version if existing is not None else 0
-            if current_ver != expected_version:
-                raise ObservationConflict(
-                    f"Version conflict: expected {expected_version}, got {current_ver}"
-                )
-        data = dict(record)
-        data["tenant_id"] = tenant_id
-        data["branch"] = branch
-        data["observation_id"] = observation_id
-        obs = Observation.from_dict(data)
-        self.observation_upsert(obs, branch=branch)
+        obs = Observation.from_dict({**record, "tenant_id": tenant_id, "branch": branch, "observation_id": observation_id})
+        self._store_observation(obs, expected=expected_version)
         saved = self.observation_get(tenant_id, observation_id, branch=branch)
         return saved.to_dict() if saved is not None else record
 

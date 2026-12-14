@@ -4,7 +4,6 @@ from datetime import UTC, datetime
 
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.gate import CounterfactualVerdict, RegressionCase
-from mnemosyne.models import Assertion, Evidence
 from mnemosyne.policy import OperatingPolicy
 from mnemosyne.self_optimization import (
     OQ2_MIN_REPLAY_WINDOW,
@@ -24,6 +23,7 @@ from mnemosyne.self_optimization import (
     spearman_rho,
     tripwire_check,
 )
+from tests.records import seed_assertion, seed_evidence
 
 
 TENANT = "tenant-f"
@@ -32,29 +32,14 @@ USER = "user-f"
 
 def seeded_engine() -> LocalMemoryEngine:
     engine = LocalMemoryEngine()
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="seed",
-            content="Self optimization must remain inside immutable rails.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    cid = seed_evidence(
+        engine, TENANT, USER, "Self optimization must remain inside immutable rails.",
+        source_type="seed", trust_tier=0, access_policy={"tenant": TENANT},
     )
-    engine.upsert_assertion(
-        Assertion(
-            tenant_id=TENANT,
-            subject="self optimization",
-            predicate="stays inside",
-            object="immutable rails",
-            confidence=0.95,
-            source_evidence_cids=[cid],
-            status="active",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    seed_assertion(
+        engine, TENANT, "self optimization", "stays inside", "immutable rails",
+        confidence=0.95, source_evidence_cids=[cid], status="active", trust_tier=0,
+        access_policy={"tenant": TENANT},
     )
     return engine
 

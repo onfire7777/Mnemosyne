@@ -10,6 +10,7 @@ import pytest
 
 from mnemosyne.cid_lists import CidList, evidence_epoch, intern_cids
 from mnemosyne.engine import LocalMemoryEngine
+from tests.records import reference_relation_security
 from mnemosyne.models import Assertion, Evidence, Relation
 
 
@@ -108,7 +109,7 @@ def test_relation_security_memo_equals_the_computation_and_sees_evidence_changes
     engine.add_relation(Relation(tenant_id="t", source="a", predicate="links", target="b", source_evidence_cids=cids))
     relation = next(iter(engine.relations.values()))
     inputs = _security_inputs(engine, relation)
-    expected = engine._relation_hit_security_compute(relation, **inputs)[0]
+    expected = reference_relation_security(engine, relation, **inputs)
     first = engine._relation_hit_security(relation, **inputs)
     assert first == expected
     assert engine._relation_hit_security(relation, **inputs) is first  # served from the memo
@@ -118,10 +119,39 @@ def test_relation_security_memo_equals_the_computation_and_sees_evidence_changes
     row = engine.evidence[engine._evidence_key("t", "main", cids[2])]
     row.metadata = {**row.metadata, "quarantine_reason": "poisoned"}
     assert engine._relation_hit_security(relation, **inputs) is None
-    assert engine._relation_hit_security_compute(relation, **inputs)[0] is None
+    assert reference_relation_security(engine, relation, **inputs) is None
     # A wall-clock dependent policy is never cached.
     row.metadata = {key: value for key, value in row.metadata.items() if key != "quarantine_reason"}
     row.access_policy = {**row.access_policy, "expires_at": "2999-01-01T00:00:00Z"}
     one = engine._relation_hit_security(relation, **inputs)
-    assert one == engine._relation_hit_security_compute(relation, **inputs)[0]
+    assert one == reference_relation_security(engine, relation, **inputs)
     assert engine._relation_hit_security(relation, **inputs) is not one
+
+
+def test_derived_citation_views_do_not_pin_an_abandoned_batch():
+    from weakref import ref
+
+    from mnemosyne._engine_common import _normalized_sources
+    from mnemosyne.engine import _source_set, _union_sorted_sources
+
+    left = intern_cids([f"released-left-{i}" for i in range(200)])
+    right = intern_cids([f"released-right-{i}" for i in range(200)])
+    merged = _union_sorted_sources(left, right)
+    assert _normalized_sources(left) is left
+    assert _source_set(right) == frozenset(right)
+    assert _union_sorted_sources(left, right) is merged
+    observed = [ref(batch) for batch in (left, right, merged)]
+    del left, right, merged
+    assert all(item() is None for item in observed)
+
+
+def test_reinitializing_a_shared_value_cannot_change_other_rows():
+    from mnemosyne.cid_lists import shared_map
+
+    ids = intern_cids(["original"])
+    proof = shared_map({"original": "observed"})
+    with pytest.raises(TypeError):
+        ids.__init__(["different"])
+    with pytest.raises(TypeError):
+        proof.__init__({"different": "observed"})
+    assert ids == ["original"] and proof == {"original": "observed"}

@@ -10,6 +10,7 @@ import pytest
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.models import Evidence
 from mnemosyne.retrieval import query_time_window
+from tests.records import seed_evidence
 
 # Thursday 8 October 2026, noon, in this machine's time zone.
 NOW = datetime(2026, 10, 8, 12, 0).astimezone()
@@ -102,6 +103,18 @@ def test_search_answers_from_the_memories_made_in_the_span() -> None:
     assert result.abstained is False
     night = _ask(engine, "What did we talk about last night?")
     assert [hit.text for hit in night.hits] == ["We talked about the film Arrival."]
+
+
+@pytest.mark.parametrize("question", ["What did I ask yesterday?", "What did I say about Paris yesterday?"])
+def test_same_moment_window_ties_favor_trusted_sources(question):
+    engine = LocalMemoryEngine()
+    cids = [
+        seed_evidence(engine, TENANT, "u", text, trust_tier=tier, created_at=NOW - timedelta(days=1))
+        for text, tier in [("I asked for a train ticket.", 2), ("I asked for a tram ticket.", 0)]
+    ]
+    result = _ask(engine, question)
+    assert [hit.id for hit in result.hits] == cids[::-1]
+    assert result.abstained == ("Paris" in question)
 
 
 def test_a_span_answer_that_misses_what_was_asked_about_abstains() -> None:

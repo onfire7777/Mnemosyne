@@ -3,7 +3,7 @@ import pytest
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.experience.receipts import digest
 from mnemosyne.experience.runtime import LearningRuntime
-from mnemosyne.experience.task_class import classify
+from mnemosyne.experience.task_class import classify, resolve_task
 
 
 @pytest.mark.parametrize(
@@ -208,3 +208,31 @@ def test_exact_repetition_does_not_inherit_old_sources_and_aliases_do_not_chain(
     repeated_receipt = runtime.writer.read("t")["receipts"][repeated["receipt_id"]]
     assert repeated_receipt["task_match"]["matched_episode_id"] == observed["episode_id"]
     assert repeated_receipt["task_match"]["source_cids"] == runtime.episode("t", observed["episode_id"])["source_cids"]
+
+
+def test_scope_transfer_checks_only_eligible_sources_before_reusing_prior_work():
+    reads = []
+    state = {"receipts": {"r": {}}, "episodes": {
+        name: {"tenant_id": "t", "user_id": "u", "id": name, "status": "resolved",
+               "task_class": classify(query, []), "user_text": query, "created_at": i,
+               "source_cids": [name], "receipt_ids": ["r"], "signals": [{"kind": "tests"}]}
+        for i, (name, query) in enumerate([
+            ("irrelevant", "fix the log bug"), ("withdrawn", "fix the cache bug"),
+            ("live", "fix the cache bug"),
+        ])
+    }}
+
+    def visible(cids):
+        reads.extend(cids)
+        return cids == ["live"]
+
+    def resolve(query):
+        return resolve_task(query, [], None, tenant_id="t", user_id="u", risk_level=None,
+                            state=state, source_is_live=visible)
+
+    assert resolve("How is it going?")[2] is None
+    assert reads == []
+    _, scope, match = resolve("repair the cache bug")
+    assert scope == "fix the cache bug"
+    assert match["matched_episode_id"] == "live"
+    assert sorted(reads) == ["live", "withdrawn"]

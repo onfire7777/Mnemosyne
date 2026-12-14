@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ from mnemosyne.mcp_tools import MemoryTools
 from mnemosyne.residue import residue_cleanup
 from mnemosyne.sqlite_engine import SqliteEngine
 from mnemosyne.storage import EncryptedLocalObjectStore, LocalObjectStore
+from tests.records import seed_evidence
 
 CANARY = "ZEPHYRQUOKKA7731"
 BIG = f"{CANARY} " + "filler words for an externalized payload. " * 500
@@ -51,7 +53,7 @@ def test_default_forget_shreds_externalized_payload_and_keeps_replay_guard(kind,
     assert result["erased"] is True
     assert result["object_shred"]["shredded"] is True
     assert not store.exists(pointer)
-    with pytest.raises(Exception):
+    with pytest.raises(KeyError if encrypted else FileNotFoundError, match="shredded" if encrypted else None):
         store.read_bytes(pointer)
     assert tools.engine.evidence_is_erased("t", cid)
     # Re-ingesting the forgotten payload still maps back to the tombstone.
@@ -318,3 +320,82 @@ def test_postgres_forget_scrubs_metadata_and_page_vectors_and_retract_drops_vect
     assert engine.forget(tenant, scoped)["erased"] is True
     sensitive.sensitivity = 0
     assert engine.append_evidence(sensitive) == scoped
+
+@pytest.mark.parametrize("kind", ["local", "sqlite"])
+def test_forget_discards_cached_results_before_next_read(kind, tmp_path, monkeypatch):
+    from mnemosyne import pipeline
+
+    monkeypatch.setenv("MNEMOSYNE_RETRIEVAL_RESULT_CACHE_SIZE", "4")
+    monkeypatch.setattr(pipeline, "_RESULT_CACHE", pipeline.OrderedDict())
+    with _engine(kind, tmp_path) as engine:
+        cid = seed_evidence(engine, "t", "u", CANARY, trust_tier=0)
+        result = engine.retrieve(CANARY, "t", record_access=False)
+        assert [hit.id for hit in result.hits] == [cid]
+        key = next(key for key, value in pipeline._RESULT_CACHE.items()
+                   if any(hit.id == cid for hit in value.hits))
+        assert engine.forget("t", cid)["erased"]
+        assert key not in pipeline._RESULT_CACHE
+        assert all(CANARY not in hit.text for value in pipeline._RESULT_CACHE.values() for hit in value.hits)
+
+
+@pytest.mark.parametrize("kind", ["local", "sqlite"])
+@pytest.mark.parametrize("during_scan", [False, True], ids=["warm", "cold-race"])
+def test_forget_revokes_scan_rows_even_if_a_cold_scan_finishes_late(kind, during_scan, tmp_path, monkeypatch):
+    with _engine(kind, tmp_path) as writer, (
+        _engine(kind, tmp_path) if kind == "sqlite" else nullcontext(writer)
+    ) as reader:
+        cid = seed_evidence(writer, "t", "u", CANARY, trust_tier=0, embedding=[1, 0],
+                            metadata={"embedding_space": "test"})
+        keep = seed_evidence(writer, "t", "u", "orchard", trust_tier=0)
+        filt = {"tenant_id": "t", "user_id": "u"}
+        if kind == "sqlite":
+            assert writer.set_evidence_segment_vectors("t", cid, [(0, 4, [1, 0])], space="test")
+            assert reader._segment_vector_map("t", "main")
+            reader._graph_oracle("t", "main", filt)
+            assert reader._graph_oracle_memo
+        if during_scan:
+            name = "_hydrate_scan_oracle" if kind == "sqlite" else "_candidate_hits_uncached"
+            scan = getattr(reader, name)
+
+            def finish_late(*args, **kwargs):
+                rows = scan(*args, **kwargs)
+                monkeypatch.setattr(reader, name, scan)
+                assert writer.forget("t", cid)["erased"]
+                return rows
+
+            monkeypatch.setattr(reader, name, finish_late)
+        hits = reader.lexical_search(CANARY, 1, filt)
+        if not during_scan:
+            assert [hit.id for hit in hits] == [cid]
+            assert reader._scan_oracle_memo if kind == "sqlite" else reader._candidate_memo
+            assert writer.forget("t", cid)["erased"]
+        if kind == "sqlite":
+            assert not (reader._scan_oracle_memo or reader._graph_oracle_memo or reader._segment_vector_memo)
+        else:
+            assert not reader._candidate_memo
+        assert reader.lexical_search(CANARY, 1, filt) == []
+        assert [hit.id for hit in reader.lexical_search("orchard", 1, filt)] == [keep]
+
+def test_forget_clears_shared_text_memos_and_blocks_late_result_publication(monkeypatch):
+    from mnemosyne import pipeline, text
+
+    monkeypatch.setenv("MNEMOSYNE_RETRIEVAL_RESULT_CACHE_SIZE", "4")
+    monkeypatch.setattr(pipeline, "_RESULT_CACHE", pipeline.OrderedDict())
+    with LocalMemoryEngine() as engine:
+        cid = seed_evidence(engine, "t", "u", CANARY, trust_tier=0)
+        put = pipeline._result_cache_put
+
+        def late_put(*args):
+            assert engine.forget("t", cid)["erased"]
+            return put(*args)
+
+        monkeypatch.setattr(pipeline, "_result_cache_put", late_put)
+        # The global fallback scorers retain complete source text as their keys.
+        for fn in (text._document_term_stats, text._bm25_doc_stats):
+            fn(CANARY)
+        text._hashing_embedding_cached(CANARY, 64)
+        result = engine.retrieve(CANARY, "t", record_access=False)
+        assert not result.explain["retrieval_result_cache"]["stored"]
+        assert not pipeline._RESULT_CACHE
+        for fn in (text._document_term_stats, text._bm25_doc_stats, text._hashing_embedding_cached):
+            assert fn.cache_info().currsize == 0

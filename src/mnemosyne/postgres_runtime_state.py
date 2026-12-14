@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import json
 from typing import Any
 from contextlib import nullcontext
@@ -13,53 +12,36 @@ from mnemosyne.observability import MetricsRegistry
 from mnemosyne.postgres_engine import (
     _bytes_list_to_cids,
     _cid_list_to_bytes,
+    _preference_insert,
+    _projection_owner,
     _require_psycopg,
     _stable_uuid,
     _vector_literal,
 )
-from mnemosyne.postgres_security import assert_postgres_safe_role, postgres_safe_role_required
+from mnemosyne.postgres_security import (
+    TENANT_POLICY_PRESENT, _PostgresConnections, bind_tenant, enforce_runtime_tenant_policy, postgres_safe_role_required,
+)
 from mnemosyne.queue import InProcessQueue
 from mnemosyne.retrieval import HashingEmbeddingProvider
-from mnemosyne.runtime_state import _merge_state
+from mnemosyne.runtime_state import (
+    _merge_state, new_runtime_payload, replace_live_profile, user_model_from_payload, user_model_payload,
+)
 from mnemosyne.user_model import (
     LatentUserProfile,
-    SupportStrategy,
     UserMemoryKind,
-    UserMistakeEvent,
     UserModel,
     UserModelEntry,
 )
 
 
-_DEFAULT_RUNTIME_PAYLOAD: dict[str, Any] = {
-    "user_model": {
-        "entries": [],
-        "latent_profiles": [],
-        "mistake_events": [],
-        "support_strategies": [],
-        "support_strategy_threshold": 2,
-    },
-    "learning": {"trajectories": [], "attributions": [], "lessons": [], "procedures": []},
-    "queue": {"order": [], "jobs": []},
-    "metrics": {"counters": {}, "gauges": {}, "samples": {}},
-    "gate_cases": [],
-}
-
 _PREFERENCE_CATEGORIES = {"format", "tone", "workflow", "tooling", "domain", "constraint"}
-
-
-def _support_strategy_threshold(value: Any) -> int:
-    try:
-        return max(2, int(value))
-    except (TypeError, ValueError):
-        return 2
 
 
 def _gate_case_db_id(db_tenant_id: str, case_id: str) -> str:
     return _stable_uuid("eval-case", f"{db_tenant_id}:{case_id}")
 
 
-class PostgresRuntimeState:
+class PostgresRuntimeState(_PostgresConnections):
     """Tenant-scoped Postgres implementation of the RuntimeState API.
 
     Exact JSON payloads preserve local RuntimeState round-trip semantics while
@@ -76,25 +58,29 @@ class PostgresRuntimeState:
         )
         self._psycopg, self._jsonb = _require_psycopg()
         self.embedding = HashingEmbeddingProvider(dims=1024)
-        self.data = dict(_DEFAULT_RUNTIME_PAYLOAD)
+        self.data = {**new_runtime_payload(), "gate_cases": []}
+        self._init_pool()
         self._ensure_schema()
 
-    def connect(self) -> Any:
-        conn = self._psycopg.connect(self.dsn)
-        if self.require_safe_role:
-            assert_postgres_safe_role(conn, surface="PostgresRuntimeState")
-        return conn
-
     def _set_tenant(self, cur: Any) -> None:
-        cur.execute("SELECT set_config('mnemosyne.tenant_id', %s, true)", (str(self.db_tenant_id),))
+        if bind_tenant(cur, self.tenant_id, self.db_tenant_id) is None:
+            raise ValueError("runtime tenant is no longer registered")
 
     def _ensure_schema(self) -> None:
-        with self.connect() as conn:
+        with self._session() as conn:
             with conn.cursor() as cur:
-                cur.execute(
-                    "INSERT INTO tenants(id, name) VALUES (%s, %s) ON CONFLICT (id) DO NOTHING",
-                    (self.db_tenant_id, self.tenant_id),
-                )
+                bind_tenant(cur, self.tenant_id, self.db_tenant_id, create=True)
+                cur.execute(f"""
+                    SELECT {TENANT_POLICY_PRESENT}, ARRAY(
+                        SELECT attname::text FROM pg_attribute WHERE attrelid = to_regclass('preferences')
+                          AND attname IN ('embedding', 'embedding_space', 'external_user_id')
+                          AND attnum > 0 AND NOT attisdropped
+                    )
+                """, ("runtime_state", "runtime_state_tenant_isolation"))
+                ready, columns = cur.fetchone()
+                self._preference_columns = frozenset(columns)
+                if ready:
+                    return
                 cur.execute(
                     """
                     CREATE TABLE IF NOT EXISTS runtime_state (
@@ -106,19 +92,10 @@ class PostgresRuntimeState:
                     )
                     """
                 )
-                cur.execute("ALTER TABLE runtime_state ENABLE ROW LEVEL SECURITY")
-                cur.execute("ALTER TABLE runtime_state FORCE ROW LEVEL SECURITY")
-                cur.execute("DROP POLICY IF EXISTS runtime_state_tenant_isolation ON runtime_state")
-                cur.execute(
-                    """
-                    CREATE POLICY runtime_state_tenant_isolation ON runtime_state
-                      USING (tenant_id = mnemosyne_current_tenant())
-                      WITH CHECK (tenant_id = mnemosyne_current_tenant())
-                    """
-                )
+                enforce_runtime_tenant_policy(cur, "runtime_state")
 
     def _load_payload(self, key: str, default: Any) -> Any:
-        with self.connect() as conn:
+        with self._session() as conn:
             with conn.cursor() as cur:
                 self._set_tenant(cur)
                 cur.execute(
@@ -129,7 +106,7 @@ class PostgresRuntimeState:
         return row[0] if row else default
 
     def _save_payload(self, key: str, payload: Any) -> None:
-        with self.connect() as conn:
+        with self._session() as conn:
             with conn.cursor() as cur:
                 self._set_tenant(cur)
                 cur.execute(
@@ -144,125 +121,41 @@ class PostgresRuntimeState:
 
     def load_user_model(self) -> UserModel:
         payload = self._load_payload("user_model", None)
-        # deepcopy: from_dict shares nested scope dicts with the payload
-        self._user_model_base = copy.deepcopy(
-            _DEFAULT_RUNTIME_PAYLOAD["user_model"] if payload is None else payload
-        )
         if payload is None:
+            self._user_model_base = new_runtime_payload()["user_model"]
             return self._load_user_model_from_tables()
-        model = UserModel(
-            support_strategy_threshold=_support_strategy_threshold(
-                payload.get("support_strategy_threshold", 2)
-            )
-        )
-        for row in payload.get("entries", []):
-            entry = UserModelEntry.from_dict(row)
-            if entry.tenant_id == self.tenant_id:
-                model.add_entry(entry)
-        for row in payload.get("latent_profiles", []):
-            profile = LatentUserProfile.from_dict(row)
-            if profile.tenant_id == self.tenant_id:
-                model.set_latent_profile(profile)
-        model.mistake_events = [
-            event
-            for event in (UserMistakeEvent.from_dict(row) for row in payload.get("mistake_events", []))
-            if event.tenant_id == self.tenant_id
-        ]
-        event_scopes = {
-            event.id: (event.user_id, event.pattern, event.scope)
-            for event in model.mistake_events
-        }
-        model.support_strategies = {
-            strategy.id: strategy
-            for strategy in (
-                SupportStrategy.from_dict(row) for row in payload.get("support_strategies", [])
-            )
-            if strategy.tenant_id == self.tenant_id
-        }
-        for strategy in model.support_strategies.values():
-            strategy.supporting_event_ids = [
-                event_id
-                for event_id in strategy.supporting_event_ids
-                if event_scopes.get(event_id) == (strategy.user_id, strategy.pattern, strategy.scope)
-            ]
+        model = user_model_from_payload(payload, tenant_id=self.tenant_id)
+        self._user_model_base = payload
         return model
 
     def refresh_user_model(self, model: UserModel) -> None:
-        """Fold the profile another process saved into a live model, in place: its holders keep the object."""
         saved = self._load_payload("user_model", None)
-        if saved is None or saved == getattr(self, "_user_model_base", None):
-            return
-        fresh = vars(self.load_user_model())
-        fresh.pop("_source_custody")
-        vars(model).update(fresh)
+        if saved is not None and saved != getattr(self, "_user_model_base", None):
+            replace_live_profile(model, saved, tenant_id=self.tenant_id)
+            self._user_model_base = saved
 
     def save_user_model(self, model: UserModel) -> None:
-        entries = [entry for entry in model.entries.values() if entry.tenant_id == self.tenant_id]
-        latent_profiles = [
-            profile for profile in model.latent_profiles.values() if profile.tenant_id == self.tenant_id
-        ]
-        mistake_events = [event for event in model.mistake_events if event.tenant_id == self.tenant_id]
-        event_scopes = {
-            event.id: (event.user_id, event.pattern, event.scope)
-            for event in mistake_events
-        }
-        support_strategies = [
-            strategy for strategy in model.support_strategies.values() if strategy.tenant_id == self.tenant_id
-        ]
-        serialized_support_strategies = []
-        for strategy in support_strategies:
-            row = strategy.to_dict()
-            row["supporting_event_ids"] = [
-                event_id
-                for event_id in row["supporting_event_ids"]
-                if event_scopes.get(event_id) == (strategy.user_id, strategy.pattern, strategy.scope)
-            ]
-            serialized_support_strategies.append(row)
-        # JSON round trip: compare in the shape the database hands back
-        payload = json.loads(json.dumps(
-            {
-                "entries": [entry.to_dict() for entry in entries],
-                "latent_profiles": [profile.to_dict() for profile in latent_profiles],
-                "mistake_events": [event.to_dict() for event in mistake_events],
-                "support_strategies": serialized_support_strategies,
-                "support_strategy_threshold": model.support_strategy_threshold,
-            }
-        ))
-        # Other servers save their own stale copy of this tenant's model: merge
-        # under a lock, as RuntimeState.save does, so nobody's entries (or
-        # erasures) are undone. Blob and mirror commit or roll back together.
-        with self.connect() as conn:
-            with conn.cursor() as cur:
-                self._set_tenant(cur)
+        # Compare in the JSON shape PostgreSQL returns. Lock the merge and
+        # commit the profile and its relational mirror in one transaction.
+        payload = json.loads(json.dumps(user_model_payload(model, tenant_id=self.tenant_id)))
+        with self._session() as conn, conn.cursor() as cur:
+            self._set_tenant(cur)
+            cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"{self.db_tenant_id}:user_model",))
+            cur.execute("SELECT payload FROM runtime_state WHERE tenant_id = %s AND key = 'user_model'",
+                        (self.db_tenant_id,))
+            row = cur.fetchone()
+            current = row[0] if row else new_runtime_payload()["user_model"]
+            base = getattr(self, "_user_model_base", None)
+            merged = payload if base is None or current == base else _merge_state(base, payload, current)
+            if not row or merged != current:
                 cur.execute(
-                    "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
-                    (f"{self.db_tenant_id}:user_model",),
-                )
-                cur.execute(
-                    "SELECT payload FROM runtime_state WHERE tenant_id = %s AND key = 'user_model'",
-                    (self.db_tenant_id,),
-                )
-                row = cur.fetchone()
-                current = row[0] if row else _DEFAULT_RUNTIME_PAYLOAD["user_model"]
-                base = getattr(self, "_user_model_base", None)
-                # an instance that never loaded has no baseline: plain overwrite
-                merged = _merge_state(current if base is None else base, payload, current)
-                cur.execute(
-                    """
-                    INSERT INTO runtime_state(tenant_id, key, payload, updated_at)
-                    VALUES (%s, 'user_model', %s, now())
-                    ON CONFLICT (tenant_id, key)
-                    DO UPDATE SET payload = EXCLUDED.payload, updated_at = now()
-                    """,
+                    """INSERT INTO runtime_state(tenant_id, key, payload, updated_at)
+                       VALUES (%s, 'user_model', %s, now())
+                       ON CONFLICT (tenant_id, key) DO UPDATE SET payload = EXCLUDED.payload, updated_at = now()""",
                     (self.db_tenant_id, self._jsonb(merged)),
                 )
-                self._mirror_user_model(
-                    [UserModelEntry.from_dict(row) for row in merged.get("entries", [])],
-                    [LatentUserProfile.from_dict(row) for row in merged.get("latent_profiles", [])],
-                    connection=conn,
-                )
-        # the baseline is what the caller's model holds, not the merged row: entries
-        # merged in from other writers are not in that model and must not read as deleted
+                self._mirror_user_model(cur, merged, current if row else None)
+        # Another writer's additions aren't local deletions on this client's next save.
         self._user_model_base = payload
 
     def _bind_learning(self, learning: LearningSystem) -> None:
@@ -306,7 +199,7 @@ class PostgresRuntimeState:
         # Hold legacy row locks until the native transaction commits and the
         # imported originals are removed. A concurrent legacy update therefore
         # cannot be silently deleted after our snapshot was read.
-        with self.connect() as conn:
+        with self._session() as conn:
             legacy = self._load_learning_from_tables(LearningSystem(engine), connection=conn)
             imported_ids = {"trajectories": list(legacy.trajectories),
                             "lessons": list(legacy.lessons), "procedures": list(legacy.procedures)}
@@ -318,13 +211,13 @@ class PostgresRuntimeState:
                         cur.execute(f"DELETE FROM {table} WHERE tenant_id = %s AND id = %s", (self.db_tenant_id, key))
 
     def load_queue(self) -> InProcessQueue:
-        return InProcessQueue.from_dict(self._load_payload("queue", _DEFAULT_RUNTIME_PAYLOAD["queue"]))
+        return InProcessQueue.from_dict(self._load_payload("queue", {"order": [], "jobs": []}))
 
     def save_queue(self, queue: InProcessQueue) -> None:
         self._save_payload("queue", queue.to_dict())
 
     def load_metrics(self) -> MetricsRegistry:
-        return MetricsRegistry(self._load_payload("metrics", _DEFAULT_RUNTIME_PAYLOAD["metrics"]))
+        return MetricsRegistry(self._load_payload("metrics", {"counters": {}, "gauges": {}, "samples": {}}))
 
     def save_metrics(self, metrics: MetricsRegistry) -> None:
         self._save_payload("metrics", metrics.snapshot().to_dict())
@@ -337,7 +230,7 @@ class PostgresRuntimeState:
 
     def save_gate_cases(self, cases: list[RegressionCase]) -> None:
         self._save_payload("gate_cases", [case.to_dict() for case in cases])
-        with self.connect() as conn:
+        with self._session() as conn:
             with conn.cursor() as cur:
                 self._set_tenant(cur)
                 # No DELETE for the app role: a removed case is blanked and leaves the runtime_state origin.
@@ -380,12 +273,13 @@ class PostgresRuntimeState:
 
     def _load_user_model_from_tables(self) -> UserModel:
         model = UserModel()
-        with self.connect() as conn:
+        with self._session() as conn:
             with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
                 self._set_tenant(cur)
+                owner = ", external_user_id" if "external_user_id" in self._preference_columns else ""
                 cur.execute(
-                    """
-                    SELECT id, user_id, statement, scope, confidence, explicit,
+                    f"""
+                    SELECT id, user_id{owner}, statement, scope, confidence, explicit,
                       exceptions, source_evidence_cids, valid_from, valid_to, status
                     FROM preferences
                     WHERE tenant_id = %s
@@ -398,26 +292,27 @@ class PostgresRuntimeState:
                     kind = runtime.get("kind") or (
                         UserMemoryKind.EXPLICIT_PREFERENCE.value if row["explicit"] else UserMemoryKind.INFERRED_PREFERENCE.value
                     )
-                    model.add_entry(
-                        UserModelEntry(
-                            tenant_id=self.tenant_id,
-                            user_id=str(runtime.get("user_id") or row["user_id"]),
-                            kind=UserMemoryKind(kind),
-                            statement=row["statement"],
-                            scope=scope,
-                            confidence=float(row["confidence"]),
-                            exceptions=dict(row["exceptions"] or {}),
-                            source_evidence_cids=_bytes_list_to_cids(row["source_evidence_cids"]),
-                            valid_from=row["valid_from"],
-                            valid_to=row["valid_to"],
-                            status=row["status"],
-                            id=str(runtime.get("id") or row["id"]),
-                        )
+                    if not row.get("external_user_id"):
+                        row["external_user_id"] = runtime.get("user_id")
+                    key = str(runtime.get("id") or row["id"])
+                    model.entries[key] = UserModelEntry(
+                        tenant_id=self.tenant_id,
+                        user_id=_projection_owner(row),
+                        kind=UserMemoryKind(kind),
+                        statement=row["statement"],
+                        scope=scope,
+                        confidence=float(row["confidence"]),
+                        exceptions=dict(row["exceptions"] or {}),
+                        source_evidence_cids=_bytes_list_to_cids(row["source_evidence_cids"]),
+                        valid_from=row["valid_from"],
+                        valid_to=row["valid_to"],
+                        status=row["status"],
+                        id=key,
                     )
         return model
 
     def _load_learning_from_tables(self, learning: LearningSystem, *, connection=None) -> LearningSystem:
-        with (nullcontext(connection) if connection is not None else self.connect()) as conn:
+        with (nullcontext(connection) if connection is not None else self._session()) as conn:
             with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
                 self._set_tenant(cur)
                 learning.trajectories, learning.lessons, learning.procedures = legacy_learning_from_tables(
@@ -425,7 +320,7 @@ class PostgresRuntimeState:
         return learning
 
     def _load_gate_cases_from_tables(self) -> list[RegressionCase]:
-        with self.connect() as conn:
+        with self._session() as conn:
             with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
                 self._set_tenant(cur)
                 cur.execute(
@@ -434,87 +329,60 @@ class PostgresRuntimeState:
                 )
                 return [gate_case_from_row(row) for row in cur.fetchall()]
 
-    def _mirror_user_model(self, entries: list[UserModelEntry], latent_profiles: list[LatentUserProfile], *, connection: Any) -> None:
-        with nullcontext(connection) as conn:
-            with conn.cursor() as cur:
-                self._set_tenant(cur)
-                # The app role has no DELETE here: blank a dropped entry into the
-                # engine's erased-preference tombstone instead (scope '{}' unmarks it).
-                cur.execute(
-                    "UPDATE preferences SET status = 'retracted', valid_to = now(), source_evidence_cids = %s, "
-                    "statement = '[erased]', scope = '{}'::jsonb, exceptions = '{}'::jsonb "
-                    "WHERE tenant_id = %s AND scope ? '_mnemosyne_runtime' AND NOT (id = ANY(%s::uuid[]))",
-                    (_cid_list_to_bytes([]), self.db_tenant_id, [entry.id for entry in entries]),
-                )
-                for entry in entries:
-                    scope = dict(entry.scope)
-                    scope["_mnemosyne_runtime"] = {
-                        "id": entry.id,
-                        "kind": entry.kind.value,
-                        "user_id": entry.user_id,
-                    }
-                    cur.execute(
-                        """
-                        INSERT INTO preferences (
-                          id, tenant_id, user_id, category, statement, scope,
-                          confidence, explicit, exceptions, source_evidence_cids,
-                          valid_from, valid_to, status
-                        )
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                        ON CONFLICT (id) DO UPDATE SET
-                          category = EXCLUDED.category,
-                          statement = EXCLUDED.statement,
-                          scope = EXCLUDED.scope,
-                          confidence = EXCLUDED.confidence,
-                          explicit = EXCLUDED.explicit,
-                          exceptions = EXCLUDED.exceptions,
-                          source_evidence_cids = EXCLUDED.source_evidence_cids,
-                          valid_from = EXCLUDED.valid_from,
-                          valid_to = EXCLUDED.valid_to,
-                          status = EXCLUDED.status
-                        """,
-                        (
-                            entry.id,
-                            self.db_tenant_id,
-                            _stable_uuid("user", entry.user_id),
-                            _preference_category(entry),
-                            entry.statement,
-                            self._jsonb(scope),
-                            entry.confidence,
-                            entry.kind != UserMemoryKind.INFERRED_PREFERENCE,
-                            self._jsonb(entry.exceptions),
-                            _cid_list_to_bytes(entry.source_evidence_cids),
-                            entry.valid_from,
-                            entry.valid_to,
-                            entry.status,
-                        ),
-                    )
-                cur.execute(
-                    "UPDATE user_latent SET embedding = NULL, summary = NULL, updated_at = now() "
-                    "WHERE tenant_id = %s AND NOT (user_id = ANY(%s::uuid[])) "
-                    "AND (summary IS NOT NULL OR embedding IS NOT NULL)",
-                    (self.db_tenant_id, [_stable_uuid("user", profile.user_id) for profile in latent_profiles]),
-                )
-                for profile in latent_profiles:
-                    embedding = _vector_literal(profile.embedding) if len(profile.embedding) == 1024 else None
-                    cur.execute(
-                        """
-                        INSERT INTO user_latent(tenant_id, user_id, embedding, summary, updated_at)
-                        VALUES (%s, %s, %s::vector, %s, %s)
-                        ON CONFLICT (tenant_id, user_id) DO UPDATE SET
-                          embedding = EXCLUDED.embedding,
-                          summary = EXCLUDED.summary,
-                          updated_at = EXCLUDED.updated_at
-                        """,
-                        (
-                            self.db_tenant_id,
-                            _stable_uuid("user", profile.user_id),
-                            embedding,
-                            profile.summary,
-                            profile.updated_at,
-                        ),
-                    )
+    def _mirror_user_model(self, cur, merged: dict, current: dict | None) -> None:
+        """Update only changed records. Earlier saves may have embedded or erased other rows."""
+        def changes(group, key):
+            old = {r[key]: r for r in (current or {}).get(group, [])}
+            rows = {r[key]: r for r in merged.get(group, [])}
+            changed = [r for k, r in rows.items() if old.get(k) != r]
+            return rows, changed, current is None or not old.keys() <= rows.keys()
 
+        columns = self._preference_columns
+        entries, changed, dropped = changes("entries", "id")
+        if dropped:
+            # The restricted app role can tombstone entries but cannot delete them.
+            clear = "".join(f", {name} = NULL" for name in ("embedding", "embedding_space", "external_user_id")
+                            if name in columns)
+            cur.execute(
+                "UPDATE preferences SET status = 'retracted', valid_to = now(), source_evidence_cids = '{}', "
+                "statement = '[erased]', scope = '{}'::jsonb, exceptions = '{}'::jsonb " + clear +
+                " WHERE tenant_id = %s AND scope ? '_mnemosyne_runtime' AND NOT (id = ANY(%s::uuid[]))",
+                (self.db_tenant_id, list(entries)),
+            )
+        if changed:
+            def values(row):
+                entry = UserModelEntry.from_dict(row)
+                runtime = {"id": entry.id, "kind": entry.kind.value, "user_id": entry.user_id}
+                return (
+                    entry.id, self.db_tenant_id, _stable_uuid("user", entry.user_id), _preference_category(entry),
+                    entry.statement, self._jsonb({**entry.scope, "_mnemosyne_runtime": runtime}), entry.confidence,
+                    entry.kind != UserMemoryKind.INFERRED_PREFERENCE, self._jsonb(entry.exceptions),
+                    _cid_list_to_bytes(entry.source_evidence_cids), entry.valid_from, entry.valid_to, entry.status,
+                    *((entry.user_id,) if "external_user_id" in columns else ()),
+                )
+
+            cur.executemany(_preference_insert(columns, mirror=True), map(values, changed))
+            if cur.rowcount != len(changed):
+                raise ValueError("preference id belongs to another owner")
+
+        profiles, changed, dropped = changes("latent_profiles", "user_id")
+        if dropped:
+            cur.execute(
+                "UPDATE user_latent SET embedding = NULL, summary = NULL, updated_at = now() "
+                "WHERE tenant_id = %s AND NOT (user_id = ANY(%s::uuid[])) "
+                "AND (summary IS NOT NULL OR embedding IS NOT NULL)",
+                (self.db_tenant_id, [_stable_uuid("user", key) for key in profiles]),
+            )
+        if changed:
+            cur.executemany(
+                """INSERT INTO user_latent(tenant_id, user_id, embedding, summary, updated_at)
+                   VALUES (%s, %s, %s::vector, %s, %s)
+                   ON CONFLICT (tenant_id, user_id) DO UPDATE SET embedding = EXCLUDED.embedding,
+                     summary = EXCLUDED.summary, updated_at = EXCLUDED.updated_at""",
+                ((self.db_tenant_id, _stable_uuid("user", p.user_id),
+                  _vector_literal(p.embedding) if len(p.embedding) == 1024 else None, p.summary, p.updated_at)
+                 for p in map(LatentUserProfile.from_dict, changed)),
+            )
 
 
 def legacy_learning_from_tables(cur: Any, db_tenant_id: Any, tenant_id: str, *, lock: bool = False) -> dict[str, dict]:

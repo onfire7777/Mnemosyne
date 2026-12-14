@@ -1581,8 +1581,9 @@ Path(sys.argv[1]).write_text(result)
     assert not (locks_dir / LOCK_NAME).exists()
 
 
+@pytest.mark.parametrize(("signum", "cooperative"), [(signal.SIGTERM, True), (signal.SIGINT, False)])
 def test_signal_after_leader_exit_reaches_same_group_descendant(
-    tmp_path: Path,
+    tmp_path: Path, signum: signal.Signals, cooperative: bool,
 ) -> None:
     custody_dir, locks_dir = _custody(tmp_path)
     leader_pid_file = tmp_path / "leader-pid"
@@ -1601,9 +1602,10 @@ release = Path(sys.argv[3])
 
 def stop(_signum, _frame):
     forwarded.touch()
-    raise SystemExit(0)
+    if {cooperative}:
+        raise SystemExit(0)
 
-signal.signal(signal.SIGTERM, stop)
+signal.signal({int(signum)}, stop)
 ready.touch()
 deadline = time.monotonic() + {SUBPROCESS_TIMEOUT}
 while not release.exists() and time.monotonic() < deadline:
@@ -1638,19 +1640,19 @@ raise SystemExit(98 if not release.exists() else 0)
     )
     try:
         _wait_for(descendant_ready)
-        _wait_for_zombie(int(leader_pid_file.read_text()))
-        process.send_signal(signal.SIGTERM)
+        leader_pid = int(leader_pid_file.read_text())
+        _wait_for_zombie(leader_pid)
+        process.send_signal(signum)
         stdout, stderr = process.communicate(timeout=SUBPROCESS_TIMEOUT)
-    except BaseException:
+        assert process.returncode == -signum
+        with pytest.raises(ProcessLookupError):
+            os.killpg(leader_pid, 0)
+    finally:
         release.touch(exist_ok=True)
-        try:
-            process.communicate(timeout=SUBPROCESS_TIMEOUT)
-        except subprocess.TimeoutExpired:
+        if process.poll() is None:
             process.kill()
             process.communicate(timeout=SUBPROCESS_TIMEOUT)
-        raise
 
-    assert process.returncode == -signal.SIGTERM
     assert stdout == ""
     assert stderr == ""
     assert descendant_forwarded.exists()

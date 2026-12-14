@@ -9,8 +9,8 @@ from typing import Any
 import pytest
 
 from mnemosyne.engine import WorkingMemoryItem
-from mnemosyne.models import Evidence
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.records import seed_evidence
 
 
 CREATED_AT = datetime(2026, 7, 17, 12, 0, tzinfo=UTC)
@@ -33,20 +33,11 @@ def _evidence(
     content: str | None = None,
     trust_tier: int = 0,
 ) -> str:
-    return engine.append_evidence(
-        Evidence(
-            tenant_id=tenant_id,
-            user_id=user_id,
-            actor=AGENT,
-            source_type="episode",
-            source_identity="sqlite-working-test",
-            session_id=session_id,
-            content=content or f"evidence-{tenant_id}-{session_id}",
-            trust_tier=trust_tier,
-            capability_tags=capability_tags or ["working-memory"],
-            sensitivity=sensitivity,
-            access_policy=access_policy or {"tenant": tenant_id},
-        )
+    return seed_evidence(
+        engine, tenant_id, user_id, content or f"evidence-{tenant_id}-{session_id}",
+        actor=AGENT, source_type="episode", source_identity="sqlite-working-test", session_id=session_id,
+        trust_tier=trust_tier, capability_tags=capability_tags or ["working-memory"],
+        sensitivity=sensitivity, access_policy=access_policy or {"tenant": tenant_id},
     )
 
 

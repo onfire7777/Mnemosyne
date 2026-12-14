@@ -57,6 +57,15 @@ def test_missing_baseline_split_fails_instead_of_using_all_aggregate():
         gate._baseline_targets({"summary": {}}, "other")
 
 
+def test_invalid_baseline_is_rejected_before_running_the_corpus(tmp_path, monkeypatch):
+    path = tmp_path / "invalid.json"
+    path.write_text('{"summary": {}}', encoding="utf-8")
+    monkeypatch.setattr(gate, "_verify_dataset_manifest", lambda: pytest.fail("started evaluation"))
+    with pytest.raises(ValueError, match="baseline is missing its partition breakdown"):
+        gate.main(["--baseline", str(path), "--split", "dev",
+                   "--report", str(tmp_path / "report.json"), "--summary-md", str(tmp_path / "report.md")])
+
+
 def test_saturation_is_diagnostic_and_cannot_reject_improved_candidate():
     verdicts = [{"check": "non_saturation", "passed": False, "value": 1.0, "target": 1.0, "operator": "<"},
                 {"check": "pareto_no_quality_drop", "passed": True, "value": 1.0, "target": .6, "operator": ">="},
@@ -221,3 +230,31 @@ def test_runner_contract_rejects_failed_or_missing_result(monkeypatch, tmp_path,
         returncode=1 if failure == "nonzero" else 0, stdout="", stderr="fixture failure"))
     with pytest.raises(AssertionError):
         contract._run_report(tmp_path, "dev")
+
+
+def test_correct_abstention_is_a_negative_label_for_answer_confidence():
+    row = gate.QueryResult(
+        qid="no-match", category="abstention", split="dev", query="unknown", gold_references=[],
+        retrieved_ids=[], recall_at_5=0, ndcg_at_5=0, confidence=0.0, correct=True, latency_ms=0.0,
+        abstained=True, is_unanswerable=True,
+    )
+    result = gate._lane_summary([row])
+    assert result["correct"] == result["true_abstentions"] == 1
+    assert result["ece"] == 0.0
+
+
+@pytest.mark.parametrize("wide", [False, True])
+def test_reported_confidence_reproduces_calibration_across_bin_boundary(wide):
+    # Both probabilities belong to (0.8, 0.9]. Rounding first separates the two outcomes.
+    rows = [
+        gate.QueryResult(
+            qid=str(index), category="single_session", split="dev", query="when?", gold_references=["a"],
+            retrieved_ids=[hit], recall_at_5=float(correct), ndcg_at_5=float(correct), confidence=score,
+            correct=correct, latency_ms=1.0, abstained=False, is_unanswerable=False,
+        )
+        for index, (hit, correct, score) in enumerate([("a", True, .80001), ("b", False, .85)])
+    ]
+    saved = json.loads(json.dumps([row.detail(wide=wide) for row in rows]))
+    assert [r["confidence"] for r in saved] == [.80001, .85]
+    result = gate.expected_calibration_error([r["confidence"] for r in saved], [r["correct"] for r in saved])
+    assert round(result.ece, 4) == gate._lane_summary(rows)["ece"] == .325

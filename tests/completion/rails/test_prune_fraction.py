@@ -25,7 +25,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from mnemosyne.consolidation import ConsolidationWorker
-from mnemosyne.models import Evidence
+from tests.records import seed_evidence
 
 from .conftest import TENANT, USER, fresh_engine
 
@@ -40,25 +40,18 @@ def _seed_stale_working_set(engine, n: int = PASS_SIZE) -> list[str]:
     stale = (datetime.now(UTC) - timedelta(days=120)).isoformat()
     cids: list[str] = []
     for i in range(n):
-        cid = engine.append_evidence(
-            Evidence(
-                tenant_id=TENANT,
-                user_id=USER,
-                actor="user",
-                source_type="episode",
-                content=f"ephemeral low-utility note {i}",
-                trust_tier=0,
-                access_policy={"tenant": TENANT},
-                metadata={
-                    "lifecycle": {
-                        "tier": "verbatim",
-                        "salience": 0.01,
-                        "importance": 0.0,
-                        "access_count": 0,
-                        "last_accessed": stale,
-                    }
-                },
-            )
+        cid = seed_evidence(
+            engine, TENANT, USER, f"ephemeral low-utility note {i}",
+            source_type="episode", trust_tier=0, access_policy={"tenant": TENANT},
+            metadata={
+                "lifecycle": {
+                    "tier": "verbatim",
+                    "salience": 0.01,
+                    "importance": 0.0,
+                    "access_count": 0,
+                    "last_accessed": stale,
+                }
+            },
         )
         cids.append(cid)
     return cids

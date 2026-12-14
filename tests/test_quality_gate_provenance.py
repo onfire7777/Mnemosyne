@@ -168,7 +168,6 @@ def synthetic_gate(source_repo, monkeypatch):
     monkeypatch.setattr(gate, "_REPO", source_repo)
     monkeypatch.setattr(gate, "DATASET_DIR", dataset_dir)
     monkeypatch.setattr(gate, "MANIFEST_FILE", dataset_dir / "manifest.json")
-    monkeypatch.setattr(gate, "configure_backend", lambda *a: None)
     monkeypatch.setattr(gate, "run_all_mandatory_classes", lambda *a: [])
     monkeypatch.setattr(gate, "_evaluate_g2_answer_quality", lambda *a: 0.0)
     monkeypatch.setattr(gate.poison_runner, "run_corpus", lambda *a, **kw: SimpleNamespace(

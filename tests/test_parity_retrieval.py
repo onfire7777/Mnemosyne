@@ -33,7 +33,7 @@ from mnemosyne.benchmarks import (
 )
 from mnemosyne import providers as providers_pkg
 from mnemosyne.engine import LocalMemoryEngine
-from mnemosyne.models import Assertion, Evidence, Hit
+from mnemosyne.models import Hit
 from mnemosyne.policy import OperatingPolicy
 from mnemosyne.providers import (
     ProviderRegistry,
@@ -73,6 +73,7 @@ from mnemosyne.retrieval import (
     _spreading_activation,
     _validate_http_provider_config,
 )
+from tests.records import seed_assertion, seed_evidence
 
 # A standalone interpreter snippet that drains stdin and emits a fixed JSON
 # payload, used to drive the shell-free command adapters deterministically.
@@ -862,29 +863,14 @@ def test_retrieval_quality_empty_and_invalid_inputs() -> None:
 def test_retrieval_quality_runs_against_real_local_engine() -> None:
     engine = LocalMemoryEngine()
     tenant = "tenant-bench"
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id="user-bench",
-            actor="user",
-            source_type="seed",
-            content="The deployment runbook lives in the operations wiki.",
-            trust_tier=2,
-            access_policy={"tenant": tenant},
-        )
+    cid = seed_evidence(
+        engine, tenant, "user-bench", "The deployment runbook lives in the operations wiki.",
+        source_type="seed", trust_tier=2, access_policy={"tenant": tenant},
     )
-    engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            subject="deployment runbook",
-            predicate="lives in",
-            object="operations wiki",
-            confidence=0.9,
-            source_evidence_cids=[cid],
-            status="active",
-            trust_tier=2,
-            access_policy={"tenant": tenant},
-        )
+    seed_assertion(
+        engine, tenant, "deployment runbook", "lives in", "operations wiki",
+        confidence=0.9, source_evidence_cids=[cid], status="active", trust_tier=2,
+        access_policy={"tenant": tenant},
     )
     probe = engine.retrieve("deployment runbook", tenant_id=tenant, branch="main", deep=False)
     relevant_ids = tuple(hit.id for hit in probe.hits[:1])
@@ -1227,3 +1213,12 @@ def test_scored_channel_for_hit_tags_preference_memory_channel() -> None:
     assert scored_channel_for_hit(kind="preference", base_channel="dense_hash") == "preference"
     assert scored_channel_for_hit(kind="evidence", base_channel="lexical") == "lexical"
     assert scored_channel_for_hit(kind="assertion", base_channel="dense_hash") == "dense_hash"
+
+
+def test_duplicate_hits_cannot_inflate_retrieval_quality() -> None:
+    result = retrieval_quality_benchmark(
+        _RankingEngine({"duplicate": ["d1", "d1"]}),  # type: ignore[arg-type]
+        "tenant-a", [LabeledQuery("duplicate", ("d1",))], k=2,
+    )
+    assert result.recall_at_k == result.ndcg_at_k == result.mrr == 1.0
+    assert result.precision_at_k == 0.5

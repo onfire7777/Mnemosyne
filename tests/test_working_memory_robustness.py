@@ -34,6 +34,7 @@ from mnemosyne.models import Evidence
 from mnemosyne.postgres_engine import PostgresEngine
 from mnemosyne.security import SessionIdentity, SessionTokenVerifier, TrustTier
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.records import seed_evidence, seed_orphan_receipt, trace_sql
 
 SESSION = "test-robustness-session"
 AGENT = "test-agent"
@@ -41,19 +42,22 @@ SECRET = "test-robustness-secret-key-32-chars-ok!"
 
 
 @pytest.fixture(params=["local", "sqlite", "postgres"])
-def engine_bundle(request: pytest.FixtureRequest, tmp_path: Path) -> tuple[Any, str, str]:
+def engine_bundle(request: pytest.FixtureRequest, tmp_path: Path):
     param = request.param
     tenant = f"tenant-wm-{param}-{uuid4()}"
     user = f"user-wm-{param}"
     if param == "local":
-        return LocalMemoryEngine(store_path=tmp_path / "local-store.json"), tenant, user
-    if param == "sqlite":
-        return SqliteEngine(tmp_path / "sqlite-store"), tenant, user
-    dsn = os.environ.get("MNEMOSYNE_POSTGRES_DSN")
-    if not dsn:
-        pytest.skip("MNEMOSYNE_POSTGRES_DSN is not set")
-    pytest.importorskip("psycopg")
-    return PostgresEngine(dsn), tenant, user
+        engine = LocalMemoryEngine(store_path=tmp_path / "local-store.json")
+    elif param == "sqlite":
+        engine = SqliteEngine(tmp_path / "sqlite-store")
+    else:
+        dsn = os.environ.get("MNEMOSYNE_POSTGRES_DSN")
+        if not dsn:
+            pytest.skip("MNEMOSYNE_POSTGRES_DSN is not set")
+        pytest.importorskip("psycopg")
+        engine = PostgresEngine(dsn)
+    request.addfinalizer(engine.close)
+    return engine, tenant, user
 
 
 def _identity(tenant: str, user: str, session: str = SESSION, agent: str = AGENT) -> SessionIdentity:
@@ -322,6 +326,190 @@ def test_atomic_replacement_singleton_kind(engine_bundle: tuple[Any, str, str]) 
 # ==============================================================================
 
 
+def test_working_list_shares_reads_but_derives_each_items_permissions(engine_bundle):
+    engine, tenant, user = engine_bundle
+    now = datetime.now(UTC)
+    shared = _seed_evidence(engine, tenant, user)
+    extra = seed_evidence(
+        engine, tenant, user, "Sensitive", session_id=SESSION, sensitivity=2,
+        capability_tags=["limited"], access_policy={"allow_roles": ["operator"]},
+    )
+    foreign = _seed_evidence(engine, tenant, user, "Other conversation", session_id="other")
+
+    def put(name, *refs):
+        engine.put_working(WorkingMemoryItem(
+            name, tenant, SESSION, user, AGENT, "tool_result", "task", name,
+            now, now + timedelta(minutes=1), [shared, *refs],
+        ))
+
+    put("public")
+    put("restricted", extra)
+    with pytest.raises(ValueError, match="session"):
+        put("wrong-session", extra, foreign)
+
+    with trace_sql(engine, tenant) as queries:
+        public, restricted = engine.list_working(tenant, SESSION, as_of=now)
+    assert public.item_id == "public" and restricted.item_id == "restricted"
+    assert public.capability_tags == [] and public.sensitivity == 0
+    assert "allow_roles" not in public.access_policy
+    assert restricted.capability_tags == ["limited"] and restricted.sensitivity == 2
+    assert restricted.access_policy["allow_roles"] == ["operator"]
+    if not isinstance(engine, LocalMemoryEngine):
+        assert sum("from evidence" in " ".join(q.lower().split()) for q in queries) == 1
+
+
+def test_working_get_never_treats_a_missing_item_key_as_a_list(engine_bundle):
+    engine, tenant, user = engine_bundle
+    now = datetime.now(UTC)
+    item = WorkingMemoryItem(
+        "only", tenant, SESSION, user, AGENT, "tool_result", "task", "specific",
+        now, now + timedelta(minutes=1), [_seed_evidence(engine, tenant, user)],
+    )
+    engine.put_working(item)
+    assert engine.get_working(tenant, SESSION, item.item_id, as_of=now) == item
+    assert engine.get_working(tenant, SESSION, None, as_of=now) is None
+
+
+@pytest.mark.parametrize("operation", ["query", "mask", "consolidate", "expire", "replace", "promote"])
+def test_working_tools_enforce_the_items_own_policy(engine_bundle, operation):
+    engine, tenant, user = engine_bundle
+    tools = MemoryTools(engine)
+    now = datetime.now(UTC)
+    due = now + timedelta(minutes=1)
+    cid = _seed_evidence(engine, tenant, user)
+    policy = ({"redact_fields": ["secret"], "min_role_for_raw": "operator"}
+              if operation == "mask" else {"allow_roles": ["consolidator"]})
+    item = WorkingMemoryItem(
+        "private", tenant, SESSION, user, AGENT, "current_plan", "task",
+        '{"secret":"hidden-action","public":"useful"}', now, due, [cid],
+        access_policy=policy, metadata={"branch": "main", "secret": "hidden-detail"},
+    )
+    engine.put_working(item)
+    scope = dict(tenant_id=tenant, session_id=SESSION, user_id=user, agent_id=AGENT, task_id="task", branch="main")
+    agent = _identity(tenant, user)
+    operator = SessionIdentity(tenant, user, "operator", 0, session_id=SESSION, agent_id=AGENT)
+    if operation == "query":
+        assert tools.working_query(**scope, as_of=now, session_identity=agent)["items"] == []
+        allowed = SessionIdentity(tenant, user, "consolidator", 1, session_id=SESSION, agent_id=AGENT)
+        visible, = tools.working_query(**scope, as_of=now, session_identity=allowed)["items"]
+        assert visible["content"] == item.content
+    elif operation == "mask":
+        masked, = tools.working_query(**scope, as_of=now, session_identity=agent)["items"]
+        assert "hidden-" not in str(masked)
+        assert "useful" in masked["content"] and masked["metadata"]["secret"] == "[REDACTED:secret]"
+    elif operation == "consolidate":
+        assert tools.working_consolidate(**scope, as_of=now, session_identity=agent)["item_ids"] == []
+        with pytest.raises(KeyError, match="not found"):
+            tools.working_consolidate(**scope, as_of=now, session_identity=agent, item_ids=[item.item_id])
+    elif operation == "expire":
+        result = tools.working_expire(**scope, expired_at=due, session_identity=operator, role="operator",
+                                      source_trust_tier=0, consolidate=True)
+        assert result["items"] == [] and not result["consolidated"]["assertions"]
+    elif operation == "replace":
+        with pytest.raises(KeyError, match="not found"):
+            tools.working_replace(**scope, session_identity=agent, supersedes_item_id=item.item_id,
+                                  content="new", evidence_ids=[cid], kind=item.kind, ttl_seconds=60, created_at=now)
+        assert engine.get_working(tenant, SESSION, item.item_id, as_of=now) == item
+    else:
+        with pytest.raises(KeyError, match="not found"):
+            tools.working_promote(**scope, session_identity=operator, role="operator", source_trust_tier=0,
+                                  item_id=item.item_id, as_of=now,
+                                  cases=[{"id": "pass", "signature": "task", "query": "useful",
+                                          "expected_substring": "useful"}])
+    assert engine.export_tenant(tenant)["assertions"] == []
+
+
+@pytest.mark.parametrize("operation", ["put", "touch", "expire"])
+def test_orphan_working_receipt_never_commits_a_new_transition(engine_bundle, operation):
+    from mnemosyne._engine_working_memory import working_receipt, working_touch_audit
+
+    engine, tenant, user = engine_bundle
+    now = datetime.now(UTC)
+    deadline = now + timedelta(minutes=3)
+    item = WorkingMemoryItem(
+        "entry", tenant, SESSION, user, AGENT, "tool_result", "task", "report",
+        now, deadline, [_seed_evidence(engine, tenant, user)],
+        trust_tier=int(TrustTier.NORMAL), access_policy={"tenant": tenant},
+    )
+    backend = "sqlite" if isinstance(engine, SqliteEngine) else "local" if isinstance(engine, LocalMemoryEngine) else "postgres"
+    if operation != "put":
+        engine.put_working(item)
+    if operation == "touch":
+        _, event = working_touch_audit(
+            item, dict(access_count=1, last_accessed_at=now, salience=0.5, expires_at=deadline),
+            include_clock=backend == "postgres",
+        )
+    else:
+        if operation == "expire":
+            item.expired_at, item.status = deadline, "expired"
+        event = working_receipt(item, backend)["event_id"]
+    seed_orphan_receipt(engine, tenant, event)
+    with pytest.raises(ValueError, match="existing audit"):
+        if operation == "put":
+            engine.put_working(item)
+        elif operation == "touch":
+            engine.touch_working(tenant, SESSION, item.item_id, accessed_at=now)
+        else:
+            engine.expire_working(tenant, expired_at=deadline)
+    saved = engine.get_working(tenant, SESSION, item.item_id, as_of=now)
+    if operation == "put":
+        assert saved is None
+    else:
+        assert saved.status == "active" and saved.expired_at is None and saved.access_count == 0
+
+
+def test_working_write_revalidates_the_mutable_item(engine_bundle):
+    engine, tenant, user = engine_bundle
+    cid = _seed_evidence(engine, tenant, user)
+    now = datetime.now(UTC)
+    item = WorkingMemoryItem(
+        "changed", tenant, SESSION, user, AGENT, "tool_result", "task", "Too old.", now,
+        now + timedelta(minutes=1), [cid],
+    )
+    item.expires_at = now + timedelta(days=2)
+    with pytest.raises(ValueError, match="24 hours"):
+        engine.put_working(item)
+    assert not engine.list_working(tenant, SESSION, as_of=now)
+
+
+def test_touch_ignores_clock_regression_and_rejects_nonfinite_ranking_inputs(engine_bundle):
+    engine, tenant, user = engine_bundle
+    now = datetime.now(UTC)
+    item = WorkingMemoryItem(
+        "entry", tenant, SESSION, user, AGENT, "tool_result", "task", "report",
+        now, now + timedelta(minutes=1), [_seed_evidence(engine, tenant, user)],
+    )
+    engine.put_working(item)
+    key = (tenant, SESSION, item.item_id)
+    latest = now + timedelta(seconds=12)
+    engine.touch_working(*key, accessed_at=latest, salience=0.75)
+    delayed = engine.touch_working(*key, accessed_at=now)
+    assert delayed.access_count == 2 and delayed.last_accessed_at == latest
+    for bad in ({"salience": float("nan")}, {"salience_delta": float("inf")},
+                {"extend_ttl_seconds": float("nan")}, {"salience": True}):
+        with pytest.raises(ValueError, match="finite"):
+            engine.touch_working(*key, accessed_at=latest, **bad)
+    assert engine.get_working(*key, as_of=latest) == delayed
+    audit = [r for r in engine.export_tenant(tenant)["audit_log"] if r["op"] == "touch_working"]
+    assert len(audit) == 2 and {r["diff"]["last_accessed_at"] for r in audit} == {latest.isoformat()}
+
+
+def test_late_touch_cannot_write_an_invalid_item_before_the_expiry_sweep(engine_bundle):
+    engine, tenant, user = engine_bundle
+    cid = _seed_evidence(engine, tenant, user)
+    now = datetime.now(UTC)
+    end = now + timedelta(minutes=1)
+    item = WorkingMemoryItem(
+        "stale", tenant, SESSION, user, AGENT, "tool_result", "task", "Already ended.", now, end, [cid],
+    )
+    engine.put_working(item)
+    late = end + timedelta(seconds=1)
+    assert engine.touch_working(tenant, SESSION, item.item_id, accessed_at=late) is None
+    expired, = engine.expire_working(tenant, expired_at=late)
+    assert expired.item_id == item.item_id and expired.access_count == 0
+    assert not any(event["op"] == "touch_working" for event in engine.export_tenant(tenant)["audit_log"])
+
+
 def test_rehearsal_keep_alive_and_ttl_ceiling(engine_bundle: tuple[Any, str, str]) -> None:
     engine, tenant, user = engine_bundle
     cid = _seed_evidence(engine, tenant, user, "Rehearsal evidence")
@@ -369,7 +557,7 @@ def test_rehearsal_keep_alive_and_ttl_ceiling(engine_bundle: tuple[Any, str, str
     # 3. Third touch: attempt to extend beyond 24h hard ceiling
     t3 = now + timedelta(minutes=45)
     touched3 = engine.touch_working(
-        tenant, SESSION, item.item_id, accessed_at=t3, extend_ttl_seconds=300000  # huge extension
+        tenant, SESSION, item.item_id, accessed_at=t3, extend_ttl_seconds=1e100  # clamp before timedelta can overflow
     )
     assert touched3 is not None
     # Must be strictly clamped to hard 24h ceiling from created_at
@@ -450,6 +638,67 @@ def test_kind_aware_session_capacity_eviction(engine_bundle: tuple[Any, str, str
 # ==============================================================================
 # 5. MCP and CLI Transport: working_replace & HMAC Auth
 # ==============================================================================
+
+
+@pytest.mark.parametrize("field", ["user_id", "agent_id", "task_id", "branch"])
+def test_working_replace_cannot_supersede_a_different_scope(engine_bundle, field):
+    engine, tenant, user = engine_bundle
+    tools = MemoryTools(engine)
+    now = datetime.now(UTC)
+    origin = dict(tenant_id=tenant, session_id=SESSION, user_id=user, agent_id=AGENT, task_id="agenda",
+                  branch="main", kind="current_plan", content="Old plan", created_at=now, ttl_seconds=60,
+                  evidence_ids=[_seed_evidence(engine, tenant, user)], session_identity=_identity(tenant, user))
+    tools.working_seed(**origin, item_id="existing")
+    other = {**origin, field: "other", "content": "Independent plan", "item_id": "independent"}
+    if field == "user_id":
+        other["evidence_ids"] = [_seed_evidence(engine, tenant, "other", "Different owner")]
+    other["session_identity"] = _identity(tenant, other["user_id"], agent=other["agent_id"])
+    with pytest.raises(KeyError, match="not found"):
+        tools.working_replace(**other, supersedes_item_id="existing")
+    result = tools.working_replace(**other)
+    assert result["superseded_item_id"] is None
+    assert "supersedes" not in result["item"]["metadata"]
+    assert {row.item_id for row in engine.list_working(tenant, SESSION, as_of=now)} == {"existing", "independent"}
+
+
+def test_working_singleton_replaces_only_its_scope_in_one_source_batch(engine_bundle):
+    engine, tenant, user = engine_bundle
+    tools = MemoryTools(engine)
+    now = datetime.now(UTC)
+    args = dict(tenant_id=tenant, session_id=SESSION, user_id=user, agent_id=AGENT, task_id="agenda",
+                branch="main", kind="current_plan", content="Plan", ttl_seconds=60,
+                evidence_ids=[_seed_evidence(engine, tenant, user)], session_identity=_identity(tenant, user))
+    for i in range(6):
+        tools.working_seed(**args, item_id=f"step-{i}", created_at=now + timedelta(seconds=i))
+    tools.working_seed(**{**args, "branch": "draft"}, item_id="draft", created_at=now)
+    clock = now + timedelta(seconds=10)
+    with trace_sql(engine, tenant) as queries:
+        saved = tools.working_replace(**args, item_id="new", created_at=clock, metadata={"supersedes": "draft"})
+    assert saved["superseded_item_id"] == "step-5"
+    expected = [f"step-{i}" for i in reversed(range(6))]
+    assert saved["item"]["metadata"]["supersedes"] == expected
+    current, draft = engine.list_working(tenant, SESSION, as_of=clock)
+    assert (current.item_id, draft.item_id) == ("new", "draft")
+    assert current.metadata["supersedes"] == expected
+    if not isinstance(engine, LocalMemoryEngine):
+        assert sum("from evidence" in " ".join(q.lower().split()) for q in queries) == 1
+
+
+def test_retired_working_source_does_not_block_live_session_items(engine_bundle):
+    engine, tenant, user = engine_bundle
+    now = datetime.now(UTC)
+    due = now + timedelta(minutes=1)
+    for name in ("current", "obsolete"):
+        cid = _seed_evidence(engine, tenant, user, name)
+        engine.put_working(WorkingMemoryItem(
+            name, tenant, SESSION, user, AGENT, "tool_result", "task", name, now, due, [cid],
+        ))
+    assert engine.retire_evidence(tenant, cid)
+    assert engine.get_working(tenant, SESSION, "obsolete", as_of=now) is None
+    assert engine.touch_working(tenant, SESSION, "obsolete", accessed_at=now) is None
+    assert [i.item_id for i in engine.list_working(tenant, SESSION, as_of=now)] == ["current"]
+    assert [i.item_id for i in engine.expire_working(tenant, expired_at=due)] == ["current"]
+    assert engine.expire_working(tenant, expired_at=due) == []
 
 
 def test_mcp_working_replace_and_auth(engine_bundle: tuple[Any, str, str]) -> None:
@@ -651,72 +900,52 @@ def test_working_expire_with_consolidation_mode(engine_bundle: tuple[Any, str, s
 # ==============================================================================
 
 
-def test_capture_turn_auto_mirroring(engine_bundle: tuple[Any, str, str]) -> None:
+@pytest.mark.parametrize("mismatch", ["unverified", "tenant", "user", "session"])
+def test_denied_mirror_never_records_or_projects_the_turn(engine_bundle, mismatch):
+    engine, tenant, user = engine_bundle
+    identity = {
+        "unverified": None, "tenant": _identity("other", user),
+        "user": _identity(tenant, "other"), "session": _identity(tenant, user, "other"),
+    }[mismatch]
+    with pytest.raises(PermissionError, match="mirroring"):
+        MemoryTools(engine).capture(tenant, user, "user", "conversation", "I prefer green tea.",
+                                    mirror_turn=True, session_id=SESSION, session_identity=identity)
+    exported = engine.export_tenant(tenant)
+    assert not exported["evidence"] and not exported["assertions"]
+    assert not engine.list_working(tenant, SESSION, as_of=datetime.now(UTC))
+
+
+@pytest.mark.parametrize("session", [SESSION, None])
+def test_capture_turn_auto_mirroring(engine_bundle, session):
     engine, tenant, user = engine_bundle
     tools = MemoryTools(engine)
-    identity = _identity(tenant, user)
 
-    # 1. mirror_turn=False (default): normal capture, working_item_id is None
-    c1 = tools.capture(
-        tenant_id=tenant,
-        user_id=user,
-        actor="user",
-        source_type="conversation",
-        content="Hello Mnemosyne!",
-        session_id=SESSION,
-        mirror_turn=False,
-    )
-    assert c1["created"] is True
-    assert c1["working_item_id"] is None
+    def capture(text, mirror=True):
+        return tools.capture(tenant, user, "assistant", "conversation", text,
+                             session_id=session, mirror_turn=mirror, session_identity=_identity(tenant, user))
 
-    # 2. mirror_turn=True without session identity raises PermissionError
-    with pytest.raises(PermissionError, match="working memory turn mirroring requires verified session identity"):
-        tools.capture(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="conversation",
-            content="Mirror without auth",
-            session_id=SESSION,
-            mirror_turn=True,
-            session_identity=None,
-        )
+    single = capture("Hello Mnemosyne!", mirror=False)
+    assert single["created"] and single["working_item_id"] is None
+    turn = "I have updated your schedule for tomorrow."
+    first, repeat = capture(turn), capture(turn)
+    assert first["created"] and not first["idempotent"]
+    assert repeat["idempotent"] and not repeat["created"]
+    item, = engine.list_working(tenant, SESSION, as_of=datetime.now(UTC))
+    assert first["working_item_id"] == repeat["working_item_id"] == item.item_id
+    assert first["cid"] == repeat["cid"] and item.evidence_ids == [first["cid"]]
+    assert item.kind == "conversation_turn" and item.content == turn and item.user_id == user
 
-    # 3. mirror_turn=True with valid session identity creates both Evidence and WorkingMemoryItem
-    c3 = tools.capture(
-        tenant_id=tenant,
-        user_id=user,
-        actor="assistant",
-        source_type="conversation",
-        content="I have updated your schedule for tomorrow.",
-        session_id=SESSION,
-        mirror_turn=True,
-        session_identity=identity,
-    )
-    assert c3["created"] is True
-    assert c3["working_item_id"] is not None
 
-    # Verify the item in working memory
-    active_items = engine.list_working(tenant, SESSION, as_of=datetime.now(UTC))
-    mirrored = [it for it in active_items if it.item_id == c3["working_item_id"]]
-    assert len(mirrored) == 1
-    assert mirrored[0].kind == "conversation_turn"
-    assert mirrored[0].content == "I have updated your schedule for tomorrow."
-    assert c3["cid"] in mirrored[0].evidence_ids
-
-    # 4. Idempotent re-capture does not duplicate working item
-    c4 = tools.capture(
-        tenant_id=tenant,
-        user_id=user,
-        actor="assistant",
-        source_type="conversation",
-        content="I have updated your schedule for tomorrow.",
-        session_id=SESSION,
-        mirror_turn=True,
-        session_identity=identity,
-    )
-    assert c4["idempotent"] is True
-    assert c4["working_item_id"] == c3["working_item_id"]
+def test_replay_blocked_by_erasure_never_mirrors_the_plaintext(engine_bundle):
+    engine, tenant, user = engine_bundle
+    tools = MemoryTools(engine)
+    args = tenant, user, "user", "conversation", "This violet notebook is private."
+    cid = tools.capture(*args, session_id=SESSION)["cid"]
+    engine.forget(tenant, cid)
+    result = tools.capture(*args, session_id=SESSION, mirror_turn=True, session_identity=_identity(tenant, user))
+    assert result["cid"] == cid and not result["created"] and not result["idempotent"]
+    assert result["working_item_id"] is None
+    assert engine.list_working(tenant, SESSION, as_of=datetime.now(UTC)) == []
 
 
 # ==============================================================================
@@ -810,3 +1039,60 @@ def test_cli_working_replace_and_consolidate(tmp_path: Path, capsys: pytest.Capt
     assert cons_out["consolidated_count"] >= 1
     assert len(cons_out["assertions"]) >= 1
     assert cons_out["assertions"][0]["object"] == "Goal via CLI with auth"
+
+
+def test_completed_turn_replay_respects_a_retired_working_item(engine_bundle):
+    engine, tenant, user = engine_bundle
+    tools = MemoryTools(engine)
+
+    def replay():
+        return tools.observe_turn(
+            tenant, user, SESSION, "Please finish the Atlas plan.", "OK.",
+            observation_id="completed:same-turn", session_identity=_identity(tenant, user),
+        )
+
+    original = replay()
+    item, = engine.list_working(tenant, SESSION, as_of=datetime.now(UTC))
+    assert replay()["working_item_ids"] == original["working_item_ids"] == [item.item_id]
+    assert engine.expire_working(tenant, expired_at=item.expires_at, session_id=SESSION)
+    repeated = replay()
+    assert repeated["episode_id"] == original["episode_id"]
+    assert repeated["working_item_ids"] == []
+    assert engine.list_working(tenant, SESSION, as_of=datetime.now(UTC)) == []
+
+
+def test_mirror_retry_is_scoped_to_the_authorized_agent_and_task(engine_bundle):
+    engine, tenant, user = engine_bundle
+    tools = MemoryTools(engine)
+
+    def capture(agent, task):
+        return tools.capture(tenant, user, "assistant", "conversation", "Check the amber report",
+                             metadata={"task_id": task}, session_id=SESSION, mirror_turn=True,
+                             session_identity=_identity(tenant, user, agent=agent))
+
+    items = [capture("red", "work"), capture("blue", "work"), capture("red", "leisure")]
+    assert len({m["cid"] for m in items}) == 1
+    assert len({m["working_item_id"] for m in items}) == 3
+    assert capture("blue", "work")["working_item_id"] == items[1]["working_item_id"]
+    assert {(w.agent_id, w.task_id) for w in engine.list_working(tenant, SESSION, as_of=datetime.now(UTC))} == {
+        ("red", "work"), ("blue", "work"), ("red", "leisure"),
+    }
+
+
+def test_whole_second_ttl_orders_correctly_among_microsecond_items(engine_bundle):
+    engine, tenant, user = engine_bundle
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    end = start + timedelta(seconds=1)
+    tick = timedelta(microseconds=1)
+    source = _seed_evidence(engine, tenant, user)
+    for name, delta in (("first", timedelta(0)), ("second", 2 * tick)):
+        engine.put_working(WorkingMemoryItem(
+            name, tenant, SESSION, user, AGENT, "tool_result", "task", name,
+            start + delta, end + delta, [source],
+        ))
+    scope = (tenant, SESSION)
+    assert engine.touch_working(*scope, "first", accessed_at=start + tick).access_count == 1
+    assert [item.item_id for item in engine.list_working(*scope, as_of=start + 3 * tick)] == ["second", "first"]
+    assert [item.item_id for item in engine.list_working(*scope, as_of=end + tick)] == ["second"]
+    assert [item.item_id for item in engine.expire_working(tenant, expired_at=end + tick)] == ["first"]
+    assert [item.item_id for item in engine.expire_working(tenant, expired_at=end + 2 * tick)] == ["second"]

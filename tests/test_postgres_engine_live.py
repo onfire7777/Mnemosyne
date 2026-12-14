@@ -38,6 +38,7 @@ from mnemosyne.queue import InProcessQueue, PostgresQueue, QueueWorker
 from mnemosyne.runtime_state import RuntimeState
 from mnemosyne.storage import LocalObjectStore
 from mnemosyne.command_line import join_command
+from tests.records import seed_assertion, seed_evidence, seed_relation
 
 
 pytest.importorskip("psycopg")
@@ -67,7 +68,7 @@ def run_postgres_cli(*args: str) -> dict:
 
 def fake_command_retrieval_provider(tmp_path: Path, *, source_cid: str | None = None) -> tuple[str, Path]:
     script = tmp_path / "command-retrieval-provider.py"
-    state = tmp_path / "command-retrieval-requests.json"
+    state = tmp_path / "command-retrieval-requests.jsonl"
     source_cids = [source_cid] if source_cid else []
     script.write_text(
         "\n".join(
@@ -77,9 +78,9 @@ def fake_command_retrieval_provider(tmp_path: Path, *, source_cid: str | None = 
                 f"source_cids = {source_cids!r}",
                 "state = pathlib.Path(sys.argv[1])",
                 "request = json.loads(sys.stdin.read())",
-                "requests = json.loads(state.read_text()) if state.exists() else []",
-                "requests.append(request)",
-                "state.write_text(json.dumps(requests, sort_keys=True))",
+                # Lexical and graph requests can arrive concurrently. Append each once.
+                "with state.open('a', encoding='utf-8') as log:",
+                "    log.write(json.dumps(request) + '\\n')",
                 "role = request.get('role')",
                 "if role == 'graph_ppr':",
                 "    hit = {'id': 'graph-hit-live', 'kind': 'relation', 'text': 'command graph retrieval reached Apache AGE wrapper', 'score': 0.93, 'channel': 'command_graph_ppr', 'provenance': source_cids, 'metadata': {'source': 'Command graph', 'predicate': 'uses', 'target': 'Apache AGE', 'source_evidence_cids': source_cids}}",
@@ -130,36 +131,19 @@ def test_postgres_rejects_unknown_access_policy_keys_live() -> None:
     engine = PostgresEngine(live_dsn())
 
     with pytest.raises(ValueError, match="vendor_flag"):
-        engine.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id=user,
-                actor="user",
-                source_type="unknown-policy-source",
-                content="Unknown policy evidence should fail before persistence.",
-                access_policy=policy,
-            )
+        seed_evidence(
+            engine, tenant, user, "Unknown policy evidence should fail before persistence.",
+            source_type="unknown-policy-source", access_policy=policy,
         )
     with pytest.raises(ValueError, match="vendor_flag"):
-        engine.upsert_assertion(
-            Assertion(
-                tenant_id=tenant,
-                user_id=user,
-                subject="unknown policy assertion",
-                predicate="has",
-                object="unsupported guard",
-                access_policy=policy,
-            )
+        seed_assertion(
+            engine, tenant, "unknown policy assertion", "has", "unsupported guard",
+            user_id=user, access_policy=policy,
         )
     with pytest.raises(ValueError, match="vendor_flag"):
-        engine.add_relation(
-            Relation(
-                tenant_id=tenant,
-                source="unknown policy source",
-                predicate="links_to",
-                target="unknown policy target",
-                access_policy=policy,
-            )
+        seed_relation(
+            engine, tenant, "unknown policy source", "links_to", "unknown policy target",
+            access_policy=policy,
         )
     with pytest.raises(ValueError, match="vendor_flag"):
         engine.add_preference(
@@ -180,26 +164,13 @@ def test_postgres_assertion_reinforcement_narrows_access_policy_live() -> None:
     user = f"user-policy-reinforce-live-{uuid4()}"
     engine = PostgresEngine(live_dsn())
 
-    first_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            user_id=user,
-            subject="postgres policy reinforcement",
-            predicate="has",
-            object="same object",
-            access_policy={"tenant": tenant},
-        )
+    first_id = seed_assertion(
+        engine, tenant, "postgres policy reinforcement", "has", "same object",
+        user_id=user, access_policy={"tenant": tenant},
     )
-    second_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            user_id=user,
-            subject="postgres policy reinforcement",
-            predicate="has",
-            object="same object",
-            confidence=0.95,
-            access_policy={"tenant": tenant, "allow_roles": ["consolidator"]},
-        )
+    second_id = seed_assertion(
+        engine, tenant, "postgres policy reinforcement", "has", "same object",
+        user_id=user, confidence=0.95, access_policy={"tenant": tenant, "allow_roles": ["consolidator"]},
     )
     exported = next(item for item in engine.export_tenant(tenant)["assertions"] if item["id"] == first_id)
 
@@ -208,37 +179,32 @@ def test_postgres_assertion_reinforcement_narrows_access_policy_live() -> None:
 
 
 def test_postgres_assertion_structured_field_masking_live() -> None:
+    from mnemosyne.retrieval import embedding_space_id
+
     tenant = f"tenant-policy-redact-live-{uuid4()}"
-    user = f"user-policy-redact-live-{uuid4()}"
-    engine = PostgresEngine(live_dsn())
-    engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            user_id=user,
-            subject="postgres structured masking",
-            predicate="stores",
-            object="MRN 54321",
-            status="active",
-            sensitivity=2,
-            access_policy={
-                "tenant": tenant,
-                "redact_fields": ["object"],
-                "min_role_for_raw": "operator",
-            },
+    subject, value = "postgres structured masking", "MRN 54321"
+    raw = f"{subject} stores {value}"
+    agent = {"tenant_id": tenant, "branch": "main", "role": "agent"}
+    operator = {**agent, "role": "operator"}
+    with PostgresEngine(live_dsn()) as engine:
+        key = seed_assertion(
+            engine, tenant, subject, "stores", value, user_id=f"user-{uuid4()}", status="active", sensitivity=2,
+            access_policy={"tenant": tenant, "redact_fields": ["object"], "min_role_for_raw": "operator",
+                           "break_glass": True},
         )
-    )
-
-    hits = engine.lexical_search(
-        "postgres structured masking",
-        5,
-        {"tenant_id": tenant, "branch": "main", "role": "agent"},
-    )
-
-    assertion_hits = [hit for hit in hits if hit.kind == "assertion"]
-    assert len(assertion_hits) == 1
-    assert assertion_hits[0].text == "postgres structured masking stores [REDACTED:object]"
-    assert "MRN 54321" not in assertion_hits[0].text
-    assert assertion_hits[0].metadata["privacy"]["redaction_mode"] == "structured"
+        provider = engine.adapters.embedding
+        with engine.connect() as conn, conn.cursor() as cur:
+            engine._set_tenant(cur, _stable_uuid("tenant", tenant))
+            cur.execute("SELECT embedding_partition, embedding_space, embedding = %s::vector FROM assertions WHERE id = %s",
+                        (_vector_literal(provider.embed(raw)), key))
+            assert cur.fetchone() == ("private", embedding_space_id(provider), True)
+        hit, = engine.lexical_search(subject, 5, agent)
+        assert hit.id == key and hit.text == f"{subject} stores [REDACTED:object]"
+        assert hit.metadata["privacy"]["redaction_mode"] == "structured"
+        assert engine.vector_search(raw, 5, agent) == []
+        assert engine.vector_search(raw, 5, operator) == []
+        match, = engine.vector_search(raw, 5, {**operator, "break_glass": True})
+        assert match.id == key and match.channel == "postgres_pgvector" and match.text == raw
 
 
 def start_fake_retrieval_provider(*, malformed_embedding: bool = False) -> tuple[ThreadingHTTPServer, str, dict[str, list[dict]]]:
@@ -460,29 +426,14 @@ def test_postgres_queue_worker_drains_maintenance_handlers_live() -> None:
     queue = PostgresQueue(live_dsn(), tenant_id=tenant)
     handlers = RuntimeJobHandlers(engine, queue)
     worker = QueueWorker(queue, handlers.handlers())
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="live-test",
-            content="Postgres queue projection recompute evidence.",
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    cid = seed_evidence(
+        engine, tenant, user, "Postgres queue projection recompute evidence.",
+        source_type="live-test", trust_tier=0, access_policy={"tenant": tenant},
     )
-    assertion_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            user_id=user,
-            subject="Postgres queue maintenance",
-            predicate="covers",
-            object="projection recompute",
-            confidence=0.9,
-            source_evidence_cids=[cid],
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    assertion_id = seed_assertion(
+        engine, tenant, "Postgres queue maintenance", "covers", "projection recompute",
+        user_id=user, confidence=0.9, source_evidence_cids=[cid], trust_tier=0,
+        access_policy={"tenant": tenant},
     )
 
     queue.enqueue(
@@ -588,16 +539,9 @@ def test_postgres_lists_only_live_raptor_summaries_in_requested_branch() -> None
     main_cid = append_summary("Main RAPTOR summary")
     erased_cid = append_summary("Erased RAPTOR summary")
     branch_cid = append_summary("Candidate RAPTOR summary", branch="candidate")
-    engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id="user-raptor-list",
-            actor="user",
-            source_type="chat",
-            content="Ordinary evidence is not a RAPTOR node.",
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    seed_evidence(
+        engine, tenant, "user-raptor-list", "Ordinary evidence is not a RAPTOR node.",
+        trust_tier=0, access_policy={"tenant": tenant},
     )
     assert engine.forget(tenant, erased_cid)["erased"] is True
 
@@ -610,16 +554,9 @@ def test_postgres_engine_live_contract_smoke() -> None:
     tenant = f"tenant-live-{uuid4()}"
     user = "user-live-smoke"
 
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="smoke",
-            content="Live Postgres contract smoke uses Postgres retrieval.",
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    cid = seed_evidence(
+        engine, tenant, user, "Live Postgres contract smoke uses Postgres retrieval.",
+        source_type="smoke", trust_tier=0, access_policy={"tenant": tenant},
     )
     evidence = engine.get_evidence(tenant, cid)
     assert evidence is not None
@@ -627,22 +564,17 @@ def test_postgres_engine_live_contract_smoke() -> None:
     assert evidence.user_id == user
     assert evidence.content.startswith("Live Postgres")
 
-    assertion_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            user_id=user,
-            subject="runtime smoke",
-            predicate="uses",
-            object="Postgres retrieval",
-            source_evidence_cids=[cid],
-            confidence=0.9,
-            status="active",
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    assertion_id = seed_assertion(
+        engine, tenant, "runtime smoke", "uses", "Postgres retrieval",
+        user_id=user, source_evidence_cids=[cid], confidence=0.9, status="active", trust_tier=0,
+        access_policy={"tenant": tenant},
     )
     result = engine.retrieve("runtime smoke Postgres", tenant)
-    assert result.hits
+    filt = {"tenant_id": tenant}
+    lexical = engine.lexical_search("runtime smoke Postgres", 5, filt)
+    dense = engine.vector_search("runtime smoke Postgres", 5, filt)
+    assert any(hit.id == assertion_id and hit.provenance == [cid] for hit in lexical)
+    assert any(hit.id == assertion_id and hit.channel == "postgres_pgvector" and hit.provenance == [cid] for hit in dense)
     assert result.explain["channels"]["postgres_lexical"] >= 1
     assert result.explain["channels"]["postgres_dense"] >= 1
     assert result.explain["adapters"]["embedding_dims"] == 1024
@@ -650,16 +582,13 @@ def test_postgres_engine_live_contract_smoke() -> None:
     as_of = engine.as_of("runtime smoke", "uses", datetime.now(UTC), tenant_id=tenant)
     assert as_of and as_of[-1].id == assertion_id
 
-    engine.add_relation(
-        Relation(
-            tenant_id=tenant,
-            source="runtime smoke",
-            predicate="uses",
-            target="Postgres",
-            source_evidence_cids=[cid],
-            access_policy={"tenant": tenant},
-        )
+    relation_id = seed_relation(
+        engine, tenant, "runtime smoke", "uses", "Postgres",
+        source_evidence_cids=[cid], access_policy={"tenant": tenant},
     )
+    graph = engine.graph_ppr(["runtime smoke"], 5, tenant_id=tenant)
+    assert any(hit.id == relation_id and hit.provenance == [cid] for hit in graph)
+    assert not engine.graph_ppr(["unrelated"], 5, tenant_id=tenant)
     deep = engine.deep_search("runtime smoke", tenant)
     assert deep.explain["channels"]["postgres_graph_ppr"] >= 1
     engine.branch("candidate-live", tenant_id=tenant)
@@ -679,27 +608,14 @@ def test_postgres_graph_ppr_cache_refresh_materializes_live() -> None:
     tenant = f"tenant-cached-ppr-live-{uuid4()}"
     user = "user-cached-ppr-live"
 
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="cached-ppr-live",
-            content="Live cached PPR evidence links a cache seed to a cache target.",
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    cid = seed_evidence(
+        engine, tenant, user, "Live cached PPR evidence links a cache seed to a cache target.",
+        source_type="cached-ppr-live", trust_tier=0, access_policy={"tenant": tenant},
     )
     seed = f"live cached ppr seed {uuid4()}"
-    relation_id = engine.add_relation(
-        Relation(
-            tenant_id=tenant,
-            source=seed,
-            predicate="points_to",
-            target="live cached ppr target",
-            source_evidence_cids=[cid],
-            access_policy={"tenant": tenant},
-        )
+    relation_id = seed_relation(
+        engine, tenant, seed, "points_to", "live cached ppr target",
+        source_evidence_cids=[cid], access_policy={"tenant": tenant},
     )
 
     recursive = engine.graph_ppr([seed], 1, tenant_id=tenant, branch="main")
@@ -747,15 +663,9 @@ def test_postgres_graph_ppr_cache_refresh_materializes_live() -> None:
     assert cached[0].id == default_after_refresh[0].id == relation_id
     assert "cache_probe" not in default_after_refresh[0].metadata
 
-    engine.add_relation(
-        Relation(
-            tenant_id=tenant,
-            source=seed,
-            predicate="points_to_new",
-            target="live cached ppr changed target",
-            source_evidence_cids=[cid],
-            access_policy={"tenant": tenant},
-        )
+    seed_relation(
+        engine, tenant, seed, "points_to_new", "live cached ppr changed target",
+        source_evidence_cids=[cid], access_policy={"tenant": tenant},
     )
     after_mutation = engine.graph_ppr([seed], 1, tenant_id=tenant, branch="main", use_cache=True)
     refresh_after_mutation = engine.refresh_graph_ppr_cache([seed], 1, tenant_id=tenant, branch="main")
@@ -769,30 +679,15 @@ def test_postgres_projection_reality_monitoring_abstains_live() -> None:
     tenant = f"tenant-projection-reality-live-{uuid4()}"
     user = "user-projection-reality-live"
 
-    generated = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="system",
-            source_type="workspace-reflection",
-            content="Synthetic workspace-only support for a projected release code.",
-            metadata={"reality_class": "self_generated"},
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    generated = seed_evidence(
+        engine, tenant, user, "Synthetic workspace-only support for a projected release code.",
+        actor="system", source_type="workspace-reflection", metadata={"reality_class": "self_generated"},
+        trust_tier=0, access_policy={"tenant": tenant},
     )
-    assertion_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            user_id=user,
-            subject="projected release code",
-            predicate="is",
-            object="Mirage",
-            source_evidence_cids=[generated],
-            confidence=0.95,
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    assertion_id = seed_assertion(
+        engine, tenant, "projected release code", "is", "Mirage",
+        user_id=user, source_evidence_cids=[generated], confidence=0.95, trust_tier=0,
+        access_policy={"tenant": tenant},
     )
 
     result = engine.retrieve("projected release code Mirage", tenant)
@@ -806,30 +701,15 @@ def test_postgres_projection_reality_monitoring_abstains_live() -> None:
     assert result.abstained is True
     assert result.explain["reality_monitoring"]["ungrounded_only"] is True
 
-    grounded = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="operator-note",
-            content="Operator note confirms the grounded release code projection.",
-            metadata={"reality_class": "grounded"},
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    grounded = seed_evidence(
+        engine, tenant, user, "Operator note confirms the grounded release code projection.",
+        source_type="operator-note", metadata={"reality_class": "grounded"}, trust_tier=0,
+        access_policy={"tenant": tenant},
     )
-    mixed_assertion_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            user_id=user,
-            subject="grounded release code",
-            predicate="is",
-            object="Atlas",
-            source_evidence_cids=[generated, grounded],
-            confidence=0.95,
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    mixed_assertion_id = seed_assertion(
+        engine, tenant, "grounded release code", "is", "Atlas",
+        user_id=user, source_evidence_cids=[generated, grounded], confidence=0.95, trust_tier=0,
+        access_policy={"tenant": tenant},
     )
     mixed = engine.retrieve("grounded release code Atlas", tenant)
     mixed_hit = next(hit for hit in mixed.hits if hit.id == mixed_assertion_id)
@@ -843,16 +723,10 @@ def test_postgres_legacy_evidence_reality_classification_abstains_live() -> None
     engine = PostgresEngine(live_dsn())
     tenant = f"tenant-legacy-evidence-reality-live-{uuid4()}"
     user = "user-legacy-evidence-reality-live"
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="system",
-            source_type="workspace-reflection",
-            content="Legacy metadata-free workspace-only evidence names launch codename Nadir.",
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        ),
+    cid = seed_evidence(
+        engine, tenant, user, "Legacy metadata-free workspace-only evidence names launch codename Nadir.",
+        actor="system", source_type="workspace-reflection", trust_tier=0,
+        access_policy={"tenant": tenant},
     )
     db_tenant_id = str(_stable_uuid("tenant", tenant))
     with engine.connect() as conn:
@@ -875,18 +749,10 @@ def test_postgres_legacy_projection_reality_monitoring_abstains_live() -> None:
     engine = PostgresEngine(live_dsn())
     tenant = f"tenant-legacy-projection-reality-live-{uuid4()}"
     user = "user-legacy-projection-reality-live"
-    assertion_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            user_id=user,
-            subject="legacy projection",
-            predicate="is",
-            object="Unclassified",
-            source_evidence_cids=[],
-            confidence=0.92,
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    assertion_id = seed_assertion(
+        engine, tenant, "legacy projection", "is", "Unclassified",
+        user_id=user, source_evidence_cids=[], confidence=0.92, trust_tier=0,
+        access_policy={"tenant": tenant},
     )
     db_tenant_id = str(_stable_uuid("tenant", tenant))
     with engine.connect() as conn:
@@ -910,17 +776,9 @@ def test_postgres_evidence_vector_search_uses_stored_pgvector_live() -> None:
     engine = PostgresEngine(live_dsn())
     tenant = f"tenant-evidence-vector-{uuid4()}"
     user = "user-evidence-vector"
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="vector-contract",
-            content="Evidence stored pgvector contract uses a durable basalt marker.",
-            trust_tier=0,
-            sensitivity=0,
-            access_policy={"tenant": tenant},
-        )
+    cid = seed_evidence(
+        engine, tenant, user, "Evidence stored pgvector contract uses a durable basalt marker.",
+        source_type="vector-contract", trust_tier=0, sensitivity=0, access_policy={"tenant": tenant},
     )
 
     db_tenant_id = _stable_uuid("tenant", tenant)
@@ -949,66 +807,61 @@ def test_postgres_evidence_vector_search_uses_stored_pgvector_live() -> None:
 
 
 def test_postgres_vector_schema_reconciles_sensitive_legacy_public_embeddings_live() -> None:
-    engine = PostgresEngine(live_dsn())
-    tenant = f"tenant-legacy-sensitive-vector-{uuid4()}"
-    user = "user-legacy-sensitive-vector"
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="legacy-sensitive-vector",
-            content="Legacy sensitive vector row contains patient@example.com.",
-            trust_tier=0,
-            sensitivity=3,
-            access_policy={"tenant": tenant, "data_class": "pii", "max_sensitivity": 3},
-            embedding=[0.25] * 1024,
-        )
-    )
-
-    db_tenant_id = _stable_uuid("tenant", tenant)
-    with engine.connect() as conn:
-        with conn.cursor() as cur:
-            engine._set_tenant(cur, db_tenant_id)  # noqa: SLF001 - live legacy-row migration simulation.
-            cur.execute(
-                """
-                UPDATE evidence
-                SET embedding = %s::vector,
-                    embedding_partition = 'public'
-                WHERE tenant_id = %s AND branch = 'main' AND cid = %s
-                """,
-                (_vector_literal([0.25] * 1024), db_tenant_id, _cid_to_bytes(cid)),
-            )
-            engine._ensure_evidence_vector_schema(cur)  # noqa: SLF001 - validates migration reconciler.
-            cur.execute(
-                """
-                SELECT embedding_partition, embedding IS NOT NULL
-                FROM evidence
-                WHERE tenant_id = %s AND branch = 'main' AND cid = %s
-                """,
-                (db_tenant_id, _cid_to_bytes(cid)),
-            )
-            partition, has_embedding = cur.fetchone()
-
-    assert partition == "private"
-    assert has_embedding is True
+    # Simulate legacy writers and interrupted migrations in both vector tables.
+    tenant = f"tenant-legacy-vector-{uuid4()}"
+    db_tenant, user = _stable_uuid("tenant", tenant), _stable_uuid("user", "legacy")
+    vector = _vector_literal([0.25] * 1024)
+    cases = {
+        # (original partition, sensitivity, policy, expected partition)
+        "permitted": ("public", 0, {}, "public"),
+        "sensitive": ("public", 3, {"data_class": "pii"}, "private"),
+        "classified": ("public", 0, {"data_class": "health"}, "private"),
+        "private": ("private", 0, {}, "private"),
+        "disabled": ("none", 0, {}, "none"),
+        "blocked": ("private", 2, {"embed_ok": False}, "none"),
+        "hold": ("public", 0, {"hold": True}, "none"),
+        "restricted": ("public", 0, {"restricted": True}, "none"),
+        "unknown": ("public", 0, {"unknown": True}, "none"),
+        "s4": ("private", 4, {}, "none"),
+        "inactive": ("public", 0, {}, "none"),
+    }
+    with PostgresEngine(live_dsn()) as engine:
+        engine.ensure_tenant_and_branch(tenant, "main")
+        with engine.connect() as conn, conn.cursor() as cur:
+            engine._set_tenant(cur, db_tenant)
+            for table, text, extra, values in (
+                ("evidence", "content", "actor, source_type, cid, erased",
+                 "'user', 'chat', sha256(convert_to(%s, 'UTF8')), %s = 'inactive'"),
+                ("assertions", "subject", "predicate, object, confidence, status",
+                 "'is', %s, 0.9, CASE WHEN %s = 'inactive' THEN 'retracted' ELSE 'active' END"),
+            ):
+                cur.executemany(
+                    f"INSERT INTO {table}(tenant_id, user_id, {text}, embedding, embedding_partition, "
+                    f"sensitivity, access_policy, {extra}) VALUES (%s, %s, %s, %s::vector, %s, %s, %s, {values})",
+                    [(db_tenant, user, key, vector, part, level, json.dumps(policy), key, key)
+                     for key, (part, level, policy, _) in cases.items()],
+                )
+            for _ in range(2):  # A second repair must never promote an explicit opt-out.
+                engine._ensure_evidence_vector_schema(cur)
+                for table, text in (("evidence", "content"), ("assertions", "subject")):
+                    cur.execute(
+                        f"SELECT {text}, embedding_partition, embedding = %s::vector "
+                        f"FROM {table} WHERE tenant_id = %s", (vector, db_tenant),
+                    )
+                    assert {key: (part, matches) for key, part, matches in cur.fetchall()} == {
+                        key: (part, None if part == "none" else True)
+                        for key, (*_, part) in cases.items()
+                    }
 
 
 def test_postgres_evidence_vector_search_keeps_null_embedding_fallback_live() -> None:
     engine = PostgresEngine(live_dsn())
     tenant = f"tenant-evidence-fallback-{uuid4()}"
     user = "user-evidence-fallback"
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="vector-fallback-contract",
-            content="Legacy null embedding fallback keeps the quartz marker searchable.",
-            trust_tier=0,
-            sensitivity=0,
-            access_policy={"tenant": tenant},
-        )
+    cid = seed_evidence(
+        engine, tenant, user, "Legacy null embedding fallback keeps the quartz marker searchable.",
+        source_type="vector-fallback-contract", trust_tier=0, sensitivity=0,
+        access_policy={"tenant": tenant},
     )
 
     db_tenant_id = _stable_uuid("tenant", tenant)
@@ -1214,29 +1067,13 @@ def test_postgres_local_rank_fallback_uses_policy_sensitivity_live() -> None:
     engine = PostgresEngine(live_dsn())
     tenant = f"tenant-fallback-sensitivity-{uuid4()}"
     user = "user-fallback-sensitivity"
-    visible = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="fallback",
-            content="Fallback sensitivity contract visible token.",
-            trust_tier=0,
-            sensitivity=0,
-            access_policy={"tenant": tenant},
-        )
+    visible = seed_evidence(
+        engine, tenant, user, "Fallback sensitivity contract visible token.",
+        source_type="fallback", trust_tier=0, sensitivity=0, access_policy={"tenant": tenant},
     )
-    hidden = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="fallback",
-            content="Fallback sensitivity contract hidden token.",
-            trust_tier=0,
-            sensitivity=2,
-            access_policy={"tenant": tenant},
-        )
+    hidden = seed_evidence(
+        engine, tenant, user, "Fallback sensitivity contract hidden token.",
+        source_type="fallback", trust_tier=0, sensitivity=2, access_policy={"tenant": tenant},
     )
 
     default_hits = engine._local_rank(  # noqa: SLF001 - direct regression for fallback filter semantics.
@@ -1332,42 +1169,19 @@ def test_postgres_engine_live_shared_contract_parity() -> None:
     other_tenant = f"tenant-contract-other-{uuid4()}"
     user = "user-live-contract"
 
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="contract",
-            content="Live contract status moved from draft to shipped.",
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    cid = seed_evidence(
+        engine, tenant, user, "Live contract status moved from draft to shipped.",
+        source_type="contract", trust_tier=0, access_policy={"tenant": tenant},
     )
-    first_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            user_id=user,
-            subject="live contract status",
-            predicate="is",
-            object="draft",
-            source_evidence_cids=[cid],
-            valid_from=datetime(2026, 1, 1, tzinfo=UTC),
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    first_id = seed_assertion(
+        engine, tenant, "live contract status", "is", "draft",
+        user_id=user, source_evidence_cids=[cid], valid_from=datetime(2026, 1, 1, tzinfo=UTC),
+        trust_tier=0, access_policy={"tenant": tenant},
     )
-    second_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            user_id=user,
-            subject="live contract status",
-            predicate="is",
-            object="shipped",
-            source_evidence_cids=[cid],
-            valid_from=datetime(2026, 2, 1, tzinfo=UTC),
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    second_id = seed_assertion(
+        engine, tenant, "live contract status", "is", "shipped",
+        user_id=user, source_evidence_cids=[cid], valid_from=datetime(2026, 2, 1, tzinfo=UTC),
+        trust_tier=0, access_policy={"tenant": tenant},
     )
 
     jan = engine.as_of("live contract status", "is", datetime(2026, 1, 15, tzinfo=UTC), tenant_id=tenant)
@@ -1389,13 +1203,23 @@ def test_postgres_engine_live_shared_contract_parity() -> None:
         ),
         branch=branch,
     )
+    relation_id = engine.add_relation(
+        Relation(tenant, "branch-only parity", "proves", "tenant scoped merge", source_evidence_cids=[cid]),
+        branch=branch,
+    )
     main_before = engine.retrieve("branch-only parity", tenant)
     branch_result = engine.retrieve("branch-only parity", tenant, branch=branch)
     merge_report = engine.merge(branch, tenant_id=tenant)
     main_after = engine.retrieve("branch-only parity", tenant)
+    snapshot = engine.export_tenant(tenant)
+    assert any(row["branch"] == branch and row["id"] == branch_id for row in snapshot["assertions"])
+    merged_relations = {row["branch"]: row for row in snapshot["relations"] if row["source"] == "branch-only parity"}
+    assert merged_relations[branch]["id"] == relation_id
+    assert merged_relations["main"]["id"] != relation_id
+    assert merged_relations["main"]["source_evidence_cids"] == [cid]
     merged_clones = [
         item
-        for item in engine.export_tenant(tenant)["assertions"]
+        for item in snapshot["assertions"]
         if item["branch"] == "main" and item["subject"] == "branch-only parity"
     ]
     engine.discard(branch, tenant_id=tenant)
@@ -1687,7 +1511,7 @@ def test_postgres_cli_uses_command_retrieval_adapters_live(tmp_path: Path) -> No
     user = "user-command-retrieval-live"
     search = run_postgres_cli(*provider_args, "search", "--tenant", tenant, "--user", user, "--query", "command lexical retrieval")
     deep = run_postgres_cli(*provider_args, "deep-search", "--tenant", tenant, "--user", user, "--query", "command graph retrieval")
-    requests = json.loads(state.read_text(encoding="utf-8"))
+    requests = [json.loads(line) for line in state.read_text(encoding="utf-8").splitlines()]
 
     assert any(hit["id"] == source["cid"] and hit["text"] == "Command graph retrieval reached Apache AGE wrapper." for hit in search["hits"])
     assert "untrusted adapter preview" not in json.dumps(search)
@@ -1961,16 +1785,9 @@ def test_postgres_media_extract_job_appends_searchable_derived_evidence_live(
     derived = engine.get_evidence(tenant, derived_cid)
     before_forget = engine.export_tenant(tenant)
     derived_relation = next(item for item in before_forget["relations"] if item["id"] == derived_relation_id)
-    assertion_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            subject="quarterly planning",
-            predicate="moved",
-            object="true",
-            source_evidence_cids=[derived_cid],
-            status="active",
-            access_policy={"tenant": tenant},
-        )
+    assertion_id = seed_assertion(
+        engine, tenant, "quarterly planning", "moved", "true",
+        source_evidence_cids=[derived_cid], status="active", access_policy={"tenant": tenant},
     )
     preference_id = engine.add_preference(
         Preference(
@@ -1981,15 +1798,9 @@ def test_postgres_media_extract_job_appends_searchable_derived_evidence_live(
             source_evidence_cids=[derived_cid],
         )
     )
-    relation_id = engine.add_relation(
-        Relation(
-            tenant_id=tenant,
-            source="quarterly planning",
-            predicate="moved",
-            target="true",
-            source_evidence_cids=[derived_cid],
-            access_policy={"tenant": tenant},
-        )
+    relation_id = seed_relation(
+        engine, tenant, "quarterly planning", "moved", "true",
+        source_evidence_cids=[derived_cid], access_policy={"tenant": tenant},
     )
     forgotten = engine.forget(tenant, result.cid)
     exported = engine.export_tenant(tenant)
@@ -2582,17 +2393,10 @@ def test_postgres_observation_reconcile_and_knowledge_page_in_guard_live() -> No
     user = f"user-reconcile-live-{uuid4()}"
 
     quote1 = "Release freeze begins on Friday at 18:00 UTC."
-    cid1 = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="release-note",
-            source_identity="note-1",
-            content=quote1,
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    cid1 = seed_evidence(
+        engine, tenant, user, quote1,
+        source_type="release-note", source_identity="note-1", trust_tier=0,
+        access_policy={"tenant": tenant},
     )
     obs1 = Observation(
         tenant_id=tenant,
@@ -2610,17 +2414,10 @@ def test_postgres_observation_reconcile_and_knowledge_page_in_guard_live() -> No
     assert stored1 is not None and stored1.status == "active"
 
     quote2 = "Release freeze was moved to Monday at 09:00 UTC."
-    cid2 = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="release-note",
-            source_identity="note-2",
-            content=quote2,
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    cid2 = seed_evidence(
+        engine, tenant, user, quote2,
+        source_type="release-note", source_identity="note-2", trust_tier=0,
+        access_policy={"tenant": tenant},
     )
     obs2 = Observation(
         tenant_id=tenant,
@@ -2669,3 +2466,280 @@ def test_postgres_observation_reconcile_and_knowledge_page_in_guard_live() -> No
         )
         assert updated_kp.version == 2
     engine.close()
+
+
+@pytest.fixture
+def app_profile():
+    from mnemosyne.postgres_runtime_state import PostgresRuntimeState
+
+    dsn = os.environ.get("MNEMOSYNE_POSTGRES_APP_DSN") or live_dsn()
+    return PostgresRuntimeState(dsn, tenant_id=f"app-profile-{uuid4()}")
+
+
+def test_runtime_open_keeps_an_existing_tenant_policy_in_place(app_profile):
+    def tenant_policy():
+        with app_profile.connect() as conn, conn.cursor() as cur:
+            cur.execute("""SELECT p.oid, c.relrowsecurity, c.relforcerowsecurity
+                           FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid
+                           WHERE p.polrelid = to_regclass('runtime_state')
+                             AND p.polname = 'runtime_state_tenant_isolation'""")
+            return cur.fetchone()
+
+    oid, enabled, forced = tenant_policy()
+    assert enabled and forced
+    type(app_profile)(app_profile.dsn, tenant_id=app_profile.tenant_id)
+    assert tenant_policy() == (oid, True, True)
+
+
+def test_profile_mirror_writes_only_changed_preferences_and_clears_old_vectors(app_profile):
+    from dataclasses import replace
+    from mnemosyne.user_model import UserMemoryKind, UserModelEntry
+
+    tenant = app_profile.tenant_id
+    model = app_profile.load_user_model()
+    edit, keep = [UserModelEntry(tenant, "alice", UserMemoryKind.EXPLICIT_PREFERENCE, text)
+                  for text in ("Reply in German", "Use spaces")]
+    for entry in (edit, keep):
+        model.add_entry(entry)
+    app_profile.save_user_model(model)
+
+    def stored():
+        with app_profile.connect() as conn, conn.cursor() as cur:
+            app_profile._set_tenant(cur)
+            cur.execute("""SELECT id, xmin::text, statement, status, embedding IS NULL, embedding_space
+                           FROM preferences WHERE tenant_id = %s""", (app_profile.db_tenant_id,))
+            return {str(key): values for key, *values in cur}
+
+    with PostgresEngine(app_profile.dsn) as engine:
+        for key in (edit.id, keep.id):
+            assert engine.set_preference_embedding(tenant, key, [1.0] * 1024, space="profile")
+        before = stored()
+        app_profile.save_user_model(model)
+        assert stored() == before
+        model.add_entry(replace(edit, statement="Reply in French"))
+        app_profile.save_user_model(model)
+        changed = stored()
+        assert changed[keep.id] == before[keep.id]
+        assert changed[edit.id][1:] == ["Reply in French", "active", True, None]
+        assert {p["user_id"] for p in engine.knowledge_source_batch(tenant, collection="preferences")} == {"alice"}
+        del model.entries[keep.id]
+        app_profile.save_user_model(model)
+        assert stored()[keep.id][1:] == ["[erased]", "retracted", True, None]
+
+
+@pytest.mark.parametrize("other", ["bob", _stable_uuid("user", "alice")])
+def test_profile_id_cannot_rewrite_another_owners_preference(app_profile, other):
+    from dataclasses import replace
+    from mnemosyne.user_model import UserMemoryKind, UserModelEntry
+
+    model = app_profile.load_user_model()
+    entry = UserModelEntry(app_profile.tenant_id, "alice", UserMemoryKind.EXPLICIT_PREFERENCE, "Use tabs")
+    model.add_entry(entry)
+    app_profile.save_user_model(model)
+    model.add_entry(replace(entry, user_id=other, statement="Use spaces"))
+    with pytest.raises(ValueError, match="owner"):
+        app_profile.save_user_model(model)
+    for saved in (app_profile.load_user_model(), app_profile._load_user_model_from_tables()):
+        row = saved.entries[entry.id]
+        assert (row.user_id, row.statement) == ("alice", "Use tabs")
+
+
+def test_profile_refresh_restores_one_consistent_snapshot(app_profile, monkeypatch):
+    from mnemosyne.user_model import UserMemoryKind, UserModelEntry
+
+    live = app_profile.load_user_model()
+    writer = type(app_profile)(app_profile.dsn, tenant_id=app_profile.tenant_id)
+    edits = writer.load_user_model()
+    preference = UserModelEntry(app_profile.tenant_id, "owner", UserMemoryKind.EXPLICIT_PREFERENCE, "Use tabs")
+    edits.add_entry(preference)
+    writer.save_user_model(edits)
+    read = app_profile._load_payload
+    versions = []
+
+    def observed(*args):
+        version = read(*args)
+        versions.append(version)
+        return version
+
+    monkeypatch.setattr(app_profile, "_load_payload", observed)
+    app_profile.refresh_user_model(live)
+    assert live.entries[preference.id] == preference
+    assert len(versions) == 1
+
+
+@pytest.fixture
+def malformed_source():
+    engine = PostgresEngine(live_dsn())
+    tenant = f"standing-{uuid4().hex}"
+    valid, broken = [seed_evidence(engine, tenant, "alice", name) for name in ("intact", "bad metadata")]
+    db_tenant = _stable_uuid("tenant", tenant)
+
+    def set_metadata(value):
+        with engine.connect() as conn, conn.cursor() as cur:
+            engine._set_tenant(cur, db_tenant)
+            cur.execute("UPDATE evidence SET metadata = %s WHERE tenant_id = %s AND cid = %s AND NOT erased",
+                        (engine._jsonb(value), db_tenant, _cid_to_bytes(broken)))
+
+    set_metadata([1])
+    try:
+        yield engine, tenant, valid, broken
+    finally:
+        set_metadata({"_external_user_id": "alice", "_external_tenant_id": tenant})
+        engine.close()
+
+
+def test_standing_rejects_malformed_source_without_losing_valid_neighbors(malformed_source):
+    from tests.records import sample_hit
+
+    engine, tenant, valid, broken = malformed_source
+    hits = [sample_hit(cid, "claim", 1.0, tenant_id=tenant, metadata={
+        "reality_class": "grounded", "independent_corroboration": {"independent_corroboration_count": 99},
+    }) for cid in (broken, valid)]
+    rows = engine._reality_monitoring_report(hits)["standing"]["hits"]
+    assert [row["explain"]["inputs"]["independent_corroboration_count"] for row in rows] == [0, 1]
+
+
+@pytest.mark.parametrize("operation", ["export", "lexical", "vector", "erase"])
+def test_malformed_metadata_does_not_block_other_sources_or_erasure(malformed_source, operation):
+    engine, tenant, valid, broken = malformed_source
+    if operation == "export":
+        rows = {row["cid"]: row for row in engine.export_tenant(tenant)["evidence"]}
+        assert rows[valid]["content"] == "intact"
+        assert rows[broken]["metadata"]["quarantine_reason"] == "invalid_metadata"
+        assert rows[broken]["metadata"]["reality_class"] == "unknown"
+    elif operation == "erase":
+        for cid in (valid, broken):
+            assert engine.forget(tenant, cid)["erased"]
+            assert engine.evidence_is_erased(tenant, cid)
+    else:
+        search = engine.lexical_search if operation == "lexical" else engine.vector_search
+        hits = search("bad metadata intact", 5, {"tenant_id": tenant, "branch": "main"})
+        assert [hit.id for hit in hits] == [valid]
+
+
+@pytest.mark.parametrize("operation", ["append", "lexical", "vector"])
+def test_postgres_warm_evidence_operation_uses_one_schema_snapshot(operation) -> None:
+    from tests.records import trace_sql
+
+    tenant = f"catalog-{uuid4().hex}"
+    engine = PostgresEngine(live_dsn())
+    seed_evidence(engine, tenant, "alice", "Garnet gazebo")
+    filters = {"tenant_id": tenant, "branch": "main", "include_synthesized": True}
+    with trace_sql(engine, tenant) as statements:
+        if operation == "append":
+            cid = seed_evidence(engine, tenant, "alice", "Garnet goblet")
+        else:
+            search = engine.lexical_search if operation == "lexical" else engine.vector_search
+            hits = search("Garnet gazebo", 5, filters)
+    if operation == "append":
+        assert engine.get_evidence(tenant, cid).content == "Garnet goblet"
+    else:
+        assert [hit.text for hit in hits] == ["Garnet gazebo"]
+    probes = [q for q in statements if any(p in q for p in ("pg_attribute", "pg_constraint", "to_regclass"))]
+    assert len(probes) <= 1
+    assert not any(q.strip().startswith(("ALTER", "CREATE", "DROP")) for q in statements)
+
+
+@pytest.mark.parametrize("operation", [
+    "read", "lexical", "export", "forget", "write", "branch", "profile", "queue", "reverse",
+    "payload", "residue",
+])
+def test_registered_tenant_name_is_distinct_from_a_storage_uuid(operation):
+    from mnemosyne.postgres_runtime_state import PostgresRuntimeState
+
+    name = f"scope-{uuid4()}"
+    alias = _stable_uuid("tenant", name)
+    owner, other = (alias, name) if operation == "reverse" else (name, alias)
+    engine = PostgresEngine(live_dsn())
+    cid = seed_evidence(engine, owner, "alice", "Garnet gazebo")
+    queue = PostgresQueue(live_dsn(), owner)
+    if operation == "queue":
+        job = queue.enqueue("work", {"topic": "gazebo"})
+    if operation == "residue":
+        key = seed_assertion(engine, owner, "site", "name", "Garnet gazebo", user_id="alice")
+        before = engine.export_tenant(owner)["assertions"]
+    with pytest.raises(ValueError, match="tenant"):
+        if operation == "read":
+            engine.get_evidence(other, cid)
+        elif operation == "lexical":
+            engine.lexical_search("gazebo", 1, {"tenant_id": other})
+        elif operation == "export":
+            engine.export_tenant(other)
+        elif operation == "forget":
+            engine.forget(other, cid)
+        elif operation == "branch":
+            engine.branch("second", tenant_id=other)
+        elif operation == "queue":
+            PostgresQueue(live_dsn(), other).lease()
+        elif operation == "profile":
+            PostgresRuntimeState(live_dsn(), other).load_user_model()
+        elif operation == "payload":
+            from mnemosyne.payloads import _branch_only_pointers
+            _branch_only_pointers(engine, "main", other)
+        elif operation == "residue":
+            from mnemosyne.residue import _mark_consolidated
+            _mark_consolidated(engine, other, "main", [{"id": key}])
+        else:
+            seed_evidence(engine, other, "alice", "new tenant")
+    assert engine.get_evidence(owner, cid).content == "Garnet gazebo"
+    assert engine.list_branches(owner) == ["main"]
+    assert [row.content for row in engine.main_evidence(owner)] == ["Garnet gazebo"]
+    if operation == "queue":
+        assert queue.lease().id == job.id
+    if operation == "residue":
+        assert engine.export_tenant(owner)["assertions"] == before
+
+
+def test_standing_maintenance_writes_only_under_the_registered_name():
+    from dataclasses import replace
+    from mnemosyne.observations import Observation, ProofQuote
+
+    tenant = f"standing-{uuid4()}"
+    with PostgresEngine(live_dsn()) as engine:
+        cid = seed_evidence(engine, tenant, "alice", "Garnet gazebo")
+        obs, _ = engine.observation_reconcile(tenant, observation=Observation(
+            tenant, "alice", "site", "name", "Garnet gazebo",
+            proof_quotes=[ProofQuote(cid=cid, quote="Garnet gazebo")], source_evidence_cids=[cid],
+        ))
+        preserve = ConsolidationWorker(engine, [])._preserve_evolved_observation_standing
+        preserve(tenant, "main", replace(obs, standing=0.75))
+        assert engine.observation_get(tenant, obs.observation_id).standing == pytest.approx(0.75)
+        preserve(_stable_uuid("tenant", tenant), "main", replace(obs, standing=0.25))
+        assert engine.observation_get(tenant, obs.observation_id).standing == pytest.approx(0.75)
+
+
+@pytest.mark.parametrize("kind", ["session", "user"])
+def test_postgres_formation_scopes_by_the_original_name(kind):
+    engine = PostgresEngine(live_dsn())
+    tenant = f"formation-{uuid4()}"
+    values = {"user": "alice", "session": "summer"}
+    cid = seed_evidence(engine, tenant, "alice", "Launch", session_id="summer")
+
+    def rows():
+        return engine.scoped_user_evidence(tenant, "main", values["user"], session_only=True,
+                                           session_id=values["session"])
+
+    assert [row["cid"] for row in rows()] == [cid]
+    values[kind] = _stable_uuid(kind, values[kind])
+    assert rows() == []
+
+
+def test_old_assertion_requires_its_recorded_owner_when_the_user_name_is_missing():
+    tenant = f"legacy-{uuid4()}"
+    user = "Alice"
+    alias = _stable_uuid("user", user)
+    with PostgresEngine(live_dsn()) as engine:
+        seed_evidence(engine, tenant, user, "My editor is vim.")
+        key = seed_assertion(engine, tenant, "user", "uses", "vim", user_id=user)
+        with engine.connect() as conn, conn.cursor() as cur:
+            engine._set_tenant(cur, _stable_uuid("tenant", tenant))
+            cur.execute("UPDATE assertions SET external_user_id = NULL WHERE id = %s", (key,))
+            assert cur.rowcount == 1
+        with pytest.raises(ValueError, match="owner"):
+            seed_assertion(engine, tenant, "user", "uses", "nano", user_id=alias, id=key)
+        other = seed_assertion(engine, tenant, "user", "uses", "vim", user_id=alias)
+        assert other != key
+        assert seed_assertion(engine, tenant, "user", "uses", "vim", user_id=user, id=key) == key
+        assert {row["id"]: row["user_id"] for row in engine.export_tenant(tenant)["assertions"]} == {
+            key: user, other: alias,
+        }

@@ -11,6 +11,7 @@ from mnemosyne.calibration import (
     conformal_prediction_set_size_for_hits,
     conformal_should_abstain,
     should_abstain,
+    tune_calibration_set,
 )
 
 
@@ -98,3 +99,48 @@ def test_corrupt_calibration_container_fails_closed_without_raising(scores):
 def test_invalid_maximum_prediction_set_size_fails_closed(maximum):
     calibration = CalibrationSet("tenant", "assertion", [.5])
     assert conformal_should_abstain([("candidate", .9)], calibration, max_set_size=maximum)
+
+
+@pytest.mark.parametrize("size", [True, 1.5, math.inf, None])
+def test_prediction_count_cannot_be_coerced_into_a_supported_label(size):
+    with pytest.raises(ValueError, match="prediction_set_size"):
+        CalibrationExample.from_mapping({"confidence": .9, "correct": True, "prediction_set_size": size})
+
+
+@pytest.mark.parametrize("setting", [
+    {"target_coverage": math.inf}, {"min_empirical_coverage": math.nan},
+    {"max_false_accept_rate": math.nan}, {"max_false_accept_rate": 1.01},
+    {"min_examples": -1}, {"max_prediction_set_size": True},
+])
+def test_invalid_quality_limits_cannot_promote_a_calibration(setting):
+    examples = [CalibrationExample(.8, True), CalibrationExample(.1, False)] * 10
+    with pytest.raises(ValueError, match=next(iter(setting))):
+        tune_calibration_set(tenant_id="tenant", memory_type="fact", examples=examples, **setting)
+
+
+def test_tuning_does_not_resort_the_same_scores_for_every_example():
+    class Score(float):
+        comparisons = 0
+
+        def __lt__(self, other):
+            Score.comparisons += 1
+            return super().__lt__(other)
+
+    examples = [CalibrationExample(Score(i / 200), i >= 50) for i in range(200)]
+    result = tune_calibration_set(tenant_id="tenant", memory_type="fact", examples=examples)
+    # A single split-conformal fit at 90% retains scores 64..199 inclusive.
+    assert result.ok and result.threshold == 64 / 200
+    assert result.metrics["accepted_correct"] == 136 and not result.metrics["accepted_incorrect"]
+    assert Score.comparisons < 20 * len(examples)
+
+
+@pytest.mark.parametrize("examples", [
+    [], [CalibrationExample(.9, False)], [CalibrationExample(.9, "false")],
+    [CalibrationExample(math.nan, True)], [CalibrationExample(.9, True, 1.2)],
+])
+def test_permissive_floors_still_require_valid_labels_and_a_fitted_threshold(examples):
+    result = tune_calibration_set(
+        tenant_id="tenant", memory_type="fact", examples=examples, target_coverage=0,
+        min_examples=0, min_correct=0, min_incorrect=0,
+    )
+    assert not result.ok and result.failures

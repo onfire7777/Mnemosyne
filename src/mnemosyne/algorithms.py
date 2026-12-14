@@ -10,16 +10,17 @@ Phase-1 native kernels (mnemosyne._native) mirror these signatures.
 from __future__ import annotations
 
 from array import array
-from collections import defaultdict
+from collections import deque
+from heapq import nlargest
 from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from itertools import chain
+from operator import attrgetter, itemgetter, mul
 import math
 
 from mnemosyne import text
-from mnemosyne.cid_lists import shared_or_copy
-from mnemosyne.retrieval import Hit
+from mnemosyne.models import Hit, snapshot_value
 from mnemosyne.text import approx_tokens, cosine
 
 _MMR_NORMALIZED_MODE: ContextVar[bool] = ContextVar("_MMR_NORMALIZED_MODE", default=False)
@@ -35,6 +36,54 @@ def normalized_mmr_context(enabled: bool = True):
         _MMR_NORMALIZED_MODE.reset(token)
 
 
+hit_identity = attrgetter("tenant_id", "branch", "kind", "id")
+
+
+def interleave_hits(groups, k, *, tail=()):
+    """Take one per active group per round, skipping repeats without losing later rows."""
+    active = deque(map(iter, groups))
+    seen, result = set(), []
+    while active and len(result) < k:
+        group = active.popleft()
+        if (hit := next(group, None)) is not None:
+            active.append(group)
+            if (key := hit_identity(hit)) not in seen:
+                seen.add(key)
+                result.append(hit)
+    for hit in tail:
+        if len(result) >= k:
+            break
+        if (key := hit_identity(hit)) not in seen:
+            seen.add(key)
+            result.append(hit)
+    return result
+
+
+def _fused_hits(lists, selected, annotate, *, interleaved=False):
+    """Copy the winners only. Keep every contributing channel, even when its score is missing."""
+    winners = {hit_identity(h): {} for h, _ in selected}
+    ids = {h.id for h, _ in selected}
+    for ranked in lists:
+        for h in ranked:
+            if h.id not in ids or (channels := winners.get(hit_identity(h))) is None:
+                continue
+            previous = channels.setdefault(h.channel, None)
+            if annotate and math.isfinite(h.score) and (previous is None or h.score > previous):
+                channels[h.channel] = h.score
+    result = []
+    for hit, score in selected:
+        values = winners[hit_identity(hit)]
+        names = sorted(values)
+        metadata = snapshot_value(hit.metadata)
+        if interleaved:
+            metadata["score_scale"] = "reciprocal_rank"
+        if annotate:
+            metadata["channels"] = names
+            metadata["channel_scores"] = {key: values[key] for key in names if values[key] is not None}
+        result.append(hit.with_metadata(metadata, score=score, channel="+".join(names)))
+    return result
+
+
 def rrf_fuse(
     ranked_lists: list[list[Hit]],
     k: int,
@@ -43,77 +92,33 @@ def rrf_fuse(
     annotate_channel_scores: bool = False,
     channel_weights: Mapping[str, float] | None = None,
 ) -> list[Hit]:
-    """Reciprocal-rank fusion of per-channel ranked hit lists.
-
-    With ``annotate_channel_scores=False`` (default) this reproduces the
-    LocalMemoryEngine behavior: fused hits are fresh reconstructions with
-    summed RRF scores and merged channel labels (equal to the historical
-    deepcopy output). With ``annotate_channel_scores=True``
-    it reproduces the PostgresEngine behavior, which additionally records
-    ``channels`` and per-channel max ``channel_scores`` in hit metadata.
-    """
-    by_id: dict[tuple[str, str], Hit] = {}
-    scores: dict[tuple[str, str], float] = defaultdict(float)
-    channels: dict[tuple[str, str], list[str]] = defaultdict(list)
-    channel_scores: dict[tuple[str, str], dict[str, float]] = defaultdict(dict)
-    # Learned tables sum to 1; a route they never saw gets their mean, not a raw 1.0.
-    neutral = sum(channel_weights.values()) / len(channel_weights) if channel_weights else 1.0
-    for ranked in ranked_lists:
+    """Sum weighted reciprocal ranks, counting a scoped hit once per input list."""
+    if k <= 0 or not ranked_lists:
+        return []
+    if not math.isfinite(rrf_k) or rrf_k < 0:
+        raise ValueError("rrf_k must be finite and nonnegative")
+    if channel_weights:
+        from mnemosyne.experience.receipts import ROUTE_OF_CHANNEL
+        if any(not math.isfinite(w) or w < 0 for w in channel_weights.values()):
+            raise ValueError("channel weights must be finite and nonnegative")
+        # Learned tables sum to 1. An unseen route gets the mean, not a raw 1.0.
+        neutral = sum(channel_weights.values()) / len(channel_weights)
+    rows = {}
+    for group, ranked in enumerate(ranked_lists):
         for rank, hit in enumerate(ranked, start=1):
-            key = (hit.kind, hit.id)
-            by_id[key] = hit
+            key = hit_identity(hit)
+            prior = rows.get(key)
+            if prior and prior[2] == group:
+                continue
             weight = 1.0
-            if channel_weights is not None:
-                from mnemosyne.experience.receipts import ROUTE_OF_CHANNEL
-                route = ROUTE_OF_CHANNEL.get(hit.channel, hit.channel)
-                weight = float(channel_weights.get(route, neutral))
-                if not math.isfinite(weight) or weight < 0:
-                    raise ValueError("channel weights must be finite and nonnegative")
-            scores[key] += weight / (rrf_k + rank)
-            channels[key].append(hit.channel)
-            if annotate_channel_scores:
-                channel_scores[key][hit.channel] = max(
-                    channel_scores[key].get(hit.channel, 0.0), hit.score
-                )
-    fused = []
-    for key, hit in by_id.items():
-        if annotate_channel_scores:
-            item = Hit(
-                id=hit.id,
-                kind=hit.kind,
-                tenant_id=hit.tenant_id,
-                branch=hit.branch,
-                text=hit.text,
-                score=scores[key],
-                channel="+".join(sorted(set(channels[key]))),
-                provenance=shared_or_copy(hit.provenance),
-                trust_tier=hit.trust_tier,
-                sensitivity=hit.sensitivity,
-                metadata={
-                    **hit.metadata,
-                    "channels": sorted(set(channels[key])),
-                    "channel_scores": dict(sorted(channel_scores[key].items())),
-                },
-            )
-        else:
-            # Explicit reconstruction (mirrors the postgres branch above) in
-            # place of copy.deepcopy — equal output proven against a deepcopy
-            # reference in tests/test_engine_perf_lanes.py.
-            item = Hit(
-                id=hit.id,
-                kind=hit.kind,
-                tenant_id=hit.tenant_id,
-                branch=hit.branch,
-                text=hit.text,
-                score=scores[key],
-                channel="+".join(sorted(set(channels[key]))),
-                provenance=shared_or_copy(hit.provenance),
-                trust_tier=hit.trust_tier,
-                sensitivity=hit.sensitivity,
-                metadata=dict(hit.metadata),
-            )
-        fused.append(item)
-    return sorted(fused, key=lambda item: item.score, reverse=True)[:k]
+            if channel_weights:
+                weight = channel_weights.get(ROUTE_OF_CHANNEL.get(hit.channel, hit.channel), neutral)
+            score = (prior[1] if prior else 0.0) + weight / (rrf_k + rank)
+            rows[key] = hit, score, group
+    # Both selections keep the insertion order of equal scores.
+    best = (nlargest(k, rows.values(), key=itemgetter(1)) if k * 8 < len(rows)
+            else sorted(rows.values(), key=itemgetter(1), reverse=True)[:k])
+    return _fused_hits(ranked_lists, [(h, s) for h, s, _ in best], annotate_channel_scores)
 
 
 def interleave_fusion(
@@ -130,69 +135,9 @@ def interleave_fusion(
     if k <= 0 or not ranked_lists:
         return []
 
-    def identity(hit: Hit) -> tuple[str, str, str, str]:
-        return (hit.tenant_id, hit.branch, hit.kind, hit.id)
-
-    channels: dict[tuple[str, str, str, str], list[str]] = defaultdict(list)
-    channel_scores: dict[tuple[str, str, str, str], dict[str, float]] = defaultdict(dict)
-    for ranked in ranked_lists:
-        for hit in ranked:
-            key = identity(hit)
-            channels[key].append(hit.channel)
-            if annotate_channel_scores and math.isfinite(hit.score):
-                channel_scores[key][hit.channel] = max(
-                    channel_scores[key].get(hit.channel, hit.score), hit.score
-                )
-
-    seen: set[tuple[str, str, str, str]] = set()
-    selected: list[Hit] = []
-    iterators = [iter(lst) for lst in ranked_lists]
-    active = list(range(len(ranked_lists)))
-
-    while active and len(selected) < k:
-        still_active = []
-        for idx in active:
-            try:
-                hit = next(iterators[idx])
-                still_active.append(idx)
-            except StopIteration:
-                continue
-
-            key = identity(hit)
-            if key not in seen:
-                seen.add(key)
-                selected.append(hit)
-                if len(selected) >= k:
-                    break
-        active = still_active
-
-    result: list[Hit] = []
-    for rank, hit in enumerate(selected, start=1):
-        key = identity(hit)
-        merged_channels = "+".join(sorted(set(channels[key])))
-        score = 1.0 / rank
-
-        metadata = dict(hit.metadata)
-        metadata["score_scale"] = "reciprocal_rank"
-        if annotate_channel_scores:
-            metadata["channels"] = sorted(set(channels[key]))
-            metadata["channel_scores"] = dict(sorted(channel_scores[key].items()))
-
-        item = Hit(
-            id=hit.id,
-            kind=hit.kind,
-            tenant_id=hit.tenant_id,
-            branch=hit.branch,
-            text=hit.text,
-            score=score,
-            channel=merged_channels,
-            provenance=shared_or_copy(hit.provenance),
-            trust_tier=hit.trust_tier,
-            sensitivity=hit.sensitivity,
-            metadata=metadata,
-        )
-        result.append(item)
-    return result
+    chosen = interleave_hits(ranked_lists, k)
+    return _fused_hits(ranked_lists, [(hit, 1.0 / rank) for rank, hit in enumerate(chosen, 1)],
+                       annotate_channel_scores, interleaved=True)
 
 
 def u_curve_order(hits: list[Hit]) -> list[Hit]:
@@ -201,14 +146,9 @@ def u_curve_order(hits: list[Hit]) -> list[Hit]:
     Even-indexed hits fill the front in order; odd-indexed hits are pushed
     to the back in reverse, countering LLM lost-in-the-middle attention.
     """
-    front: list[Hit] = []
-    back: list[Hit] = []
-    for idx, hit in enumerate(hits):
-        if idx % 2 == 0:
-            front.append(hit)
-        else:
-            back.insert(0, hit)
-    return front + back
+    front = hits[::2]
+    front.extend(reversed(hits[1::2]))
+    return front
 
 
 def fit_budget(hits: list[Hit], budget: int) -> tuple[list[Hit], int]:
@@ -228,79 +168,41 @@ def fit_budget(hits: list[Hit], budget: int) -> tuple[list[Hit], int]:
     return kept, used
 
 
-def _sparse(vec: list[float] | None) -> tuple[dict[int, float], int] | None:
-    """Non-zero entries and length of a finite vector; None for a missing or non-finite one."""
-    if vec is None:
-        return None
-    entries: dict[int, float] = {}
-    for index, value in enumerate(vec):
-        if value != 0.0:
-            if value != value or value in (float("inf"), float("-inf")):
-                raise ValueError("non-finite vector")
-            entries[index] = value
-    return entries, len(vec)
+def _mmr_dotter(query, finite):
+    """Prepare just the query or most recent selection. Preserve dot-product order."""
+    if finite and isinstance(query, (list, tuple)) and query.count(0.0) > len(query) * 0.75:
+        # Omitting zero products preserves compensated sums for finite vectors.
+        # Truncate at the shorter operand just as zip does for the dense case.
+        entries = [(i, x) for i, x in enumerate(query) if x]
+
+        def sparse(row):
+            n = len(row)
+            return sum(x * row[i] for i, x in entries if i < n)
+
+        return sparse
+    return lambda row: sum(map(mul, query, row))
 
 
-def _sparse_dot(left: tuple[dict[int, float], int], right: tuple[dict[int, float], int]) -> float:
-    """``_cosine_pure(a, b)`` for finite vectors, summing only terms where both are non-zero.
-
-    ``zip`` stops at the shorter vector, and every other term is a +-0.0 product, which
-    leaves the builtin ``sum``'s running value and Neumaier compensation unchanged; terms
-    are taken in increasing index order, as zip yields them, and ``x * y == y * x``.
-    """
-    a, a_len = left
-    b, b_len = right
-    limit = min(a_len, b_len)
-    return sum(value * other for index, value in a.items() if index < limit and (other := b.get(index)) is not None)
-
-
-def _mmr_select_once(
-    hits: list[Hit],
-    k: int,
-    *,
-    query_vec: list[float],
-    embed_hit: Callable[[Hit], list[float] | None],
-    mmr_lambda: float,
-) -> list[Hit]:
-    """The pure MMR loop with each hit embedded once and each cosine computed once.
-
-    Valid only for a deterministic ``embed_hit`` whose side effects are the same on every
-    call (the local engine with its built-in hashing embedder): the pure loop recomputes the
-    same vectors and the same dot products every round, so caching them changes no score,
-    no comparison and no tie-break.
-    """
-    try:
-        query = _sparse(query_vec)
-        vectors = [_sparse(embed_hit(hit)) for hit in hits]
-    except ValueError:
-        return mmr_select(hits, k, query_vec=query_vec, embed_hit=embed_hit, mmr_lambda=mmr_lambda)
-    assert query is not None
-    relevance = [_sparse_dot(query, vec) if vec is not None else 0.0 for vec in vectors]
-    pair: dict[tuple[int, int], float] = {}
-
-    def similarity(i: int, j: int) -> float:
-        key = (i, j) if i < j else (j, i)
-        found = pair.get(key)
-        if found is None:
-            found = pair[key] = _sparse_dot(vectors[i], vectors[j])  # type: ignore[arg-type]
-        return found
-
-    selected: list[int] = []
+def _mmr_order(hits, k, relevance, compare_to, weight, *, include_base):
+    """Each new selection contributes at most one new similarity per remaining row."""
+    penalties = [None] * len(hits)
     remaining = list(range(len(hits)))
+    selected = []
     while remaining and len(selected) < k:
-        best: int | None = None
-        best_score = float("-inf")
+        best, best_score = None, float("-inf")
+        compare = compare_to(selected[-1]) if selected else None
         for i in remaining:
-            diversity_penalty = 0.0
-            if selected and vectors[i] is not None:
-                chosen = [j for j in selected if vectors[j] is not None]
-                if chosen:
-                    diversity_penalty = max(similarity(i, j) for j in chosen)
-            score = mmr_lambda * relevance[i] - (1.0 - mmr_lambda) * diversity_penalty
-            score += hits[i].score
+            penalty = penalties[i]
+            if compare is not None:
+                value = compare(i)
+                # First value wins ties, even for negative similarities or NaN.
+                if value is not None and (penalty is None or value > penalty):
+                    penalty = penalties[i] = value
+            score = weight * relevance[i] - (1.0 - weight) * (penalty if penalty is not None else 0.0)
+            if include_base:
+                score += hits[i].score
             if score > best_score:
-                best = i
-                best_score = score
+                best, best_score = i, score
         if best is None:
             break
         selected.append(best)
@@ -308,30 +210,47 @@ def _mmr_select_once(
     return [hits[i] for i in selected]
 
 
+def mmr_from_vectors(
+    hits: list[Hit], k: int, query_vec: Sequence[float], vectors: Sequence[Sequence[float] | None],
+    mmr_lambda: float, normalized: bool | None = None,
+) -> list[Hit]:
+    """Choose from already authorized vectors without repeating a provider call."""
+    if k <= 0 or not hits:
+        return []
+    if len(vectors) != len(hits):
+        raise ValueError("Expected a vector or None for each hit")
+    if normalized is None:
+        normalized = _MMR_NORMALIZED_MODE.get()
+    if normalized:
+        return _mmr_select_normalized(hits, k, vectors, mmr_lambda)
+    if text.NATIVE is not None:
+        indices = text.NATIVE.mmr_select_indices(
+            [hit.score for hit in hits], vectors, query_vec, k, mmr_lambda
+        )
+        return [hits[i] for i in indices]
+    # A dense dot product preserves IEEE behavior for products such as 0 * NaN.
+    finite = all(map(math.isfinite, query_vec)) and all(
+        all(map(math.isfinite, row)) for row in vectors if row is not None
+    )
+    dot = _mmr_dotter(query_vec, finite)
+    relevance = [dot(row) if row is not None else 0.0 for row in vectors]
+
+    def compare_to(j):
+        if vectors[j] is None:
+            return None
+        similarity = _mmr_dotter(vectors[j], finite)
+        return lambda i: similarity(vectors[i]) if vectors[i] is not None else None
+
+    return _mmr_order(hits, k, relevance, compare_to, mmr_lambda, include_base=True)
+
+
 def _is_finite_vector(vec: list[float] | None) -> bool:
     return bool(vec) and all(isinstance(v, (int, float)) and math.isfinite(v) for v in vec)
 
 
-def _mmr_select_normalized(
-    hits: list[Hit],
-    k: int,
-    *,
-    embed_hit: Callable[[Hit], list[float] | None],
-    mmr_lambda: float,
-) -> list[Hit]:
-    """Scale-invariant MMR using normalized ``hit.score`` relevance + Jaccard diversity fallback.
-
-    Eliminates asymmetric dense-cosine bonuses when some candidates (assertions,
-    relations, unembedded evidence) lack stored vectors, and ensures pairwise
-    diversity deduplication still applies via token-set Jaccard when either hit
-    has no vector. Calls ``embed_hit`` at most once per hit.
-    """
-    if k <= 0 or not hits:
-        return []
-    vectors = [embed_hit(hit) for hit in hits]
-    valid_vecs: list[list[float] | None] = [
-        vec if _is_finite_vector(vec) else None for vec in vectors
-    ]
+def _mmr_select_normalized(hits, k, vectors, mmr_lambda):
+    """Use normalized relevance and token overlap when vectors are missing or incompatible."""
+    valid_vecs = [vec if _is_finite_vector(vec) else None for vec in vectors]
     raw_scores = [
         max(float(hit.score), 0.0) if math.isfinite(float(hit.score)) else 0.0
         for hit in hits
@@ -341,7 +260,6 @@ def _mmr_select_normalized(
         (score / max_score) if max_score > 0.0 else 0.0 for score in raw_scores
     ]
     token_sets: dict[int, set[str]] = {}
-    pair_sim: dict[tuple[int, int], float] = {}
 
     def _tokens_for(idx: int) -> set[str]:
         toks = token_sets.get(idx)
@@ -350,39 +268,20 @@ def _mmr_select_normalized(
             token_sets[idx] = toks
         return toks
 
-    def _similarity(i: int, j: int) -> float:
-        key = (i, j) if i < j else (j, i)
-        cached = pair_sim.get(key)
-        if cached is not None:
-            return cached
-        vi, vj = valid_vecs[i], valid_vecs[j]
-        if vi is not None and vj is not None and len(vi) == len(vj):
-            sim = max(0.0, min(1.0, float(cosine(vi, vj))))
-        else:
-            ti, tj = _tokens_for(i), _tokens_for(j)
-            union = len(ti | tj)
-            sim = (len(ti & tj) / union) if union else 0.0
-        pair_sim[key] = sim
-        return sim
+    def compare_to(j):
+        vj = valid_vecs[j]
 
-    selected: list[int] = []
-    remaining = list(range(len(hits)))
-    while remaining and len(selected) < k:
-        best: int | None = None
-        best_score = float("-inf")
-        for i in remaining:
-            diversity_penalty = (
-                max(_similarity(i, j) for j in selected) if selected else 0.0
-            )
-            score = mmr_lambda * relevance[i] - (1.0 - mmr_lambda) * diversity_penalty
-            if score > best_score:
-                best = i
-                best_score = score
-        if best is None:
-            break
-        selected.append(best)
-        remaining.remove(best)
-    return [hits[i] for i in selected]
+        def similarity(i):
+            vi = valid_vecs[i]
+            if vi is not None and vj is not None and len(vi) == len(vj):
+                return max(0.0, min(1.0, float(cosine(vi, vj))))
+            ti, tj = _tokens_for(i), _tokens_for(j)
+            shared = len(ti & tj)
+            return shared / (len(ti) + len(tj) - shared) if shared else 0.0
+
+        return similarity
+
+    return _mmr_order(hits, k, relevance, compare_to, mmr_lambda, include_base=False)
 
 
 def mmr_select(
@@ -406,45 +305,17 @@ def mmr_select(
     uses normalized ``hit.score`` for relevance and token-Jaccard fallback
     similarity whenever either candidate lacks a stored vector.
 
-    Embedding sourcing is deliberately NOT unified (spec §4.0): the two
-    engines stay behaviorally divergent via ``embed_hit`` —
-    LocalMemoryEngine passes its security-gated
-    ``_embedding_for_hit(hit, allow_fallback=True)`` path, PostgresEngine
-    passes ``hashing_embedding(hit.text)``. In the pure loop below,
-    selected-item vectors are recomputed inside every candidate loop on
-    purpose: byte parity with the shipped engines over speed — do not cache.
+    Local and SQLite precompute authorized vectors and batch public misses.
+    PostgreSQL defaults to hashing and can opt into stored vectors. The pure
+    reference loop supports stateful callbacks and deliberately repeats them.
     The native fast path instead materializes ``embed_hit`` exactly once per
     hit and delegates to the byte-parity-proven ``mmr_select_indices`` kernel.
     """
-    if k <= 0:
-        # Both modes already agree on the result: the pure loop's
-        # ``while remaining and len(selected) < k`` condition is False from
-        # the start (len(selected) == 0 is never < k), so it returns [].
-        # Guarding BEFORE the native branch keeps the native path from
-        # materializing embed_hit for every hit — the only mode-divergent
-        # side effect — when nothing can be selected.
+    if k <= 0 or not hits:
         return []
-    use_normalized = (
-        normalized_relevance
-        if normalized_relevance is not None
-        else _MMR_NORMALIZED_MODE.get()
-    )
-    if use_normalized:
-        return _mmr_select_normalized(
-            hits, k, embed_hit=embed_hit, mmr_lambda=mmr_lambda
-        )
-    if text.NATIVE is not None:
-        # Index-aligned 1:1 with hits (the kernel raises ValueError on a
-        # length mismatch); one embed_hit call per hit preserves the
-        # one-metadata-side-effect-per-hit behavior of embedding sourcing.
-        vectors = [embed_hit(hit) for hit in hits]
-        indices = text.NATIVE.mmr_select_indices(
-            [hit.score for hit in hits], vectors, query_vec, k, mmr_lambda
-        )
-        return [hits[i] for i in indices]
-    if embed_once:
-        # The caller guarantees embed_hit is deterministic with idempotent side effects.
-        return _mmr_select_once(hits, k, query_vec=query_vec, embed_hit=embed_hit, mmr_lambda=mmr_lambda)
+    normalized = _MMR_NORMALIZED_MODE.get() if normalized_relevance is None else normalized_relevance
+    if normalized or embed_once or text.NATIVE is not None:
+        return mmr_from_vectors(hits, k, query_vec, [embed_hit(hit) for hit in hits], mmr_lambda, normalized)
     selected: list[Hit] = []
     remaining = list(hits)
     while remaining and len(selected) < k:

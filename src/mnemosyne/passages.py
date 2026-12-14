@@ -27,10 +27,14 @@ import struct
 import threading
 import time
 import unicodedata
+import zlib
 from array import array
 from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from functools import lru_cache
+from heapq import nsmallest
+from itertools import chain, groupby
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -40,7 +44,7 @@ from typing import Any, Literal
 
 from mnemosyne import text as text_kernels
 from mnemosyne._temporal_anchors import lexical_index_text_for_hit
-from mnemosyne.models import Hit, is_passage, parse_dt
+from mnemosyne.models import Hit, is_passage, parse_dt, visible_tie_break
 from mnemosyne.text import TAXONOMIC_EXPANSIONS, damerau_levenshtein_at_most_one, tokenize
 
 
@@ -84,16 +88,48 @@ _LINE_BREAK_RE = re.compile("\n")
 _LINE_BLOCK_MAX_CHARS = 2000
 
 
-def _stripped_spans(text: str, separator: re.Pattern[str]) -> list[tuple[int, int]]:
-    """Char spans of the non-blank pieces of ``separator.split(text)``, each stripped."""
-    spans: list[tuple[int, int]] = []
-    start = 0
-    for match in [*separator.finditer(text), None]:
-        piece = text[start : match.start() if match else len(text)]
-        if piece.strip():
-            spans.append((start + len(piece) - len(piece.lstrip()), start + len(piece.rstrip())))
+def _stripped_spans(
+    text: str, separator: re.Pattern[str], start: int = 0, end: int | None = None,
+) -> list[tuple[int, int]]:
+    """Non-blank pieces of a split, expressed in the original text's coordinates."""
+    spans = []
+    if end is None:
+        end = len(text)
+    for match in chain(separator.finditer(text, start, end), (None,)):
+        stop = match.start() if match else end
+        piece = text[start:stop]
+        stripped = piece.lstrip()
+        if stripped:
+            spans.append((stop - len(stripped), start + len(piece.rstrip())))
         if match:
             start = match.end()
+    return spans
+
+
+def window_spans(text: str, limit: int) -> list[tuple[int, int]]:
+    """Keep paragraph and sentence boundaries where possible, including in long logs."""
+    if limit < 1:
+        raise ValueError("window size must be positive")
+    paragraphs = _stripped_spans(text, _PARAGRAPH_BREAK_RE)
+    if len(paragraphs) <= 1:
+        paragraphs = _stripped_spans(text, _LINE_BREAK_RE)
+    spans: list[tuple[int, int]] = []
+    for start, end in paragraphs:
+        if end - start <= limit:
+            spans.append((start, end))
+            continue
+        for a, b in _stripped_spans(text, _SENTENCE_BREAK_RE, start, end):
+            if spans and b - spans[-1][0] <= limit:
+                spans[-1] = (spans[-1][0], b)
+                continue
+            while b - a > limit:
+                # Very long words and languages without spaces still have a hard character budget.
+                stop = a + limit
+                space = max(text.rfind(c, a + 1, stop + 1) for c in " \t\n")
+                spans.append((a, space if space > a else stop))
+                a = space + 1 if space > a else stop
+            if a < b:
+                spans.append((a, b))
     return spans
 
 
@@ -717,7 +753,10 @@ def _normalize_for_passage_index(text: str) -> str:
     )
 
 
-_PASSAGE_SIDECAR_ENVELOPE_MAGIC = b"MNPS"
+_PASSAGE_SIDECAR_ENVELOPE_MAGIC = b"MNPH"
+_PASSAGE_HEADER = struct.Struct("<4sBqI")
+# Bound restart catch-up to at most 63 rows without rewriting the entire cache on every append.
+_PASSAGE_CHECKPOINT = 64
 # Bump on any change to _stem_passage_token or retrieval.normalise_query_term:
 # persisted native sidecars hold stems from the Python stemmer.
 _PASSAGE_STEMMER_VERSION = 2
@@ -738,15 +777,8 @@ def _owner_sidecar_info(
     for hit in passages:
         if hit.tenant_id != tenant_id or hit.branch != branch:
             return None
-    root_dir = getattr(owner, "root_dir", None)
-    if root_dir is not None:
-        base_dir = Path(root_dir)
-    else:
-        store_path = getattr(owner, "store_path", None)
-        if store_path is None:
-            return None
-        base_dir = Path(store_path).parent
-    if not base_dir.exists():
+    base_dir = _sidecar_base_dir(owner)
+    if base_dir is None:
         return None
     source_rev: int | None = None
     rev_fn = getattr(owner, "_source_revision_unlocked", None)
@@ -803,7 +835,7 @@ def passage_sidecar_files(owner: object) -> list[Path]:
 
 
 def purge_passage_sidecars(owner: object) -> int:
-    """Unlink every passage BM25 sidecar: it holds verbatim passage text and rebuilds on the next query.
+    """Remove every passage sidecar. It holds searchable terms and rebuilds on the next query.
 
     The scope tag is a one-way hash, so the files a revoked tenant or branch fed
     cannot be picked out; they are only caches, so all of them go.
@@ -818,6 +850,11 @@ def purge_passage_sidecars(owner: object) -> int:
     return removed
 
 
+def _append_native_passage(index: Any, text: str, session_id: str) -> None:
+    normalized = text if text.isascii() else _normalize_for_passage_index(text)
+    index.add_text(text, normalized, session_id, _stem_passage_token)
+
+
 def _load_passage_sidecar(
     sidecar_path: Path,
     expected_rev: int,
@@ -830,22 +867,29 @@ def _load_passage_sidecar(
         if native_mod is not None
         else None
     )
-    if native_cls is None or not sidecar_path.exists():
+    if native_cls is None:
         return None
     try:
-        raw = sidecar_path.read_bytes()
-        if (
-            len(raw) < 13
-            or raw[:4] != _PASSAGE_SIDECAR_ENVELOPE_MAGIC
-            or raw[4] != _PASSAGE_STEMMER_VERSION
-        ):
+        with sidecar_path.open("rb", buffering=0) as stream:
+            magic, version, rev, checksum = _PASSAGE_HEADER.unpack(stream.read(_PASSAGE_HEADER.size))
+            if magic != _PASSAGE_SIDECAR_ENVELOPE_MAGIC or version != _PASSAGE_STEMMER_VERSION:
+                return None
+            payload = stream.read()
+        # The native document hashes verify the inputs. Also check the derived postings themselves.
+        if zlib.crc32(payload) != checksum:
             return None
-        stored_rev = struct.unpack("<q", raw[5:13])[0]
-        if stored_rev != expected_rev:
+        native_idx = native_cls.from_bytes(payload)
+        saved = native_idx.len()
+        if saved == len(texts):
+            return native_idx if native_idx.verify_passages(session_ids, texts) else None
+        # A revision change alone does not prove an append. Require the current
+        # authorized IDs and text digests to cover the complete stored prefix.
+        if (rev > expected_rev or len(session_ids) != len(texts)
+                or saved // _PASSAGE_CHECKPOINT != len(texts) // _PASSAGE_CHECKPOINT
+                or not native_idx.verify_prefix(session_ids, texts)):
             return None
-        native_idx = native_cls.from_bytes(raw[13:])
-        if not native_idx.verify_passages(list(session_ids), list(texts)):
-            return None
+        for pos in range(saved, len(texts)):
+            _append_native_passage(native_idx, texts[pos], session_ids[pos])
         return native_idx
     except Exception:
         return None
@@ -854,25 +898,24 @@ def _load_passage_sidecar(
 def _save_passage_sidecar(
     sidecar_path: Path, source_rev: int, native_idx: Any
 ) -> None:
+    from mnemosyne.storage import _atomic_write_bytes
+
     try:
-        payload = (
-            _PASSAGE_SIDECAR_ENVELOPE_MAGIC
-            + struct.pack("<Bq", _PASSAGE_STEMMER_VERSION, int(source_rev))
-            + native_idx.to_bytes()
+        payload = native_idx.to_bytes()
+        header = _PASSAGE_HEADER.pack(
+            _PASSAGE_SIDECAR_ENVELOPE_MAGIC, _PASSAGE_STEMMER_VERSION, source_rev, zlib.crc32(payload)
         )
         # Remove copies left by killed writers; fresh ones may belong to a concurrent unlocked save.
         for stale in sidecar_path.parent.glob(sidecar_path.name + ".*.tmp"):
             if time.time() - stale.stat().st_mtime > 60:
                 stale.unlink(missing_ok=True)
-        tmp_path = sidecar_path.with_name(f"{sidecar_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-        tmp_path.write_bytes(payload)
-        try:
-            os.chmod(tmp_path, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp_path, sidecar_path)
+        _atomic_write_bytes(sidecar_path, header, payload)
     except OSError:
         pass
+
+
+_QueryWeights = tuple[dict[str, float], dict[str, float]]
+_ScoreRow = tuple[int, float, float, float, int, float, int]
 
 
 class PassageIndex:
@@ -892,6 +935,8 @@ class PassageIndex:
         *,
         _native_override: Any = None,
     ):
+        self._lock = threading.Lock()
+        self._readers = 0
         self._texts: list[str] = list(texts)
         self._texts_tuple: tuple[str, ...] | None = (
             tuple(texts) if isinstance(texts, tuple) else None
@@ -924,19 +969,7 @@ class PassageIndex:
             self._native = None
 
         if self._native is not None:
-            self._py_lengths: list[int] | None = None
-            self._py_user_lengths: list[int] | None = None
-            self._py_postings: dict[str, list[tuple[int, int]]] | None = None
-            self._py_stem_postings: dict[str, list[tuple[int, int]]] | None = None
-            self._py_user_stem_postings: dict[str, list[tuple[int, int]]] | None = None
-            self._py_subpassages: list[SubPassage] | None = None
-            self._py_session_subpassages: list[list[SubPassage]] | None = None
-            self._py_round_postings: dict[str, list[tuple[int, int, int]]] | None = None
-            self._py_round_stem_postings: dict[str, list[tuple[int, int, int]]] | None = None
-            self._py_turn_postings: dict[str, list[tuple[int, int, int]]] | None = None
-            self._py_turn_stem_postings: dict[str, list[tuple[int, int, int]]] | None = None
-            self._py_round_lengths: list[list[int]] | None = None
-            self._py_turn_lengths: list[list[int]] | None = None
+            self._invalidate_py_caches()
             self._sync_native_stats()
             return
 
@@ -969,17 +1002,8 @@ class PassageIndex:
             self._index_single_text(index, text, session_id=sess_id)
 
         self.total_length = sum(self._py_lengths)
-        self.average_length = self.total_length / max(len(self._texts), 1) or 1.0
         self.total_user_length = sum(self._py_user_lengths)
-        self.average_user_length = (
-            self.total_user_length / max(len(self._texts), 1) or 1.0
-        )
-        self.average_round_length = (
-            self.total_round_length / max(self.total_rounds, 1) or 1.0
-        )
-        self.average_turn_length = (
-            self.total_turn_length / max(self.total_turns, 1) or 1.0
-        )
+        self._update_averages()
 
     def _sync_native_stats(self) -> None:
         (
@@ -990,15 +1014,14 @@ class PassageIndex:
             self.total_turn_length,
             self.total_turns,
         ) = self._native.stats()
+        self._update_averages()
+
+    def _update_averages(self) -> None:
         n = max(len(self._texts), 1)
         self.average_length = self.total_length / n or 1.0
         self.average_user_length = self.total_user_length / n or 1.0
-        self.average_round_length = (
-            self.total_round_length / max(self.total_rounds, 1) or 1.0
-        )
-        self.average_turn_length = (
-            self.total_turn_length / max(self.total_turns, 1) or 1.0
-        )
+        self.average_round_length = self.total_round_length / max(self.total_rounds, 1) or 1.0
+        self.average_turn_length = self.total_turn_length / max(self.total_turns, 1) or 1.0
 
     def _invalidate_py_caches(self) -> None:
         if self._native is None:
@@ -1166,46 +1189,35 @@ class PassageIndex:
         self._py_subpassages.extend(subs)
         self._py_session_subpassages.append(subs)
 
-        rounds = [sp for sp in subs if sp.granularity == "round"]
-        turns = [sp for sp in subs if sp.granularity == "turn"]
-        sub_cache: dict[str, tuple[Counter[str], Counter[str], int]] = {
-            text: (counts, stem_counts, t_len),
-        }
+        sub_cache = {text: (counts, stem_counts, t_len)}
 
-        sess_round_lens: list[int] = []
-        for r_idx, r in enumerate(rounds):
-            entry = sub_cache.get(r.text)
-            if entry is None:
-                entry = _count_and_stem(r.text)
-                sub_cache[r.text] = entry
-            r_counts, r_stem_counts, r_raw_len = entry
-            r_len = r_raw_len or 1
-            sess_round_lens.append(r_len)
-            self.total_round_length += r_len
-            self.total_rounds += 1
-            for term, count in r_counts.items():
-                self._py_round_postings[term].append((index, r_idx, count))
-            for st, count in r_stem_counts.items():
-                self._py_round_stem_postings[st].append((index, r_idx, count))
-        self._py_round_lengths.append(sess_round_lens)
+        def index_parts(grain, lengths, raw, stemmed):
+            sizes = []
+            for sp in subs:
+                if sp.granularity != grain:
+                    continue
+                entry = sub_cache.get(sp.text)
+                if entry is None:
+                    entry = sub_cache[sp.text] = _count_and_stem(sp.text)
+                part_counts, part_stems, size = entry
+                pos = len(sizes)
+                sizes.append(size or 1)
+                for terms, postings in ((part_counts, raw), (part_stems, stemmed)):
+                    for term, count in terms.items():
+                        postings[term].append((index, pos, count))
+            lengths.append(sizes)
+            return sum(sizes), len(sizes)
 
-        sess_turn_lens: list[int] = []
-        for t_idx, t in enumerate(turns):
-            entry = sub_cache.get(t.text)
-            if entry is None:
-                entry = _count_and_stem(t.text)
-                sub_cache[t.text] = entry
-            t_counts, t_stem_counts, tn_raw_len = entry
-            tn_len = tn_raw_len or 1
-            sess_turn_lens.append(tn_len)
-            self.total_turn_length += tn_len
-            self.total_turns += 1
-            for term, count in t_counts.items():
-                self._py_turn_postings[term].append((index, t_idx, count))
-            for st, count in t_stem_counts.items():
-                self._py_turn_stem_postings[st].append((index, t_idx, count))
-        self._py_turn_lengths.append(sess_turn_lens)
-
+        length, count = index_parts(
+            "round", self._py_round_lengths, self._py_round_postings, self._py_round_stem_postings
+        )
+        self.total_round_length += length
+        self.total_rounds += count
+        length, count = index_parts(
+            "turn", self._py_turn_lengths, self._py_turn_postings, self._py_turn_stem_postings
+        )
+        self.total_turn_length += length
+        self.total_turns += count
         return t_len, u_len
 
     @property
@@ -1216,8 +1228,11 @@ class PassageIndex:
 
     @texts.setter
     def texts(self, val: Sequence[str]) -> None:
-        self._texts = list(val)
-        self._texts_tuple = tuple(val) if isinstance(val, tuple) else None
+        # Replacing only the text would leave postings, receipts and the graph stale.
+        ids = self._session_ids[:len(val)]
+        ids.extend(str(i) for i in range(len(ids), len(val)))
+        replacement = PassageIndex(val, ids)
+        self.__dict__.update(vars(replacement))
 
     def __len__(self) -> int:
         return len(self._texts)
@@ -1239,40 +1254,20 @@ class PassageIndex:
         index = len(self._texts)
         if session_id is None:
             session_id = str(index)
-        if not hasattr(self, "_session_ids"):
-            self._session_ids = [str(i) for i in range(len(self._texts))]
-        self._session_ids.append(session_id)
         if self._native is not None:
-            norm_text = (
-                text if text.isascii() else _normalize_for_passage_index(text)
-            )
-            self._native.add_text(text, norm_text, session_id, _stem_passage_token)
-            self._texts.append(text)
-            self._texts_tuple = None
+            _append_native_passage(self._native, text, session_id)
             self._invalidate_py_caches()
-            self._sync_native_stats()
         else:
-            t_len, u_len = self._index_single_text(index, text, session_id=session_id)
-            self.total_length = (
-                getattr(self, "total_length", sum(self.lengths[:-1])) + t_len
-            )
-            self.total_user_length = (
-                getattr(self, "total_user_length", sum(self.user_lengths[:-1])) + u_len
-            )
-            self._texts.append(text)
-            self._texts_tuple = None
-            self.average_length = self.total_length / len(self._texts) or 1.0
-            self.average_user_length = self.total_user_length / len(self._texts) or 1.0
-            self.average_round_length = (
-                getattr(self, "total_round_length", 1)
-                / max(getattr(self, "total_rounds", 1), 1)
-                or 1.0
-            )
-            self.average_turn_length = (
-                getattr(self, "total_turn_length", 1)
-                / max(getattr(self, "total_turns", 1), 1)
-                or 1.0
-            )
+            length, user_length = self._index_single_text(index, text, session_id=session_id)
+            self.total_length += length
+            self.total_user_length += user_length
+        self._session_ids.append(session_id)
+        self._texts.append(text)
+        self._texts_tuple = None
+        if self._native is None:
+            self._update_averages()
+        else:
+            self._sync_native_stats()
         if self._graph is not None:
             self._graph.add_passage(
                 PassageRecord(passage_id=str(index), text=text, tenant_id="", branch="")
@@ -1281,37 +1276,18 @@ class PassageIndex:
     def matches_passages(
         self, session_ids: Sequence[str], texts: Sequence[str]
     ) -> bool:
-        """Fast custody-safe equality check without 40 MB Python string comparison."""
-        n = len(self._texts)
-        if len(texts) != n or len(session_ids) != n:
-            return False
-        if self._session_ids != list(session_ids):
-            return False
-        # Fast O(N) pointer identity check (exact, zero collision risk).
-        if all(a is b for a, b in zip(self._texts, texts)):
-            return True
-        if self._native is not None:
-            return bool(self._native.verify_passages(list(session_ids), list(texts)))
-        return tuple(texts) == self.texts
+        """Compare the authorized IDs and text exactly. List equality checks identity in C."""
+        return (len(texts) == len(session_ids) == len(self._texts)
+                and self._session_ids == (session_ids if type(session_ids) is list else list(session_ids))
+                and self._texts == (texts if type(texts) is list else list(texts)))
 
     def is_prefix_of_passages(
         self, session_ids: Sequence[str], texts: Sequence[str]
     ) -> bool:
-        """Fast prefix check for incremental append in ``rank_passages``."""
         n = len(self._texts)
-        if n == 0 or len(texts) <= n or len(session_ids) <= n:
-            return False
-        if self._session_ids != list(session_ids[:n]):
-            return False
-        if all(a is b for a, b in zip(self._texts, texts[:n])):
-            return True
-        if self._native is not None:
-            return bool(self._native.verify_prefix(list(session_ids), list(texts)))
-        return tuple(texts[:n]) == self.texts
+        return 0 < n < len(texts) == len(session_ids) and self.matches_passages(session_ids[:n], texts[:n])
 
-    def _prepare_query_weights(
-        self, query: str
-    ) -> tuple[dict[str, float], dict[str, float]]:
+    def _prepare_query_weights(self, query: str) -> _QueryWeights:
         from mnemosyne.retrieval import QUERY_SUPPORT_STOPWORDS
 
         raw_query_counts = Counter(tokenize(query))
@@ -1446,7 +1422,10 @@ class PassageIndex:
         return expanded_counts, dict(stem_expanded)
 
     def content_match_indices(self, query: str) -> set[int] | None:
-        """Passages matching at least one non-function-word query term; None = do not filter."""
+        """Passages matching at least one content term. None disables filtering."""
+        return self._content_matches(query, self._prepare_query_weights(query)[0])
+
+    def _content_matches(self, query: str, expanded: dict[str, float]) -> set[int] | None:
         from mnemosyne.retrieval import QUERY_SUPPORT_STOPWORDS
         from mnemosyne.text import _BM25_STOPWORDS
 
@@ -1456,7 +1435,6 @@ class PassageIndex:
             for t in tokenize(query)
         ):
             return None
-        expanded, _ = self._prepare_query_weights(query)
         content = {t: w for t, w in expanded.items() if t not in _BM25_STOPWORDS}
         if not content or len(content) == len(expanded):
             return None
@@ -1474,325 +1452,112 @@ class PassageIndex:
         return matched
 
     def scores(self, query: str) -> dict[int, float]:
-        n_texts = len(self._texts)
-        if n_texts == 0:
-            return {}
+        return self._session_scores(*self._prepare_query_weights(query)) if self._texts else {}
 
-        expanded_counts, stem_expanded = self._prepare_query_weights(query)
+    def _session_scores(self, terms: dict[str, float], stems: dict[str, float]) -> dict[int, float]:
         if self._native is not None:
-            return dict(
-                self._native.score_docs(
-                    list(expanded_counts.items()),
-                    list(stem_expanded.items()),
-                )
-            )
+            return self._native.score_docs(list(terms.items()), list(stems.items()))
 
-        scores: dict[int, float] = defaultdict(float)
+        results: dict[int, float] = {}
+        n = len(self._texts)
 
-        for term, query_count in expanded_counts.items():
-            postings = self.postings.get(term, ())
-            if postings:
-                idf = log(1.0 + (n_texts - len(postings) + 0.5) / (len(postings) + 0.5))
-                for index, count in postings:
-                    norm = 1.2 * (
-                        0.25 + 0.75 * self.lengths[index] / self.average_length
-                    )
-                    scores[index] += (
-                        0.30 * query_count * idf * count * 2.2 / (count + norm)
-                    )
+        def add(postings, weight, lengths, average):
+            if not postings:
+                return
+            df = len(postings)
+            factor = weight * log(1.0 + (n - df + 0.5) / (df + 0.5))
+            for i, count in postings:
+                norm = 1.2 * (0.25 + 0.75 * lengths[i] / average)
+                results[i] = results.get(i, 0.0) + factor * count * 2.2 / (count + norm)
 
-        for st, query_count in stem_expanded.items():
-            postings = self.stem_postings.get(st, ())
-            if postings:
-                idf = log(1.0 + (n_texts - len(postings) + 0.5) / (len(postings) + 0.5))
-                for index, count in postings:
-                    norm = 1.2 * (
-                        0.25 + 0.75 * self.lengths[index] / self.average_length
-                    )
-                    scores[index] += (
-                        0.20 * query_count * idf * count * 2.2 / (count + norm)
-                    )
-
-            u_postings = self.user_stem_postings.get(st, ())
-            if u_postings:
-                u_idf = log(
-                    1.0 + (n_texts - len(u_postings) + 0.5) / (len(u_postings) + 0.5)
-                )
-                for index, count in u_postings:
-                    u_norm = 1.2 * (
-                        0.25
-                        + 0.75 * self.user_lengths[index] / self.average_user_length
-                    )
-                    scores[index] += (
-                        0.75 * query_count * u_idf * count * 2.2 / (count + u_norm)
-                    )
-
-        return dict(scores)
-
-    def _receipt_for_native_row(
-        self,
-        i: int,
-        fused_sc: float,
-        session_sc: float,
-        max_r_sc: float,
-        best_r_idx: int,
-        max_t_sc: float,
-        best_t_idx: int,
-    ) -> dict[str, Any]:
-        subs = self._session_subpassages_for(i)
-        rounds = [sp for sp in subs if sp.granularity == "round"]
-        turns = [sp for sp in subs if sp.granularity == "turn"]
-        best_r_text = (
-            rounds[best_r_idx].text if (rounds and best_r_idx < len(rounds)) else ""
-        )
-        best_r_id = (
-            rounds[best_r_idx].sub_id
-            if (rounds and best_r_idx < len(rounds))
-            else ""
-        )
-        best_t_text = (
-            turns[best_t_idx].text if (turns and best_t_idx < len(turns)) else ""
-        )
-        best_t_id = (
-            turns[best_t_idx].sub_id if (turns and best_t_idx < len(turns)) else ""
-        )
-        return {
-            "fused_score": fused_sc,
-            "session_score": session_sc,
-            "max_round_score": max_r_sc,
-            "max_turn_score": max_t_sc,
-            "best_round_index": best_r_idx,
-            "best_round_id": best_r_id,
-            "best_round_text": best_r_text,
-            "best_turn_index": best_t_idx,
-            "best_turn_id": best_t_id,
-            "best_turn_text": best_t_text,
-        }
-
-    def _build_native_multi_granularity_receipts(
-        self,
-        query: str,
-        *,
-        alpha: float = 0.5,
-        beta: float = 0.5,
-        include_zeros: bool = True,
-    ) -> dict[int, dict[str, Any]]:
-        n_texts = len(self._texts)
-        if n_texts == 0:
-            return {}
-        expanded_counts, stem_expanded = self._prepare_query_weights(query)
-        rows = self._native.score_multi_granularity(
-            list(expanded_counts.items()),
-            list(stem_expanded.items()),
-            float(alpha),
-            float(beta),
-        )
-        results: dict[int, dict[str, Any]] = {
-            row[0]: self._receipt_for_native_row(*row) for row in rows
-        }
-        if include_zeros:
-            for i in range(n_texts):
-                if i not in results:
-                    results[i] = {
-                        "fused_score": 0.0,
-                        "session_score": 0.0,
-                        "max_round_score": 0.0,
-                        "max_turn_score": 0.0,
-                        "best_round_index": 0,
-                        "best_round_id": "",
-                        "best_round_text": "",
-                        "best_turn_index": 0,
-                        "best_turn_id": "",
-                        "best_turn_text": "",
-                    }
+        for term, count in terms.items():
+            add(self.postings.get(term), 0.30 * count, self.lengths, self.average_length)
+        for stem, count in stems.items():
+            add(self.stem_postings.get(stem), 0.20 * count, self.lengths, self.average_length)
+            add(self.user_stem_postings.get(stem), 0.75 * count, self.user_lengths, self.average_user_length)
         return results
 
-    def multi_granularity_scores_nonzero(
-        self,
-        query: str,
-        *,
-        alpha: float = 0.5,
-        beta: float = 0.5,
-    ) -> dict[int, dict[str, Any]]:
-        """Fast variant returning only documents with positive fused score."""
+    def _score_rows(self, weights: _QueryWeights, alpha: float, beta: float) -> Iterable[_ScoreRow]:
+        """Score only matching rows. Defer quote extraction until the caller chooses winners."""
+        terms, stems = weights
         if self._native is not None:
-            return self._build_native_multi_granularity_receipts(
-                query, alpha=alpha, beta=beta, include_zeros=False
+            return self._native.score_multi_granularity(
+                list(terms.items()), list(stems.items()), float(alpha), float(beta)
             )
-        all_receipts = self.multi_granularity_scores(query, alpha=alpha, beta=beta)
-        return {i: r for i, r in all_receipts.items() if r["fused_score"] > 0.0}
+        return self._python_rows(terms, stems, alpha, beta)
+
+    def _python_rows(self, terms, stems, alpha, beta) -> Iterable[_ScoreRow]:
+        sessions = self._session_scores(terms, stems)
+        rounds, turns = defaultdict(dict), defaultdict(dict)
+        n = len(self._texts)
+
+        def add(parts, factor, lengths, average, results):
+            for i, pos, count in parts:
+                norm = 1.2 * (0.25 + 0.75 * lengths[i][pos] / average)
+                scores = results[i]
+                scores[pos] = scores.get(pos, 0.0) + factor * count * 2.2 / (count + norm)
+
+        # Document frequency is measured across sessions for both kinds of subpassages.
+        for weight, query, docs, r_parts, t_parts in (
+            (0.35, terms, self.postings, self.round_postings, self.turn_postings),
+            (0.65, stems, self.stem_postings, self.round_stem_postings, self.turn_stem_postings),
+        ):
+            for term, count in query.items():
+                df = len(docs.get(term, ()))
+                factor = weight * count * log(1.0 + (n - df + 0.5) / (df + 0.5))
+                add(r_parts.get(term, ()), factor, self.round_lengths, self.average_round_length, rounds)
+                add(t_parts.get(term, ()), factor, self.turn_lengths, self.average_turn_length, turns)
+
+        def best(scores):
+            top, pos = 0.0, 0
+            for j, score in scores.items():
+                if score > top or (score == top and j < pos):
+                    top, pos = score, j
+            return top, pos
+
+        for i in sorted(sessions.keys() | rounds.keys() | turns.keys()):
+            session = sessions.get(i, 0.0)
+            r, ri = best(rounds.pop(i, {}))
+            t, ti = best(turns.pop(i, {}))
+            yield i, session + alpha * r + beta * t, session, r, ri, t, ti
+
+    def _receipt(
+        self, i: int, fused: float = 0.0, session: float = 0.0,
+        r: float = 0.0, ri: int = 0, t: float = 0.0, ti: int = 0,
+    ) -> dict[str, Any]:
+        # Offsets index the filtered lists. The actual source IDs can skip assistant-only turns.
+        subs = self._session_subpassages_for(i) if r or t else ()
+        rounds = [sp for sp in subs if sp.granularity == "round"] if r else ()
+        turns = [sp for sp in subs if sp.granularity == "turn"] if t else ()
+        return {
+            "fused_score": fused,
+            "session_score": session,
+            "max_round_score": r,
+            "max_turn_score": t,
+            "best_round_index": ri,
+            "best_round_id": rounds[ri].sub_id if ri < len(rounds) else "",
+            "best_round_text": rounds[ri].text if ri < len(rounds) else "",
+            "best_turn_index": ti,
+            "best_turn_id": turns[ti].sub_id if ti < len(turns) else "",
+            "best_turn_text": turns[ti].text if ti < len(turns) else "",
+        }
+
+    def multi_granularity_scores_nonzero(
+        self, query: str, *, alpha: float = 0.5, beta: float = 0.5,
+    ) -> dict[int, dict[str, Any]]:
+        """Return only documents with positive fused score."""
+        rows = self._score_rows(self._prepare_query_weights(query), alpha, beta)
+        return {row[0]: self._receipt(*row) for row in rows if row[1] > 0.0}
 
     def multi_granularity_scores(
-        self,
-        query: str,
-        *,
-        alpha: float = 0.5,
-        beta: float = 0.5,
+        self, query: str, *, alpha: float = 0.5, beta: float = 0.5,
     ) -> dict[int, dict[str, Any]]:
-        """Return fused scores per session:
-        Score_fused = Score_session + alpha * max(Score_round) + beta * max(Score_turn)
-        along with best round/turn indices, text, and sub-passage receipts.
-        """
-        n_texts = len(self._texts)
-        if n_texts == 0:
-            return {}
-        if self._native is not None:
-            return self._build_native_multi_granularity_receipts(
-                query, alpha=alpha, beta=beta, include_zeros=True
-            )
-
-        session_scores = self.scores(query)
-        expanded_counts, stem_expanded = self._prepare_query_weights(query)
-
-        round_scores: dict[int, dict[int, float]] = defaultdict(
-            lambda: defaultdict(float)
-        )
-        turn_scores: dict[int, dict[int, float]] = defaultdict(
-            lambda: defaultdict(float)
-        )
-
-        avg_round_len = getattr(self, "average_round_length", 60.0) or 60.0
-        avg_turn_len = getattr(self, "average_turn_length", 25.0) or 25.0
-
-        # Score rounds
-        for term, query_count in expanded_counts.items():
-            postings = self.round_postings.get(term, ())
-            if postings:
-                idf = log(
-                    1.0
-                    + (n_texts - len(self.postings.get(term, ())) + 0.5)
-                    / (len(self.postings.get(term, ())) + 0.5)
-                )
-                for sess_idx, r_idx, count in postings:
-                    r_len = (
-                        self.round_lengths[sess_idx][r_idx]
-                        if sess_idx < len(self.round_lengths)
-                        and r_idx < len(self.round_lengths[sess_idx])
-                        else avg_round_len
-                    )
-                    norm = 1.2 * (0.25 + 0.75 * r_len / avg_round_len)
-                    round_scores[sess_idx][r_idx] += (
-                        0.35 * query_count * idf * count * 2.2 / (count + norm)
-                    )
-
-        for st, query_count in stem_expanded.items():
-            s_postings = self.round_stem_postings.get(st, ())
-            if s_postings:
-                idf = log(
-                    1.0
-                    + (n_texts - len(self.stem_postings.get(st, ())) + 0.5)
-                    / (len(self.stem_postings.get(st, ())) + 0.5)
-                )
-                for sess_idx, r_idx, count in s_postings:
-                    r_len = (
-                        self.round_lengths[sess_idx][r_idx]
-                        if sess_idx < len(self.round_lengths)
-                        and r_idx < len(self.round_lengths[sess_idx])
-                        else avg_round_len
-                    )
-                    norm = 1.2 * (0.25 + 0.75 * r_len / avg_round_len)
-                    round_scores[sess_idx][r_idx] += (
-                        0.65 * query_count * idf * count * 2.2 / (count + norm)
-                    )
-
-        # Score turns
-        for term, query_count in expanded_counts.items():
-            postings = self.turn_postings.get(term, ())
-            if postings:
-                idf = log(
-                    1.0
-                    + (n_texts - len(self.postings.get(term, ())) + 0.5)
-                    / (len(self.postings.get(term, ())) + 0.5)
-                )
-                for sess_idx, t_idx, count in postings:
-                    tn_len = (
-                        self.turn_lengths[sess_idx][t_idx]
-                        if sess_idx < len(self.turn_lengths)
-                        and t_idx < len(self.turn_lengths[sess_idx])
-                        else avg_turn_len
-                    )
-                    norm = 1.2 * (0.25 + 0.75 * tn_len / avg_turn_len)
-                    turn_scores[sess_idx][t_idx] += (
-                        0.35 * query_count * idf * count * 2.2 / (count + norm)
-                    )
-
-        for st, query_count in stem_expanded.items():
-            s_postings = self.turn_stem_postings.get(st, ())
-            if s_postings:
-                idf = log(
-                    1.0
-                    + (n_texts - len(self.stem_postings.get(st, ())) + 0.5)
-                    / (len(self.stem_postings.get(st, ())) + 0.5)
-                )
-                for sess_idx, t_idx, count in s_postings:
-                    tn_len = (
-                        self.turn_lengths[sess_idx][t_idx]
-                        if sess_idx < len(self.turn_lengths)
-                        and t_idx < len(self.turn_lengths[sess_idx])
-                        else avg_turn_len
-                    )
-                    norm = 1.2 * (0.25 + 0.75 * tn_len / avg_turn_len)
-                    turn_scores[sess_idx][t_idx] += (
-                        0.65 * query_count * idf * count * 2.2 / (count + norm)
-                    )
-
-        # Build fused receipts per session
-        results: dict[int, dict[str, Any]] = {}
-        for i in range(n_texts):
-            session_sc = session_scores.get(i, 0.0)
-            subs = (
-                self.session_subpassages[i] if i < len(self.session_subpassages) else []
-            )
-            rounds = [sp for sp in subs if sp.granularity == "round"]
-            turns = [sp for sp in subs if sp.granularity == "turn"]
-
-            r_map = round_scores.get(i, {})
-            if r_map:
-                max_round_sc = max(r_map.values())
-                best_r_idx = max(r_map, key=r_map.get)
-            else:
-                max_round_sc = 0.0
-                best_r_idx = 0
-
-            best_r_text = (
-                rounds[best_r_idx].text if (rounds and best_r_idx < len(rounds)) else ""
-            )
-            best_r_id = (
-                rounds[best_r_idx].sub_id
-                if (rounds and best_r_idx < len(rounds))
-                else ""
-            )
-
-            t_map = turn_scores.get(i, {})
-            if t_map:
-                max_turn_sc = max(t_map.values())
-                best_t_idx = max(t_map, key=t_map.get)
-            else:
-                max_turn_sc = 0.0
-                best_t_idx = 0
-
-            best_t_text = (
-                turns[best_t_idx].text if (turns and best_t_idx < len(turns)) else ""
-            )
-            best_t_id = (
-                turns[best_t_idx].sub_id if (turns and best_t_idx < len(turns)) else ""
-            )
-
-            fused_sc = session_sc + alpha * max_round_sc + beta * max_turn_sc
-
-            results[i] = {
-                "fused_score": fused_sc,
-                "session_score": session_sc,
-                "max_round_score": max_round_sc,
-                "max_turn_score": max_turn_sc,
-                "best_round_index": best_r_idx,
-                "best_round_id": best_r_id,
-                "best_round_text": best_r_text,
-                "best_turn_index": best_t_idx,
-                "best_turn_id": best_t_id,
-                "best_turn_text": best_t_text,
-            }
-
+        """Include all sessions with their scores and the best matching round and user turn."""
+        rows = self._score_rows(self._prepare_query_weights(query), alpha, beta)
+        results = {row[0]: self._receipt(*row) for row in rows}
+        for i in range(len(self._texts)):
+            if i not in results:
+                results[i] = self._receipt(i)
         return results
 
 
@@ -1802,118 +1567,180 @@ _CURRENCY_RE = re.compile(
 )
 
 
+@dataclass(slots=True)
+class _PassageInputs:
+    positions: list[int] | None
+    texts: list[str]
+    session_ids: list[str]
+    dates: dict[int, datetime]
+    newest: datetime | None
+    span: float
+
+
+def _passage_inputs(
+    rows: Sequence[Hit], prior: _PassageInputs | None = None, offset: int = 0,
+) -> _PassageInputs:
+    """Reuse projected evidence across append-only changes. Keep earlier readers' inputs intact."""
+    positions = prior.positions.copy() if prior and prior.positions is not None else None
+    texts = prior.texts.copy() if prior else []
+    ids = prior.session_ids.copy() if prior else []
+    dates = prior.dates.copy() if prior else {}
+    for pos, hit in enumerate(rows, offset):
+        if not is_passage(hit):
+            if positions is None:
+                positions = list(range(pos))
+            continue
+        if positions is not None:
+            positions.append(pos)
+        ids.append(hit.id)
+        texts.append(lexical_index_text_for_hit(hit))
+        meta = hit.metadata
+        value = (meta.get("mentioned_at") or meta.get("_candidate_created_at")
+                 or meta.get("created_at") or meta.get("event_start"))
+        if value is not None:
+            try:
+                dt = value if isinstance(value, datetime) else parse_dt(value)
+                if dt is not None:
+                    dates[len(ids) - 1] = dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+            except (ValueError, TypeError, OverflowError):
+                pass
+    newest = max(dates.values(), default=None)
+    span = (newest - min(dates.values())).total_seconds() if newest else 0.0
+    return _PassageInputs(positions, texts, ids, dates, newest, span)
+
+
+def _boost_topic_updates(
+    query: str, passages: Sequence[Hit], scores: dict[int, float], dates: dict[int, datetime], currency: bool,
+) -> None:
+    """Each newer passage can inherit one boost from an older match on at least two terms."""
+    from mnemosyne.retrieval import QUERY_SUPPORT_STOPWORDS
+
+    terms = {_stem_passage_token(t) for t in tokenize(query.lower())
+             if t not in QUERY_SUPPORT_STOPWORDS and len(t) > 2}
+    if len(terms) < 2:
+        return
+    floor = max(scores.values()) * (0.42 if currency else 0.72)
+    eligible = [i for i, score in scores.items() if score >= floor and i in dates]
+    if len(eligible) < 2:
+        return
+    # A group of older passages covering identical terms can only contribute its best
+    # unboosted score. Publish a timestamp together so equal dates never boost each other.
+    older: dict[frozenset[str], float] = {}
+    for _, group in groupby(sorted(eligible, key=dates.__getitem__), key=dates.__getitem__):
+        current = {}
+        for i in group:
+            coverage = terms.intersection(map(_stem_passage_token, tokenize(passages[i].text.lower())))
+            if len(coverage) < 2:
+                continue
+            key = frozenset(coverage)
+            current[key] = max(current.get(key, 0.0), scores[i])
+            best = max((score for other, score in older.items()
+                        if (currency or len(key) >= len(other)) and len(key & other) >= 2), default=0.0)
+            scores[i] = max(scores[i], best * (1.05 if currency else 1.001))
+        for key, score in current.items():
+            older[key] = max(older.get(key, 0.0), score)
+
+
+@contextmanager
+def _acquire_passages(owner: Any, passages: Sequence[Hit], data: _PassageInputs, epoch: int | None):
+    """Pin a matching index during scoring. Never grow an index in use by another scope."""
+    texts, ids = data.texts, data.session_ids
+    index = getattr(owner, "_passage_bm25_index", None)
+    if epoch != getattr(owner, "_passage_epoch", None):
+        yield None
+        return
+    refresh = True
+    if index is not None:
+        with index._lock:
+            if index.matches_passages(ids, texts):
+                refresh = False
+            elif not index._readers and index.is_prefix_of_passages(ids, texts):
+                refresh = len(index) // _PASSAGE_CHECKPOINT != len(texts) // _PASSAGE_CHECKPOINT
+                for pos in range(len(index), len(texts)):
+                    index.add_text(texts[pos], ids[pos])
+            else:
+                index = None
+            if index is not None:
+                index._readers += 1
+
+    try:
+        if refresh:
+            sidecar = _owner_sidecar_info(owner, passages)
+            restored = None
+            if index is None:
+                restored = _load_passage_sidecar(*sidecar, ids, texts) if sidecar else None
+                index = PassageIndex(texts, session_ids=ids, _native_override=restored)
+                index._readers = 1
+            # An erasure may have committed during cold construction. Serialize only
+            # publication with the purge, never candidate reads or scoring.
+            with getattr(owner, "_passage_cache_lock", None) or nullcontext():
+                if epoch == getattr(owner, "_passage_epoch", None):
+                    if sidecar and restored is None and index._native is not None:
+                        _save_passage_sidecar(*sidecar, index._native)
+                    try:
+                        owner._passage_bm25_index = index
+                        if not hasattr(type(owner), "_passage_graph"):
+                            owner._passage_graph = index.passage_graph
+                    except (AttributeError, TypeError):
+                        pass
+        yield index if epoch == getattr(owner, "_passage_epoch", None) else None
+    finally:
+        if index is not None:
+            with index._lock:
+                index._readers -= 1
+
+
 def rank_passages(
     owner: object,
     query: str,
-    candidates: Sequence[Hit],
+    candidates: Sequence[Hit] | Callable[[], Sequence[Hit]],
     k: int,
     *,
     alpha: float = 0.5,
     beta: float = 0.5,
+    granularity: str = "session",
 ) -> list[Hit]:
-    from mnemosyne.retrieval import QUERY_SUPPORT_STOPWORDS
-
-    passages = [hit for hit in candidates if is_passage(hit)]
-    if not passages:
+    if k <= 0:
         return []
-    texts = [lexical_index_text_for_hit(hit) for hit in passages]
-    session_ids = [hit.id for hit in passages]
-    index = getattr(owner, "_passage_bm25_index", None)
+    # Register before evaluating a storage-backed candidate snapshot.
+    if hasattr(type(owner), "_passage_epoch") and not hasattr(owner, "_passage_cache_lock"):
+        from mnemosyne.mental_model_sources import register_source_cache_engine
 
-    texts_and_ids_match = index is not None and index.matches_passages(
-        session_ids, texts
-    )
-    can_append = (
-        not texts_and_ids_match
-        and index is not None
-        and index.is_prefix_of_passages(session_ids, texts)
-    )
+        register_source_cache_engine(owner)
+    # An overlapping forget invalidates the snapshot. Retry once from storage
+    # for surviving matches. A caller-supplied sequence cannot be reauthorized.
+    for _ in range(2 if callable(candidates) else 1):
+        epoch = getattr(owner, "_passage_epoch", None)
+        rows = candidates() if callable(candidates) else candidates
+        data = getattr(rows, "_passage_inputs", None) or _passage_inputs(rows)
+        if not data.texts:
+            return []
+        passages = rows if data.positions is None else [rows[i] for i in data.positions]
+        with _acquire_passages(owner, passages, data, epoch) as index:
+            if index is None:
+                continue
+            hits = _score_passages(index, query, passages, data, k, alpha, beta, granularity)
+        if epoch == getattr(owner, "_passage_epoch", None):
+            return hits
+    return []
 
-    sidecar_info = (
-        _owner_sidecar_info(owner, passages)
-        if (index is None or (not can_append and not texts_and_ids_match))
-        else None
-    )
 
-    if index is None or (not can_append and not texts_and_ids_match):
-        loaded_native = (
-            _load_passage_sidecar(
-                sidecar_info[0], sidecar_info[1], session_ids, texts
-            )
-            if sidecar_info is not None
-            else None
-        )
-        if loaded_native is not None:
-            index = PassageIndex(
-                texts, session_ids=session_ids, _native_override=loaded_native
-            )
-        else:
-            index = PassageIndex(texts, session_ids=session_ids)
-            if sidecar_info is not None and index._native is not None:
-                _save_passage_sidecar(sidecar_info[0], sidecar_info[1], index._native)
-        try:
-            owner._passage_bm25_index = index
-            owner._passage_graph = index.passage_graph
-        except (AttributeError, TypeError):
-            pass
-    elif can_append:
-        start_len = len(index._texts)
-        for idx in range(start_len, len(texts)):
-            s_id = session_ids[idx] if idx < len(session_ids) else str(idx)
-            index.add_text(texts[idx], session_id=s_id)
-        if index._native is not None:
-            sc_info = _owner_sidecar_info(owner, passages)
-            if sc_info is not None:
-                _save_passage_sidecar(sc_info[0], sc_info[1], index._native)
-
-    native_mg_rows: dict[int, tuple[int, float, float, float, int, float, int]] | None = None
-    multi_granularity_receipts: dict[int, dict[str, Any]] = {}
-    if index._native is not None:
-        expanded_counts, stem_expanded = index._prepare_query_weights(query)
-        raw_mg = index._native.score_multi_granularity(
-            list(expanded_counts.items()),
-            list(stem_expanded.items()),
-            float(alpha),
-            float(beta),
-        )
-        native_mg_rows = {row[0]: row for row in raw_mg}
-        scores = {row[0]: row[1] for row in raw_mg if row[1] > 0.0}
-    else:
-        multi_granularity_receipts = index.multi_granularity_scores_nonzero(
-            query, alpha=alpha, beta=beta
-        )
-        scores = {
-            i: receipt["fused_score"]
-            for i, receipt in multi_granularity_receipts.items()
-            if receipt["fused_score"] > 0.0
-        }
-
-    # Relevance floor: a passage sharing only function words with the query is not a match.
-    allowed = index.content_match_indices(query)
-    if allowed is not None:
-        scores = {i: s for i, s in scores.items() if i in allowed}
-
-    dts: dict[int, datetime] = {}
-    for i, h in enumerate(passages):
-        val = (
-            h.metadata.get("mentioned_at")
-            or h.metadata.get("_candidate_created_at")
-            or h.metadata.get("created_at")
-            or h.metadata.get("event_start")
-        )
-        if val is not None:
-            try:
-                dt = val if isinstance(val, datetime) else parse_dt(val)
-                if dt is not None:
-                    dts[i] = (
-                        dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
-                    )
-            except (ValueError, TypeError, OverflowError):
-                pass
-    max_dt = max(dts.values()) if dts else None
-    min_dt = min(dts.values()) if dts else None
-    time_span = (max_dt - min_dt).total_seconds() if (max_dt and min_dt) else 0.0
-
+def _score_passages(
+    index: PassageIndex, query: str, passages: Sequence[Hit], data: _PassageInputs, k: int, alpha: float, beta: float,
+    granularity: str,
+) -> list[Hit]:
+    weights = index._prepare_query_weights(query)
+    allowed = index._content_matches(query, weights[0])
+    # Exclude unmatched subpassages before the cutoff so a reply cannot displace a user turn.
+    field = 5 if granularity == "turn" else 3 if granularity == "round" else 1
+    rows = {
+        row[0]: row for row in index._score_rows(weights, alpha, beta)
+        if row[1] > 0 and row[field] > 0 and (allowed is None or row[0] in allowed)
+    }
+    scores = {i: row[1] for i, row in rows.items()}
+    if not scores:
+        return []
+    dts, max_dt = data.dates, data.newest
     is_currency_kw = bool(_CURRENCY_RE.search(query))
     is_update_intent = bool(
         re.search(
@@ -1947,98 +1774,34 @@ def rank_passages(
         )
     )
 
-    final_scores: dict[int, float] = {}
-    if is_earliest_intent or is_multi_event_comparison:
-        boost_weight = 0.0
-        half_life = 90.0
-    elif is_currency_kw or is_update_intent or is_current_intent:
-        boost_weight = 0.45
-        half_life = 30.0
-    else:
-        boost_weight = 0.20
-        half_life = 90.0
+    if max_dt and not is_earliest_intent and not is_multi_event_comparison:
+        currency = is_currency_kw or is_update_intent or is_current_intent
+        weight, half_life = (0.45, 30.0) if currency else (0.20, 90.0)
+        for i, score in scores.items():
+            if i in dts:
+                days_ago = max(0.0, (max_dt - dts[i]).total_seconds() / 86400.0)
+                decay = 1.0 / (1.0 + days_ago / half_life)
+                scores[i] = score * (1.0 + weight * decay)
+        if data.span > 3600.0:
+            _boost_topic_updates(query, passages, scores, dts, currency)
 
-    for i, sc in scores.items():
-        if max_dt and i in dts and boost_weight > 0.0:
-            days_ago = max(0.0, (max_dt - dts[i]).total_seconds() / 86400.0)
-            rec_decay = 1.0 / (1.0 + days_ago / half_life)
-            final_scores[i] = sc * (1.0 + boost_weight * rec_decay)
-        else:
-            final_scores[i] = sc
+    # For chronological questions settle equal scores before the top-k cutoff.
+    earliest = is_earliest_intent or is_multi_event_comparison
+    unknown = datetime.max.replace(tzinfo=timezone.utc)
 
-    # Topic-Cluster Currency Tie-Breaking (bounded, non-compounding)
-    if (
-        final_scores
-        and time_span > 3600.0
-        and not is_earliest_intent
-        and not is_multi_event_comparison
-    ):
-        top_sc = max(final_scores.values())
-        if top_sc > 0.0:
-            currency_route = is_currency_kw or is_update_intent or is_current_intent
-            tie_ratio = 0.42 if currency_route else 0.72
-            q_tokens = {
-                _stem_passage_token(t)
-                for t in tokenize(query.lower())
-                if t not in QUERY_SUPPORT_STOPWORDS and len(t) > 2
-            }
-            base_scores = dict(final_scores)
-            comp_indices = [
-                i
-                for i, sc in base_scores.items()
-                if sc >= top_sc * tie_ratio and i in dts
-            ]
-            if len(comp_indices) >= 2:
-                cand_tokens = {
-                    i: {
-                        _stem_passage_token(t)
-                        for t in tokenize(passages[i].text.lower())
-                    }
-                    & q_tokens
-                    for i in comp_indices
-                }
-                comp_indices_sorted = sorted(comp_indices, key=lambda i: dts[i])
-                for idx_i, b in enumerate(comp_indices_sorted):
-                    for a in comp_indices_sorted[idx_i + 1 :]:
-                        overlap = cand_tokens[a] & cand_tokens[b]
-                        if (
-                            len(overlap) >= 2
-                            and dts[a] > dts[b]
-                            and base_scores[a] >= base_scores[b] * tie_ratio
-                            # Default route: a newer version answers the same question, so it
-                            # covers at least the question terms the older passage covers.
-                            and (
-                                currency_route
-                                or len(cand_tokens[a]) >= len(cand_tokens[b])
-                            )
-                        ):
-                            # Default route: land just above b; never leapfrog passages between.
-                            final_scores[a] = max(
-                                final_scores[a],
-                                base_scores[b] * (1.05 if currency_route else 1.001),
-                            )
+    def rank_key(i: int) -> tuple:
+        return -scores[i], dts.get(i, unknown) if earliest else None, visible_tie_break(passages[i])
 
-    ranked = sorted(
-        scores, key=lambda i: (-final_scores.get(i, scores[i]), passages[i].id)
-    )[: max(k, 0)]
-    out_hits: list[Hit] = []
+    ranked = nsmallest(k, scores, key=rank_key) if k * 8 < len(scores) else sorted(scores, key=rank_key)[:k]
+    from mnemosyne.engine import _clone_candidate_hit
+
+    out_hits = []
     for i in ranked:
-        meta = dict(passages[i].metadata)
-        if native_mg_rows is not None:
-            row = native_mg_rows.get(i)
-            meta["multi_granularity"] = (
-                index._receipt_for_native_row(*row) if row is not None else {}
-            )
-        else:
-            meta["multi_granularity"] = multi_granularity_receipts.get(i, {})
-        out_hits.append(
-            replace(
-                passages[i],
-                score=final_scores.get(i, scores[i]),
-                channel="lexical_bm25",
-                metadata=meta,
-            )
-        )
+        hit = _clone_candidate_hit(passages[i])
+        hit.score = scores[i]
+        hit.channel = "lexical_bm25"
+        hit.metadata["multi_granularity"] = index._receipt(*rows[i])
+        out_hits.append(hit)
     return out_hits
 
 

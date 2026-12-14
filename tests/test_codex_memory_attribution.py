@@ -231,3 +231,35 @@ def test_full_runtime_learns_helpful_and_harmful_item_use_with_unchanged_gates(r
     utility = selection_utility(state, "item", cid, 1, context["task_class"], user_id="u")
     assert (utility - 1) * (1 if recalled_value == "cobalt" else -1) > 0
     engine.close()
+
+
+@pytest.mark.parametrize("tool", ["mnemosyne.reflect", "mcp__mnemosyne__search", "mnemosyne-personal.get"])
+def test_memory_reads_cannot_cite_or_verify_themselves(tmp_path, tool):
+    host, context, cid = _memory_host(tmp_path)
+    # A read can reproduce a stored claim, even a past verdict. Neither is an independent check.
+    result = {"claims": [{"evidence_cids": [cid]}], "receipt_id": context["receipt_id"],
+              "target_ids": [cid], "check_id": "past-check", "verdict": True}
+    event = _tool_event(tool, {"structuredContent": result}, tool_id="read")
+    observed = host.runtime.observe_turn("t", "u", "session", "Zephyr launch code", "I read the prior result.",
+                                         tool_events=[event], receipt_ids=[context["receipt_id"]])
+    episode = host.runtime.episode("t", observed["episode_id"])
+    assert episode["cited_cids"] == []
+    assert not episode["signals"]
+    assert not episode.get("target_outcomes")
+
+
+def test_rejected_observations_cannot_supply_claims_or_reward():
+    from mnemosyne.experience.signals import tool_signals
+
+    receipt = {"id": "r", "items": [{"kind": "item", "item_id": "source"}]}
+    event = {"source": "tool", "receipt_id": "r", "claims": [{"evidence_cids": ["source"]}],
+             "evidence_rejected": "result_execution_identity_mismatch", "passed": 1, "failed": 0}
+    assert cited_memory_ids([event], [receipt], lambda _: True) == []
+    assert not tool_signals([event])
+
+
+@pytest.mark.parametrize("value", [1, 0, 1.0, 0.0])
+def test_numeric_metrics_are_not_boolean_verdicts(value):
+    from mnemosyne.experience.signals import tool_signals
+
+    assert not tool_signals([{"source": "tool", "verdict": value}])

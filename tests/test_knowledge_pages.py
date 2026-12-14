@@ -728,32 +728,60 @@ def test_row_to_models_preserves_datetime_types():
 
 
 def test_postgres_engine_knowledge_page_render_markdown_live():
-    """Regression test: verify live PostgresEngine renders markdown without AttributeError."""
+    """An unavailable optional backend may skip. A broken render must fail."""
     import os
-    dsn = os.environ.get("MNEMOSYNE_POSTGRES_DSN") or "postgresql://consolidator_user:mnemosyne-disposable-test@127.0.0.1:55434/mnemosyne"
-    try:
-        from mnemosyne.postgres_engine import PostgresEngine
-        engine = PostgresEngine(dsn, require_safe_role=False)
-        tenant_id = "00000000-0000-0000-0000-000000000001"
-        unique_path = f"test/live-render-{uuid4().hex[:8]}"
-        kp = KnowledgePage(
-            tenant_id=tenant_id,
-            path=unique_path,
-            title="Live Render Test",
-            content_markdown="Render body content with citations.",
-        )
-        engine.knowledge_page_create(kp)
-        rendered = engine.knowledge_page_render_markdown(tenant_id, path=unique_path)
-        assert "updated_at:" in rendered
-        assert "Render body content with citations." in rendered
+    from mnemosyne.postgres_engine import PostgresEngine
 
-        fetched = engine.knowledge_page_get(tenant_id, path=unique_path)
-        assert fetched is not None
-        assert isinstance(fetched.created_at, datetime)
-        assert isinstance(fetched.updated_at, datetime)
+    dsn = os.environ.get("MNEMOSYNE_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("MNEMOSYNE_POSTGRES_DSN is not set")
+    tenant = f"render-{uuid4()}"
+    with PostgresEngine(dsn) as engine:
+        page = KnowledgePage(tenant, "test/render", "Live Render Test", "Render body content with citations.")
+        key = engine.knowledge_page_create(page)
+        rendered = engine.knowledge_page_render_markdown(tenant, path=page.path)
+        fetched = engine.knowledge_page_get(tenant, path=page.path)
+        assert fetched.page_id == key and page.content_markdown in rendered
+        assert isinstance(fetched.created_at, datetime) and isinstance(fetched.updated_at, datetime)
+        assert f'updated_at: "{fetched.to_dict()["updated_at"]}"' in rendered
+        assert engine.get_evidence(tenant, None) is None
 
-        # Defensive get_evidence
-        assert engine.get_evidence(tenant_id, None) is None
-    except Exception as exc:
-        pytest.skip(f"Live PostgreSQL not reachable on {dsn}: {exc}")
 
+def test_warm_sqlite_search_tracks_other_clients_page_lifecycle(tmp_path):
+    with SqliteEngine(tmp_path) as writer, SqliteEngine(tmp_path) as reader:
+        ev = _seed_evidence(writer, "t", "Directions to the trailhead.")
+        page = KnowledgePage(tenant_id="t", user_id="alice", path="trails", title="Orion",
+                             content_markdown="Aurora trail west", source_evidence_cids=[ev.cid])
+        filt = {"tenant_id": "t", "user_id": "alice", "include_synthesized": True}
+
+        def pages():
+            return [hit.text for hit in reader.lexical_search("Aurora", 5, filt) if hit.kind == "knowledge_page"]
+
+        assert pages() == []
+        assert reader._scan_oracle_memo  # prove this exercises the warm path
+        pid = writer.knowledge_page_create(page)
+        assert pages() == ["Orion\nAurora trail west"]
+        page.content_markdown = "Aurora trail east"
+        writer.knowledge_page_update(page, expected_version=1)
+        assert pages() == ["Orion\nAurora trail east"]
+        assert writer.knowledge_page_archive("t", pid, user_id="alice")
+        assert pages() == []
+
+
+def test_same_version_page_repair_invalidates_automatic_context(tmp_path):
+    from mnemosyne.knowledge_maintenance import _cached_knowledge_pages
+
+    with SqliteEngine(tmp_path) as engine:
+        ev = _seed_evidence(engine, "t", "Hiking directions")
+        page = KnowledgePage(tenant_id="t", user_id="alice", path="trails", title="Orion",
+                             content_markdown="Aurora", tags=["automatic-knowledge"],
+                             source_evidence_cids=[ev.cid])
+        pid = engine.knowledge_page_create(page)
+        first = _cached_knowledge_pages(engine, "t", "main")
+        assert first[0][0].title == "Orion"
+        conn = engine._connect("t")
+        with conn:
+            conn.execute("UPDATE knowledge_pages SET title='Atlas' WHERE page_id=?", (pid,))
+        updated = _cached_knowledge_pages(engine, "t", "main")
+        assert updated[0][0].title == "Atlas"
+        assert updated[0][2] == {"atlas"}

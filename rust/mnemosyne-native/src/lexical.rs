@@ -106,3 +106,151 @@ pub fn lexical_scan(py: Python<'_>, query: &str, texts: Vec<String>) -> Vec<f64>
 pub fn _ln(x: f64) -> f64 {
     x.ln()
 }
+
+/// Per-text postings shared across read scopes. A scope maps text IDs back to
+/// visible positions, including repeated texts. Only those rows contribute to
+/// document frequency, average length, or a score.
+#[pyclass]
+#[derive(Default)]
+pub struct NativeBM25Index {
+    postings: std::collections::HashMap<String, Vec<(u32, u32)>>,
+    lengths: Vec<u32>,
+}
+
+#[pyclass(frozen)]
+struct LexicalView {
+    first: Vec<usize>,
+    next: Vec<usize>,
+    norms: Vec<f64>,
+}
+
+impl LexicalView {
+    fn positions(&self, text: u32) -> impl Iterator<Item = usize> + '_ {
+        let start = self.first.get(text as usize).copied().unwrap_or(usize::MAX);
+        std::iter::successors(Some(start), |&i| self.next.get(i).copied())
+            .take_while(|&i| i != usize::MAX)
+    }
+}
+
+impl NativeBM25Index {
+    fn post(&mut self, key: &str, row: u32, count: u32) {
+        if let Some(column) = self.postings.get_mut(key) {
+            if let Some((_, prev)) = column.last_mut().filter(|(i, _)| *i == row) {
+                *prev += count;
+            } else {
+                column.push((row, count));
+            }
+        } else {
+            self.postings.insert(key.to_owned(), vec![(row, count)]);
+        }
+    }
+}
+
+#[pymethods]
+impl NativeBM25Index {
+    #[new]
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Build privately before publishing a shared index. Calling Python's
+    /// stemmer can release the GIL, so readers must not see a partial index.
+    #[staticmethod]
+    fn from_ascii(texts: &Bound<'_, PyAny>, stem: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let mut index = Self::default();
+        let mut vocabulary = std::collections::HashMap::<String, String>::new();
+        for text in texts.try_iter()? {
+            let text = text?;
+            let raw = text.extract::<&str>()?;
+            if !raw.is_ascii() {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "expected ASCII text",
+                ));
+            }
+            let row = u32::try_from(index.lengths.len())?;
+            let mut length = 0u32;
+            let mut record = |token: &str| -> PyResult<()> {
+                length = length
+                    .checked_add(1)
+                    .ok_or_else(|| pyo3::exceptions::PyOverflowError::new_err("too many terms"))?;
+                // ASCII tokens containing digits or punctuation are invariant
+                // under text._bm25_stem. Their alphabetic sub-terms still stem.
+                if !token.bytes().all(|b| b.is_ascii_alphabetic()) {
+                    index.post(token, row, 1);
+                } else if let Some(key) = vocabulary.get(token) {
+                    index.post(key, row, 1);
+                } else {
+                    let key: String = stem.call1((token,))?.extract()?;
+                    index.post(&key, row, 1);
+                    vocabulary.insert(token.to_owned(), key);
+                }
+                Ok(())
+            };
+            let mut result = Ok(());
+            for_each_term(raw, |token| {
+                if result.is_ok() {
+                    result = record(token);
+                }
+            });
+            result?;
+            index.lengths.push(length);
+        }
+        Ok(index)
+    }
+
+    fn append(&mut self, counts: &Bound<'_, pyo3::types::PyDict>, length: u32) -> PyResult<u32> {
+        let i = u32::try_from(self.lengths.len())?;
+        // Commit an ID even on malformed extension inputs, so partial columns
+        // cannot be mistaken for a later document.
+        self.lengths.push(length);
+        for (stem, count) in counts.iter() {
+            self.post(stem.extract::<&str>()?, i, count.extract()?);
+        }
+        Ok(i)
+    }
+
+    fn project(&self, ids: Vec<usize>) -> PyResult<LexicalView> {
+        let mut first = vec![usize::MAX; self.lengths.len()];
+        let mut next = Vec::with_capacity(ids.len());
+        let mut norms = Vec::with_capacity(ids.len());
+        for id in ids {
+            let length = self
+                .lengths
+                .get(id)
+                .ok_or_else(|| pyo3::exceptions::PyValueError::new_err("unknown document"))?;
+            next.push(std::mem::replace(&mut first[id], norms.len()));
+            norms.push(f64::from(*length));
+        }
+        let total = norms.iter().sum::<f64>();
+        let avg = if total > 0.0 {
+            total / norms.len() as f64
+        } else {
+            1.0
+        };
+        for dl in &mut norms {
+            *dl = 1.2 * (0.25 + 0.75 * (*dl / avg));
+        }
+        Ok(LexicalView { first, next, norms })
+    }
+
+    fn top_k(&self, view: &LexicalView, query: Vec<(String, u32)>, k: usize) -> Vec<(usize, f64)> {
+        let n = view.norms.len();
+        let mut scores = vec![0.0; n];
+        for (stem, qtf) in query {
+            if let Some(column) = self.postings.get(&stem) {
+                let df = column
+                    .iter()
+                    .map(|&(doc, _)| view.positions(doc).count())
+                    .sum::<usize>() as f64;
+                let weight = (1.0 + (n as f64 - df + 0.5) / (df + 0.5)).ln() * f64::from(qtf);
+                for &(doc, count) in column {
+                    let tf = f64::from(count);
+                    for i in view.positions(doc) {
+                        scores[i] += weight * (tf * 2.2) / (tf + view.norms[i]);
+                    }
+                }
+            }
+        }
+        crate::positive_top_k(scores.into_iter(), k)
+    }
+}

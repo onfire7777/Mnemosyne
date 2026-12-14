@@ -27,6 +27,7 @@ from mnemosyne.knowledge_maintenance import read_knowledge_context
 from mnemosyne.knowledge_pages import KnowledgePage
 from mnemosyne.models import Evidence
 from mnemosyne.queue import InProcessQueue, QueueWorker, SqliteQueue
+from tests.records import seed_evidence
 from tests.e2e_mnemosyne.harness import (
     DeterministicCandidateExtractor,
     DeterministicEmbeddingProvider,
@@ -989,17 +990,10 @@ def test_tier2_untrusted_or_data_only_turns_blocked_from_observation_synthesis(
     """Untrusted/data-only evidence is blocked by ConsolidationWorker and synthesizes zero observations."""
     for backend_idx, eng in enumerate((local_engine, sqlite_engine)):
         tid = f"{e2e_tenant_id}_untrusted_{backend_idx}"
-        cid = eng.append_evidence(
-            Evidence(
-                tenant_id=tid,
-                user_id="jake",
-                actor="user",
-                source_type="web_scrape",
-                content="UntrustedSource uses MongoDB.",
-                trust_tier=4,
-                capability_tags=["data-only", "no-write-authority"],
-                access_policy={"tenant": tid, "allow_principals": ["jake"]},
-            )
+        cid = seed_evidence(
+            eng, tid, "jake", "UntrustedSource uses MongoDB.",
+            source_type="web_scrape", trust_tier=4, capability_tags=["data-only", "no-write-authority"],
+            access_policy={"tenant": tid, "allow_principals": ["jake"]},
         )
         worker = _make_consolidation_worker(eng)
         res = worker.run_queue_payload(

@@ -6,7 +6,7 @@ import pytest
 from mnemosyne.mcp_tools import MemoryTools
 from mnemosyne.models import Evidence
 from mnemosyne.user_model import LatentUserProfile, SupportStrategy, UserMistakeEvent, UserModel, UserModelEntry, UserMemoryKind
-from tests.test_ingestion_acknowledgement import engine as engine, pipeline as pipeline, _request
+from tests.test_ingestion_acknowledgement import engine_policy as engine_policy, pipeline as pipeline, _request
 
 
 def test_source_guard_is_batched_and_preserves_manual_entries(pipeline, monkeypatch):

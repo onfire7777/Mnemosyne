@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from pathlib import Path
+from uuid import uuid4
 
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.episodic_facts import (
@@ -13,9 +13,8 @@ from mnemosyne.episodic_facts import (
     build_attribute_trajectory,
     extract_episodic_facts,
 )
-from mnemosyne.models import Assertion, Evidence, Relation, parse_dt
-from mnemosyne.postgres_engine import PostgresEngine
-from mnemosyne.sqlite_engine import SqliteEngine
+from mnemosyne.models import Assertion, Relation, parse_dt
+from tests.records import seed_assertion, seed_evidence, seed_relation
 
 
 def test_multi_step_trajectory_ordering() -> None:
@@ -215,33 +214,9 @@ def test_graph_ppr_prevents_diffusion_leakage_after_supersession() -> None:
     t_old = datetime(2020, 1, 1, tzinfo=UTC)
     t_new = datetime(2024, 1, 1, tzinfo=UTC)
 
-    ev1 = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant_id,
-            user_id="u1",
-            actor="user",
-            source_type="conversation",
-            content="I lived in Boise.",
-        )
-    )
-    ev2 = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant_id,
-            user_id="u1",
-            actor="user",
-            source_type="conversation",
-            content="Boise is in Idaho.",
-        )
-    )
-    ev3 = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant_id,
-            user_id="u1",
-            actor="user",
-            source_type="conversation",
-            content="I moved to San Diego.",
-        )
-    )
+    ev1 = seed_evidence(engine, tenant_id, "u1", "I lived in Boise.", source_type="conversation")
+    ev2 = seed_evidence(engine, tenant_id, "u1", "Boise is in Idaho.", source_type="conversation")
+    ev3 = seed_evidence(engine, tenant_id, "u1", "I moved to San Diego.", source_type="conversation")
 
     # Initial state: User lives in Boise, Boise in Idaho
     engine.upsert_assertion(
@@ -495,93 +470,29 @@ def test_attribute_trajectories_alias_and_casing_normalization() -> None:
     assert by_attr["education"].steps[1].value == "Stanford"
 
 
-def test_sqlite_engine_relation_supersession_parity(tmp_path: Path) -> None:
-    """SqliteEngine synchronizes relation valid_to when assertions supersede."""
-    engine = SqliteEngine(tmp_path / "sqlite-store")
-    tenant_id = "test-tenant"
-    branch = "main"
+def test_only_earlier_edges_with_matching_sources_close_on_supersession(engine):
+    tenant = f"relations-{uuid4()}"
+    first = datetime(2020, 1, 1, tzinfo=UTC)
+    moved = datetime(2024, 1, 1, tzinfo=UTC)
+    home = seed_evidence(engine, tenant, "u1", "Original residence")
+    other = seed_evidence(engine, tenant, "u2", "Another resident")
 
-    t_old = datetime(2020, 1, 1, tzinfo=UTC)
-    t_new = datetime(2024, 1, 1, tzinfo=UTC)
+    def edge(start, cid):
+        return seed_relation(engine, tenant, " User ", "lives_in", "Boise", valid_from=start,
+                             source_evidence_cids=[cid])
 
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant_id,
-            user_id="u1",
-            actor="user",
-            source_type="chat",
-            branch=branch,
-            content="Evidence",
-            access_policy={"tenant": tenant_id},
-        )
-    )
+    prior, later, separate = edge(first, home), edge(moved, home), edge(first, other)
+    for city, start in [("Boise", first), ("San Diego", moved)]:
+        seed_assertion(engine, tenant, "user", "residence", city,
+                       user_id="u1", valid_from=start, source_evidence_cids=[home])
 
-    # Add relation for Boise (2020)
-    engine.add_relation(
-        Relation(
-            tenant_id=tenant_id,
-            branch=branch,
-            source="user",
-            predicate="lives_in",
-            target="Boise",
-            valid_from=t_old,
-            valid_to=None,
-            source_evidence_cids=[cid],
-        ),
-        branch=branch,
-    )
+    def deadlines():
+        return {r["id"]: parse_dt(r["valid_to"]) for r in engine.export_tenant(tenant)["relations"]}
 
-    # Add initial assertion Boise (2020)
-    engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant_id,
-            branch=branch,
-            subject="user",
-            predicate="residence",
-            object="Boise",
-            valid_from=t_old,
-            source_evidence_cids=[cid],
-        ),
-        branch=branch,
-    )
-
-    # Supersede with newer assertion San Diego (2024)
-    engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant_id,
-            branch=branch,
-            subject="user",
-            predicate="residence",
-            object="San Diego",
-            valid_from=t_new,
-            source_evidence_cids=[cid],
-        ),
-        branch=branch,
-    )
-
-    # Query relations from SQLite table
-    exported = engine.export_tenant(tenant_id)
-    sac_rel = [
-        r for r in exported.get("relations", []) if r.get("target") == "Boise"
-    ]
-    assert len(sac_rel) == 1
-    assert sac_rel[0].get("valid_to") is not None
-
-    # Test direct _sync_relation_supersession call on SqliteEngine
-    t_sync = datetime(2021, 6, 1, tzinfo=UTC)
-    engine._sync_relation_supersession(
-        tenant_id, branch, "user", "lives_in", "Boise", t_sync
-    )
-    exported2 = engine.export_tenant(tenant_id)
-    sac_rel2 = [
-        r for r in exported2.get("relations", []) if r.get("target") == "Boise"
-    ]
-    assert parse_dt(sac_rel2[0].get("valid_to")) == t_sync
-
-
-def test_postgres_engine_relation_supersession_signature() -> None:
-    """PostgresEngine exposes _sync_relation_supersession matching LocalMemoryEngine parity."""
-    assert hasattr(PostgresEngine, "_sync_relation_supersession")
+    assert deadlines() == {prior: moved, later: None, separate: None}
+    earlier = datetime(2021, 6, 1, tzinfo=UTC)
+    engine._sync_relation_supersession(tenant, "main", "user", "residence", "Boise", earlier)
+    assert deadlines() == {prior: earlier, later: None, separate: earlier}
 
 
 def test_hypothetical_assertions_excluded_from_trajectories() -> None:

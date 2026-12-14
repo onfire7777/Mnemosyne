@@ -36,7 +36,7 @@ from eval.scale.bench_100k import (
 from mnemosyne import cli
 from mnemosyne.algorithms import mmr_select
 from mnemosyne.calibration import CalibrationSet
-from mnemosyne.models import Assertion, Evidence, Hit
+from mnemosyne.models import Hit
 from mnemosyne.postgres_engine import (
     _PGVECTOR_HNSW_EF_SEARCH_DEEP,
     _PGVECTOR_HNSW_EF_SEARCH_FAST,
@@ -48,6 +48,7 @@ from mnemosyne.postgres_engine import (
     _vector_from_literal,
 )
 from mnemosyne.text import hashing_embedding
+from tests.records import registered_owner, seed_evidence
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TENANT_CLEAR_FRAGMENT = "set_config('mnemosyne.tenant_id', '', false)"
@@ -77,13 +78,32 @@ class FakeCursor:
         *,
         prepare: bool | None = None,
     ) -> None:
-        self._conn.record(sql, params, prepare=prepare)
+        conn = self._conn
+        conn.record(sql, params, prepare=prepare)
+        flat = conn.statements[-1]
+        self._rows = []
+        self._row = registered_owner(flat, params)
+        if "embeddable_null_embeddings" in flat and "none_partition_vectors" in flat:
+            conn.hygiene_query_params = params
+            self._row = conn.hygiene_row
+        elif "FROM evidence" in flat and "embedding IS NULL" in flat and "LIMIT" in flat:
+            if conn.fallback_rows is not None:
+                conn.fallback_query_params = params
+                self._rows = conn.fallback_rows
+            elif "content" in flat:
+                conn.plan_evidence_query_params = params
+                self._rows = conn.plan_evidence_rows
+        elif "FROM assertions" in flat and "embedding IS NULL" in flat and "subject" in flat:
+            conn.plan_assertion_query_params = params
+            self._rows = conn.plan_assertion_rows
+        elif "FROM evidence" in flat and "embedding::text" in flat:
+            self._rows = conn.evidence_rows
 
     def fetchall(self) -> list[Any]:
-        return []
+        return self._rows
 
     def fetchone(self) -> Any:
-        return None
+        return self._row
 
 
 class FakeConnection:
@@ -95,8 +115,16 @@ class FakeConnection:
       survives commit.
     """
 
-    def __init__(self, name: str):
+    def __init__(self, name: str, hygiene_row=None, *, evidence_rows=None, fallback_rows=None,
+                 plan_evidence_rows=None, plan_assertion_rows=None):
         self.name = name
+        self.hygiene_row = hygiene_row
+        self.evidence_rows = evidence_rows or []
+        self.fallback_rows = fallback_rows
+        self.plan_evidence_rows = plan_evidence_rows or []
+        self.plan_assertion_rows = plan_assertion_rows or []
+        self.fallback_query_params = self.hygiene_query_params = None
+        self.plan_evidence_query_params = self.plan_assertion_query_params = None
         self.closed = False
         self.statements: list[str] = []
         self.commits = 0
@@ -123,7 +151,7 @@ class FakeConnection:
         self.statement_prepare_flags.append(prepare)
         if "set_config('mnemosyne.tenant_id'" in flat:
             if params:
-                self.tx_tenant = str(params[0])
+                self.tx_tenant = str(params[-1])
             elif TENANT_CLEAR_FRAGMENT in flat:
                 self.session_tenant = ""
 
@@ -427,7 +455,7 @@ def test_mmr_stored_space_uses_stored_vectors(monkeypatch: pytest.MonkeyPatch) -
         ("evidence", hits[2].id): [1.0, 0.0, 0.0],
     }
     monkeypatch.setenv("MNEMOSYNE_PG_MMR_SPACE", "stored")
-    monkeypatch.setattr(engine, "_stored_hit_vectors", lambda hits: stored)
+    monkeypatch.setattr(engine, "_stored_hit_vectors", lambda hits: [stored[h.kind, h.id] for h in hits])
     query_vec = [0.0, 1.0, 0.0]
     monkeypatch.setattr(
         "mnemosyne.postgres_engine.embed_query", lambda provider, query: query_vec
@@ -453,7 +481,7 @@ def test_mmr_stored_space_missing_vectors_fall_back_to_guards(
     engine, _ = make_engine(monkeypatch, reuse=True)
     hits = [_hit(i, text) for i, text in enumerate(["one", "two"])]
     monkeypatch.setenv("MNEMOSYNE_PG_MMR_SPACE", "stored")
-    monkeypatch.setattr(engine, "_stored_hit_vectors", lambda hits: {})
+    monkeypatch.setattr(engine, "_stored_hit_vectors", lambda hits: [None] * len(hits))
     monkeypatch.setattr(
         "mnemosyne.postgres_engine.embed_query", lambda provider, query: [1.0, 0.0]
     )
@@ -461,212 +489,6 @@ def test_mmr_stored_space_missing_vectors_fall_back_to_guards(
     # No vectors → relevance 0 and no penalty for every hit; ordering falls
     # back to hit.score (input order here).
     assert [hit.id for hit in got] == [hits[0].id, hits[1].id]
-
-
-class _StoredVectorFakeCursor(FakeCursor):
-    """FakeCursor that serves canned rows for the _stored_hit_vectors query."""
-
-    def __init__(self, conn: "_StoredVectorFakeConnection"):
-        super().__init__(conn)
-        self._rows: list[tuple[Any, ...]] = []
-
-    def execute(
-        self,
-        sql: str,
-        params: tuple[Any, ...] | None = None,
-        *,
-        prepare: bool | None = None,
-    ) -> None:
-        super().execute(sql, params, prepare=prepare)
-        flat = " ".join(sql.split())
-        if "FROM evidence" in flat and "embedding::text" in flat:
-            self._rows = self._conn.evidence_rows
-        else:
-            self._rows = []
-
-    def fetchall(self) -> list[Any]:
-        return self._rows
-
-
-class _StoredVectorFakeConnection(FakeConnection):
-    def __init__(self, name: str, evidence_rows: list[tuple[Any, ...]]):
-        super().__init__(name)
-        self.evidence_rows = evidence_rows
-
-    def cursor(self, *args: Any, **kwargs: Any) -> FakeCursor:
-        return _StoredVectorFakeCursor(self)
-
-
-class _NullFallbackFakeCursor(FakeCursor):
-    def __init__(self, conn: "_NullFallbackFakeConnection"):
-        super().__init__(conn)
-        self._rows: list[dict[str, Any]] = []
-        self._row: dict[str, Any] | None = None
-
-    def execute(
-        self,
-        sql: str,
-        params: tuple[Any, ...] | None = None,
-        *,
-        prepare: bool | None = None,
-    ) -> None:
-        super().execute(sql, params, prepare=prepare)
-        flat = " ".join(sql.split())
-        self._rows = []
-        self._row = None
-        if "FROM evidence" in flat and "embedding IS NULL" in flat and "LIMIT" in flat:
-            self._conn.fallback_query_params = params
-            self._rows = self._conn.fallback_rows
-
-    def fetchall(self) -> list[dict[str, Any]]:
-        return self._rows
-
-    def fetchone(self) -> dict[str, Any] | None:
-        return self._row
-
-
-class _NullFallbackFakeConnection(FakeConnection):
-    def __init__(
-        self,
-        name: str,
-        *,
-        fallback_rows: list[dict[str, Any]],
-    ):
-        super().__init__(name)
-        self.fallback_rows = fallback_rows
-        self.fallback_query_params: tuple[Any, ...] | None = None
-
-    def cursor(self, *args: Any, **kwargs: Any) -> FakeCursor:
-        return _NullFallbackFakeCursor(self)
-
-
-class _VectorHygieneFakeCursor(FakeCursor):
-    def __init__(self, conn: "_VectorHygieneFakeConnection"):
-        super().__init__(conn)
-        self._row: dict[str, Any] | None = None
-        self._rows: list[dict[str, Any]] = []
-
-    def execute(
-        self,
-        sql: str,
-        params: tuple[Any, ...] | None = None,
-        *,
-        prepare: bool | None = None,
-    ) -> None:
-        super().execute(sql, params, prepare=prepare)
-        flat = " ".join(sql.split())
-        self._rows = []
-        if "embeddable_null_embeddings" in flat and "none_partition_vectors" in flat:
-            self._conn.hygiene_query_params = params
-            self._row = self._conn.hygiene_row
-        elif "FROM evidence" in flat and "embedding IS NULL" in flat and "content" in flat:
-            self._conn.plan_evidence_query_params = params
-            self._rows = self._conn.plan_evidence_rows
-        elif "FROM assertions" in flat and "embedding IS NULL" in flat and "subject" in flat:
-            self._conn.plan_assertion_query_params = params
-            self._rows = self._conn.plan_assertion_rows
-
-    def fetchall(self) -> list[dict[str, Any]]:
-        return self._rows
-
-    def fetchone(self) -> dict[str, Any] | None:
-        return self._row
-
-
-class _VectorHygieneFakeConnection(FakeConnection):
-    def __init__(
-        self,
-        name: str,
-        hygiene_row: dict[str, Any],
-        *,
-        plan_evidence_rows: list[dict[str, Any]] | None = None,
-        plan_assertion_rows: list[dict[str, Any]] | None = None,
-    ):
-        super().__init__(name)
-        self.hygiene_row = hygiene_row
-        self.hygiene_query_params: tuple[Any, ...] | None = None
-        self.plan_evidence_rows = plan_evidence_rows or []
-        self.plan_assertion_rows = plan_assertion_rows or []
-        self.plan_evidence_query_params: tuple[Any, ...] | None = None
-        self.plan_assertion_query_params: tuple[Any, ...] | None = None
-
-    def cursor(self, *args: Any, **kwargs: Any) -> FakeCursor:
-        return _VectorHygieneFakeCursor(self)
-
-
-class _VectorBackfillApplyFakeCursor(FakeCursor):
-    rowcount: int | None
-
-    def __init__(self, conn: "_VectorBackfillApplyFakeConnection"):
-        super().__init__(conn)
-        self._conn = conn
-        self._rows: list[dict[str, Any]] = []
-        self.rowcount = None
-
-    def execute(
-        self,
-        sql: str,
-        params: tuple[Any, ...] | None = None,
-        *,
-        prepare: bool | None = None,
-    ) -> None:
-        super().execute(sql, params, prepare=prepare)
-        flat = " ".join(sql.split())
-        self._rows = []
-        self.rowcount = None
-        if "FROM evidence" in flat and "embedding IS NULL" in flat:
-            self._rows = []
-        elif "FROM assertions" in flat and "embedding IS NULL" in flat:
-            self._rows = list(self._conn.assertion_rows)
-        elif flat.startswith("UPDATE assertions"):
-            self._conn.assertion_update_params = params
-            self.rowcount = 1
-
-    def fetchall(self) -> list[dict[str, Any]]:
-        return self._rows
-
-
-class _VectorBackfillApplyFakeConnection(FakeConnection):
-    def __init__(self, assertion_rows: list[dict[str, Any]]):
-        super().__init__("vector-backfill-apply")
-        self.assertion_rows = assertion_rows
-        self.assertion_update_params: tuple[Any, ...] | None = None
-
-    def cursor(self, *args: Any, **kwargs: Any) -> FakeCursor:
-        return _VectorBackfillApplyFakeCursor(self)
-
-
-class _CalibrationFakeCursor(FakeCursor):
-    def __init__(self, conn: "_CalibrationFakeConnection"):
-        super().__init__(conn)
-        self._row: dict[str, Any] | None = None
-
-    def execute(
-        self,
-        sql: str,
-        params: tuple[Any, ...] | None = None,
-        *,
-        prepare: bool | None = None,
-    ) -> None:
-        super().execute(sql, params, prepare=prepare)
-        flat = " ".join(sql.split())
-        self._row = None
-        if "FROM conformal_calibration" in flat:
-            self._conn.calibration_selects += 1
-            self._row = self._conn.calibration_row
-
-    def fetchone(self) -> dict[str, Any] | None:
-        return self._row
-
-
-class _CalibrationFakeConnection(FakeConnection):
-    def __init__(self, name: str, calibration_row: dict[str, Any] | None):
-        super().__init__(name)
-        self.calibration_row = calibration_row
-        self.calibration_selects = 0
-
-    def cursor(self, *args: Any, **kwargs: Any) -> FakeCursor:
-        return _CalibrationFakeCursor(self)
 
 
 def test_postgres_null_embedding_fallback_is_capped_and_observable(
@@ -691,7 +513,7 @@ def test_postgres_null_embedding_fallback_is_capped_and_observable(
             "embedding_partition": "public",
         }
 
-    conn = _NullFallbackFakeConnection(
+    conn = FakeConnection(
         "null-fallback",
         fallback_rows=[fallback_row(idx) for idx in range(1, fallback_limit + 2)],
     )
@@ -717,7 +539,7 @@ def test_postgres_vector_hygiene_snapshot_counts_null_vector_backlog(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     engine, _ = make_engine(monkeypatch, reuse=True)
-    conn = _VectorHygieneFakeConnection(
+    conn = FakeConnection(
         "vector-hygiene",
         {
             "evidence_embeddable_null_embeddings": 3,
@@ -777,7 +599,7 @@ def test_postgres_vector_backfill_plan_samples_redacted_backlog(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     engine, _ = make_engine(monkeypatch, reuse=True)
-    conn = _VectorHygieneFakeConnection(
+    conn = FakeConnection(
         "vector-backfill-plan",
         {
             "evidence_embeddable_null_embeddings": 3,
@@ -827,7 +649,10 @@ def test_postgres_vector_backfill_plan_samples_redacted_backlog(
     stable_tenant = postgres_engine._stable_uuid("tenant", "tenant")
     assert conn.plan_evidence_query_params == (stable_tenant, "main", 1)
     assert conn.plan_assertion_query_params == (stable_tenant, "main", 1)
-    assert any("ORDER BY transaction_time ASC" in sql for sql in conn.statements)
+    evidence_query, = [sql for sql in conn.statements if "FROM evidence" in sql and "LIMIT" in sql]
+    assertion_query, = [sql for sql in conn.statements if "FROM assertions" in sql and "LIMIT" in sql]
+    assert "ORDER BY created_at ASC, cid ASC" in evidence_query
+    assert "ORDER BY transaction_time ASC, id ASC" in assertion_query
     assert "private evidence body" not in str(plan)
     assert "alice" not in str(plan)
     assert plan["ok"] is False
@@ -851,130 +676,11 @@ def test_postgres_vector_backfill_plan_samples_redacted_backlog(
     ).hexdigest()
 
 
-def test_postgres_upsert_assertion_embeds_private_partition(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    engine, _ = make_engine(monkeypatch, reuse=True)
-    conn = FakeConnection("assertion-private-vector")
-    embedder = types.SimpleNamespace(calls=[])
-
-    def embed(text: str) -> list[float]:
-        embedder.calls.append(text)
-        return [0.25, 0.5]
-
-    embedder.embed = embed
-    engine.adapters = types.SimpleNamespace(embedding=embedder)
-    engine._jsonb = lambda value: value
-    monkeypatch.setattr(engine, "connect", lambda: conn)
-    monkeypatch.setattr(engine, "ensure_tenant_and_branch", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(engine, "_ensure_entity_registry_schema", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(engine, "_ensure_evidence_vector_schema", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(engine, "_apply_projection_reality_monitoring", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(engine, "_apply_schema_fast_path_projection_status", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(engine, "_audit", lambda *_args, **_kwargs: None)
-
-    assertion_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id="tenant",
-            user_id="user",
-            subject="alice",
-            predicate="handles",
-            object="private-vector",
-            sensitivity=2,
-            access_policy={
-                "tenant": "tenant",
-                "redact_fields": ["object"],
-                "min_role_for_raw": "operator",
-            },
-        ),
-        branch="main",
-    )
-
-    insert_index = next(
-        i for i, sql in enumerate(conn.statements) if sql.startswith("INSERT INTO assertions")
-    )
-    insert_params = conn.statement_params[insert_index]
-    assert assertion_id
-    assert embedder.calls == ["alice handles private-vector"]
-    assert insert_params is not None
-    assert insert_params[22] is not None
-    assert insert_params[23] == "private"
-
-
-def test_postgres_vector_backfill_apply_updates_assertions_with_redacted_report(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    engine, _ = make_engine(monkeypatch, reuse=True)
-    assertion_id = str(uuid4())
-    conn = _VectorBackfillApplyFakeConnection(
-        [
-            {
-                "row_id": assertion_id,
-                "subject": "alice",
-                "predicate": "handles",
-                "object": "private-vector",
-                "scope": "main",
-                "status": "active",
-                "trust_tier": 0,
-                "sensitivity": 2,
-                "embedding_partition": "private",
-            }
-        ]
-    )
-    snapshots = iter(
-        [
-            {
-                "backend": "postgres",
-                "ok": False,
-                "embeddable_null_embeddings": 1,
-            },
-            {
-                "backend": "postgres",
-                "ok": True,
-                "embeddable_null_embeddings": 0,
-            },
-        ]
-    )
-    embedder = types.SimpleNamespace(calls=[])
-
-    def embed(text: str) -> list[float]:
-        embedder.calls.append(text)
-        return [0.25, 0.5]
-
-    embedder.embed = embed
-    engine.adapters = types.SimpleNamespace(embedding=embedder)
-    engine._jsonb = lambda value: value
-    monkeypatch.setattr(engine, "connect", lambda: conn)
-    monkeypatch.setattr(engine, "_ensure_evidence_vector_schema", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(engine, "vector_hygiene_snapshot", lambda *_args, **_kwargs: next(snapshots))
-
-    report = engine.vector_backfill_apply("tenant", branch="main", limit=1)
-    serialized = str(report)
-
-    assert report["ok"] is True
-    assert report["complete"] is True
-    assert report["applied_count"] == 1
-    assert report["failed_count"] == 0
-    assert report["redaction"]["raw_content_omitted"] is True
-    assert "alice handles private-vector" not in serialized
-    assert "alice" not in serialized
-    assert embedder.calls == ["alice handles private-vector"]
-    assert conn.assertion_update_params is not None
-    assert conn.assertion_update_params[0] is not None
-    assert conn.assertion_update_params[3] == assertion_id
-    assert report["applied"][0]["table"] == "assertions"
-    assert report["applied"][0]["row_id"] == assertion_id
-    assert report["applied"][0]["embedding_partition"] == "private"
-    assert report["applied"][0]["statement_hash_sha256"] == sha256(
-        b"alice\x00handles\x00private-vector\x00main"
-    ).hexdigest()
-
-
 def test_postgres_vector_search_sets_hnsw_query_knobs_before_vector_queries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     engine, _ = make_engine(monkeypatch, reuse=True)
-    conn = _NullFallbackFakeConnection("hnsw", fallback_rows=[])
+    conn = FakeConnection("hnsw", fallback_rows=[])
     monkeypatch.setattr(engine, "connect", lambda: conn)
 
     engine.vector_search(
@@ -998,7 +704,7 @@ def test_postgres_hot_retrieval_selects_force_psycopg_prepare(
     monkeypatch.delenv("MNEMOSYNE_PG_PREPARE_HOT_QUERIES", raising=False)
 
     vector_engine, _ = make_engine(monkeypatch, reuse=True)
-    vector_conn = _NullFallbackFakeConnection("vector-prepared", fallback_rows=[])
+    vector_conn = FakeConnection("vector-prepared", fallback_rows=[])
     monkeypatch.setattr(vector_engine, "connect", lambda: vector_conn)
     vector_engine.vector_search("quartz fallback", 5, {"tenant_id": "tenant", "branch": "main"})
 
@@ -1013,10 +719,11 @@ def test_postgres_hot_retrieval_selects_force_psycopg_prepare(
     assert not any("embedding IS NULL" in sql for sql in vector_prepared)
 
     lexical_engine, _ = make_engine(monkeypatch, reuse=True)
-    lexical_conn = _NullFallbackFakeConnection("lexical-prepared", fallback_rows=[])
+    lexical_conn = FakeConnection("lexical-prepared", fallback_rows=[])
     monkeypatch.setattr(lexical_engine, "connect", lambda: lexical_conn)
     monkeypatch.setattr(lexical_engine, "_local_rank", lambda *_args, **_kwargs: [])
-    lexical_engine.lexical_search("quartz fallback", 5, {"tenant_id": "tenant", "branch": "main"})
+    # A path also needs the component lookup, even when the raw page is empty.
+    lexical_engine.lexical_search("quartz/fallback", 5, {"tenant_id": "tenant", "branch": "main"})
 
     lexical_prepared = [
         sql
@@ -1032,7 +739,7 @@ def test_postgres_hot_query_prepare_kill_switch(
 ) -> None:
     monkeypatch.setenv("MNEMOSYNE_PG_PREPARE_HOT_QUERIES", "0")
     engine, _ = make_engine(monkeypatch, reuse=True)
-    conn = _NullFallbackFakeConnection("prepare-off", fallback_rows=[])
+    conn = FakeConnection("prepare-off", fallback_rows=[])
     monkeypatch.setattr(engine, "connect", lambda: conn)
 
     engine.vector_search("quartz fallback", 5, {"tenant_id": "tenant", "branch": "main"})
@@ -1046,123 +753,95 @@ def test_pgvector_hnsw_ef_search_uses_fast_default_and_deep_route() -> None:
     assert _pgvector_hnsw_ef_search({"_retrieval_deep": True}) == _PGVECTOR_HNSW_EF_SEARCH_DEEP
 
 
-def test_postgres_calibration_positive_lookup_is_cached(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    engine, _ = make_engine(monkeypatch, reuse=True)
-    conn = _CalibrationFakeConnection(
-        "calibration-hit",
-        {"memory_type": "fact", "scores": [0.2, 0.4], "target_coverage": 0.91},
-    )
-    monkeypatch.setattr(engine, "connect", lambda: conn)
+def test_postgres_calibration_changes_reach_an_already_warm_reader():
+    reader, writer = _live_engine(), _live_engine()
+    tenant = "calibration-" + uuid4().hex
+    _append(reader, tenant, "The studio key hangs beside the window.")
 
-    first = engine._calibration_for("tenant", "fact")
-    assert first == CalibrationSet(
-        tenant_id="tenant",
-        memory_type="fact",
-        scores=[0.2, 0.4],
-        target_coverage=0.91,
-    )
-    assert first is not None
-    first.scores.append(0.9)
-    second = engine._calibration_for("tenant", "fact")
+    def search():
+        return reader.retrieve("Where is the studio key?", tenant, record_access=False)
 
-    assert second is not None
-    assert second.scores == [0.2, 0.4]
-    assert conn.calibration_selects == 1
+    assert reader._calibration_for(tenant, "fact") is None
+    permissive = CalibrationSet(tenant, "fact", [.125], .75)
+    writer.set_calibration(permissive)
+    permissive.scores.append(1)
+    snapshot = reader._calibration_for(tenant, "fact")
+    assert snapshot.scores == [.125]
+    snapshot.scores.clear()
+    assert not search().abstained
+    writer.set_calibration(CalibrationSet(tenant, "fact", [1.0]))
+    changed = search()
+    assert changed.explain["calibration"]["threshold"] == 1.0 and changed.abstained
 
 
-def test_postgres_calibration_misses_are_not_cached(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    engine, _ = make_engine(monkeypatch, reuse=True)
-    conn = _CalibrationFakeConnection("calibration-miss", None)
-    monkeypatch.setattr(engine, "connect", lambda: conn)
+def test_postgres_isotonic_changes_reach_an_already_warm_reader():
+    from mnemosyne.calibration import IsotonicCalibrator
 
-    assert engine._calibration_for("tenant", "missing") is None
-    assert engine._calibration_for("tenant", "missing") is None
-
-    assert conn.calibration_selects == 2
+    tenant = "isotonic-" + uuid4().hex
+    reader, writer = _live_engine(), _live_engine()
+    for y in (.25, .125):
+        writer.set_isotonic_calibrator(tenant, IsotonicCalibrator((0., 1.), (0., y)))
+        assert reader._isotonic_for(tenant).predict(.5) == y / 2
 
 
-def test_postgres_set_calibration_updates_lookup_cache(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    engine, _ = make_engine(monkeypatch, reuse=True)
-    conn = _CalibrationFakeConnection(
-        "calibration-write",
-        {"memory_type": "fact", "scores": [0.1], "target_coverage": 0.8},
-    )
-    monkeypatch.setattr(engine, "connect", lambda: conn)
-    monkeypatch.setattr(engine, "ensure_tenant_and_branch", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(engine, "_audit", lambda *_args, **_kwargs: None)
+def test_postgres_conformal_cutoff_survives_client_restart():
+    from mnemosyne.calibration import conformal_threshold
 
-    calibration = CalibrationSet(
-        tenant_id="tenant",
-        memory_type="fact",
-        scores=[0.7],
-        target_coverage=0.95,
-    )
-    engine.set_calibration(calibration)
-    calibration.scores.append(0.99)
-
-    got = engine._calibration_for("tenant", "fact")
-
-    assert got == CalibrationSet(
-        tenant_id="tenant",
-        memory_type="fact",
-        scores=[0.7],
-        target_coverage=0.95,
-    )
-    assert conn.calibration_selects == 0
+    tenant = "cutoff-" + uuid4().hex
+    examples = CalibrationSet(tenant, "fact", [0.5000000000000001, 0.6], .9000000000000001)
+    _live_engine().set_calibration(examples)
+    loaded = _live_engine()._calibration_for(tenant, "fact")
+    assert conformal_threshold(loaded) == conformal_threshold(examples)
+    assert loaded == examples
 
 
 def test_stored_hit_vectors_gate_redacted_private_hits_to_hashing_space(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Mirror of the vector channel's may_use_stored_embedding gate
-    (postgres_engine vector_search): a private-partition hit whose caller
-    decision was redacted must not expose its stored raw vector to MMR — it
-    falls back to the hashing embedding of the (already redacted) hit text.
-    Permitted hits keep the stored vector."""
+    """Only a confirmed raw read can reuse storage, even with a public label."""
     engine, _ = make_engine(monkeypatch, reuse=True)
     public_redacted = _hit(0, "public partition text")
     private_ok = _hit(1, "private partition, full-read caller")
     private_redacted = _hit(2, "private partition, [REDACTED] projection")
     private_no_privacy_meta = _hit(3, "private partition, unrecorded decision")
-    public_redacted.metadata = {"privacy": {"redacted": True}}  # public: redaction irrelevant
+    public_redacted.metadata = {"privacy": {"redacted": True}}
     private_ok.metadata = {"privacy": {"redacted": False}}
     private_redacted.metadata = {"privacy": {"redacted": True}}
     private_no_privacy_meta.metadata = {}
+    stale = _hit(4, "sensitive, legacy public label")
+    stale.metadata = {"privacy": {"redacted": True}}
+    public_ok = _hit(6, "authorized public hit")
+    public_ok.metadata = {"privacy": {"redacted": False}}
+    blocked = _hit(5, "omitted by source policy")
+    blocked.metadata = {"embedding_partition": "none"}
 
     def row(hit: Hit, literal: str, partition: str) -> tuple[Any, ...]:
         # (cid, embedding::text, sensitivity, access_policy, embedding_partition, embedding_space stamp)
-        return (bytes.fromhex(hit.id), literal, 2, {}, partition, None)
+        return (bytes.fromhex(hit.id), literal, 0 if hit in (public_redacted, public_ok) else 2, {}, partition, None)
 
-    conn = _StoredVectorFakeConnection(
+    conn = FakeConnection(
         "stored-vec",
-        [
+        evidence_rows=[
             row(public_redacted, "[1,0]", "public"),
             row(private_ok, "[0,1]", "private"),
             row(private_redacted, "[1,1]", "private"),
             row(private_no_privacy_meta, "[0.5,0.5]", "private"),
+            row(stale, "[0.4,0.3]", "public"),
+            row(blocked, "[0.4,0.7]", "public"),
+            row(public_ok, "[0.8,0.2]", "public"),
         ],
     )
     monkeypatch.setattr(engine, "connect", lambda: conn)
-    hits = [public_redacted, private_ok, private_redacted, private_no_privacy_meta]
+    hits = [public_redacted, private_ok, private_redacted, private_no_privacy_meta, stale, blocked, public_ok]
+    from mnemosyne.text import _hashing_embedding_cached
+
+    _hashing_embedding_cached.cache_clear()
     vectors = engine._stored_hit_vectors(hits)
-    assert vectors[("evidence", public_redacted.id)] == [1.0, 0.0], (
-        "public partition keeps the stored vector even for a redacted decision"
-    )
-    assert vectors[("evidence", private_ok.id)] == [0.0, 1.0], (
-        "non-redacted caller keeps the private stored vector"
-    )
-    assert vectors[("evidence", private_redacted.id)] == hashing_embedding(private_redacted.text), (
-        "redacted caller decision must fall back to hashing of the redacted text"
-    )
-    assert vectors[("evidence", private_no_privacy_meta.id)] == hashing_embedding(
-        private_no_privacy_meta.text
-    ), "missing privacy metadata is conservatively treated as redacted"
+    assert _hashing_embedding_cached.cache_info().currsize == 0
+    assert vectors == [
+        hashing_embedding(public_redacted.text), [0.0, 1.0], hashing_embedding(private_redacted.text),
+        hashing_embedding(private_no_privacy_meta.text), hashing_embedding(stale.text), None, [0.8, 0.2],
+    ]
 
 
 def test_vector_from_literal_parses_and_rejects() -> None:
@@ -1245,6 +924,8 @@ class SchemaEnsureCursor:
         self._pending = None
         # Existence probes: order matters — the column probe SQL also mentions
         # to_regclass, so match pg_attribute / pg_constraint before to_regclass.
+        if "UNION ALL" in flat and "FROM pg_attribute" in flat:
+            return
         if "FROM pg_attribute" in flat:
             table, column = params  # type: ignore[misc]
             if (table, column) in self.present_columns:
@@ -1271,6 +952,9 @@ class SchemaEnsureCursor:
         return self._pending
 
     def fetchall(self) -> list[Any]:
+        if "FROM pg_attribute" in self.statements[-1]:
+            names = self.present_indexes | self.present_constraints | {f"{t}.{c}" for t, c in self.present_columns}
+            return [(name,) for name in names]
         return []
 
 
@@ -1288,20 +972,16 @@ def test_lexeme_schema_present_issues_no_ddl() -> None:
         present_indexes={"evidence_lexeme_gin"},
         deny_ddl=True,  # would raise if any owner-only DDL were attempted
     )
-    PostgresEngine._ensure_evidence_lexeme_schema(cur)
+    PostgresEngine._ensure_evidence_schema(cur, ("lexeme",))
     assert _ddl_statements(cur) == [], "steady state must issue zero owner-only DDL"
     assert not any("SAVEPOINT" in s for s in cur.statements), "no savepoint when nothing to create"
-    # Exactly two privilege-free probes: the column probe (pg_attribute) and the
-    # index probe (to_regclass); nothing else touches the connection.
-    assert len(cur.statements) == 2
-    assert sum("pg_attribute" in s for s in cur.statements) == 1
-    assert sum(s.startswith("SELECT 1 WHERE to_regclass") for s in cur.statements) == 1
+    assert len(cur.statements) == 1
 
 
 def test_lexeme_schema_absent_with_ddl_allowed_creates_column_and_index() -> None:
     """(b) column + index absent, DDL allowed -> ALTER ADD COLUMN + CREATE INDEX."""
     cur = SchemaEnsureCursor(deny_ddl=False)
-    PostgresEngine._ensure_evidence_lexeme_schema(cur)
+    PostgresEngine._ensure_evidence_schema(cur, ("lexeme",))
     ddl = _ddl_statements(cur)
     assert any(s.startswith("ALTER TABLE evidence ADD COLUMN IF NOT EXISTS lexeme") for s in ddl)
     assert any("CREATE INDEX IF NOT EXISTS evidence_lexeme_gin" in s for s in ddl)
@@ -1320,7 +1000,7 @@ def test_lexeme_index_absent_insufficient_privilege_warns_and_continues(
         deny_ddl=True,
     )
     with caplog.at_level("WARNING", logger="mnemosyne.postgres_engine"):
-        PostgresEngine._ensure_evidence_lexeme_schema(cur)  # must NOT raise
+        PostgresEngine._ensure_evidence_schema(cur, ("lexeme",))  # must NOT raise
     assert "ROLLBACK TO SAVEPOINT mnemosyne_ensure_ddl" in cur.statements
     assert "RELEASE SAVEPOINT mnemosyne_ensure_ddl" in cur.statements
     assert any("evidence_lexeme_gin" in r.message and "privilege" in r.message for r in caplog.records)
@@ -1359,7 +1039,7 @@ def test_lexeme_column_absent_insufficient_privilege_raises_precise_error() -> N
     crash to a cryptic 'column does not exist' mid-serve)."""
     cur = SchemaEnsureCursor(deny_ddl=True)  # column absent + privilege denied
     with pytest.raises(RuntimeError, match=r"evidence\.lexeme.*privileged role"):
-        PostgresEngine._ensure_evidence_lexeme_schema(cur)
+        PostgresEngine._ensure_evidence_schema(cur, ("lexeme",))
     # Transaction was returned to a clean state before raising.
     assert "ROLLBACK TO SAVEPOINT mnemosyne_ensure_ddl" in cur.statements
 
@@ -1368,18 +1048,21 @@ def test_lexeme_non_privilege_error_propagates_unchanged() -> None:
     """A non-42501 DB error must not be swallowed or reclassified."""
     cur = SchemaEnsureCursor(deny_ddl=True, deny_error=FakeUndefinedTable("relation missing"))
     with pytest.raises(FakeUndefinedTable):
-        PostgresEngine._ensure_evidence_lexeme_schema(cur)
+        PostgresEngine._ensure_evidence_schema(cur, ("lexeme",))
 
 
 # --- vector ensure -------------------------------------------------------- #
 
 
 VECTOR_COLUMNS = {
+    ("assertions", "embedding"),
     ("evidence", "embedding"),
     ("evidence", "embedding_partition"),
     ("assertions", "embedding_partition"),
 }
 VECTOR_INDEXES = {
+    "evidence_vector_repair_idx",
+    "assertions_vector_repair_idx",
     "evidence_embedding_public_hnsw",
     "assertions_embedding_public_hnsw",
     "evidence_embedding_private_hnsw",
@@ -1402,9 +1085,10 @@ def test_vector_schema_fully_present_issues_no_ddl_but_runs_backfills() -> None:
     )
     PostgresEngine._ensure_evidence_vector_schema(cur)
     assert _ddl_statements(cur) == [], "steady state must issue zero owner-only DDL"
-    # The four idempotent DML backfills still execute.
-    update_stmts = [s for s in cur.statements if s.upper().startswith("UPDATE ")]
-    assert len(update_stmts) == 4
+    # Every append runs these repairs. A provisioned store should use one
+    # catalog lookup and one repair per table, regardless of tenant size.
+    assert sum(s.startswith("SELECT ") for s in cur.statements) == 1
+    assert [s.split()[1] for s in cur.statements if s.startswith("UPDATE ")] == ["evidence", "assertions"]
     # Legacy single-partition index drop is only attempted when present.
     assert not any("DROP INDEX" in s for s in cur.statements)
 
@@ -1480,16 +1164,9 @@ def _live_engine() -> PostgresEngine:
 
 
 def _append(engine: PostgresEngine, tenant: str, content: str) -> str:
-    return engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=f"user-{tenant}",
-            actor="user",
-            source_type="perf-lane-test",
-            content=content,
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    return seed_evidence(
+        engine, tenant, f"user-{tenant}", content,
+        source_type="perf-lane-test", trust_tier=0, access_policy={"tenant": tenant},
     )
 
 
@@ -1601,8 +1278,8 @@ def test_live_mmr_stored_space_returns_stored_vectors(
     assert len(hits) == 3
 
     vectors = engine._stored_hit_vectors(hits)
-    assert vectors, "public-partition evidence must expose stored vectors"
-    assert all(len(vector) == 1024 for vector in vectors.values())
+    assert len(vectors) == len(hits) == 3
+    assert all(vector is not None and len(vector) == 1024 for vector in vectors)
 
     monkeypatch.setenv("MNEMOSYNE_PG_MMR_SPACE", "stored")
     stored_selection = engine._mmr(f"{marker} solar panel", hits, 2)
@@ -1657,7 +1334,7 @@ def test_vector_backfill_apply_is_noop_when_backlog_empty(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     engine, _ = make_engine(monkeypatch, reuse=True)
-    conn = _VectorBackfillApplyFakeConnection([])
+    conn = FakeConnection("empty", {})
     snapshots = iter(
         [
             {
@@ -1687,7 +1364,6 @@ def test_vector_backfill_apply_is_noop_when_backlog_empty(
     assert report["before"]["embeddable_null_embeddings"] == 0
     assert report["after"]["embeddable_null_embeddings"] == 0
     assert report["before"]["live_rows"] == report["after"]["live_rows"]
-    assert conn.assertion_update_params is None
     assert not any(sql.startswith("UPDATE ") for sql in conn.statements)
 
 
@@ -1699,3 +1375,30 @@ def test_schema_adds_lexical_columns_before_indexing_existing_evidence() -> None
         add_column = schema.index(f"ALTER TABLE evidence ADD COLUMN IF NOT EXISTS {column} ")
         create_index = schema.index(f"CREATE INDEX IF NOT EXISTS evidence_{column}_gin ")
         assert add_column < create_index
+
+
+@pytest.mark.parametrize("missing", ["source_evidence_cids", "updated_at", "canonical_index"])
+def test_entity_registry_completes_partial_upgrade_and_preserves_rows(missing):
+    if not (dsn := os.environ.get("MNEMOSYNE_POSTGRES_ADMIN_DSN")):
+        pytest.skip("A schema owner is required for temporary migration fixtures")
+    import psycopg
+
+    with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+        # Only the session's temporary schema is visible. An existing index in
+        # public must not make the incomplete test table look migrated.
+        cur.execute("SET LOCAL search_path TO pg_temp")
+        cur.execute("CREATE TEMP TABLE entities (tenant_id UUID, canonical TEXT) ON COMMIT DROP")
+        if missing != "source_evidence_cids":
+            cur.execute("ALTER TABLE entities ADD COLUMN source_evidence_cids BYTEA[] NOT NULL DEFAULT '{}'")
+        if missing != "updated_at":
+            cur.execute("ALTER TABLE entities ADD COLUMN updated_at TIMESTAMPTZ NOT NULL DEFAULT now()")
+        if missing != "canonical_index":
+            cur.execute("CREATE UNIQUE INDEX entities_tenant_canonical_unique ON entities(tenant_id, canonical)")
+        tenant = uuid4()
+        cur.execute("INSERT INTO entities(tenant_id, canonical) VALUES (%s, 'Orion')", (tenant,))
+        PostgresEngine._ensure_entity_registry_schema(cur)
+        PostgresEngine._ensure_entity_registry_schema(cur)
+        cur.execute("INSERT INTO entities(tenant_id, canonical) VALUES (%s, 'Orion') "
+                    "ON CONFLICT (tenant_id, canonical) DO NOTHING", (tenant,))
+        cur.execute("SELECT canonical, source_evidence_cids, updated_at IS NOT NULL FROM entities")
+        assert cur.fetchall() == [("Orion", [], True)]

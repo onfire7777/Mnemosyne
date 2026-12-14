@@ -11,9 +11,10 @@ import pytest
 
 from mnemosyne.document_storage import DocumentConflict
 from mnemosyne.engine import Intention, WorkingMemoryItem
-from mnemosyne.models import Evidence, Relation
+from mnemosyne.models import Evidence
 from mnemosyne.privacy import ErasureMode
 from mnemosyne.sqlite_engine import SqliteEngine, _evidence_from_row
+from tests.records import seed_evidence, seed_relation
 
 
 TENANT = "document-tenant"
@@ -96,10 +97,7 @@ def test_raw_export_preserves_document_manifest_but_filtered_export_withholds_it
 
 def test_document_replacement_preserves_history_and_reopens(engine):
     first, record = create(engine)
-    engine.add_relation(Relation(
-        tenant_id=TENANT, source="observatory", predicate="opens", target="Tuesday",
-        source_evidence_cids=[first["cid"]],
-    ))
+    seed_relation(engine, TENANT, "observatory", "opens", "Tuesday", source_evidence_cids=[first["cid"]])
     fingerprint = engine._relations_fingerprint(TENANT, "main")
     second, saved = replace(engine, first, record)
     assert engine._relations_fingerprint(TENANT, "main") != fingerprint
@@ -246,8 +244,13 @@ def test_retired_source_no_longer_authorizes_working_or_intention_records(engine
         engine.put_working(item)
         assert engine.get_working(TENANT, "document-session", "goal", as_of=CREATED)
         replace(engine, first, record)
+        assert engine.get_working(TENANT, "document-session", "goal", as_of=CREATED) is None
+        assert engine.list_working(TENANT, "document-session", as_of=CREATED) == []
+        before = engine.export_tenant(TENANT)
+        item.item_id = "next-goal"
         with pytest.raises(ValueError, match="retired"):
-            engine.get_working(TENANT, "document-session", "goal", as_of=CREATED)
+            engine.put_working(item)
+        assert engine.export_tenant(TENANT) == before
     else:
         due_at = CREATED + timedelta(days=30)
         item = Intention(
@@ -355,9 +358,7 @@ def test_erasure_manifest_scrub_rolls_back_with_source(engine):
 def test_old_database_additive_migration_and_legacy_decoder(tmp_path):
     path = tmp_path / "legacy"
     with closing(SqliteEngine(path)) as original:
-        cid = original.append_evidence(Evidence(
-            tenant_id=TENANT, user_id=OWNER, actor="user", source_type="chat", content="Legacy source",
-        ))
+        cid = seed_evidence(original, TENANT, OWNER, "Legacy source")
         database = original._tenant_db_path(TENANT)
     with sqlite3.connect(database) as conn:
         conn.row_factory = sqlite3.Row

@@ -14,7 +14,7 @@ import urllib.request
 
 import pytest
 
-from mnemosyne.models import Evidence, Hit
+from mnemosyne.models import Evidence
 from mnemosyne.observations import Observation
 from mnemosyne.project_observations import _provider_claims, project_observed_memory
 from mnemosyne.quantized_vectors import (
@@ -23,6 +23,7 @@ from mnemosyne.quantized_vectors import (
 )
 from mnemosyne.retrieval import HttpEmbeddingProvider
 from mnemosyne.semantic_memory import build_semantic_projection
+from tests.records import sample_hit
 from tests.e2e_mnemosyne.harness import (
     DeterministicCandidateExtractor,
     DeterministicEmbeddingProvider,
@@ -83,22 +84,9 @@ def test_zero_egress_permits_loopback_http_and_unix_sockets(
     discovered_rr = discover_local_reranker(probe_timeout_seconds=1.0)
     assert discovered_rr.name.startswith("local-cross-encoder:")
     hits = [
-        Hit(
-            id="h1",
-            kind="evidence",
-            tenant_id="t1",
-            branch="main",
-            text="unrelated shopping receipt",
-            score=0.4,
-            channel="lexical",
-        ),
-        Hit(
-            id="h2",
-            kind="evidence",
-            tenant_id="t1",
-            branch="main",
-            text="postgres advisory lock ordering prevents deadlocks",
-            score=0.3,
+        sample_hit("h1", "unrelated shopping receipt", 0.4, tenant_id="t1"),
+        sample_hit(
+            "h2", "postgres advisory lock ordering prevents deadlocks", 0.3, tenant_id="t1",
             channel="dense",
         ),
     ]
@@ -143,24 +131,11 @@ def test_deterministic_reranker_and_grounded_consolidation_stubs() -> None:
     reranker = DeterministicReranker(score_overrides={"h_boost": 4.2})
     assert reranker.name != "http-reranker"
     hits = [
-        Hit(
-            id="h_low",
-            kind="evidence",
-            tenant_id="t1",
-            branch="main",
-            text="irrelevant note about weather",
-            score=0.9,
-            channel="lexical",
-            metadata={"custom": "keep-me"},
+        sample_hit(
+            "h_low", "irrelevant note about weather", 0.9, tenant_id="t1", metadata={"custom": "keep-me"},
         ),
-        Hit(
-            id="h_boost",
-            kind="evidence",
-            tenant_id="t1",
-            branch="main",
-            text="target note",
-            score=0.2,
-            channel="dense",
+        sample_hit(
+            "h_boost", "target note", 0.2, tenant_id="t1", channel="dense",
             metadata={"dense_score": 0.81},
         ),
     ]

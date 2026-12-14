@@ -19,6 +19,7 @@ from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.mcp_tools import MemoryTools
 from mnemosyne.models import Hit
 from mnemosyne.security import TrustTier
+from tests.records import sample_hit
 
 
 def _make_hit(
@@ -33,17 +34,9 @@ def _make_hit(
     sensitivity: int = 0,
     metadata: dict | None = None,
 ) -> Hit:
-    return Hit(
-        kind=kind,
-        id=id_,
-        tenant_id=tenant_id,
-        branch=branch,
-        text=text or f"text-{id_}",
-        score=score,
-        channel=channel,
-        trust_tier=trust_tier,
-        sensitivity=sensitivity,
-        metadata=dict(metadata or {}),
+    return sample_hit(
+        id_, text or f"text-{id_}", score, kind=kind, tenant_id=tenant_id, branch=branch, channel=channel,
+        trust_tier=trust_tier, sensitivity=sensitivity, metadata=dict(metadata or {}),
     )
 
 

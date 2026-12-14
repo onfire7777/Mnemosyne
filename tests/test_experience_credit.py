@@ -2,24 +2,12 @@ import copy
 
 from mnemosyne.experience.runtime import LearningRuntime, stat_key
 from mnemosyne.engine import LocalMemoryEngine
-from mnemosyne.models import Hit
 from mnemosyne.algorithms import rrf_fuse
+from tests.records import sample_hit
 
 
 def test_weighted_fusion_default_is_unchanged_and_weight_changes_rank():
-    a = Hit(
-        id="a",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text="a",
-        score=1,
-        channel="lexical",
-        provenance=[],
-        trust_tier=0,
-        sensitivity=0,
-        metadata={},
-    )
+    a = sample_hit("a", "a", 1, provenance=[], trust_tier=0, sensitivity=0, metadata={})
     b = copy.deepcopy(a)
     b.id, b.channel = "b", "graph_ppr"
     baseline = rrf_fuse([[a], [b]], 2, rrf_k=60)

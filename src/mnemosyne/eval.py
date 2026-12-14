@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 
+from mnemosyne import _ranking_metrics
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.mcp_tools import MemoryTools
 from mnemosyne.models import Assertion, Evidence
@@ -143,24 +143,12 @@ def assert_seed_suite_passes() -> None:
 
 def recall_at_k(retrieved: Sequence[str], relevant: set[str], k: int) -> float:
     """Fraction of the relevant ids found within the top-``k`` retrieved ids."""
-    if not relevant or k <= 0:
-        return 0.0
-    topk = set(list(retrieved)[:k])
-    return len(topk & relevant) / len(relevant)
+    return _ranking_metrics.recall_at_k(retrieved, relevant, k)
 
 
 def ndcg_at_k(retrieved: Sequence[str], relevant: set[str], k: int) -> float:
     """Normalised discounted cumulative gain at ``k`` (binary relevance)."""
-    if not relevant or k <= 0:
-        return 0.0
-    dcg = 0.0
-    remaining = set(relevant)
-    for index, item in enumerate(list(retrieved)[:k]):
-        if item in remaining:
-            dcg += 1.0 / math.log2(index + 2)
-            remaining.remove(item)
-    ideal = sum(1.0 / math.log2(i + 2) for i in range(min(len(relevant), k)))
-    return dcg / ideal if ideal > 0 else 0.0
+    return _ranking_metrics.ndcg_at_k(retrieved, relevant, k)
 
 
 def expected_calibration_error(samples: Sequence[tuple[float, bool]], *, n_bins: int = 10) -> float:

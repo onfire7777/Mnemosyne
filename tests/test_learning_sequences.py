@@ -11,6 +11,7 @@ from mnemosyne.experience.guards import validate
 from mnemosyne.experience.runtime import LearningRuntime
 from mnemosyne.models import Evidence
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.records import seed_evidence
 
 
 @pytest.mark.parametrize("backend", ["local", "sqlite"])
@@ -28,15 +29,9 @@ def test_generated_learning_sequences_preserve_guards_and_erasure(backend, opera
     with TemporaryDirectory() as directory:
         engine = LocalMemoryEngine() if backend == "local" else SqliteEngine(directory)
         runtime = LearningRuntime(engine)
-        cid = engine.append_evidence(
-            Evidence(
-                tenant_id="t",
-                user_id="u",
-                actor="user",
-                source_type="note",
-                content="The Zephyr launch code is cobalt.",
-                access_policy={"tenant": "t"},
-            )
+        cid = seed_evidence(
+            engine, "t", "u", "The Zephyr launch code is cobalt.",
+            source_type="note", access_policy={"tenant": "t"},
         )
         erased = False
         try:

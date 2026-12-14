@@ -85,6 +85,32 @@ def test_interrupted_replacement_restores_sources_projections_audit_and_journal(
         assert reopened.get_evidence("tenant", retry) is not None
 
 
+def test_aborted_forget_preserves_vectors_and_dates_until_commit():
+    with LocalMemoryEngine() as engine:
+        cid = engine.append_evidence(source("Visit on 2027-12-17.", embedding=[1, 0]))
+        aid = engine.upsert_assertion(Assertion(
+            tenant_id="tenant", subject="visit", predicate="on", object="2027-12-17",
+            source_evidence_cids=[cid], status="active",
+        ))
+        assert engine.set_assertion_embedding("tenant", aid, [0, 1], space="test")
+        assert engine.set_evidence_segment_vectors("tenant", cid, [(0, 5, [1, 0])])
+
+        def indexes():
+            return (engine._item_embeddings, engine._item_embedding_spaces, engine._segment_vectors,
+                    engine._temporal_anchors_cache(), engine._temporal_intervals_cache())
+
+        before = tuple(index.copy() for index in indexes())
+        assert all(before)
+        with pytest.raises(ValueError, match="abort"):
+            with engine.source_transaction("tenant"):
+                engine.forget("tenant", cid)
+                engine.append_evidence(source("New event on 2028-01-07."))
+                raise ValueError("abort")
+        assert indexes() == before
+        engine.forget("tenant", cid)
+        assert not any(indexes())
+
+
 def test_failed_final_persistence_rolls_back_and_can_retry(tmp_path, monkeypatch):
     path = tmp_path / "memory.json"
     with LocalMemoryEngine(path) as engine:
@@ -212,3 +238,40 @@ def test_invalid_model_guard_also_poison_source_transaction(tmp_path):
                 except (RuntimeError, ValueError):
                     pass
         assert engine.get_evidence("tenant", cid) is None
+
+
+def test_erasing_one_source_does_not_copy_unrelated_vector_payloads():
+    class Vector(list):
+        copies = 0
+
+        def __deepcopy__(self, memo):
+            Vector.copies += 1
+            return Vector(self)
+
+    with LocalMemoryEngine() as engine:
+        cid = engine.append_evidence(source())
+        other = engine.append_evidence(source("unrelated", embedding=[0.5] * 1024))
+        row = engine.evidence[engine._evidence_key("tenant", "main", other)]
+        row.embedding = Vector(row.embedding)
+        assert engine.forget("tenant", cid)["erased"]
+        assert Vector.copies == 0
+        assert engine.get_evidence("tenant", other).embedding == [0.5] * 1024
+
+
+def test_aborted_source_edits_restore_original_metadata_and_vectors_after_repeated_writes():
+    with LocalMemoryEngine() as engine:
+        cid = engine.append_evidence(source("one two", embedding=[1, 0], metadata={"revision": 1}))
+        assert engine.set_evidence_segment_vectors("tenant", cid, [(0, 3, [1, 0])])
+        before = engine.export_all(), engine._segment_vectors.copy()
+        with pytest.raises(RuntimeError, match="aborted"):
+            with engine.source_transaction("tenant"):
+                assert engine.update_evidence_metadata("tenant", cid, {"revision": 2})
+                assert engine.set_evidence_embedding("tenant", cid, [0, 1], space="m")
+                assert engine.update_evidence_metadata("tenant", cid, {"revision": 3})
+                assert engine.retire_evidence("tenant", cid)
+                assert engine.forget("tenant", cid)["erased"]
+                try:
+                    engine.append_evidence(Evidence("other", "u", "user", "chat", "outside"))
+                except ValueError:
+                    pass
+        assert (engine.export_all(), engine._segment_vectors) == before

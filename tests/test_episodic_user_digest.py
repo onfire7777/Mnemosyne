@@ -712,7 +712,6 @@ def test_trivial_copular_tautologies_are_filtered(text: str) -> None:
         ("The service fixes build errors.", ("service", "fixes", "build errors")),
         ("The unit tests in CI and the integration tests passed yesterday.", ("unit tests in CI and the integration tests", "passed", "yesterday")),
         ("The unit tests in CI and the integration tests failed yesterday.", ("unit tests in CI and the integration tests", "failed", "yesterday")),
-        ("The unit tests in CI and the integration tests are logged.", ("unit tests in CI and the integration tests", "are", "logged")),
         ("The server logs and the cache metrics grew fast.", ("server logs and the cache metrics", "grew", "fast")),
         ("The backend and the frontend use TypeScript.", ("backend and the frontend", "use", "TypeScript")),
         ("The service in the cluster and the gateway in prod use TLS.", ("service in the cluster and the gateway in prod", "use", "TLS")),

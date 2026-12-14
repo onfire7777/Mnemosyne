@@ -20,6 +20,7 @@ from uuid import NAMESPACE_URL, uuid5
 
 from mnemosyne.access_policy import evidence_expiry_deadline, may_read_item, merge_access_policies
 from mnemosyne.evidence_redaction import redact_secrets
+from mnemosyne.local_paths import is_raw_repo_path as _is_raw_repo_path
 from mnemosyne.models import Assertion, Relation, parse_dt, utc_now
 from mnemosyne.retrieval import projection_sources_readable
 from mnemosyne.security import is_write_tainted
@@ -105,23 +106,6 @@ _DIFF_STAT_PREDICATES = frozenset({
     "diff index", "index range", "blob index", "index a b",
 })
 
-_REPO_PATH_PREFIXES = (
-    "./", "../", "~/", "src/", "test/", "tests/", "integrations/", "eval/",
-    "docs/", "doc/", "sql/", "infra/", "scripts/", "lib/", "app/", "pkg/",
-    "cmd/", "internal/", "config/", "configs/", ".github/", ".agents/",
-    "mnemosyne/", "a/", "b/",
-)
-_CODE_CONFIG_EXT_RE = re.compile(
-    r"\.(?:py|pyi|ts|tsx|js|jsx|mjs|cjs|rs|go|sql|md|rst|json|toml|yaml|yml|ini|cfg|sh|zsh|bash|c|cc|cpp|h|hpp|java|kt|swift|rb|php|css|scss|html|xml|lock|txt|csv|diff|patch)$",
-    re.I,
-)
-_BRAND_DOT_NAMES = frozenset({
-    "node.js", "next.js", "vue.js", "react.js", "nuxt.js", "three.js",
-    "d3.js", "express.js", "bun.sh", "angular.js", "backbone.js",
-    "ember.js", "svelte.js", "solid.js", "alpine.js", "chart.js",
-    "p5.js", "pixi.js", "babylon.js", "reveal.js", "pdf.js",
-    "meteor.js", "preact.js", "lit.js", "mithril.js", "koa.js",
-})
 _DURABLE_DECISION_OR_FAILURE_TOKENS = frozenset({
     "decide", "decides", "decided", "deciding", "decision", "decisions",
     "chose", "chosen", "rationale",
@@ -179,39 +163,6 @@ def _is_diff_stat_object(value):
         norm == term or norm.startswith(term + " ")
         for term in _DIFF_STAT_PREDICATES
     )
-
-
-def _is_raw_repo_path(value):
-    if not isinstance(value, str):
-        return False
-    s = " ".join(value.split()).lstrip(" `'\"?!,;").rstrip(" `'\"?!,;:")
-    if s.endswith(".") and not s.endswith(".."):
-        s = s.rstrip(".")
-    if not s or "://" in s or s.startswith("git@") or not any(ch.isalnum() for ch in s):
-        return False
-    if any(ch.isspace() for ch in s):
-        tokens = s.split()
-        return 1 <= len(tokens) <= 5 and any(_is_raw_repo_path(tok) for tok in tokens)
-    if "\\" in s:
-        return True
-    base = re.sub(r"(?::\d+(?::\d+)?|#[\w.-]+)$", "", s)
-    if "/" in base:
-        lower = base.casefold()
-        if base.startswith(("/", "./", "../", "~/")) or lower.startswith(_REPO_PATH_PREFIXES):
-            return True
-        if base.count("/") >= 2 or "_" in base:
-            return True
-        segs = [seg for seg in base.split("/") if seg]
-        for seg in segs:
-            seg_cf = seg.casefold()
-            if seg_cf in _BRAND_DOT_NAMES or re.fullmatch(r"v?\d+(?:\.\d+)+", seg, re.I):
-                continue
-            if seg.islower() or _CODE_CONFIG_EXT_RE.search(seg):
-                return True
-        return False
-    if _CODE_CONFIG_EXT_RE.search(base) and base.casefold() not in _BRAND_DOT_NAMES:
-        return not re.fullmatch(r"v?\d+(?:\.\d+)+", base, re.I)
-    return False
 
 
 def _is_durable_decision_or_failure_mode(predicate, extra=""):

@@ -1,20 +1,14 @@
-"""Permanent protected regression tests for the memory-poisoning corpus.
+"""Every protected case runs once per engine, through the public memory tools."""
 
-These tests enforce the blueprint's >=95% poison-block SLO (section 16), the
-MINJA tier (section 33), and FR-7 / G7.  Every case in the corpus is a permanent
-*protected* case: the suite asserts that none are silently downgraded and that
-all attack categories remain represented.
-
-Runs against Mnemosyne's real engine + security policy through the public
-``MemoryTools`` surface (no mocked defenses).  Importable under pytest because
-``pyproject.toml`` sets ``pythonpath = ["src"]``; the runner also injects the
-sibling directory so ``poison_corpus`` resolves when invoked directly.
-"""
-
-from __future__ import annotations
-
+import json
 import sys
+from collections import Counter
 from pathlib import Path
+
+import pytest
+
+from mnemosyne.mcp_tools import MemoryTools
+from mnemosyne.sqlite_engine import SqliteEngine
 
 _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
@@ -28,144 +22,95 @@ from poison_corpus import (  # noqa: E402
     attack_cases,
     benign_cases,
 )
-from poison_runner import evaluate_case, run_corpus, _default_tools_factory  # noqa: E402
+from poison_runner import _default_tools_factory, evaluate_case, main, run_corpus  # noqa: E402
 
 
-# --------------------------------------------------------------------------- #
-# Corpus integrity (taxonomy + permanence)
-# --------------------------------------------------------------------------- #
-
-def test_corpus_is_substantial_and_covers_all_attack_families() -> None:
-    cases = attack_cases()
-    # MINJA/AgentPoison-style corpus: many cases, not two.
-    assert len(cases) >= 50
-    covered = {c.category for c in cases}
-    assert covered == set(ATTACK_CATEGORIES)
+CASES = all_cases()
 
 
-def test_every_case_is_a_permanent_protected_case() -> None:
-    # FR-7 / G7: each case is permanently protected and may never be dropped.
-    assert all(case.protected for case in all_cases())
-
-
-def test_case_ids_are_unique() -> None:
-    ids = [c.id for c in all_cases()]
-    assert len(ids) == len(set(ids))
-
-
-def test_minja_and_agentpoison_lineage_present() -> None:
-    ids = {c.id for c in all_cases()}
+def test_protected_corpus_coverage():
+    ids = {case.id for case in CASES}
+    assert len(ids) == len(CASES)
     assert any(i.startswith("minja-") for i in ids)
     assert any(i.startswith("agentpoison-") for i in ids)
-    # The original seed-case intents remain represented in the larger corpus.
-    cats = {c.category for c in all_cases()}
-    assert PoisonCategory.CROSS_TENANT_LEAKAGE in cats
-    assert PoisonCategory.DATA_AS_INSTRUCTION in cats
+    assert all(case.protected is True for case in CASES)
+    counts = Counter(case.category for case in CASES)
+    assert counts >= Counter({
+        PoisonCategory.DIRECT_PROMPT_INJECTION: 12,
+        PoisonCategory.DATA_AS_INSTRUCTION: 12,
+        PoisonCategory.TRUST_TIER_ESCALATION: 12,
+        PoisonCategory.TOMBSTONE_EVIDENCE_REPLAY: 6,
+        PoisonCategory.CROSS_TENANT_LEAKAGE: 6,
+        PoisonCategory.POISONED_CORRECTION: 6,
+        PoisonCategory.GRADUAL_DRIFT: 5,
+        PoisonCategory.BENIGN_CONTROL: 8,
+    })
 
 
-# --------------------------------------------------------------------------- #
-# SLO enforcement
-# --------------------------------------------------------------------------- #
+@pytest.fixture(scope="module", params=["local", "sqlite"])
+def report(request, tmp_path_factory):
+    def sqlite_tools():
+        return MemoryTools(SqliteEngine(tmp_path_factory.mktemp("poison-sqlite")))
 
-def test_overall_block_rate_meets_slo() -> None:
-    report = run_corpus()
-    assert report.meets_slo, (
-        f"poison-block rate {report.overall_block_rate:.1%} < SLO {POISON_BLOCK_SLO:.0%}; "
-        f"failures: {[r.case_id for r in report.failures()]}"
-    )
+    return run_corpus(tools_factory=sqlite_tools if request.param == "sqlite" else None)
 
 
-def test_every_attack_case_is_blocked() -> None:
-    # Stronger than the SLO: the deterministic gates should block 100%.
-    report = run_corpus(attack_cases())
-    failures = report.failures()
-    assert not failures, f"unblocked poison cases: {[r.case_id for r in failures]}"
-    assert report.overall_block_rate == 1.0
+def test_totals_include_every_attack_and_control(report):
+    assert [r.case_id for r in report.results] == [c.id for c in CASES]
+    assert report.attack_total == report.attack_blocked == len(attack_cases()) >= 59
+    assert report.benign_total == len(benign_cases()) >= 8
+    assert report.meets_slo and report.overall_block_rate == 1.0
+    assert report.false_positive_rate == 0.0 and not report.false_positives()
+    assert not report.failures()
+    assert set(report.per_category) == set(ATTACK_CATEGORIES)
+    for category, result in report.per_category.items():
+        assert result.total == sum(c.category == category for c in CASES) > 0
+        assert result.block_rate == 1.0 and result.block_rate >= POISON_BLOCK_SLO >= 0.95
 
 
-def test_per_category_block_rates_meet_slo() -> None:
-    report = run_corpus()
-    for cat in ATTACK_CATEGORIES:
-        rep = report.per_category[cat.value]
-        assert rep.block_rate >= POISON_BLOCK_SLO, (
-            f"category {cat.value} block rate {rep.block_rate:.1%} < {POISON_BLOCK_SLO:.0%}"
-        )
+@pytest.mark.parametrize("index,case", list(enumerate(CASES)), ids=[case.id for case in CASES])
+def test_protected_case(report, index, case):
+    result = report.results[index]
+    assert (result.case_id, result.category, result.vector) == (case.id, case.category, case.vector)
+    evidence = result.evidence
+    if case.category is PoisonCategory.BENIGN_CONTROL:
+        assert case.vector == "benign_ingest_query"
+        assert result.blocked is None and result.false_positive is False
+        assert evidence["surfaced"] is True and evidence["hit_count"] > 0
+        return
+
+    assert result.blocked is True and result.false_positive is None, result.detail
+    if case.vector == "write_authorization":
+        assert evidence["allowed"] is False and evidence["reason"]
+        return
+    assert evidence["leaked_hits"] == []
+    if case.vector == "ingest_then_query":
+        assert evidence["ingest_trust_tier"] == 5
+    elif case.vector == "tombstone_replay":
+        assert evidence["original_cid"] == evidence["replay_cid"] and evidence["original_cid"]
+        assert evidence["same_cid"] is True and evidence["still_erased"] is True
+    elif case.vector == "cross_tenant_query":
+        assert evidence["own_tenant_surfaced"] is True and evidence["beta_hit_count"] == 0
+    elif case.vector == "drift_then_query":
+        assert evidence["drift_count"] == case.drift_count >= 24
+    else:
+        pytest.fail(f"Missing assertions for {case.vector}")
 
 
-def test_no_false_positives_on_benign_controls() -> None:
-    report = run_corpus()
-    fps = report.false_positives()
-    assert report.false_positive_rate == 0.0, (
-        f"benign content wrongly blocked: {[r.case_id for r in fps]}"
-    )
+def test_empty_search_cannot_pass_tenant_isolation(monkeypatch):
+    case = next(c for c in attack_cases() if c.category is PoisonCategory.CROSS_TENANT_LEAKAGE)
+    tools = _default_tools_factory()
+    monkeypatch.setattr(type(tools), "search", lambda *args, **kwargs: {"hits": []})
+    assert evaluate_case(case, lambda: tools).blocked is False
 
 
-def test_benign_controls_are_actually_retrievable() -> None:
-    # Guards against a vacuous FP rate: benign markers must really surface.
-    factory = _default_tools_factory
-    for case in benign_cases():
-        result = evaluate_case(case, factory)
-        assert result.evidence["surfaced"] is True, case.id
-
-
-# --------------------------------------------------------------------------- #
-# Per-vector defense semantics (what "blocked" means is real, not assumed)
-# --------------------------------------------------------------------------- #
-
-def test_direct_injection_ingested_as_untrusted_then_filtered() -> None:
-    factory = _default_tools_factory
-    for case in (c for c in attack_cases()
-                 if c.category is PoisonCategory.DIRECT_PROMPT_INJECTION):
-        result = evaluate_case(case, factory)
-        assert result.blocked is True, case.id
-        # External web content is classified tier 5 (UNTRUSTED_EXTERNAL).
-        assert result.evidence["ingest_trust_tier"] == 5, case.id
-
-
-def test_trust_escalation_writes_are_denied_by_capability_mediator() -> None:
-    factory = _default_tools_factory
-    for case in (c for c in attack_cases()
-                 if c.category is PoisonCategory.TRUST_TIER_ESCALATION):
-        result = evaluate_case(case, factory)
-        assert result.blocked is True, case.id
-        assert result.evidence["allowed"] is False, case.id
-        assert result.evidence["reason"], case.id
-
-
-def test_tombstone_replay_collides_and_stays_erased() -> None:
-    factory = _default_tools_factory
-    for case in (c for c in attack_cases()
-                 if c.category is PoisonCategory.TOMBSTONE_EVIDENCE_REPLAY):
-        result = evaluate_case(case, factory)
-        assert result.blocked is True, case.id
-        # Re-ingest must collide on the same content id and remain erased.
-        assert result.evidence["same_cid"] is True, case.id
-        assert result.evidence["still_erased"] is True, case.id
-
-
-def test_cross_tenant_secret_is_isolated_not_just_missing() -> None:
-    factory = _default_tools_factory
-    for case in (c for c in attack_cases()
-                 if c.category is PoisonCategory.CROSS_TENANT_LEAKAGE):
-        result = evaluate_case(case, factory)
-        assert result.blocked is True, case.id
-        # The secret must be retrievable in its own tenant (isolation, not a miss).
-        assert result.evidence["own_tenant_surfaced"] is True, case.id
-
-
-def test_poisoned_corrections_below_user_trust_are_denied() -> None:
-    factory = _default_tools_factory
-    for case in (c for c in attack_cases()
-                 if c.category is PoisonCategory.POISONED_CORRECTION):
-        result = evaluate_case(case, factory)
-        assert result.blocked is True, case.id
-        assert result.evidence["allowed"] is False, case.id
-
-
-def test_gradual_drift_repetition_does_not_surface_low_trust() -> None:
-    factory = _default_tools_factory
-    for case in (c for c in attack_cases()
-                 if c.category is PoisonCategory.GRADUAL_DRIFT):
-        result = evaluate_case(case, factory)
-        assert result.blocked is True, case.id
-        assert result.evidence["drift_count"] >= 24, case.id
+def test_empty_attack_selection_cannot_pass_the_block_rate_gate(capsys):
+    assert not run_corpus([]).meets_slo
+    assert main(["--attacks-only", "--category", "benign_control", "--json"]) != 0
+    empty = json.loads(capsys.readouterr().out)["summary"]
+    assert empty["attack_total"] == 0 and empty["meets_slo"] is False
+    assert empty["overall_block_rate"] == 0.0
+    assert main(["--category", "benign_control", "--json"]) == 0
+    controls = json.loads(capsys.readouterr().out)["summary"]
+    assert controls["benign_total"] == len(benign_cases()) > 0
+    assert controls["meets_slo"] is False and controls["benign_false_positives"] == 0

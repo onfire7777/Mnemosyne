@@ -1,4 +1,4 @@
-"""Regressions for the bugs the full 59-tool MCP validation run found (B1-B14).
+"""MCP wire validation, including regressions from the original 59-tool run (B1-B14).
 
 One test (or one small group) per bug, named after it, so a reintroduction says
 which finding came back. The numbering matches the validation report: B1/B2 are
@@ -21,8 +21,8 @@ from mnemosyne.mcp_server import (
     build_sdk_server,
 )
 from mnemosyne.mcp_tools import MemoryTools, TOOL_SPEC, _require_mapping_field
-from mnemosyne.models import Evidence
 from mnemosyne.security import SecurityPolicy, SessionIdentity, SessionTokenVerifier, TrustTier
+from tests.records import seed_evidence
 
 TENANT = "tenant-validation"
 USER = "user-validation"
@@ -285,6 +285,7 @@ def test_b4_trajectory_outcome_is_validated_and_published_as_an_enum(tool_name: 
 def test_b5_out_of_range_confidence_is_refused(confidence: float) -> None:
     tools = _tools()
     cid = str(_capture(tools, "B5 grounding evidence.")["cid"])
+    before = tools.engine.export_tenant(TENANT)
 
     with pytest.raises(ValueError, match="confidence must be between 0.0 and 1.0"):
         tools.assert_fact(
@@ -304,19 +305,9 @@ def test_b5_out_of_range_confidence_is_refused(confidence: float) -> None:
             confidence=confidence, role="operator", source_trust_tier=0,
         )
 
-
-def test_b5_out_of_range_confidence_is_never_stored() -> None:
-    tools = _tools()
-    cid = str(_capture(tools, "B5 export check evidence.")["cid"])
-
-    with pytest.raises(ValueError):
-        tools.assert_fact(
-            tenant_id=TENANT, user_id=USER, subject="s", predicate="p", object_value="o",
-            source_evidence_cids=[cid], confidence=1.5, role="operator", source_trust_tier=0,
-        )
-
-    exported = tools.engine.export_tenant(TENANT)
-    assert all(float(item["confidence"]) <= 1.0 for item in exported.get("assertions", []))
+    after = tools.engine.export_tenant(TENANT)
+    for collection in ("assertions", "relations", "preferences"):
+        assert after[collection] == before[collection]
 
 
 def test_b5_prefetch_probability_is_range_checked() -> None:
@@ -370,8 +361,8 @@ def test_b5_the_published_schemas_carry_the_bounds() -> None:
     assert candidate_items["properties"]["probability"]["maximum"] == 1.0
 
 
-def test_b5_the_fallback_validator_enforces_the_bounds() -> None:
-    """The no-jsonschema path must not be the weak link."""
+def test_b5_the_validator_enforces_the_bounds() -> None:
+    """Bounds apply before the tool can read or write memory."""
 
     schema = {"type": "number", "minimum": 0.0, "maximum": 1.0}
     _validate_json_schema_subset(0.5, schema)
@@ -381,7 +372,7 @@ def test_b5_the_fallback_validator_enforces_the_bounds() -> None:
         _validate_json_schema_subset(-0.2, schema)
 
 
-def test_b5_the_fallback_validator_enforces_bounds_beside_anyof() -> None:
+def test_b5_the_validator_enforces_bounds_beside_anyof() -> None:
     schema = {"anyOf": [{"type": "integer"}, {"type": "null"}], "minimum": 1}
     _validate_json_schema_subset(None, schema)
     _validate_json_schema_subset(4, schema)
@@ -901,17 +892,9 @@ _P1_OTHER = "p1-other"
 def _shared_external_evidence(tools: MemoryTools) -> str:
     """The same pointed-at payload, live on main and on a scratch branch."""
 
-    cid = tools.engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="legal",
-            content="P1 shared external payload.",
-            content_pointer=_P1_POINTER,
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    cid = seed_evidence(
+        tools.engine, TENANT, USER, "P1 shared external payload.",
+        source_type="legal", content_pointer=_P1_POINTER, trust_tier=0, access_policy={"tenant": TENANT},
     )
     tools.branch(_P1_OTHER, from_branch="main", tenant_id=TENANT, **OPERATOR)
     return cid
@@ -1002,3 +985,46 @@ def test_reader_session_cannot_write_through_the_profile_alias_or_capture(tmp_pa
             })
             assert response["result"]["isError"] is True, name
             assert "denied" in response["result"]["content"][0]["text"], name
+
+
+def test_caller_cannot_supply_transport_identity_even_on_unsigned_calls(tmp_path) -> None:
+    server = MnemosyneMcpServer(store_path=tmp_path / "store.json", stateless=True)
+    with pytest.raises(PermissionError, match="transport-controlled"):
+        server.prepare_tool_arguments("search", {}, {"session_identity": {"user_id": USER}})
+
+
+@pytest.mark.parametrize("value", [True, None, 3, {}, []])
+def test_working_timestamp_on_the_wire_must_be_an_iso_string(value) -> None:
+    schema = _schema("working_seed")["properties"]["created_at"]
+    _validate_json_schema_subset("2026-03-14T12:00:00Z", schema)
+    with pytest.raises(ValueError, match="Input validation"):
+        _validate_json_schema_subset(value, schema)
+
+
+def test_invalid_nested_prefetch_probabilities_fail_before_dispatch() -> None:
+    schema = _schema("prefetch")
+    for probability in (True, float("nan"), float("inf"), -0.001, 1.001, "0.5"):
+        args = {"tenant_id": TENANT, "candidates": [{"query": "incident", "probability": probability}]}
+        with pytest.raises(ValueError, match=r"candidates\[0\]\.probability"):
+            _validate_json_schema_subset(args, schema)
+
+
+def test_tool_validation_matches_json_schema_for_every_published_field() -> None:
+    """Exercise each distinct field shape against an independent validator."""
+    from jsonschema import Draft202012Validator
+
+    shapes = {}
+    for tool in TOOL_SPEC:
+        for field in _to_mcp_tool_spec(tool)["inputSchema"]["properties"].values():
+            shapes[json.dumps(field, sort_keys=True)] = field
+    for field in shapes.values():
+        validator = Draft202012Validator(field)
+        for value in (None, False, 0, 1, 1.0, 1.5, -1, 86401, "agent", "bad", [], ["a"], [3], {},
+                      [{"query": "a", "probability": 0.5}], [{"query": "b"}]):
+            try:
+                _validate_json_schema_subset(value, field)
+            except ValueError:
+                valid = False
+            else:
+                valid = True
+            assert valid == validator.is_valid(value), (value, field)

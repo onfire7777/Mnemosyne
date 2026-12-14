@@ -576,10 +576,16 @@ def _epub(path: Path) -> Path:
 def test_books_are_read_by_page_and_chapter(tmp_path):
     assert sk.book_pages(_epub(tmp_path / "b.epub")) == [("ch.1", "Start Read the done column."),
                                                          ("ch.2", "Send the summary & stop.")]
+
+
+def test_pdf_pages_have_numbered_locations(tmp_path):
     pytest.importorskip("pypdf")
     pdf = tmp_path / "b.pdf"
     pdf.write_bytes(_minimal_pdf())
     assert sk.book_pages(pdf) == [("p.1", "Read the done column.")]
+
+
+def test_book_chunking_splits_long_pages_and_joins_short_fragments():
     assert sk.chunk_pages([("p.2", " ".join(["w"] * 600))]) == ["[p.2] " + " ".join(["w"] * 500),
                                                              "[p.2] " + " ".join(["w"] * 100)]
     # a scrap at a page break is read with its neighbour, never alone

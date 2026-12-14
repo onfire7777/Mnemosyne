@@ -93,8 +93,12 @@ def test_quality_gate_release_partition_nonregression(tmp_path: Path, split: str
 
 
 def test_quality_gate_nonexistent_baseline_fails_closed(tmp_path: Path) -> None:
+    missing = tmp_path / "missing.json"
+    report = tmp_path / "report.json"
     command = [sys.executable, "-m", "eval.run_quality_gate", "--split", "dev",
-               "--backend", "local", "--seed", "42", "--baseline", str(tmp_path / "missing.json"),
-               "--assert-gate"]
+               "--backend", "local", "--seed", "42", "--baseline", str(missing),
+               "--report", str(report), "--summary-md", str(tmp_path / "summary.md"), "--assert-gate"]
     result = subprocess.run(command, cwd=str(REPO_ROOT), capture_output=True, text=True)
-    assert result.returncode != 0, "Expected non-zero exit code for nonexistent baseline"
+    assert result.returncode != 0
+    assert f"Baseline file does not exist: {missing}" in result.stderr
+    assert not report.exists()

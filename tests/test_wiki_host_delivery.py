@@ -119,3 +119,28 @@ def test_erased_wiki_source_invalidates_prepared_item_and_its_attribution(tmp_pa
     assert identifier not in receipt["item_sources"]
     assert not any(row["item_id"] == identifier for row in receipt["items"])
     assert not any(row["item_id"] == identifier for row in receipt["eligible_targets"])
+
+
+@pytest.mark.parametrize("report_before_forget", [True, False])
+def test_forgetting_a_served_source_never_reassigns_its_handle(tmp_path, report_before_forget):
+    host, packet = _host(tmp_path)
+    tools, receipt_id = MemoryTools(host.engine), packet["receipt_id"]
+    receipt = host.runtime.writer.read("t")["receipts"][receipt_id]
+    first, second = [item["item_id"] for item in receipt["items"] if re.fullmatch("[0-9a-f]{64}", item["item_id"])]
+    page = packet["knowledge_pages"][0]["page_id"]
+    if report_before_forget:
+        tools.report_use("t", "u", receipt_id, ["[M1]", "M2", page])
+
+    host.engine.forget("t", first)
+    if report_before_forget:
+        pending = host.runtime.writer.read("t")["policy"]["reported_use"][receipt_id]
+        assert pending == {"used_items": [second]}
+    for handle in ("M1", "[M1]", first, page):
+        with pytest.raises(ValueError, match="served"):
+            tools.report_use("t", "u", receipt_id, [handle])
+    assert tools.report_use("t", "u", receipt_id, ["M2", "[M2]"])["used_items"] == [second]
+    # Use the client API directly. The Codex hook drops a receipt whose prompt was scrubbed.
+    result = host.runtime.observe_turn("t", "u", "session", "What storage does Atlas use?",
+                                       "Atlas uses durable storage.", receipt_ids=[receipt_id])
+    assert host.runtime.episode("t", result["episode_id"])["cited_cids"] == [second]
+    assert receipt_id not in host.runtime.writer.read("t")["policy"]["reported_use"]

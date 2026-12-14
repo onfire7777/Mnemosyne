@@ -23,7 +23,7 @@ from mnemosyne.pipeline import _trim_hit_window
 from mnemosyne.retrieval import HashingEmbeddingProvider, LocalSimilarityReranker, RetrievalAdapters
 from mnemosyne.retrieval_maintenance import maintain_retrieval_index
 from mnemosyne.sqlite_engine import SqliteEngine
-from mnemosyne.text import cosine
+from mnemosyne.text import cosine, normalize_vector
 
 TARGET = "Garage router admin password: written inside the blue notebook."
 QUERY = "garage router admin password notebook"
@@ -143,6 +143,147 @@ def test_long_row_ranks_by_its_best_segment_on_every_engine(engine_and_tenant, t
     query_vec = EMBEDDER.embed(QUERY)
     assert cosine(query_vec, EMBEDDER.embed(content)) < min(hit.score for hit in hits[1:6])
     assert engine.get_evidence(tenant, cid).content == content
+
+
+@pytest.mark.parametrize("action", ["branch", "merge"])
+def test_branch_transfer_keeps_winning_segment_and_isolates_later_changes(engine_and_tenant, action):
+    engine, tenant = engine_and_tenant
+    source, target = ("main", "draft") if action == "branch" else ("draft", "main")
+    if action == "merge":
+        engine.branch(source, tenant_id=tenant)
+    row = Evidence(tenant, "u", "user", "chat", "🍃 " + TARGET, embedding=EMBEDDER.embed("garden plan"))
+    cid = engine.append_evidence(row, branch=source)
+    span = (2, len(row.content), EMBEDDER.embed(QUERY))
+    assert engine.set_evidence_segment_vectors(tenant, cid, [span], branch=source)
+
+    def check(branch, expected):
+        [hit] = engine.vector_search(QUERY, 1, {**_filt(tenant), "branch": branch})
+        assert hit.id == cid
+        if expected:
+            segment = hit.metadata["dense_segment"]
+            assert (segment["char_start"], segment["char_end"]) == span[:2]
+            assert hit.score == pytest.approx(1)
+        else:
+            assert "dense_segment" not in hit.metadata
+            assert hit.score == pytest.approx(cosine(span[2], other))
+
+    check(source, True)
+    if action == "branch":
+        engine.branch(target, tenant_id=tenant)
+    else:
+        assert engine.merge(source, tenant_id=tenant).evidence_added == 1
+    check(target, True)
+    other = normalize_vector([a + b for a, b in zip(span[2], EMBEDDER.embed("other recipe"))], EMBEDDER.dims)
+    assert engine.set_evidence_embedding(tenant, cid, other, branch=target)
+    if action == "merge":
+        assert engine.merge(source, tenant_id=tenant).evidence_added == 0
+    else:
+        engine.branch(target, tenant_id=tenant)
+    check(source, True)
+    check(target, False)
+
+
+def test_changing_the_model_stamp_retires_only_stale_segments(engine_and_tenant):
+    engine, tenant = engine_and_tenant
+    text = "The green gate is on the west side."
+    vector = EMBEDDER.embed(text)
+    cid = engine.append_evidence(Evidence(
+        tenant_id=tenant, user_id="u", actor="user", source_type="chat", content=text,
+        embedding=vector, metadata={"embedding_space": "old"},
+    ))
+    assert engine.set_evidence_segment_vectors(tenant, cid, [(0, len(text), vector)], space="old")
+    assert engine.update_evidence_metadata(tenant, cid, {"lifecycle": "active"})
+    assert _segment_rows(engine, tenant, cid) == 1
+    assert engine.update_evidence_metadata(tenant, cid, {"embedding_space": "corrected"})
+    assert _segment_rows(engine, tenant, cid) == 0
+    assert not engine.set_evidence_segment_vectors(tenant, cid, [(0, len(text), vector)], space="old")
+
+
+@pytest.mark.parametrize("change", ["vector", "model"])
+def test_local_reload_drops_segments_only_when_the_parent_changes(tmp_path, change):
+    store = tmp_path / "shared.json"
+    checkpoint = tmp_path / "external.json"
+
+    def publish():
+        # Simulate a checkpoint saved by a different process without a second writer on the same path.
+        pending = tmp_path / "pending.json"
+        pending.write_bytes(checkpoint.read_bytes())
+        pending.replace(store)
+
+    with LocalMemoryEngine(store) as reader:
+        cid = reader.append_evidence(Evidence(
+            tenant_id="t", user_id="u", actor="user", source_type="chat", content="North gate",
+            embedding=[1, 0], metadata={"embedding_space": "old"},
+        ))
+        assert reader.set_evidence_segment_vectors("t", cid, [(0, 5, [1, 0])], space="old")
+        checkpoint.write_bytes(store.read_bytes())
+        with LocalMemoryEngine(checkpoint) as writer:
+            assert writer.update_evidence_metadata("t", cid, {"revision": 2})
+            publish()
+            with reader.store_operation():
+                assert reader.get_evidence("t", cid).metadata["revision"] == 2
+                assert _segment_rows(reader, "t", cid) == 1
+            if change == "vector":
+                assert writer.set_evidence_embedding("t", cid, [0, 1], space="old")
+            else:
+                assert writer.update_evidence_metadata("t", cid, {"embedding_space": "new"})
+            publish()
+            with reader.store_operation():
+                assert _segment_rows(reader, "t", cid) == 0
+
+
+def test_segment_spans_are_character_offsets_not_fractional_or_boolean(engine_and_tenant):
+    engine, tenant = engine_and_tenant
+    text = "North 📖 gate"
+    vector = EMBEDDER.embed(text)
+    cid = engine.append_evidence(Evidence(
+        tenant_id=tenant, user_id="u", actor="user", source_type="chat", content=text, embedding=vector,
+    ))
+    assert engine.set_evidence_segment_vectors(tenant, cid, [(0, 5, vector), (6, len(text), vector)])
+    for start, end in [(0.25, 0.75), (False, 1), (0, len(text) + 1)]:
+        assert not engine.set_evidence_segment_vectors(tenant, cid, [(start, end, vector)])
+        assert _segment_rows(engine, tenant, cid) == 2
+
+
+@pytest.mark.parametrize("target", ["parent", "segment"])
+def test_invalid_vector_cannot_replace_a_usable_projection(engine_and_tenant, target):
+    engine, tenant = engine_and_tenant
+    text = "The north gate closes first."
+    vector = EMBEDDER.embed(text)
+    cid = engine.append_evidence(Evidence(
+        tenant_id=tenant, user_id="u", actor="user", source_type="chat", content=text, embedding=vector,
+    ))
+    assert engine.set_evidence_segment_vectors(tenant, cid, [(0, 5, vector)])
+    before = engine.get_evidence(tenant, cid)
+    for bad in ([], [*vector[:-1], float("inf")], [float("nan"), *vector[1:]]):
+        if target == "parent":
+            assert not engine.set_evidence_embedding(tenant, cid, bad)
+        else:
+            assert not engine.set_evidence_segment_vectors(tenant, cid, [(0, 5, vector), (6, len(text), bad)])
+        assert engine.get_evidence(tenant, cid) == before
+        assert _segment_rows(engine, tenant, cid) == 1
+
+
+@pytest.mark.parametrize("dtype", ["f64", "f32", "f16"])
+def test_sqlite_segment_bounds_cover_unicode_after_nul_in_each_storage_format(tmp_path, dtype):
+    from mnemosyne.sqlite_schema import pack_embedding
+
+    with SqliteEngine(tmp_path) as engine:
+        text, vector = "East\x00🌐 entrance", [1., 2., 3.]
+        cid = engine.append_evidence(Evidence(
+            tenant_id="t", user_id="u", actor="user", source_type="chat", content=text, embedding=vector,
+        ))
+        conn = engine._connect("t")
+        with conn:
+            # New writes replace NUL with U+FFFD. A legacy SQLite row can still contain the original byte.
+            conn.execute("UPDATE evidence SET content = ?, embedding = ? WHERE cid = ?",
+                         (text, pack_embedding(vector, dtype=dtype), cid))
+        assert conn.execute("SELECT length(content) FROM evidence WHERE cid = ?", (cid,)).fetchone()[0] == 4
+        assert engine.get_evidence("t", cid).content == text
+        assert engine.stored_embedding_dims() == len(vector)
+        assert engine.set_evidence_segment_vectors("t", cid, [(5, len(text), vector)])
+        assert not engine.set_evidence_segment_vectors("t", cid, [(5, len(text) + 1, vector)])
+        assert not engine.set_evidence_segment_vectors("t", cid, [(5, len(text), [1., 2.])])
 
 
 def test_erasure_and_vector_changes_drop_segments(engine_and_tenant):

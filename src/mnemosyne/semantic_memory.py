@@ -95,8 +95,11 @@ class SemanticProjection:
     coverage: dict = field(default_factory=dict)
 
 
-def source_spans(source, clauses: list[str]) -> list[SourceSpan]:
+def source_spans(source, clauses: list[str] | dict[str, SourceSpan]) -> list[SourceSpan]:
     """Locate original, non-normalized clauses; never invent a citation."""
+    if isinstance(clauses, dict):
+        return [s for quote, s in clauses.items() if s.cid == source.cid and s.quote == quote
+                and 0 <= s.start <= s.end == s.start + len(quote) and source.content.startswith(quote, s.start)]
     cursor = 0
     spans = []
     for clause in clauses:
@@ -381,7 +384,7 @@ def validate_semantic_entailments(items: list[tuple[dict, SourceSpan]], *, revie
     ]
 
 
-def build_semantic_projection(source, policy: dict, clauses: list[str], *, proposer=None, reviewer=None, supported_clauses=(), context=None, provider_cursor=None) -> SemanticProjection:
+def build_semantic_projection(source, policy: dict, clauses: list[str] | dict[str, SourceSpan], *, proposer=None, reviewer=None, supported_clauses=(), context=None, provider_cursor=None) -> SemanticProjection:
     """Build owned, source-backed project/entity memory without writing it."""
     result = SemanticProjection()
     spans = source_spans(source, clauses)

@@ -103,9 +103,7 @@ def _run_retrieval(
         channels = explanation["channels"]
         disclosed_backends.add(explanation["adapters"]["graph_backend"])
         retrieved = resolve_retrieved_doc_ids(search["hits"], cid_to_doc)
-        recall_at_5, ndcg_at_5 = _retrieval_score(
-            retrieved[:5], question["relevant_doc_ids"]
-        )
+        recall_at_5, ndcg_at_5 = _retrieval_score(retrieved, question["relevant_doc_ids"])
         scores.append((recall_at_5, ndcg_at_5))
         per_query[question["qid"]] = {
             "direct_retrieval_recall_at_5": recall_at_5,

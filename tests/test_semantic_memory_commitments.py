@@ -32,6 +32,82 @@ def rows(engine):
     return engine.export_tenant("t")["assertions"]
 
 
+@pytest.mark.parametrize("template", [
+    "> {0}\r\n- {0}",
+    '"{0}"\u2028Actually, {0}',
+    "~~~\n{0}\n~~~\n{0}",
+    "<pasted_content>{0}</pasted_content>\n{0}",
+    "I thought {0} {0}",
+])
+def test_fact_cites_the_eligible_occurrence_even_when_identical_words_appear_earlier(template):
+    quote = "I live in Paris."
+    text = template.format(quote)
+    engine = LocalMemoryEngine()
+    cid, _ = capture(engine, text)
+    [fact] = [fact for fact in rows(engine) if fact["predicate"] == "residence"]
+    assert fact["calibration"]["source_spans"] == [
+        {"cid": cid, "start": text.rindex(quote), "end": len(text), "quote": quote}
+    ]
+
+
+def test_entity_antecedent_and_reminder_share_the_approved_source_offsets(engine):
+    words = "My deployment server is Atlas. It runs Debian. I plan to call Iris on 2026-11-15."
+    text = f"> {words}\n{words}"
+    cid, result = capture(engine, text)
+    facts = {r["predicate"]: r["calibration"] for r in rows(engine)}
+    assert {"deployment_server", "runs", "commitment_state"} <= facts.keys()
+    [intent] = engine.list_intentions("t")
+    assert result["intention_ids"] == [intent.intention_id]
+    assert intent.action["source_spans"] == facts["commitment_state"]["source_spans"]
+    assert facts["runs"]["antecedent_spans"] == facts["deployment_server"]["source_spans"]
+    for predicate, quoted in {
+        "deployment_server": ["My deployment server is Atlas."],
+        "runs": ["It runs Debian.", "My deployment server is Atlas."],
+        "commitment_state": ["I plan to call Iris on 2026-11-15."],
+    }.items():
+        assert facts[predicate]["source_spans"] == [
+            {"cid": cid, "quote": q, "start": text.rindex(q), "end": text.rindex(q) + len(q)}
+            for q in quoted
+        ]
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_replaying_preexisting_commitment_with_old_offsets_does_not_schedule_twice(engine, monkeypatch, interrupted):
+    from mnemosyne.commitment_memory import project_commitment_memory
+
+    quote = "I plan to call Iris on 2026-11-15."
+    source = Evidence("t", "alice", "user", "chat", f"> {quote}\n{quote}", trust_tier=1,
+                      created_at=datetime(2026, 11, 11, tzinfo=UTC))
+    cid = engine.append_evidence(source)
+    def original_writer():
+        project_commitment_memory(engine, engine.get_evidence("t", cid), {"tenant": "t"}, [quote], timezone="UTC")
+
+    if interrupted:
+        def fail(*args, **kwargs):
+            raise RuntimeError("interrupted after schedule")
+
+        with monkeypatch.context() as temporary:
+            temporary.setattr(engine, "upsert_assertion", fail)
+            with pytest.raises(RuntimeError, match="after schedule"):
+                original_writer()
+    else:
+        original_writer()
+    [old] = engine.list_intentions("t")
+    assert old.action["source_spans"][0]["start"] == 2
+    replay = project_direct_user_memory(engine, "t", cid, timezone="UTC")
+    assert replay["intention_ids"] == [old.intention_id]
+    [state] = [fact for fact in rows(engine) if fact["predicate"] == "commitment_state"]
+    assert state["calibration"]["intention_id"] == old.intention_id
+    if interrupted:
+        assert state["calibration"]["source_spans"][0]["start"] == source.content.rindex(quote)
+    assert len(engine.list_intentions("t")) == 1
+
+
+def test_inline_paste_cannot_create_a_fact_across_noncontiguous_words(engine):
+    _, result = capture(engine, "I live in <pasted_content>an example</pasted_content>Paris.")
+    assert result["assertion_ids"] == [] and rows(engine) == []
+
+
 def test_linked_assets_keep_separate_exact_quotes_and_owner(engine):
     text = "My deployment server is Atlas. It runs Debian."
     cid, result = capture(engine, text)
@@ -103,7 +179,9 @@ def test_reschedule_and_completion_remove_pending_and_keep_each_source(engine):
     assert next(i for i in intentions if i.evidence_ids == [original]).status == "cancelled"
     assert next(i for i in intentions if i.evidence_ids == [revised]).status == "scheduled"
     final, result = capture(engine, "I completed my meeting with Alex.", hour=2)
-    assert all(i.status == "cancelled" for i in engine.list_intentions("t"))
+    assert sorted((i.evidence_ids, i.status) for i in engine.list_intentions("t")) == sorted([
+        ([original], "cancelled"), ([revised], "cancelled"),
+    ])
     active = [r for r in rows(engine) if r["status"] == "active"]
     assert len(active) == 1
     assert active[0]["calibration"]["commitment_state"] == "completed"
@@ -132,7 +210,8 @@ def test_overdue_does_not_mean_completed_and_erasure_does_not_resurrect(engine):
 
 
 def test_interrupted_cancellation_is_completed_by_replay(engine, monkeypatch):
-    capture(engine, "I plan to meet Alex tomorrow.")
+    _, plan = capture(engine, "I plan to meet Alex tomorrow.")
+    [planned_id] = plan["intention_ids"]
     cancel = engine.cancel_intention
     def fail(*args, **kwargs):
         raise RuntimeError("interrupted cancellation")
@@ -142,7 +221,8 @@ def test_interrupted_cancellation_is_completed_by_replay(engine, monkeypatch):
     cid = next(r["source_evidence_cids"][0] for r in rows(engine) if r["calibration"].get("commitment_state") == "cancelled")
     monkeypatch.setattr(engine, "cancel_intention", cancel)
     project_direct_user_memory(engine, "t", cid)
-    assert all(i.status == "cancelled" for i in engine.list_intentions("t"))
+    [intention] = engine.list_intentions("t")
+    assert (intention.intention_id, intention.status) == (planned_id, "cancelled")
 
 
 def test_semantic_provider_literal_structure_is_checked_not_just_quote_presence(engine):

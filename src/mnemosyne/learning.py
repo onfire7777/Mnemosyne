@@ -328,111 +328,80 @@ class LearningSystem:
         self._native_tenants: set[str] = set()
         self._baselines: dict[tuple[str, str, str], dict] = {}
 
-    def _refresh(self, tenant: str, state: dict) -> None:
+    def _refresh(self, tenant: str, state: dict, *, reload: bool = False) -> None:
         from mnemosyne.experience.store import _CowDict
 
         self._native_tenants = getattr(self, "_native_tenants", set()) | {tenant}
         baselines = getattr(self, "_baselines", {})
-        refreshed_origins = getattr(self, "_refreshed_origins", {})
-        field_snapshots = getattr(self, "_field_snapshots", {})
-        retained = {key: item for collection in (self.trajectories, self.lessons, self.procedures)
-                    for key, item in collection.items() if item.tenant_id == tenant}
-
-        def retain(item):
-            existing = retained.get(item.id)
-            if existing is not None and type(existing) is type(item):
-                for entry in fields(item):
-                    setattr(existing, entry.name, getattr(item, entry.name))
-                return existing
-            return item
-
-        # Iterate raw entries: wrapping every untouched row would cost more than the refresh.
-        cow = isinstance(state["episodes"], _CowDict)
-
-        def _origin_of(row):
-            if isinstance(row, _CowDict):
-                return None if row._dirty else row._origin
-            return row if cow else None
-
-        def _snapshot_fields(item, attr=None):
-            return (
-                tuple(
-                    getattr(item, entry.name)
-                    for entry in fields(item)
-                    if entry.name != "_native"
-                ),
-                None if attr is None else (attr.trajectory_id, attr.signature, attr.cause, tuple(attr.evidence), attr.confidence),
-            )
-
-        for collection in (self.trajectories, self.lessons, self.procedures):
+        origins = getattr(self, "_refreshed_origins", {})
+        snapshots = getattr(self, "_field_snapshots", {})
+        models = {Trajectory: self.trajectories, Lesson: self.lessons, Procedure: self.procedures}
+        retained = {}
+        for model, collection in models.items():
+            name = "episodes" if model is Trajectory else "artifacts"
             for key, item in list(collection.items()):
                 if item.tenant_id == tenant:
-                    del collection[key]
-        for key, row in list(dict.items(state["episodes"])):
-            if row.get("status") == "erased":
+                    retained[tenant, name, key] = collection.pop(key)
+
+        def refresh_attribution(key, row):
+            data = row.get("failure_attribution")
+            if not data:
                 self.attributions.pop(key, None)
-                refreshed_origins.pop((tenant, "episodes", key), None)
-                field_snapshots.pop((tenant, "episodes", key), None)
-                continue
-            origin = _origin_of(row)
-            existing = retained.get(key)
-            if (
-                origin is not None
-                and isinstance(existing, Trajectory)
-                and refreshed_origins.get((tenant, "episodes", key)) is origin
-                and not (isinstance(existing._native, _CowDict) and existing._native._dirty)
-            ):
-                self.trajectories[key] = existing
-                continue
-            row = state["episodes"][key]
-            item = retain(Trajectory.from_record(row, _cow=True))
-            self.trajectories[key] = item
-            attribution = row.get("failure_attribution")
-            if attribution:
-                if key in self.attributions:
-                    existing_attr = self.attributions[key]
-                    for name, value in attribution.items():
-                        setattr(existing_attr, name, copy.deepcopy(value))
+                return None
+            if key in self.attributions:
+                for field_name, value in data.items():
+                    setattr(self.attributions[key], field_name, copy.deepcopy(value))
+            else:
+                self.attributions[key] = FailureAttribution.from_dict(data)
+            attr = self.attributions[key]
+            return attr.trajectory_id, attr.signature, attr.cause, tuple(attr.evidence), attr.confidence
+
+        # Reads can reuse untouched objects. An explicit reload must discard client-side edits.
+        stale = {ref for ref in baselines if ref[0] == tenant and baselines[ref]}
+        artifact_models = {"lesson": Lesson, "procedure": Procedure}
+        for name in ("episodes", "artifacts"):
+            rows = state[name]
+            for key, row in dict.items(rows):
+                model = Trajectory if name == "episodes" else artifact_models.get(row.get("kind"))
+                if model is None or row.get("erased") or row.get("status") == "erased":
+                    continue
+                ref = tenant, name, key
+                stale.discard(ref)
+                existing = retained.get(ref)
+                origin = rows._origin.get(key) if isinstance(rows, _CowDict) else None
+                if isinstance(row, _CowDict):
+                    origin = None if row._dirty else row._origin
+                elif origin is not row:
+                    origin = None
+                if (not reload and origin is not None and type(existing) is model
+                        and origins.get(ref) is origin and not getattr(existing._native, "_dirty", False)):
+                    models[model][key] = existing
+                    continue
+
+                row = rows[key]
+                item = model.from_record(row, _cow=True)
+                if type(existing) is model:
+                    for entry in fields(item):
+                        setattr(existing, entry.name, getattr(item, entry.name))
+                    item = existing
+                models[model][key] = item
+                attr = refresh_attribution(key, row) if model is Trajectory else None
+                baselines[ref] = origin if origin is not None else copy.deepcopy(row)
+                if origin is None:
+                    origins.pop(ref, None)
+                    snapshots.pop(ref, None)
                 else:
-                    self.attributions[key] = FailureAttribution.from_dict(attribution)
-            else:
-                self.attributions.pop(key, None)
-            baselines[(tenant, "episodes", key)] = origin if origin is not None else copy.deepcopy(row)
-            if origin is not None:
-                refreshed_origins[(tenant, "episodes", key)] = origin
-                field_snapshots[(tenant, "episodes", key)] = _snapshot_fields(item, self.attributions.get(key))
-            else:
-                refreshed_origins.pop((tenant, "episodes", key), None)
-                field_snapshots.pop((tenant, "episodes", key), None)
-        for key, row in list(dict.items(state["artifacts"])):
-            if row.get("erased") or row.get("kind") not in {"lesson", "procedure"}:
-                refreshed_origins.pop((tenant, "artifacts", key), None)
-                field_snapshots.pop((tenant, "artifacts", key), None)
-                continue
-            model = Lesson if row["kind"] == "lesson" else Procedure
-            origin = _origin_of(row)
-            existing = retained.get(key)
-            if (
-                origin is not None
-                and type(existing) is model
-                and refreshed_origins.get((tenant, "artifacts", key)) is origin
-                and not (isinstance(existing._native, _CowDict) and existing._native._dirty)
-            ):
-                (self.lessons if model is Lesson else self.procedures)[key] = existing
-                continue
-            row = state["artifacts"][key]
-            item = retain(model.from_record(row, _cow=True))
-            (self.lessons if model is Lesson else self.procedures)[key] = item
-            baselines[(tenant, "artifacts", key)] = origin if origin is not None else copy.deepcopy(row)
-            if origin is not None:
-                refreshed_origins[(tenant, "artifacts", key)] = origin
-                field_snapshots[(tenant, "artifacts", key)] = _snapshot_fields(item)
-            else:
-                refreshed_origins.pop((tenant, "artifacts", key), None)
-                field_snapshots.pop((tenant, "artifacts", key), None)
-        self._baselines = baselines
-        self._refreshed_origins = refreshed_origins
-        self._field_snapshots = field_snapshots
+                    origins[ref] = origin
+                    snapshots[ref] = tuple(getattr(item, f.name) for f in fields(item) if f.name != "_native"), attr
+
+        for ref in stale:
+            # Keep only an empty baseline to prevent stale clients re-inserting removed IDs.
+            baselines[ref] = {}
+            origins.pop(ref, None)
+            snapshots.pop(ref, None)
+            if ref[1] == "episodes":
+                self.attributions.pop(ref[2], None)
+        self._baselines, self._refreshed_origins, self._field_snapshots = baselines, origins, snapshots
 
     def _view_mark(self, tenant: str, state: dict) -> tuple | None:
         """Identify an edit-free compatibility view: its collections plus the global edit count.
@@ -554,7 +523,7 @@ class LearningSystem:
         from mnemosyne.experience.writer import LearningWriter
         writer = LearningWriter(self.engine)
         for tenant in tenants:
-            self._refresh(tenant, writer.read(tenant))
+            self._refresh(tenant, writer.read(tenant), reload=True)
 
     def import_legacy(self, payload: dict, tenants: list[str] | None = None) -> list[str]:
         """Consume pre-native side-state through the same guarded migration path."""

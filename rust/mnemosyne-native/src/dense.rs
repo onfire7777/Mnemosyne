@@ -24,34 +24,83 @@
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::types::{PyFloat, PyList};
 use rayon::prelude::*;
 
-/// CPython 3.12 `sum()` float fast path (Neumaier) over any f64 stream —
-/// the single summation core shared by the slice and packed-bytes cosines,
-/// and reused by `hashing`'s sum-of-squares norm (crate-internal).
-/// Monomorphized per call site; the float ops and their order are identical.
-pub(crate) fn neumaier_sum(mut prods: impl Iterator<Item = f64>) -> f64 {
-    let Some(first) = prods.next() else {
-        // Empty zip: pure sum() returns int 0 => the bits of +0.0.
-        return 0.0;
-    };
-    let mut f = 0.0f64 + first; // PyNumber_Add(int 0, first): exact, -0.0 -> +0.0
-    let mut c = 0.0f64;
-    for x in prods {
-        let t = f + x;
-        if f.abs() >= x.abs() {
-            c += (f - t) + x;
-        } else {
-            c += (x - t) + f;
+/// Only exact floats can be shared between detached vector snapshots.
+#[pyfunction]
+pub fn plain_floats(values: &Bound<'_, PyList>) -> bool {
+    values.iter().all(|v| v.is_exact_instance_of::<PyFloat>())
+}
+
+/// Normalize an owned copy of the clipped provider output. Delegate extreme
+/// magnitudes to the Python rescaling path shared by both runtimes.
+#[pyfunction]
+pub fn unit_vector(mut values: Vec<f64>) -> Option<Vec<f64>> {
+    let norm = cosine_seq(&values, &values).sqrt();
+    if !(1e-150..f64::INFINITY).contains(&norm) {
+        return None;
+    }
+    for x in &mut values {
+        *x /= norm;
+    }
+    Some(values)
+}
+
+/// Linear-time order statistic. Any non-plain or non-finite score requires
+/// Python's validation path, even if the score would lie outside the quantile.
+#[pyfunction]
+pub fn conformal_score(values: &Bound<'_, PyList>, index: usize) -> Option<f64> {
+    let mut scores = Vec::with_capacity(values.len());
+    for value in values.iter() {
+        let score = value.cast_exact::<PyFloat>().ok()?.value();
+        if !score.is_finite() {
+            return None;
         }
-        f = t;
+        scores.push(score);
     }
-    // CPython: `if (c && isfinite(c))` — skip zero (avoid losing a -0.0
-    // result's sign) and non-finite compensation (avoid inf-inf => NaN).
-    if c != 0.0 && c.is_finite() {
-        f += c;
+    if index >= scores.len() {
+        return None;
     }
-    f
+    let score = *scores.select_nth_unstable_by(index, f64::total_cmp).1;
+    Some(if score <= 0.0 { 0.0 } else { score.min(1.0) })
+}
+
+/// CPython 3.12 sum() compensation, shared by dense and interleaved sparse dots.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CompensatedSum {
+    sum: f64,
+    correction: f64,
+}
+
+impl CompensatedSum {
+    #[inline]
+    pub(crate) fn add(&mut self, x: f64) {
+        let t = self.sum + x;
+        self.correction += if self.sum.abs() >= x.abs() {
+            (self.sum - t) + x
+        } else {
+            (x - t) + self.sum
+        };
+        self.sum = t;
+    }
+
+    #[inline]
+    pub(crate) fn total(self) -> f64 {
+        if self.correction != 0.0 && self.correction.is_finite() {
+            self.sum + self.correction
+        } else {
+            self.sum
+        }
+    }
+}
+
+pub(crate) fn neumaier_sum(prods: impl Iterator<Item = f64>) -> f64 {
+    let mut sum = CompensatedSum::default();
+    for x in prods {
+        sum.add(x);
+    }
+    sum.total()
 }
 
 /// Scalar sequential kernel shared by `cosine`, `dense_scan`, and the MMR

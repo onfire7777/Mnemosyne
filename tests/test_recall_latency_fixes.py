@@ -11,7 +11,6 @@ from mnemosyne.cid_lists import CidList
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.experience.writer import LearningWriter
 from mnemosyne.hosts.query_embedding import ScopedQueryEmbeddingProvider
-from mnemosyne.models import Evidence, Hit, Relation
 from mnemosyne.passages import PassageGraph, PassageIndex
 from mnemosyne.policy import OperatingPolicy
 from mnemosyne.retrieval import _evidence_sources_readable
@@ -25,6 +24,7 @@ from mnemosyne.text import (
     lexical_score,
     tokenize,
 )
+from tests.records import sample_hit, seed_evidence, seed_relation
 
 
 def test_separator_only_non_ascii_exact_parity():
@@ -53,26 +53,14 @@ def test_separator_only_non_ascii_exact_parity():
 def test_fts_trigger_skips_metadata_only_record_access(tmp_path):
     eng = SqliteEngine(tmp_path / "store")
     try:
-        cid = eng.append_evidence(
-            Evidence(
-                tenant_id="t1",
-                user_id="u1",
-                actor="user",
-                source_type="note",
-                content="quantum memory latency optimization benchmark",
-            )
+        cid = seed_evidence(
+            eng, "t1", "u1", "quantum memory latency optimization benchmark",
+            source_type="note",
         )
         conn = eng._connect("t1")
         changes_before = conn.total_changes
-        hit = Hit(
-            id=cid,
-            kind="evidence",
-            tenant_id="t1",
-            branch="main",
-            text="quantum memory latency optimization benchmark",
-            score=1.0,
-            channel="lexical",
-            provenance=[cid],
+        hit = sample_hit(
+            cid, "quantum memory latency optimization benchmark", 1.0, tenant_id="t1", provenance=[cid],
         )
         eng._record_retrieval_access([hit])
         changes_after = conn.total_changes
@@ -88,39 +76,14 @@ def test_fts_trigger_skips_metadata_only_record_access(tmp_path):
 def test_graph_oracle_reuses_on_lifecycle_update_and_invalidates_on_custody_change(tmp_path):
     eng = SqliteEngine(tmp_path / "store")
     try:
-        cid = eng.append_evidence(
-            Evidence(
-                tenant_id="t1",
-                user_id="u1",
-                actor="user",
-                source_type="note",
-                content="apollo connects to artemis",
-            )
-        )
-        eng.add_relation(
-            Relation(
-                tenant_id="t1",
-                source="apollo",
-                predicate="connects_to",
-                target="artemis",
-                source_evidence_cids=[cid],
-            )
-        )
+        cid = seed_evidence(eng, "t1", "u1", "apollo connects to artemis", source_type="note")
+        seed_relation(eng, "t1", "apollo", "connects_to", "artemis", source_evidence_cids=[cid])
         oracle_1 = eng._graph_oracle("t1", "main", {"tenant_id": "t1"})
         rel = next(iter(oracle_1.relations.values()))
         assert type(rel.source_evidence_cids) is CidList
 
         # Lifecycle-only metadata write (_record_retrieval_access) keeps memoized graph oracle.
-        hit = Hit(
-            id=cid,
-            kind="evidence",
-            tenant_id="t1",
-            branch="main",
-            text="apollo connects to artemis",
-            score=1.0,
-            channel="lexical",
-            provenance=[cid],
-        )
+        hit = sample_hit(cid, "apollo connects to artemis", 1.0, tenant_id="t1", provenance=[cid])
         eng._record_retrieval_access([hit])
         oracle_2 = eng._graph_oracle("t1", "main", {"tenant_id": "t1"})
         assert oracle_2 is oracle_1
@@ -243,15 +206,7 @@ def test_passage_graph_lazy_stats_materializes_on_demand():
 
 def test_readonly_custody_honors_monkeypatched_get_evidence_and_empty_policy():
     eng = LocalMemoryEngine()
-    cid = eng.append_evidence(
-        Evidence(
-            tenant_id="t1",
-            user_id="u1",
-            actor="user",
-            source_type="note",
-            content="visible note",
-        )
-    )
+    cid = seed_evidence(eng, "t1", "u1", "visible note", source_type="note")
     called = 0
     orig = eng.get_evidence
 

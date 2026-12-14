@@ -41,7 +41,6 @@ from mnemosyne.learning import (
     Procedure,
     Trajectory,
 )
-from mnemosyne.models import Assertion, Evidence
 from mnemosyne.parametric import (
     CommandParametricTrainer,
     ParametricArtifact,
@@ -68,6 +67,7 @@ from mnemosyne.self_optimization import (
     validate_policy_ops_bundle,
     within_invariant_rails,
 )
+from tests.records import seed_assertion, seed_evidence
 
 TENANT = "tenant-parity"
 
@@ -409,29 +409,14 @@ def test_hot_loop_verify_emits_candidate_lesson_without_promoting() -> None:
 
 def _replay_engine() -> LocalMemoryEngine:
     engine = LocalMemoryEngine()
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id="user-parity",
-            actor="user",
-            source_type="seed",
-            content="Self optimization stays inside immutable rails.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    cid = seed_evidence(
+        engine, TENANT, "user-parity", "Self optimization stays inside immutable rails.",
+        source_type="seed", trust_tier=0, access_policy={"tenant": TENANT},
     )
-    engine.upsert_assertion(
-        Assertion(
-            tenant_id=TENANT,
-            subject="self optimization",
-            predicate="stays inside",
-            object="immutable rails",
-            confidence=0.95,
-            source_evidence_cids=[cid],
-            status="active",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    seed_assertion(
+        engine, TENANT, "self optimization", "stays inside", "immutable rails",
+        confidence=0.95, source_evidence_cids=[cid], status="active", trust_tier=0,
+        access_policy={"tenant": TENANT},
     )
     return engine
 

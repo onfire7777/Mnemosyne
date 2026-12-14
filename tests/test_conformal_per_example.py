@@ -18,6 +18,7 @@ from mnemosyne.calibration import (
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.models import Hit
 from mnemosyne.postgres_engine import PostgresEngine
+from tests.records import sample_hit
 
 
 def _hit(
@@ -54,14 +55,8 @@ def test_example_confidence_prefers_metadata_over_score() -> None:
 
 
 def test_example_confidence_rejects_nan_and_inf() -> None:
-    hit = Hit(
-        id="n",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text="n",
-        score=0.3,
-        channel="dense",
+    hit = sample_hit(
+        "n", "n", 0.3, channel="dense",
         metadata={"confidence": float("nan"), "calibrated_confidence": float("inf")},
     )
     # Non-finite metadata skipped → fall through to finite score.
@@ -102,15 +97,8 @@ def test_example_confidence_ignores_untrusted_calibrated_alias() -> None:
         },
     )
     assert example_confidence_from_hit(hit) == 0.1  # falls back to score
-    hit2 = Hit(
-        id="y",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text="y",
-        score=0.1,
-        channel="dense",
-        metadata={"confidence": 0.4, "calibrated_confidence": 0.99},
+    hit2 = sample_hit(
+        "y", "y", 0.1, channel="dense", metadata={"confidence": 0.4, "calibrated_confidence": 0.99},
     )
     assert example_confidence_from_hit(hit2) == 0.4  # trusted confidence wins
 

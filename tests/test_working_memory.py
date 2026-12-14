@@ -332,6 +332,7 @@ def test_working_effective_security_envelope_and_audit_digest_are_derived() -> N
     assert audit["diff"]["working_item_digest"]
     assert audit["diff"]["task_id"] == item.task_id
     assert audit["diff"]["kind"] == item.kind
+    assert audit["diff"]["deadline"] == audit["diff"]["expires_at"] == item.expires_at.isoformat()
 
 
 def test_working_list_orders_created_descending_then_item_id() -> None:
@@ -657,6 +658,50 @@ def test_hard_delete_removes_working_digest_from_retained_audit_custody() -> Non
     assert evidence_id not in str(engine.audit_log)
 
 
+def test_working_item_cannot_override_store_trust_ceiling():
+    engine = LocalMemoryEngine()
+    item = _item(_evidence(engine), trust_tier=5)
+    with pytest.raises(PermissionError, match="trust ceiling"):
+        engine.put_working(item)
+    assert not engine.working_memory
+    assert all(row["op"] != "put_working" for row in engine.audit_log)
+
+
+@pytest.mark.parametrize("operation", ["touch", "replace"])
+def test_failed_working_edit_rolls_back_all_side_effects_and_can_retry(monkeypatch, operation):
+    engine = LocalMemoryEngine()
+    source = _evidence(engine)
+    old = _put(engine, evidence_id=source)
+    _put(engine, evidence_id=source, item_id="extra", kind="tool_result")
+    new = _item(source, item_id="next")
+
+    def edit():
+        if operation == "touch":
+            return engine.touch_working(TENANT, SESSION, old.item_id, accessed_at=CREATED_AT, salience=0.9)
+        return engine.replace_working(new, supersedes_item_id=old.item_id, max_working_items_per_session=1)
+
+    def snapshot():
+        return [row.to_dict() for row in engine.working_memory.values()], copy.deepcopy(engine.audit_log), engine._store_version
+
+    before = snapshot()
+    with monkeypatch.context() as patch:
+        def fail():
+            raise OSError("disk full")
+        patch.setattr(engine, "_persist", fail)
+        with pytest.raises(OSError, match="disk full"):
+            edit()
+    assert snapshot() == before
+    assert "supersedes" not in new.metadata
+    result = edit()
+    if operation == "touch":
+        assert result.access_count == 1 and result.salience == 0.9
+    else:
+        rows = {row.item_id: row for row in engine.working_memory.values()}
+        assert rows[old.item_id].superseded_by == new.item_id
+        assert rows["extra"].metadata["evicted"] is True
+        assert result == new.item_id and new.metadata["supersedes"] == [old.item_id]
+
+
 def test_put_rolls_back_when_audit_or_persistence_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     engine = LocalMemoryEngine()
     item = _item(_evidence(engine))
@@ -685,33 +730,64 @@ def test_put_rolls_back_when_audit_or_persistence_fails(monkeypatch: pytest.Monk
     assert engine.put_working(item) == item.item_id
 
 
+def test_batch_expiry_validates_the_ledger_once_and_rejects_a_late_collision():
+    class Ledger(list):
+        scans = 0
+
+        def __iter__(self):
+            self.scans += 1
+            return super().__iter__()
+
+    engine = LocalMemoryEngine()
+    items = [_put(engine, item_id=f"step-{index:02}") for index in range(12)]
+    engine.audit_log = Ledger(engine.audit_log)
+    assert engine.expire_working(TENANT, expired_at=EXPIRES_AT) == items
+    assert engine.audit_log.scans <= 1
+    assert [row["target_id"] for row in engine.audit_log if row["op"] == "expire_working"] == [
+        item.item_id for item in items
+    ]
+
+    # Replay an incomplete import in which only the last expiry receipt survived.
+    engine.audit_log[:] = [engine.audit_log[-1]]
+    engine.working_memory.update({(TENANT, SESSION, item.item_id): item for item in items})
+    with pytest.raises(ValueError, match="existing audit"):
+        engine.expire_working(TENANT, expired_at=EXPIRES_AT)
+    assert len(engine.audit_log) == 1
+    assert all(row.status == "active" for row in engine.working_memory.values())
+
+
 def test_expiry_batch_rolls_back_when_audit_or_persistence_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     engine = LocalMemoryEngine()
     for item_id in ("a", "b", "c"):
         _put(engine, item_id=item_id)
-    before = (copy.deepcopy(engine.working_memory), copy.deepcopy(engine.audit_log), engine._store_version)
+
+    def state():
+        # Dataclass equality deliberately excludes status and expiry timestamps.
+        return [item.to_dict() for item in engine.working_memory.values()], engine.audit_log, engine._store_version
+
+    before = copy.deepcopy(state())
     original_audit = engine._audit
     calls = 0
 
-    def fail_second_expiry(*args: Any, **kwargs: Any) -> None:
+    def fail_second_expiry(tenant_id, actor, op, *args, **kwargs):
         nonlocal calls
-        if args[2] == "expire_working":
+        if op == "expire_working":
             calls += 1
             if calls == 2:
                 raise RuntimeError("audit unavailable")
-        original_audit(*args, **kwargs)
+        return original_audit(tenant_id, actor, op, *args, **kwargs)
 
     monkeypatch.setattr(engine, "_audit", fail_second_expiry)
     with pytest.raises(RuntimeError, match="audit unavailable"):
         engine.expire_working(TENANT, expired_at=EXPIRES_AT)
-    assert (engine.working_memory, engine.audit_log, engine._store_version) == before
+    assert state() == before
 
     monkeypatch.setattr(engine, "_audit", original_audit)
     original_persist = engine._persist
     monkeypatch.setattr(engine, "_persist", lambda: (_ for _ in ()).throw(OSError("store unavailable")))
     with pytest.raises(OSError, match="store unavailable"):
         engine.expire_working(TENANT, expired_at=EXPIRES_AT)
-    assert (engine.working_memory, engine.audit_log, engine._store_version) == before
+    assert state() == before
     monkeypatch.setattr(engine, "_persist", original_persist)
     assert [row.item_id for row in engine.expire_working(TENANT, expired_at=EXPIRES_AT)] == ["a", "b", "c"]
 
@@ -733,3 +809,27 @@ def test_explicit_promotion_requires_gate_and_tainted_content_cannot_authorize_i
     assert engine.assertions == {}
     assert is_write_tainted(item.capability_tags)
     assert engine.get_working(TENANT, SESSION, item.item_id, as_of=CREATED_AT) is not None
+
+
+def test_compaction_preserves_the_expiry_receipt_and_next_active_item(tmp_path):
+    from mnemosyne.cli import compact_local_store
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    engine = SqliteEngine(tmp_path)
+    now = datetime.now(UTC)
+    try:
+        _put(engine, created_at=now - timedelta(days=9), expires_at=now - timedelta(days=8))
+        current = _put(engine, item_id="current", created_at=now, expires_at=now + timedelta(days=1))
+        path = engine._tenant_db_path(TENANT)
+        assert compact_local_store(path, dry_run=True)["estimates"]["working_memory"]["expired_rows_to_delete"] == 1
+        for expected in (1, 0):
+            report = compact_local_store(path, backup=False)
+            assert report["stats"]["working_memory"]["deleted_rows"] == expected
+            conn = engine._connect(TENANT)
+            assert [r[0] for r in conn.execute("SELECT item_id FROM working_memory")] == [current.item_id]
+            assert [r[0] for r in conn.execute(
+                "SELECT json_extract(record,'$.op') FROM audit_log "
+                "WHERE json_extract(record,'$.target_id')='item-a' ORDER BY seq"
+            )] == ["put_working", "expire_working"]
+    finally:
+        engine.close()

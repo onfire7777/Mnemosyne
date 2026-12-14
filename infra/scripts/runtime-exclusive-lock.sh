@@ -732,18 +732,32 @@ def run_child(command, child_holder, received_signal, forward, state):
         raise LockFailure
     child_holder[0] = child
     try:
-        signal_deadline = None
+        signal_deadline = drain_deadline = None
         signal_escalated = False
         if received_signal[0] is not None:
             forward(received_signal[0], None)
             signal_deadline = time.monotonic() + SIGNAL_EXIT_WAIT_SECONDS
+        # Keep the leader unreaped to pin the group ID. A signalled shell can
+        # exit before its children, so the cancellation deadline covers both.
         while True:
             members = process_group_snapshot(child.pid)
-            leader_state = members.get(child.pid)
-            if leader_state is None:
+            if child.pid not in members:
                 raise ChildStateUncertain
-            if leader_state.startswith("Z"):
-                break
+            exited = members[child.pid].startswith("Z")
+            if exited and len(members) == 1:
+                previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, HANDLED_SIGNALS)
+                try:
+                    members = process_group_snapshot(child.pid)
+                    if not members.get(child.pid, "").startswith("Z"):
+                        raise ChildStateUncertain
+                    if len(members) == 1:
+                        child_holder[0] = None
+                        return_code = child.wait()
+                        if process_group_exists(child.pid):
+                            raise ChildStateUncertain
+                        break
+                finally:
+                    signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
             if received_signal[0] is not None:
                 now = time.monotonic()
                 if signal_deadline is None:
@@ -759,32 +773,13 @@ def run_child(command, child_holder, received_signal, forward, state):
                         raise ChildStateUncertain
                     signal_escalated = True
                     signal_deadline = now + SIGNAL_EXIT_WAIT_SECONDS
+            elif exited:
+                now = time.monotonic()
+                if drain_deadline is None:
+                    drain_deadline = now + GROUP_DRAIN_WAIT_SECONDS
+                if now >= drain_deadline:
+                    raise ChildStateUncertain
             time.sleep(0.05)
-        drain_deadline = time.monotonic() + GROUP_DRAIN_WAIT_SECONDS
-        while True:
-            members = process_group_snapshot(child.pid)
-            if any(pid != child.pid for pid in members):
-                if time.monotonic() >= drain_deadline:
-                    raise ChildStateUncertain
-                time.sleep(0.05)
-                continue
-            previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, HANDLED_SIGNALS)
-            try:
-                members = process_group_snapshot(child.pid)
-                retry_drain = any(pid != child.pid for pid in members)
-                if not members.get(child.pid, "").startswith("Z"):
-                    raise ChildStateUncertain
-                if not retry_drain:
-                    child_holder[0] = None
-                    return_code = child.wait()
-                    if process_group_exists(child.pid):
-                        raise ChildStateUncertain
-            finally:
-                signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
-            if not retry_drain:
-                break
-            if time.monotonic() >= drain_deadline:
-                raise ChildStateUncertain
     except OSError:
         raise ChildStateUncertain
     return return_code, received_signal[0]

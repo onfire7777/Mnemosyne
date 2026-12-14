@@ -272,3 +272,55 @@ def test_claude_subagent_start_gets_memory_for_its_task_without_capture(tmp_path
 
     from integrations.codex.install import claude_hook_entries
     assert {"PostToolUseFailure", "SubagentStart"} <= set(claude_hook_entries(Path("/hook.py")))
+
+
+def test_handoff_zero_tail_does_not_enclose_the_entire_reply(runtime):
+    _alpha(runtime)
+    row = runtime.last_session_handoff("t", "u", "next", "/work/alpha", tail_bytes=0)
+    assert row["assistant_tail"] == "" and len(row["user_prompts"]) == 2
+    assert all(runtime.engine.get_evidence("t", cid).actor == "user" for cid in row["source_cids"])
+    assert runtime.last_session_handoff("t", "u", "next", "/work/alpha", max_prompts=0, tail_bytes=0) is None
+
+
+def test_handoff_does_not_turn_a_shared_reference_into_another_users_prompt(runtime):
+    from mnemosyne.models import Evidence
+
+    _turn(runtime, "desk", "Continue the lamp project", "Select the bulb type")
+    cid = runtime.engine.append_evidence(Evidence(
+        "t", "other", "user", "learning_turn", "Unrelated shared note", trust_tier=1, session_id="desk",
+    ))
+    state = runtime.writer.read("t")
+    episode, = state["episodes"].values()
+    episode["source_cids"].append(cid)
+    row = runtime.last_session_handoff("t", "u", "next", "/work/alpha", state=state)
+    assert row["user_prompts"] == ["Continue the lamp project"]
+    assert cid not in row["source_cids"]
+
+
+def test_follow_up_does_not_expand_from_retired_personal_context(runtime):
+    _turn(runtime, "desk", "Could you help me plan a surprise for Maya?", "Of course.")
+    state = runtime.writer.read("t")
+    query = "When is her birthday?"
+    assert runtime._followup_names(state, "u", "desk", query) == ["Maya"]
+    episode, = state["episodes"].values()
+    source = next(cid for cid in episode["source_cids"] if runtime.engine.get_evidence("t", cid).actor == "user")
+    assert runtime.engine.retire_evidence("t", source)
+    assert runtime._followup_names(state, "u", "desk", query) == []
+
+
+def test_retired_handoff_between_recall_and_delivery_is_omitted(runtime, monkeypatch):
+    _alpha(runtime)
+    original = runtime.last_session_handoff
+    retired = []
+
+    def retire_before_delivery(*args, **kwargs):
+        result = original(*args, **kwargs)
+        retired.extend(result["source_cids"])
+        assert runtime.engine.retire_evidence("t", retired[-1])
+        return result
+
+    monkeypatch.setattr(runtime, "last_session_handoff", retire_before_delivery)
+    out = runtime.prepare_context("t", "u", "next", "Let's continue where we left off.", workspace="/work/alpha")
+    assert retired and "last_session" not in out
+    receipt = runtime.writer.read("t")["receipts"][out["receipt_id"]]
+    assert retired[-1] not in receipt["source_cids"]

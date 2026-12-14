@@ -185,8 +185,9 @@ def test_graph_cache_key_is_versioned():
     import json
     from hashlib import sha256
 
-    legacy = sha256(json.dumps(["pepper"], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    assert graph_ppr_seed_hash({"pepper"}) != legacy
+    payload = json.dumps(["pepper"], sort_keys=True, separators=(",", ":")).encode()
+    for version in (b"", b"graph_ppr:v2:"):  # both versions ranked raw masked endpoints
+        assert graph_ppr_seed_hash({"pepper"}) != sha256(version + payload).hexdigest()
 
 
 def _passage_engine(texts):

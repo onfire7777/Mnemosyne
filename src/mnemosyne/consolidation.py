@@ -18,10 +18,11 @@ from graphlib import TopologicalSorter
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Protocol, Sequence
-from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
+from uuid import NAMESPACE_URL, uuid4, uuid5
 from weakref import WeakKeyDictionary
 
 from mnemosyne._file_lock import exclusive_file_lock
+from mnemosyne.access_policy import allowed_owner_ids as _allowed_owner_ids
 from mnemosyne.access_policy import expiry_deadline, may_read_item, merge_access_policies, validate_access_policy
 from mnemosyne.assertion_semantics import tenant_fact_holds
 from mnemosyne.cid_lists import CidList, evidence_caching_safe, evidence_epoch, intern_cids
@@ -37,6 +38,7 @@ from mnemosyne.gate import (
     evaluate_fact_external_corroboration,
     sweep_stale_canaries,
 )
+from mnemosyne.ids import stable_uuid as _pg_stable_uuid
 from mnemosyne.learning import Lesson, Procedure
 from mnemosyne.lifecycle import FidelityTier, LifecycleState, apply_rehearsal_schedule, demotion_decision
 from mnemosyne.models import OPERATIONAL_SOURCE_TYPES, Assertion, Contradiction, Evidence, Hit, Relation, parse_dt, utc_now
@@ -44,11 +46,16 @@ from mnemosyne.policy import OperatingPolicy, validate_cadence_tier
 from mnemosyne.privacy import detect_pii_tags, redact_pii_text
 from mnemosyne.retrieval import (
     HashingEmbeddingProvider, derived_source_cids, embedding_space_id, embeddings_writable,
-    is_retired_summary_metadata,
+    is_retired_summary_metadata, source_embedding_partition,
 )
 from mnemosyne.security import SecurityPolicy, TrustTier
 from mnemosyne.standing import standing_from_authority_state
-from mnemosyne.text import hashing_embedding, tokenize
+from mnemosyne._callables import accepts_keywords
+from mnemosyne.retrieval_maintenance import (
+    DEFAULT_EMBED_BATCH_SIZE as DEFAULT_EMBED_BATCH_SIZE,
+    _embed_batch_size, _embed_chunk, maintain_retrieval_index,
+)
+from mnemosyne.text import _hashing_vector, tokenize
 from mnemosyne.user_model import LatentUserProfile, UserModel
 
 CONSOLIDATE_EVIDENCE_JOB = "consolidate_evidence"
@@ -73,7 +80,6 @@ DEFAULT_CONSOLIDATION_PASSES = [
 # Jobs the runtime queues by itself (not an explicit summary request); one row never gets a gist.
 _AUTOMATIC_TRIGGERS = frozenset({"ingest", "media_extract", "capture_batch", "projection_recompute"})
 REPLAY_PRIORITY_FACTORS = ("importance", "novelty", "surprise", "reward")
-DEFAULT_EMBED_BATCH_SIZE = 32
 PROVIDER_PROPOSAL_SOURCE_TYPE = "provider-proposal"
 _PROVIDER_PROPOSAL_VERSION = 1
 _PROVIDER_PROPOSAL_MAX_STRING_CHARS = 1024
@@ -93,48 +99,16 @@ def _stable_summary_relation_id(
     return str(uuid5(NAMESPACE_URL, f"mnemosyne:summary-relation:{digest}"))
 
 
-def _embed_batch_size() -> int:
-    """Chunk size for the embedder pass, from MNEMOSYNE_EMBED_BATCH_SIZE.
-
-    Invalid or non-positive values fall back to the shipped default; chunk
-    size only shapes transport batching, never the resulting vectors.
-    """
-    raw = os.environ.get("MNEMOSYNE_EMBED_BATCH_SIZE", "").strip()
-    if not raw:
-        return DEFAULT_EMBED_BATCH_SIZE
-    try:
-        value = int(raw)
-    except ValueError:
-        return DEFAULT_EMBED_BATCH_SIZE
-    return value if value > 0 else DEFAULT_EMBED_BATCH_SIZE
-
-
 def embed_texts_batched(
     provider: Any,
     texts: Sequence[str],
     *,
     batch_size: int | None = None,
 ) -> list[list[float]]:
-    """Embed ``texts`` in order, chunked so batch-capable providers get one call per chunk.
-
-    Providers exposing ``embed_many`` (e.g. ``HttpEmbeddingProvider``) receive
-    each chunk whole; others fall back to per-item ``embed``. Both paths are
-    order-preserving and must produce vectors identical to sequential
-    ``embed`` calls — chunking is purely a transport optimization.
-    """
+    """Embed ordered chunks, falling back to per-item calls for simple providers."""
     size = batch_size if batch_size is not None and batch_size > 0 else _embed_batch_size()
-    embed_many = getattr(provider, "embed_many", None)
-    vectors: list[list[float]] = []
-    for start in range(0, len(texts), size):
-        chunk = list(texts[start : start + size])
-        if callable(embed_many):
-            batch = list(embed_many(chunk))
-            if len(batch) != len(chunk):
-                raise ValueError("embed_many must return exactly one vector per input text")
-            vectors.extend(batch)
-        else:
-            vectors.extend(provider.embed(text) for text in chunk)
-    return vectors
+    return [vec for start in range(0, len(texts), size)
+            for vec in _embed_chunk(provider, list(texts[start:start + size]))]
 
 
 def _summary_source_fingerprint(source_cids: Sequence[str], *, level: int = 1) -> str:
@@ -264,20 +238,6 @@ def _policy_max_sensitivity(policy: Any) -> int:
     if raw is None:
         return 3
     return int(raw)
-
-
-def _pg_stable_uuid(kind: str, value: str) -> str:
-    try:
-        return str(UUID(value))
-    except (TypeError, ValueError, AttributeError):
-        return str(uuid5(NAMESPACE_URL, f"mnemosyne:{kind}:{value}"))
-
-
-def _allowed_owner_ids(owner_id: str) -> set[str]:
-    clean = str(owner_id or "").strip()
-    if not clean:
-        return set()
-    return {clean, _pg_stable_uuid("user", clean)}
 
 
 def _policy_principals(policy: Mapping[str, Any] | None) -> set[str]:
@@ -2595,7 +2555,7 @@ class ConsolidationWorker:
             LatentUserProfile(
                 tenant_id=tenant_id,
                 user_id=user_id,
-                embedding=hashing_embedding(summary),
+                embedding=_hashing_vector(summary, 256),
                 summary=summary,
             )
         )
@@ -3900,26 +3860,13 @@ class ConsolidationWorker:
                 access_policy=safe_policy,
             )
             upsert_assertion(updated_a, branch=branch)
-            if hasattr(self.engine, "connect") and hasattr(self.engine, "_set_tenant"):
-                db_tenant_id = _pg_stable_uuid("tenant", tenant_id)
-                with self.engine.connect() as conn:
-                    with conn.cursor() as cur:
-                        acquire_lock = getattr(self.engine, "_acquire_tenant_source_write_lock", None)
-                        if callable(acquire_lock):
-                            acquire_lock(cur, db_tenant_id)
-                        self.engine._set_tenant(cur, db_tenant_id)
-                        cur.execute(
-                            """
-                            UPDATE assertions
-                            SET valid_to = %s,
-                                superseded_by = %s
-                            WHERE tenant_id = %s
-                              AND branch = %s
-                              AND id = %s::uuid
-                              AND status = 'superseded'
-                            """,
-                            (sup_valid_to, b_id, db_tenant_id, branch, a_id),
-                        )
+            if hasattr(self.engine, "_tenant_cursor"):
+                with self.engine._tenant_cursor(tenant_id, write=True) as (cur, tenant):
+                    cur.execute(
+                        "UPDATE assertions SET valid_to = %s, superseded_by = %s WHERE tenant_id = %s "
+                        "AND branch = %s AND id = %s::uuid AND status = 'superseded'",
+                        (sup_valid_to, b_id, tenant, branch, a_id),
+                    )
             return True
 
         def _materialize_and_build_helpers() -> (
@@ -4235,32 +4182,17 @@ class ConsolidationWorker:
                 return
             except Exception:
                 return
-        if hasattr(self.engine, "connect") and hasattr(self.engine, "_set_tenant"):
+        if hasattr(self.engine, "_tenant_cursor"):
             try:
-                try:
-                    db_tenant_id = str(UUID(str(tenant_id)))
-                except (ValueError, TypeError, AttributeError):
-                    db_tenant_id = str(uuid5(NAMESPACE_URL, f"mnemosyne:tenant:{tenant_id}"))
-                with self.engine.connect() as conn:
-                    with conn.cursor() as cur:
-                        self.engine._set_tenant(cur, db_tenant_id)
-                        acquire_lock = getattr(self.engine, "_acquire_tenant_source_write_lock", None)
-                        if callable(acquire_lock):
-                            acquire_lock(cur, db_tenant_id)
-                        cur.execute(
-                            "UPDATE observations SET standing = %s "
-                            "WHERE tenant_id = %s::uuid AND branch = %s AND observation_id = %s",
-                            (
-                                float(reconciled.standing),
-                                db_tenant_id,
-                                branch,
-                                str(reconciled.observation_id),
-                            ),
-                        )
-                    conn.commit()
-                return
+                with self.engine._tenant_cursor(tenant_id, write=True) as (cur, tenant):
+                    cur.execute(
+                        "UPDATE observations SET standing = %s "
+                        "WHERE tenant_id = %s AND branch = %s AND observation_id = %s",
+                        (float(reconciled.standing), tenant, branch, str(reconciled.observation_id)),
+                    )
             except Exception:
                 return
+            return
         obs_store = getattr(self.engine, "observations", None)
         lock = getattr(self.engine, "_lock", None)
         if isinstance(obs_store, dict) and lock is not None:
@@ -4294,36 +4226,23 @@ class ConsolidationWorker:
         processed_cids: Sequence[str],
         payload: Mapping[str, Any],
     ) -> dict[str, Any] | None:
-        """Notify scoped mental models after consolidation (zero-cost when none exist)."""
-        list_mm = getattr(self.engine, "list_mental_model_records", None)
-        if not callable(list_mm):
-            return None
-        try:
-            existing = list_mm(tenant_id, branch)
-        except Exception:
-            return None
-        if not existing:
+        """Only explicit opt-in may send source text to a provider."""
+        if not callable(getattr(self.engine, "list_mental_model_records", None)):
             return None
         try:
             from mnemosyne.mental_model_refresh import trigger_on_consolidation
             from mnemosyne.mental_models import MentalModelService
 
-            service_or_engine: Any = self.engine
-            if self.grounded_provider_factory is not None:
-                service_or_engine = MentalModelService(
-                    self.engine,
-                    provider_factory=self.grounded_provider_factory,
-                )
-            return trigger_on_consolidation(
-                service_or_engine,
-                new_evidence_cids=list(processed_cids),
-                tenant_id=tenant_id,
+            report = trigger_on_consolidation(
+                MentalModelService(self.engine, self.grounded_provider_factory),
+                new_evidence_cids=processed_cids, tenant_id=tenant_id, branch=branch,
                 user_id=str(payload["user_id"]) if payload.get("user_id") else None,
-                branch=branch,
-                refresh_now=bool(payload.get("refresh_mental_models", False)),
+                refresh_now=payload.get("refresh_mental_models") is True,
             )
+            return report if report["processed"] else None
         except Exception:
             return None
+
 
     def _run_summarizer_pass(
         self,
@@ -4770,8 +4689,6 @@ class ConsolidationWorker:
             # provider indexes in its own space, with maintenance's custody and partition rules.
             maintenance = None
             if user_id and type(provider) is not HashingEmbeddingProvider:
-                from mnemosyne.retrieval_maintenance import maintain_retrieval_index
-
                 maintenance = maintain_retrieval_index(self.engine, tenant_id, user_id, branch=branch)
             return {
                 "backend_supported": True,
@@ -4786,36 +4703,32 @@ class ConsolidationWorker:
         embedded_cids: list[str] = []
         failed_cids: list[str] = []
         already_embedded = 0
-        dims = self._embedding_dims()
-        pending: list[Evidence] = []
+        try:
+            dims = max(1, int(provider.dims))
+        except (TypeError, ValueError, OverflowError):
+            dims = 256
+        space = embedding_space_id(HashingEmbeddingProvider(dims=dims, name=provider.name))
+        compare_content = accepts_keywords(set_embedding, "_expected_content", explicit=True)
+        lookup = getattr(self.engine, "get_evidence", None)
+
+        def sources(ids):
+            return {cid: lookup(tenant_id, cid, branch) for cid in ids} if callable(lookup) else {}
+
         for item in evidence:
             if not item.cid:
                 continue
             if item.embedding is not None:
                 already_embedded += 1
                 continue
-            pending.append(item)
-        # The canonical per-item function is hashing_embedding(content, dims);
-        # HashingEmbeddingProvider.embed is exactly that call, so the chunked
-        # batch seam yields byte-identical vectors in evidence order.
-        hashing = HashingEmbeddingProvider(dims=dims)
-        vectors = embed_texts_batched(
-            hashing,
-            [item.content for item in pending],
-        )
-        for item, vector in zip(pending, vectors, strict=True):
-            updated = bool(
-                set_embedding(
-                    tenant_id,
-                    item.cid,
-                    vector,
-                    branch=branch,
-                    actor="consolidation",
-                    source="embedder",
-                    space=embedding_space_id(hashing),
-                )
-            )
-            if updated:
+            if item.tenant_id != tenant_id or source_embedding_partition(sources, row=item) == "none":
+                failed_cids.append(item.cid)
+                continue
+            # Storage already retains the vector. Build one at a time without
+            # keeping a second copy and the full evidence text in a shared cache.
+            vector = _hashing_vector(item.content, dims)
+            guard = {"_expected_content": item.content} if compare_content else {}
+            if set_embedding(tenant_id, item.cid, vector, branch=branch, actor="consolidation",
+                             source="embedder", space=space, **guard):
                 item.embedding = vector
                 embedded_cids.append(item.cid)
             else:
@@ -4830,16 +4743,6 @@ class ConsolidationWorker:
             "embedded_cids": embedded_cids,
             "failed_cids": failed_cids,
         }
-
-    def _embedding_dims(self) -> int:
-        adapters = getattr(self.engine, "adapters", None)
-        embedding = getattr(adapters, "embedding", None)
-        dims = getattr(embedding, "dims", 256)
-        try:
-            value = int(dims)
-        except (TypeError, ValueError):
-            value = 256
-        return max(value, 1)
 
     def _run_forgetter(
         self,

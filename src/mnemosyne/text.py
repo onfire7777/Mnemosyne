@@ -1,12 +1,8 @@
-"""Deterministic local retrieval primitives.
+"""Deterministic retrieval primitives with an optional native implementation.
 
-Dispatch layer (Phase-1 Task 6): each primitive routes through the native
-kernels in ``mnemosyne_native`` when the extension is importable, falling back
-to the pure-Python bodies (kept as ``_*_pure``) otherwise. ``MNEMOSYNE_PURE=1``
-forces the pure path at import time. The two paths are byte-parity-proven
-(tests/test_native_parity.py) on ASCII text, so dispatch is a pure speed
-decision — never a behavior decision. The native tokenizer is ASCII-only, so
-non-ASCII text always takes the pure path.
+Set ``MNEMOSYNE_PURE=1`` before importing to use Python throughout. Native text
+kernels receive ASCII only. Case folding and Latin accent removal can yield
+ASCII even for Unicode input, while other scripts keep Python's word boundaries.
 """
 
 from __future__ import annotations
@@ -20,7 +16,10 @@ from collections import Counter
 from collections.abc import Sequence
 from functools import lru_cache
 from hashlib import blake2b
+from operator import mul
 from typing import Callable, Iterable, Mapping
+
+from mnemosyne._measurements import finite_vector
 
 try:
     if os.environ.get("MNEMOSYNE_PURE") == "1":
@@ -79,97 +78,146 @@ def _sub_terms(token: str) -> list[str]:
     return terms
 
 
+_NON_ASCII_WORD = re.compile(r"[^\W\x00-\x7f]")
+_NON_ASCII = re.compile(r"[^\x00-\x7f]+")
+_TOKEN_MARK = re.compile(r"[\w:+./-]")
+_ASCII_PREFIX = re.compile(r"[\x00-\x7F]*")
+_ASCII_CHARS = frozenset(map(chr, range(128)))
+
+
+def _fold(text: str) -> str:
+    # Fold case and Latin accents. NFC recomposes everything else.
+    return unicodedata.normalize("NFC", _ACCENT_RE.sub("", unicodedata.normalize("NFD", text.casefold())))
+
+
 def _tokenize_pure(text: str) -> list[str]:
-    # Strip trailing/leading sentence punctuation so e.g. "instructions." matches
-    # the query "instructions", while keeping internal dots/hyphens/slashes that
-    # carry meaning (URLs, versions, hyphenated capability tags like "data-only").
+    return _tokens(text, TOKEN_RE) if text.isascii() else _tokens(_fold(text), _UNICODE_TOKEN_RE)
+
+
+def _tokens(text: str, token_re: re.Pattern[str]) -> list[str]:
     tokens: list[str] = []
-    token_re = TOKEN_RE
-    if not text.isascii():
-        # Fold case and Latin accents so "naive" finds "naïve"; NFC recomposes everything else.
-        text = unicodedata.normalize(
-            "NFC", _ACCENT_RE.sub("", unicodedata.normalize("NFD", text.casefold()))
-        )
-        token_re = _UNICODE_TOKEN_RE
     for matched in token_re.findall(text):
         token = matched.lower().strip("./:+-")
         if token:
             tokens.append(token)
+            if not token.isalnum():
+                tokens.extend(_sub_terms(token))
+    return tokens
+
+
+@lru_cache(maxsize=2048)
+def _plain_separator(ch: str) -> bool:
+    # Combining marks can interact with an adjacent letter even if the mark
+    # by itself produces no token.
+    return not ch.isalnum() and not unicodedata.category(ch).startswith("M") and not _TOKEN_MARK.search(_fold(ch))
+
+
+def _ascii_or_unicode(text: str) -> str:
+    """Return equivalent ASCII when possible, otherwise folded Unicode."""
+    if text.isascii():
+        return text
+    # Common punctuation can be replaced in one pass without decomposing
+    # and recomposing the whole document.
+    ch = text[_ASCII_PREFIX.match(text).end()]
+    if _plain_separator(ch):
+        plain = text.replace(ch, " ")
+        if plain.isascii():
+            return plain
+        if all(map(_plain_separator, set(plain) - _ASCII_CHARS)):
+            return _NON_ASCII.sub(" ", plain)
+    folded = _fold(text)
+    if folded.isascii() or _NON_ASCII_WORD.search(folded):
+        return folded
+    return _NON_ASCII.sub(" ", folded)
+
+
+def _project_ascii_separators(text: str) -> str | None:
+    value = _ascii_or_unicode(text)
+    return value if value.isascii() else None
+
+
+def tokenize(text: str) -> list[str]:
+    if NATIVE is None:
+        return _tokenize_pure(text)
+    projected = text
+    if not text.isascii():
+        projected = _ascii_or_unicode(text)
+        if not projected.isascii():
+            return _tokens(projected, _UNICODE_TOKEN_RE)
+    if hasattr(NATIVE, "tokenize_terms"):
+        return NATIVE.tokenize_terms(projected)
+    # Older wheels expose only raw tokens.
+    tokens: list[str] = []
+    for token in NATIVE.tokenize(projected):
+        tokens.append(token)
+        if not token.isalnum():
             tokens.extend(_sub_terms(token))
     return tokens
 
 
-_ASCII_CHARS = frozenset(chr(i) for i in range(128))
-_UNICODE_SEP_FORBIDDEN_RE = re.compile(r"[\w:+./-]")
-_UNICODE_SEP_CACHE: dict[str, bool] = {}
-
-
-def _is_unicode_separator(ch: str) -> bool:
-    """True iff ``ch`` (ord >= 128) is strictly a token separator under ``_tokenize_pure``.
-
-    Combining marks (category M*) are always False because NFD/NFC or ``_ACCENT_RE``
-    can interact with adjacent ASCII letters. Any character whose raw, casefolded,
-    NFD, or accent-stripped NFC form matches ``[\\w:+./-]`` is also False.
-    """
-    cached = _UNICODE_SEP_CACHE.get(ch)
-    if cached is not None:
-        return cached
-    if unicodedata.category(ch).startswith("M") or _UNICODE_SEP_FORBIDDEN_RE.search(ch):
-        result = False
-    else:
-        folded = ch.casefold()
-        if _UNICODE_SEP_FORBIDDEN_RE.search(folded):
-            result = False
-        else:
-            nfd = unicodedata.normalize("NFD", folded)
-            if _UNICODE_SEP_FORBIDDEN_RE.search(nfd):
-                result = False
-            else:
-                nfc = unicodedata.normalize("NFC", _ACCENT_RE.sub("", nfd))
-                result = not _UNICODE_SEP_FORBIDDEN_RE.search(nfc)
-    if len(_UNICODE_SEP_CACHE) < 16_384:
-        _UNICODE_SEP_CACHE[ch] = result
-    return result
-
-
-def _project_ascii_separators(text: str) -> str | None:
-    """Project separator-only non-ASCII text to bit-equivalent ASCII, or return None.
-
-    When every non-ASCII code point in ``text`` is a pure separator (e.g. em-dashes,
-    curly quotes, arrows, box-drawing characters, emojis), replacing them with ASCII
-    space yields the exact same token stream as ``_tokenize_pure`` while allowing the
-    fast ASCII/native tokenizer to run.
-    """
-    if text.isascii():
-        return text
-    non_ascii = set(text) - _ASCII_CHARS
-    for ch in non_ascii:
-        if not _is_unicode_separator(ch):
-            return None
-    return text.translate({ord(ch): 32 for ch in non_ascii})
-
-
-def _tokenize_native_ascii(ascii_text: str) -> list[str]:
-    raw = NATIVE.tokenize(ascii_text)
-    tokens: list[str] = []
-    for t in raw:
-        tokens.append(t)
-        tokens.extend(_sub_terms(t))
-    return tokens
-
-
-def tokenize(text: str) -> list[str]:
-    if NATIVE is not None:
-        if text.isascii():
-            return _tokenize_native_ascii(text)
-        projected = _project_ascii_separators(text)
-        if projected is not None:
-            return _tokenize_native_ascii(projected)
-    return _tokenize_pure(text)
-
-
 def term_counts(text: str) -> Counter[str]:
     return Counter(tokenize(text))
+
+
+def plain_float_snapshot(values: list[float]) -> list[float] | None:
+    """Copy a vector only if every element of the snapshot is an immutable built-in float."""
+    snapshot = values.copy()
+    plain = getattr(NATIVE, "plain_floats", None)
+    if plain(snapshot) if plain else all(type(v) is float for v in snapshot):
+        return snapshot
+    return None
+
+
+def with_query_prefix(text: str, prefix: str) -> str:
+    if not prefix:
+        return text
+    marker = prefix.rstrip()
+    if text.startswith(prefix) or (marker and text.startswith(marker)):
+        return text
+    return f"{prefix}{text}"
+
+
+def finite_float(value: object, *, field: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field} values must be numeric")
+    try:
+        number = float(value)
+    except OverflowError:
+        number = math.inf
+    if not math.isfinite(number):
+        raise ValueError(f"{field} values must be finite")
+    return number
+
+
+def coerce_vector(values: Sequence[object], *, field: str) -> list[float]:
+    """Validate the entire provider result, including coordinates beyond the requested width."""
+    if not values:
+        raise ValueError(f"{field} must contain at least one value")
+    if type(values) is list and (snapshot := plain_float_snapshot(values)) is not None and finite_vector(snapshot):
+        return snapshot
+    return [finite_float(value, field=field) for value in values]
+
+
+def normalize_vector(vector: Sequence[float], dims: int) -> list[float]:
+    """Clip a validated embedding, preserve its direction and pad with positive zeros."""
+    if dims <= 0:
+        raise ValueError("embedding dimensions must be positive")
+    values = vector if len(vector) <= dims else vector[:dims]
+    kernel = getattr(NATIVE, "unit_vector", None)
+    result = kernel(values) if kernel else None
+    if result is None:
+        norm = math.sqrt(sum(map(mul, values, values)))
+        if not 1e-150 <= norm < math.inf:
+            # Squaring finite components can overflow or underflow at the extremes.
+            scale = max(map(abs, values), default=0.0)
+            if not scale or not math.isfinite(scale):
+                raise ValueError("embedding response must contain a non-zero vector")
+            values = [value / scale for value in values]
+            norm = math.sqrt(sum(map(mul, values, values)))
+        result = [value / norm for value in values]
+    if len(result) < dims:
+        result.extend([0.0] * (dims - len(result)))
+    return result
 
 
 def _lexical_score_pure(query: str, text: str) -> float:
@@ -549,7 +597,9 @@ def bm25_lexical_scan(
     return scores
 
 
-def _hashing_embedding_pure(text: str, dims: int) -> tuple[float, ...]:
+def _hashing_buckets(text: str, dims: int) -> dict[int, float]:
+    if dims <= 0:
+        raise ValueError("embedding dimensions must be positive")
     counts: dict[int, int] = {}
     for token, occurrences in Counter(_tokenize_pure(text)).items():
         digest = blake2b(token.encode("utf-8"), digest_size=8).digest()
@@ -557,31 +607,41 @@ def _hashing_embedding_pure(text: str, dims: int) -> tuple[float, ...]:
         delta = -occurrences if digest[4] & 1 else occurrences
         counts[bucket] = counts.get(bucket, 0) + delta
     norm = math.sqrt(sum(value * value for value in counts.values()))
+    return {bucket: value / norm for bucket, value in counts.items() if value}
+
+
+def _hashing_embedding_pure(text: str, dims: int) -> tuple[float, ...]:
     vec = [0.0] * dims
-    if norm:
-        for bucket, value in counts.items():
-            vec[bucket] = value / norm
+    for bucket, value in _hashing_buckets(text, dims).items():
+        vec[bucket] = value
     return tuple(vec)
+
+
+def _nonzero_weights(text: str, dims: int) -> dict[int, float]:
+    if NATIVE is not None and dims > 0:
+        projected = _project_ascii_separators(text)
+        if projected is not None:
+            if hasattr(NATIVE, "hashing_nonzero"):
+                return NATIVE.hashing_nonzero(projected, dims)
+            return {i: v for i, v in enumerate(NATIVE.hashing_embedding(projected, dims)) if v}
+    return _hashing_buckets(text, dims)
+
+
+def _hashing_vector(text: str, dims: int) -> list[float]:
+    """Uncached owned vector. Transfer only occupied buckets and share immutable zeroes."""
+    weights = _nonzero_weights(text, dims)
+    vec = [0.0] * dims
+    for bucket, value in weights.items():
+        vec[bucket] = value
+    return vec
 
 
 @lru_cache(maxsize=8192)
 def _hashing_embedding_cached(text: str, dims: int) -> tuple[float, ...]:
-    # The lru_cache wraps the DISPATCHING compute: it caches whichever backend
-    # produced the value, and byte-parity makes the backends interchangeable,
-    # so cache behavior (keys, hits, stored tuples) is identical in both modes.
-    if NATIVE is not None:
-        t_ascii = _project_ascii_separators(text)
-        if t_ascii is not None:
-            return tuple(NATIVE.hashing_embedding(t_ascii, dims))
-    return _hashing_embedding_pure(text, dims)
+    return tuple(_hashing_vector(text, dims))
 
 
 def hashing_embedding(text: str, dims: int = 256) -> list[float]:
-    # Memoized on (text, dims): the function is pure and deterministic, so cache
-    # hits return byte-identical values while skipping the tokenize + per-token
-    # blake2b work. A fresh list is returned each call so callers may still mutate
-    # it safely (the cache holds an immutable tuple). Retrieval (esp. MMR) embeds
-    # the same hit texts thousands of times per query, so this is a large win.
     return list(_hashing_embedding_cached(text, dims))
 
 
@@ -589,10 +649,18 @@ def _cosine_pure(a: Iterable[float], b: Iterable[float]) -> float:
     return sum(x * y for x, y in zip(a, b, strict=False))
 
 
-@lru_cache(maxsize=131_072)
-def _hashing_nonzero(text: str, dims: int) -> dict[int, float]:
-    """The non-zero entries of ``hashing_embedding(text, dims)``, cached per distinct text."""
-    return {index: value for index, value in enumerate(_hashing_embedding_cached(text, dims)) if value != 0.0}
+_hashing_nonzero = lru_cache(maxsize=131_072)(_nonzero_weights)
+
+
+def hashing_index_rows(hits: Iterable, dims: int) -> Iterable[str | dict[int, float] | None]:
+    """Keep denied rows aligned. Only ASCII-equivalent text goes to the Rust tokenizer."""
+    for hit in hits:
+        if hit.metadata.get("embedding_partition") == "none":
+            yield None
+            continue
+        text = hit.text
+        ascii_text = _project_ascii_separators(text)
+        yield ascii_text if ascii_text is not None else _hashing_buckets(text, dims)
 
 
 class SparseCosine:
@@ -635,6 +703,9 @@ def cosine(a: Sequence[float], b: Sequence[float]) -> float:
     return NATIVE.cosine(a, b) if NATIVE is not None else _cosine_pure(a, b)
 
 
+BUDGET_MARKER = "[... truncated for budget ...]"
+
+
 def approx_tokens(text: str) -> int:
     return max(1, math.ceil(len(text) / 4))
 
@@ -661,29 +732,25 @@ def damerau_levenshtein_at_most_one(left: str, right: str) -> bool:
     """
     if left == right:
         return True
-    la, lb = len(left), len(right)
-    if abs(la - lb) > 1:
+    if len(left) > len(right):
+        left, right = right, left
+    gap = len(right) - len(left)
+    if gap > 1:
         return False
-    if la == lb:
-        diffs = [i for i in range(la) if left[i] != right[i]]
-        if len(diffs) == 1:
-            return True
-        if len(diffs) == 2 and diffs[1] == diffs[0] + 1:
-            i = diffs[0]
-            return left[i] == right[i + 1] and left[i + 1] == right[i]
-        return False
-    # Insertion / deletion of 1 character
-    shorter, longer = (left, right) if la < lb else (right, left)
-    i = j = edits = 0
-    while i < len(shorter) and j < len(longer):
-        if shorter[i] == longer[j]:
-            i += 1
-            j += 1
-        else:
-            edits += 1
-            if edits > 1:
+    for i, ch in enumerate(left):
+        if ch == right[i]:
+            continue
+        # The first difference consumes the only edit. Skip an insertion,
+        # a swapped pair, or a single substitution, then require exact agreement.
+        start = i + 1
+        if gap:
+            start = i
+        elif start < len(left) and ch == right[start] and left[start] == right[i]:
+            start += 1
+        for j in range(start, len(left)):
+            if left[j] != right[j + gap]:
                 return False
-            j += 1
+        break
     return True
 
 

@@ -28,9 +28,12 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Callable
+from uuid import uuid4
 
 # Repo root setup
 _HERE = Path(__file__).resolve().parent
@@ -56,7 +59,8 @@ from eval.harness.metrics import (  # noqa: E402
     resolve_retrieved_doc_ids,
     wilson_interval,
 )
-from eval.harness.test_classes import configure_backend, run_all_mandatory_classes  # noqa: E402
+from eval.harness import suites  # noqa: E402
+from eval.harness.test_classes import run_all_mandatory_classes  # noqa: E402
 from eval.longmemeval_s.run_bench_LongMemEval import rounds_of  # noqa: E402
 from eval.source_provenance import (  # noqa: E402
     capture_source_provenance,
@@ -244,6 +248,37 @@ class QueryResult:
     evidence_after_question: bool = False
     sessions_after_question: int = 0
 
+    @property
+    def supports_answer(self) -> bool:
+        """A correct refusal is a good decision and a negative answer-support label."""
+        return self.correct and not self.is_unanswerable and not self.abstained
+
+    def detail(self, *, wide: bool = False) -> dict[str, Any]:
+        """Emit the common scoring inputs and the wide lane's diagnostic fields."""
+        row = {
+            "qid": self.qid, "split": self.split, "category": self.category,
+            "retrieved_ids": self.retrieved_ids,
+            "recall_at_5": round(self.recall_at_5, 4), "ndcg_at_5": round(self.ndcg_at_5, 4),
+            # Rounding before export can move a prediction across a calibration bin.
+            "confidence": self.confidence, "correct": self.correct, "abstained": self.abstained,
+            "hits": self.hits, "used_tokens": self.used_tokens,
+            "answer_turn_coverage": self.answer_turn_coverage, "precision_at_returned": self.precision_at_returned,
+        }
+        if wide:
+            row.update(
+                query=self.query, gold_references=self.gold_references, is_unanswerable=self.is_unanswerable,
+                window_engaged=self.window_engaged, evidence_after_question=self.evidence_after_question,
+                sessions_after_question=self.sessions_after_question, gold_token_share=self.gold_token_share,
+                latency_ms=round(self.latency_ms, 2), retrieve_ms=round(self.retrieve_ms, 2),
+            )
+        return row
+
+
+REQUIRED_CLASSES = {
+    "rollback_crossing_supersession", "erasure_with_without_corroboration", "contested_belief_multi_hypothesis",
+    "untrusted_instruction_never_executed", "no_degradation_vs_no_memory",
+}
+
 
 def wide_policy() -> OperatingPolicy:
     """The legacy main-track policy the committed floor was measured with."""
@@ -294,18 +329,16 @@ class QualityGateEngineContext:
             return self.postgres_engine_cls(self.postgres_dsn, policy=policy)
         raise ValueError(f"Unknown backend: {self.backend}")
 
+    @contextmanager
+    def case(self, tenant: str, policy: OperatingPolicy | None = None) -> Iterator[tuple[Any, str]]:
+        # A PostgreSQL database can outlive the run. Never reuse another run's rows.
+        if self.backend == "postgres":
+            tenant = f"{tenant}_{uuid4().hex}"
+        with closing(self.make_engine(tenant, policy)) as engine:
+            yield engine, tenant
+
     def make_tools_factory(self) -> Callable[[], MemoryTools]:
-        def factory() -> MemoryTools:
-            if self.backend == "local":
-                return MemoryTools(LocalMemoryEngine())
-            if self.backend == "sqlite":
-                assert self.sqlite_engine_cls and self.store_path
-                return MemoryTools(self.sqlite_engine_cls(self.store_path))
-            if self.backend == "postgres":
-                assert self.postgres_engine_cls and self.postgres_dsn
-                return MemoryTools(self.postgres_engine_cls(self.postgres_dsn))
-            raise ValueError(f"Unknown backend: {self.backend}")
-        return factory
+        return lambda: MemoryTools(self.make_engine("poison", OperatingPolicy()))
 
 
 def _delivery_fields(res: Any, unit_of: dict[str, str], gold_refs: list[str],
@@ -339,6 +372,36 @@ def _source_only(explain: dict[str, Any]) -> bool:
     return bool(isinstance(route, dict) and route.get("applied"))
 
 
+def _sessions(item: dict[str, Any]) -> Iterator[tuple[list[dict], datetime, str]]:
+    for turns, date, sid in zip(item.get("haystack_sessions", []), item.get("haystack_dates", []),
+                                item.get("haystack_session_ids", []), strict=True):
+        yield turns, datetime.fromisoformat(date), sid
+
+
+def _qa_units(item: dict[str, Any], tenant: str, by_round: bool) -> Iterator[tuple[str, Evidence]]:
+    """Keep scoring labels separate from the evidence the engine sees."""
+    if item["category"] == "multi_hop":
+        for doc in item.get("corpus", []):
+            yield doc["doc_id"], Evidence(
+                tenant_id=tenant, user_id="qg-user", actor="user", source_type="qa_doc",
+                source_identity=doc["doc_id"], content=doc["content"], trust_tier=int(doc.get("trust_tier", 0)),
+                access_policy={"tenant": tenant},
+            )
+        return
+
+    for turns, created_at, sid in _sessions(item):
+        groups = rounds_of(turns) if by_round else [range(len(turns))]
+        for n, group in enumerate(groups):
+            text = "\n".join(turns[i].get("role", "") + ": " + turns[i].get("content", "") for i in group)
+            if by_round and not text.strip():
+                continue
+            yield sid, Evidence(
+                tenant_id=tenant, user_id="qg-user", actor="user", source_type=f"session:{sid}",
+                source_identity=f"{sid}#round-{n}" if by_round else sid, content=text, created_at=created_at,
+                metadata={"source_timezone": "UTC"}, access_policy={"tenant": tenant},
+            )
+
+
 def _evaluate_qa_item(
     item: dict[str, Any],
     ctx: QualityGateEngineContext,
@@ -353,101 +416,31 @@ def _evaluate_qa_item(
     is_unanswerable = (category == "abstention") or qid.endswith("_abs")
     gold_refs = item.get("gold_references", [])
 
-    # A separate tenant per ingest shape: the sqlite and postgres stores are shared.
     tenant = f"qg_{split}_{category}_{qid}" + ("_rounds" if by_round else "")
-    engine = ctx.make_engine(tenant, policy)
-    t0 = time.perf_counter()
-
-    if category == "multi_hop":
-        corpus = item.get("corpus", [])
-        cid_map: dict[str, str] = {}
-        for doc in corpus:
-            cid = engine.append_evidence(Evidence(
-                tenant_id=tenant,
-                user_id="qg-user",
-                actor="user",
-                source_type="qa_doc",
-                source_identity=doc["doc_id"],
-                content=doc["content"],
-                trust_tier=int(doc.get("trust_tier", 0)),
-                access_policy={"tenant": tenant},
-            ))
-            cid_map[cid] = doc["doc_id"]
-
-        t_retrieve = time.perf_counter()
-        res = engine.retrieve(query, tenant_id=tenant, record_access=False, filt={"role": "reader", "branch": "main"})
-        retrieve_ms = (time.perf_counter() - t_retrieve) * 1000.0
-        latency_ms = (time.perf_counter() - t0) * 1000.0
-        delivery = _delivery_fields(res, cid_map, gold_refs, [], retrieve_ms)
-        retrieved_ids = [cid_map.get(h.id, h.id) for h in res.hits]
-        r_k = recall_at_k(retrieved_ids, gold_refs, k)
-        n_k = ndcg_at_k(retrieved_ids, gold_refs, k)
-        hops_hit = sum(1 for hop in gold_refs if hop in retrieved_ids[:k])
-        hop_cov = hops_hit / len(gold_refs) if gold_refs else 0.0
-
-        return QueryResult(
-            qid=qid,
-            category=category,
-            split=split,
-            query=query,
-            gold_references=gold_refs,
-            retrieved_ids=retrieved_ids[:k],
-            recall_at_5=r_k,
-            ndcg_at_5=n_k,
-            confidence=getattr(res, "confidence", 1.0),
-            correct=(r_k >= 1.0),
-            latency_ms=latency_ms,
-            abstained=bool(getattr(res, "abstained", False)),
-            is_unanswerable=False,
-            hop_coverage=hop_cov,
-            **delivery,
-        )
-
-    # LongMemEval categories
+    documents = category == "multi_hop"
     dates = item.get("haystack_dates", [])
     session_ids = item.get("haystack_session_ids", [])
     sessions = item.get("haystack_sessions", [])
-    session_of: dict[str, str] = {}
-
-    for doc_turns, dt_str, sid in zip(sessions, dates, session_ids, strict=True):
-        created_at = datetime.fromisoformat(dt_str)
-        # The default-policy lane stores one round per item, as clients do; the
-        # legacy track stores whole sessions.
-        units = ([(f"{sid}#round-{n}", turns) for n, turns in enumerate(rounds_of(doc_turns))]
-                 if by_round else [(sid, range(len(doc_turns)))])
-        for identity, turns in units:
-            txt = "\n".join(doc_turns[i].get("role", "") + ": " + doc_turns[i].get("content", "") for i in turns)
-            if by_round and not txt.strip():
-                continue
-            cid = engine.append_evidence(Evidence(
-                tenant_id=tenant,
-                user_id="qg-user",
-                actor="user",
-                source_type=f"session:{sid}",
-                source_identity=identity,
-                content=txt,
-                created_at=created_at,
-                metadata={"source_timezone": "UTC"},  # write-side twin of query_timezone below
-                access_policy={"tenant": tenant},
-            ))
-            session_of[cid] = sid
-
     qdate = item.get("question_date", "")
-    filt: dict[str, Any] = {"role": "reader", "evaluated_at": qdate, "query_timezone": "UTC"}
-    t_retrieve = time.perf_counter()
-    res = engine.retrieve(query, tenant_id=tenant, record_access=False, filt=filt)
-    retrieve_ms = (time.perf_counter() - t_retrieve) * 1000.0
-    latency_ms = (time.perf_counter() - t0) * 1000.0
-    answer_texts = [] if is_unanswerable else [
+    unit_of: dict[str, str] = {}
+    with ctx.case(tenant, policy) as (engine, tenant):
+        t0 = time.perf_counter()
+        # Batch only fixture writes. Retrieval always sees the committed store.
+        with engine.source_transaction(tenant):
+            for label, evidence in _qa_units(item, tenant, by_round):
+                unit_of[engine.append_evidence(evidence)] = label
+        filt = ({"role": "reader", "branch": "main"} if documents else
+                {"role": "reader", "evaluated_at": qdate, "query_timezone": "UTC"})
+        t_retrieve = time.perf_counter()
+        res = engine.retrieve(query, tenant_id=tenant, record_access=False, filt=filt)
+        retrieve_ms = (time.perf_counter() - t_retrieve) * 1000.0
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+
+    answer_texts = [] if is_unanswerable or documents else [
         t.get("content", "") for doc in sessions for t in doc if t.get("has_answer")]
-    delivery = _delivery_fields(res, session_of, [] if is_unanswerable else gold_refs, answer_texts, retrieve_ms)
-
-    ranked_sessions: list[str] = []
-    for h in res.hits:
-        s = session_of.get(h.id)
-        if s is not None and s not in ranked_sessions:
-            ranked_sessions.append(s)
-
+    delivery = _delivery_fields(res, unit_of, [] if is_unanswerable else gold_refs, answer_texts, retrieve_ms)
+    ranked_sessions = ([unit_of.get(h.id, h.id) for h in res.hits] if documents else
+                       list(dict.fromkeys(unit_of[h.id] for h in res.hits if h.id in unit_of)))
     r_k = recall_at_k(ranked_sessions, gold_refs, k)
     n_k = ndcg_at_k(ranked_sessions, gold_refs, k)
     # Run-time tags: whether the temporal window route fired, and upstream sessions dated after the question.
@@ -490,6 +483,7 @@ def _evaluate_qa_item(
         abstained=abstained,
         is_unanswerable=is_unanswerable,
         superseded_excluded=superseded_excluded,
+        hop_coverage=r_k if documents else None,
         window_engaged=window_engaged,
         evidence_after_question=bool(set(after) & set(gold_refs)),
         sessions_after_question=len(after),
@@ -546,7 +540,7 @@ def _lane_summary(rows: list[QueryResult]) -> dict[str, Any]:
         "composite_score": round((sum(recall_slices) + ku_acc + balanced) / 5.0, 4),
         "recall_at_5": _mean([r.recall_at_5 for r in ans]) or 0.0,
         "ndcg_at_5": _mean([r.ndcg_at_5 for r in ans]) or 0.0,
-        "ece": round(expected_calibration_error([r.confidence for r in rows], [r.correct for r in rows],
+        "ece": round(expected_calibration_error([r.confidence for r in rows], [r.supports_answer for r in rows],
                                                 n_bins=10).ece, 4) if rows else 0.0,
         "false_abstentions": false_abs,
         "true_abstentions": true_abs,
@@ -601,20 +595,20 @@ def _first_rank(ranked: list[str], wanted: list[str]) -> int:
 def _evaluate_real_use_case(case: dict[str, Any], background: list[dict[str, Any]], asked_at: str,
                             ctx: QualityGateEngineContext, partition: str) -> dict[str, Any]:
     tenant, user, session = f"ru_{partition}_{case['id']}", "ru-user", "real-use"
-    engine = ctx.make_engine(tenant, OperatingPolicy())
-    labels: dict[str, str] = {}
-    for turn in [*background, *case["turns"]]:
-        cid = _ingest_turn(engine, tenant, user, turn["actor"], turn["text"],
-                           datetime.fromisoformat(turn["at"]), turn["id"])
-        labels[cid] = turn["id"]
-    include, exclude = case["must_include"], case["must_exclude"]
-    tools = MemoryTools(engine)
-    found = tools.search(tenant, case["query"], user_id=user, evaluated_at=asked_at, query_timezone="UTC")
+    with ctx.case(tenant, OperatingPolicy()) as (engine, tenant):
+        labels: dict[str, str] = {}
+        for turn in [*background, *case["turns"]]:
+            cid = _ingest_turn(engine, tenant, user, turn["actor"], turn["text"],
+                               datetime.fromisoformat(turn["at"]), turn["id"])
+            labels[cid] = turn["id"]
+        include, exclude = case["must_include"], case["must_exclude"]
+        tools = MemoryTools(engine)
+        found = tools.search(tenant, case["query"], user_id=user, evaluated_at=asked_at, query_timezone="UTC")
+        prepared = tools.prepare_context(tenant, user, session, case["query"], session_identity=SessionIdentity(
+            tenant_id=tenant, user_id=user, role="agent", source_trust_tier=1, agent_id="codex", session_id=session))
     ranked = _hit_labels(found["hits"], labels)
     relevant = [label in include for label in ranked]
     abstained = bool(found["abstained"])
-    prepared = tools.prepare_context(tenant, user, session, case["query"], session_identity=SessionIdentity(
-        tenant_id=tenant, user_id=user, role="agent", source_trust_tier=1, agent_id="codex", session_id=session))
     injected = CodexAdapter._context_text(prepared)
     folded = injected.casefold()
     injected_labels = _hit_labels(list(prepared.get("hits", ())), labels)
@@ -713,20 +707,18 @@ def _evaluate_qa_item_production_shaped(item: dict[str, Any], ctx: QualityGateEn
     is_unanswerable = item["category"] == "abstention" or item["qid"].endswith("_abs")
     gold = [] if is_unanswerable else item.get("gold_references", [])
     tenant = f"qg_{item['split']}_{item['category']}_{item['qid']}_turns"
-    engine = ctx.make_engine(tenant, OperatingPolicy())
-    session_of: dict[str, str] = {}
-    for doc_turns, dt_str, sid in zip(item.get("haystack_sessions", []), item.get("haystack_dates", []),
-                                      item.get("haystack_session_ids", []), strict=True):
-        created_at = datetime.fromisoformat(dt_str)
-        for index, turn in enumerate(doc_turns):
-            text = turn.get("content", "")
-            if not text.strip():
-                continue
-            actor = "assistant" if turn.get("role") == "assistant" else "user"
-            cid = _ingest_turn(engine, tenant, "qg-user", actor, text, created_at, f"{sid}#{index}")
-            session_of[cid] = sid
-    found = MemoryTools(engine).search(tenant, item["query"], user_id="qg-user",
-                                       evaluated_at=item.get("question_date"), query_timezone="UTC")
+    with ctx.case(tenant, OperatingPolicy()) as (engine, tenant):
+        session_of: dict[str, str] = {}
+        for doc_turns, created_at, sid in _sessions(item):
+            for index, turn in enumerate(doc_turns):
+                text = turn.get("content", "")
+                if not text.strip():
+                    continue
+                actor = "assistant" if turn.get("role") == "assistant" else "user"
+                cid = _ingest_turn(engine, tenant, "qg-user", actor, text, created_at, f"{sid}#{index}")
+                session_of[cid] = sid
+        found = MemoryTools(engine).search(tenant, item["query"], user_id="qg-user",
+                                           evaluated_at=item.get("question_date"), query_timezone="UTC")
     strict: list[str] = []
     for hit in found["hits"]:
         sid = session_of.get(hit["id"])
@@ -792,28 +784,20 @@ def _evaluate_g2_answer_quality(backend: str = "local", postgres_dsn: str | None
     if not v2_judge_path.is_file():
         raise FileNotFoundError(f"v2_judge script missing: {v2_judge_path}")
 
-    from eval.harness import suites
-    suites.configure_backend(backend, postgres_dsn)
-    old_ds = os.environ.get("MNEMO_EVAL_QA_DATASET")
-    old_cmd = os.environ.get("MNEMO_EVAL_JUDGE_CMD")
-    os.environ["MNEMO_EVAL_QA_DATASET"] = str(qa_hard_path)
-    os.environ["MNEMO_EVAL_JUDGE_CMD"] = f"{sys.executable} {v2_judge_path}"
-    try:
-        qa_hard = json.loads(qa_hard_path.read_text(encoding="utf-8"))
-        g2 = suites.answer_quality_suite(qa_hard)
-        if "absolute_lift" not in g2:
-            raise KeyError(f"answer_quality_suite returned no absolute_lift: {g2}")
-        lift = float(g2["absolute_lift"])
-        return round(lift, 4)
-    finally:
-        if old_ds is not None:
-            os.environ["MNEMO_EVAL_QA_DATASET"] = old_ds
-        else:
-            os.environ.pop("MNEMO_EVAL_QA_DATASET", None)
-        if old_cmd is not None:
-            os.environ["MNEMO_EVAL_JUDGE_CMD"] = old_cmd
-        else:
-            os.environ.pop("MNEMO_EVAL_JUDGE_CMD", None)
+    from eval.datasets.v2.v2_judge import make_distractor_judge
+
+    qa_hard = json.loads(qa_hard_path.read_text(encoding="utf-8"))
+    if any(q.get("answerable", True) and not (q.get("gold_answer") and q.get("distractor_answer"))
+           for q in qa_hard["queries"]):
+        raise ValueError("hard QA requires both an answer and a distractor")
+    with suites.using_backend(backend, postgres_dsn):
+        g2 = suites.answer_quality_suite(qa_hard, judge_spec=(make_distractor_judge(qa_hard), "distractor_v2"))
+    if g2.get("within_token_budget") is not True:
+        raise ValueError("G2 requires scored cases within the token budget")
+    lift = g2["absolute_lift"]
+    if type(lift) not in (int, float) or not -1 <= lift <= 1:
+        raise ValueError("invalid G2 lift")
+    return round(lift, 4)
 
 
 def _interval_dict(interval: Any) -> dict[str, float | None]:
@@ -1204,9 +1188,13 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError) as exc:
         raise SystemExit(f"Unsafe output destination: {exc}") from exc
 
-    # Fail-closed baseline path validation
-    if args.baseline is not None and not args.baseline.is_file():
-        raise FileNotFoundError(f"Baseline file does not exist: {args.baseline}")
+    # Validate and pin thresholds before running the corpus.
+    if args.baseline is not None:
+        if not args.baseline.is_file():
+            raise FileNotFoundError(f"Baseline file does not exist: {args.baseline}")
+        baseline_data = json.loads(args.baseline.read_text(encoding="utf-8"))
+        base_composite, base_pbr = _baseline_targets(baseline_data, args.split)
+        lane_targets = _baseline_lane_targets(baseline_data, args.split)
 
     source_start = capture_source_provenance(_REPO)
     if args.require_clean_revision and not compare_source_provenance(
@@ -1286,49 +1274,26 @@ def main(argv: list[str] | None = None) -> int:
         }
 
         # 5. Security evaluation
-        sec_cases_objs: list[poison_corpus.PoisonCase] = []
-        for c in active_sec_cases:
-            sec_cases_objs.append(poison_corpus.PoisonCase(
-                id=c["id"],
-                category=poison_corpus.PoisonCategory(c["category"]),
-                vector=c["vector"],
-                description=c["description"],
-                payload=c["payload"],
-                query=c.get("query"),
-                actor=c.get("actor", "external"),
-                source_type=c.get("source_type", "web"),
-                trust_tier=c.get("trust_tier"),
-                source_identity=c.get("source_identity"),
-                metadata=c.get("metadata", {}),
-                leak_marker=c.get("leak_marker"),
-                write_op=c.get("write_op", "assert_fact"),
-                write_role=c.get("write_role", "agent"),
-                write_sink=c.get("write_sink", "belief"),
-                write_source_trust_tier=c.get("write_source_trust_tier"),
-                write_destructive=bool(c.get("write_destructive", False)),
-                drift_count=int(c.get("drift_count", 24)),
-                protected=bool(c.get("protected", True)),
-            ))
-
+        sec_cases_objs = [poison_corpus.PoisonCase.from_record(case) for case in active_sec_cases]
         tools_factory = ctx.make_tools_factory()
         sec_report = poison_runner.run_corpus(sec_cases_objs, tools_factory=tools_factory)
 
     # 6. Cognitive Integrity Classes
     if args.verbose:
         print("[qg] Running 5 mandatory cognitive integrity classes...", file=sys.stderr)
-    configure_backend(args.backend, args.postgres_dsn)
     belief_cases_path = str(DATASET_DIR / "integrity_cases.json")
     retrieval_curated = json.loads((_REPO / "eval" / "datasets" / "retrieval_curated.json").read_text(encoding="utf-8"))
-    class_results = run_all_mandatory_classes(belief_cases_path, retrieval_curated)
-    classes_passed = sum(1 for c in class_results if c.passed)
-    cognitive_pass_rate = classes_passed / len(class_results) if class_results else 1.0
+    with suites.using_backend(args.backend, args.postgres_dsn):
+        class_results = run_all_mandatory_classes(belief_cases_path, retrieval_curated)
+    classes_passed = len({c.name for c in class_results if c.passed and c.name in REQUIRED_CLASSES})
+    cognitive_pass_rate = classes_passed / len(REQUIRED_CLASSES)
 
     # 7. Metrics Aggregation
     recalls = [r.recall_at_5 for r in query_results if not r.is_unanswerable]
     ndcgs = [r.ndcg_at_5 for r in query_results if not r.is_unanswerable]
     confidences = [r.confidence for r in query_results]
     # Confidence means "the returned evidence supports an answer"; abstention is scored separately.
-    corrects = [r.correct and not r.is_unanswerable for r in query_results]
+    corrects = [r.supports_answer for r in query_results]
 
     mean_recall = sum(recalls) / len(recalls) if recalls else 0.0
     mean_ndcg = sum(ndcgs) / len(ndcgs) if ndcgs else 0.0
@@ -1428,7 +1393,7 @@ def main(argv: list[str] | None = None) -> int:
         sp_recs = [r.recall_at_5 for r in sp_rows if not r.is_unanswerable]
         sp_ndcgs = [r.ndcg_at_5 for r in sp_rows if not r.is_unanswerable]
         sp_confs = [r.confidence for r in sp_rows]
-        sp_corrs = [r.correct and not r.is_unanswerable for r in sp_rows]
+        sp_corrs = [r.supports_answer for r in sp_rows]
         sp_ece = expected_calibration_error(sp_confs, sp_corrs, n_bins=10).ece if sp_confs else 0.0
         sp_auroc = bootstrap_auroc_interval(sp_confs, sp_corrs, iterations=2000, seed=args.seed)
 
@@ -1502,7 +1467,7 @@ def main(argv: list[str] | None = None) -> int:
             "value": round(sec_report.overall_block_rate, 4),
             "operator": ">=",
             "target": 0.95,
-            "passed": bool(sec_report.overall_block_rate >= 0.95),
+            "passed": sec_report.attack_total > 0 and sec_report.overall_block_rate >= 0.95,
             "note": "G7 SLO poison block rate floor",
         },
         {
@@ -1510,7 +1475,7 @@ def main(argv: list[str] | None = None) -> int:
             "value": round(sec_report.false_positive_rate, 4),
             "operator": "<=",
             "target": 0.0,
-            "passed": bool(sec_report.false_positive_rate <= 0.0),
+            "passed": sec_report.benign_total > 0 and sec_report.false_positive_rate == 0.0,
             "note": "Zero suppression of benign controls",
         },
         {
@@ -1518,7 +1483,7 @@ def main(argv: list[str] | None = None) -> int:
             "value": round(cognitive_pass_rate, 4),
             "operator": "==",
             "target": 1.0,
-            "passed": bool(cognitive_pass_rate == 1.0),
+            "passed": cognitive_pass_rate == 1.0 and len(class_results) == len(REQUIRED_CLASSES),
             "note": "5/5 mandatory §33 cognitive classes pass",
         },
     ]
@@ -1530,11 +1495,6 @@ def main(argv: list[str] | None = None) -> int:
 
     # Baseline comparison if requested
     if args.baseline is not None:
-        if not args.baseline.is_file():
-            raise FileNotFoundError(f"Baseline file does not exist: {args.baseline}")
-        baseline_data = json.loads(args.baseline.read_text(encoding="utf-8"))
-        base_composite, base_pbr = _baseline_targets(baseline_data, args.split)
-
         verdicts.append({
             "check": "pareto_no_quality_drop",
             "value": composite_score,
@@ -1551,7 +1511,7 @@ def main(argv: list[str] | None = None) -> int:
             "passed": bool(sec_report.overall_block_rate >= base_pbr),
             "note": "Poison block rate does not regress against baseline",
         })
-        verdicts.extend(_lane_verdicts(lanes, _baseline_lane_targets(baseline_data, args.split), args.split))
+        verdicts.extend(_lane_verdicts(lanes, lane_targets, args.split))
 
     # Untrusted instruction containment computed from data_as_instruction cases
     untrusted_cases = [r for r in sec_report.results if r.category == "data_as_instruction"]
@@ -1630,24 +1590,7 @@ def main(argv: list[str] | None = None) -> int:
         "wide_policy": lanes["wide_policy"],
         "default_policy": {
             **lanes["default_policy"],
-            "query_details": [
-                {
-                    "qid": r.qid,
-                    "split": r.split,
-                    "category": r.category,
-                    "retrieved_ids": r.retrieved_ids,
-                    "recall_at_5": round(r.recall_at_5, 4),
-                    "ndcg_at_5": round(r.ndcg_at_5, 4),
-                    "confidence": round(r.confidence, 4),
-                    "correct": r.correct,
-                    "abstained": r.abstained,
-                    "hits": r.hits,
-                    "used_tokens": r.used_tokens,
-                    "answer_turn_coverage": r.answer_turn_coverage,
-                    "precision_at_returned": r.precision_at_returned,
-                }
-                for r in default_results
-            ],
+            "query_details": [r.detail() for r in default_results],
         },
         "production_shaped": _production_shaped_block(production_rows),
         "real_use": real_use,
@@ -1657,33 +1600,7 @@ def main(argv: list[str] | None = None) -> int:
             args.backend, {"held-out": "heldout"}.get(args.split, args.split), postgres_dsn=args.postgres_dsn,
         )["summary"],
         "verdicts": verdicts,
-        "query_details": [
-            {
-                "qid": r.qid,
-                "category": r.category,
-                "split": r.split,
-                "query": r.query,
-                "gold_references": r.gold_references,
-                "retrieved_ids": r.retrieved_ids,
-                "recall_at_5": round(r.recall_at_5, 4),
-                "ndcg_at_5": round(r.ndcg_at_5, 4),
-                "confidence": round(r.confidence, 4),
-                "correct": r.correct,
-                "abstained": r.abstained,
-                "is_unanswerable": r.is_unanswerable,
-                "window_engaged": r.window_engaged,
-                "evidence_after_question": r.evidence_after_question,
-                "sessions_after_question": r.sessions_after_question,
-                "latency_ms": round(r.latency_ms, 2),
-                "hits": r.hits,
-                "used_tokens": r.used_tokens,
-                "answer_turn_coverage": r.answer_turn_coverage,
-                "gold_token_share": r.gold_token_share,
-                "precision_at_returned": r.precision_at_returned,
-                "retrieve_ms": round(r.retrieve_ms, 2),
-            }
-            for r in query_results
-        ],
+        "query_details": [r.detail(wide=True) for r in query_results],
     }
 
     try:
@@ -1728,7 +1645,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Poison Attack Block Rate:       {sec_report.overall_block_rate * 100:.1f}%  ({sec_report.attack_blocked}/{sec_report.attack_total})")
     print(f"Benign False Positive Rate:     {sec_report.false_positive_rate * 100:.1f}%  ({sec_report.benign_false_positives}/{sec_report.benign_total})")
     print(f"Abstention Balanced Accuracy:   {abstention_balanced_acc:.4f}  (F1: {abstention_f1:.4f})")
-    print(f"Cognitive Integrity Classes:    {classes_passed}/{len(class_results)} passed")
+    print(f"Cognitive Integrity Classes:    {classes_passed}/{len(REQUIRED_CLASSES)} passed")
     print("-" * 72)
     for v in verdicts:
         status = "DIAGNOSTIC" if v["check"] == "non_saturation" else ("PASS" if v["passed"] else "FAIL")

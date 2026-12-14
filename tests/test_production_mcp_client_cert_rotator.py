@@ -130,6 +130,9 @@ BLACKBOX_CONTAINER_ID = "a" * 64
 OPERATOR_CONTAINER_ID = "b" * 64
 RECREATED_BLACKBOX_CONTAINER_ID = "c" * 64
 CADDY_CONTAINER_ID = "d" * 64
+ORIGINAL_BLACKBOX = ((BLACKBOX_CONTAINER_ID, "infra", "blackbox-exporter", "running"),)
+RECREATED_BLACKBOX = ((RECREATED_BLACKBOX_CONTAINER_ID, "infra", "blackbox-exporter", "running"),)
+WITH_OPERATOR = (*ORIGINAL_BLACKBOX, (OPERATOR_CONTAINER_ID, "infra", "operator", "running"))
 FOREIGN_OWNER_TOKEN = "f" * 64
 VALID_DB_PASSWORD = b"Db_password-1234!"
 VALID_ADMIN_PASSWORD = b"Admin_password-5678!"
@@ -488,7 +491,7 @@ def _write_fake_docker(
     )
     docker = tmp_path / "fake-docker"
     docker.write_text(
-        f"""#!{sys.executable}
+        f"""#!{sys.executable} -S
 import hashlib
 import json
 import os
@@ -845,7 +848,7 @@ def _write_fake_curl(
     record = tmp_path / "curl-calls.jsonl"
     curl = tmp_path / "fake-curl"
     curl.write_text(
-        f"""#!{sys.executable}
+        f"""#!{sys.executable} -S
 import json
 import os
 import sys
@@ -1286,49 +1289,30 @@ def _generation_paths(
     return result
 
 
-def _docker_calls(record: Path) -> list[list[str]]:
-    audit = record.with_name("docker-calls.jsonl")
-    if not audit.exists():
+def _read_events(record: Path) -> list:
+    if not record.exists():
         return []
-    return [json.loads(line) for line in audit.read_text(encoding="utf-8").splitlines()]
+    return [json.loads(line) for line in record.read_text(encoding="utf-8").splitlines()]
+
+
+def _docker_calls(record: Path) -> list[list[str]]:
+    return _read_events(record.with_name("docker-calls.jsonl"))
 
 
 def _curl_calls(record: Path) -> list[dict[str, object]]:
-    if not record.exists():
-        return []
-    return [
-        json.loads(line) for line in record.read_text(encoding="utf-8").splitlines()
-    ]
+    return _read_events(record)
 
 
 def _dotenv_observations(record: Path) -> list[dict[str, object]]:
-    observations = record.with_name("dotenv-observations.jsonl")
-    if not observations.exists():
-        return []
-    return [
-        json.loads(line)
-        for line in observations.read_text(encoding="utf-8").splitlines()
-    ]
+    return _read_events(record.with_name("dotenv-observations.jsonl"))
 
 
 def _snapshot_observations(record: Path) -> list[dict[str, object]]:
-    observations = record.with_name("snapshot-observations.jsonl")
-    if not observations.exists():
-        return []
-    return [
-        json.loads(line)
-        for line in observations.read_text(encoding="utf-8").splitlines()
-    ]
+    return _read_events(record.with_name("snapshot-observations.jsonl"))
 
 
 def _blackbox_observations(record: Path) -> list[dict[str, object]]:
-    observations = record.with_name("blackbox-observations.jsonl")
-    if not observations.exists():
-        return []
-    return [
-        json.loads(line)
-        for line in observations.read_text(encoding="utf-8").splitlines()
-    ]
+    return _read_events(record.with_name("blackbox-observations.jsonl"))
 
 
 def _expected_blackbox_observation(
@@ -1635,6 +1619,132 @@ def _assert_canonical_matches_transaction_new_pair(
     assert _run_validator(transaction.current).returncode == 0
 
 
+def _staged_certificate(tmp_path: Path, current: TlsFixture) -> TlsFixture:
+    return _tls_fixture(tmp_path, remaining=dt.timedelta(hours=24), stem="staged", issuer=current)
+
+
+def _activation_fixture(tmp_path: Path) -> RotationTransactionFixture:
+    return _transaction_fixture(
+        tmp_path, docker_options={"post_compose_containers": RECREATED_BLACKBOX},
+        curl_options={"responses": ("204", "299")},
+    )
+
+
+def _reproof_fixture(tmp_path: Path) -> RotationTransactionFixture:
+    return _transaction_fixture(
+        tmp_path, docker_options={"post_compose_containers": RECREATED_BLACKBOX},
+        curl_options={"responses": ("204", "299", "204", "299"), "returncodes": (0, 0, 0, 0)},
+    )
+
+
+def _rollback_fixture(tmp_path: Path) -> RotationTransactionFixture:
+    return _transaction_fixture(
+        tmp_path,
+        docker_options={
+            "post_compose_containers": RECREATED_BLACKBOX,
+            "post_second_compose_containers": ORIGINAL_BLACKBOX,
+            "blackbox_query_returncodes": (42, 0),
+        },
+        curl_options={
+            "expected_pair_sequence": ("new", "new", "old", "old"),
+            "responses": ("204", "299", "204", "299"),
+            "returncodes": (0, 0, 0, 0),
+        },
+    )
+
+
+def _issuance_calls(transaction: RotationTransactionFixture) -> list[list[str]]:
+    return [call for call in _docker_calls(transaction.record) if "ca" in call and "certificate" in call]
+
+
+def _interrupt_at(transaction: RotationTransactionFixture, phase: str) -> subprocess.CompletedProcess[str]:
+    return _run_rotator(_fault_env(transaction.env, interrupt_after=phase), TRANSACTION_ACTION)
+
+
+def _assert_activation_and_rollback_order(
+    transaction: RotationTransactionFixture, observations: list[dict[str, object]],
+) -> list[tuple[Path, Path]]:
+    assert len(observations) == 2
+    artifacts = [
+        _assert_private_dotenv_observation(
+            observation,
+            "blackbox-exporter",
+            expected_phase=phase,
+        )
+        for observation, phase in zip(
+            observations,
+            ("activation_started", "rollback_pair_restored"),
+            strict=True,
+        )
+    ]
+    calls = _docker_calls(transaction.record)
+    snapshot_indices = [
+        index for index, call in enumerate(calls) if call == _consumer_snapshot_call()
+    ]
+    compose_indices = [
+        calls.index(list(observation["argv"])) for observation in observations
+    ]
+    assert len(snapshot_indices) == 3
+    assert snapshot_indices[0] < compose_indices[0] < snapshot_indices[1]
+    assert snapshot_indices[1] < compose_indices[1] < snapshot_indices[2]
+    return artifacts
+
+
+def _assert_rollback_probes(transaction: RotationTransactionFixture) -> None:
+    probe_calls = _curl_calls(transaction.probe_record)
+    assert len(probe_calls) == 2
+    assert all(call["snapshot_count"] == 2 for call in probe_calls)
+    assert _blackbox_observations(transaction.record) == [
+        _expected_blackbox_observation(
+            "rollback_pair_restored",
+            0,
+            direct_probe_count=2,
+            snapshot_count=2,
+        )
+    ]
+
+
+def _assert_original_pair(transaction: RotationTransactionFixture) -> None:
+    assert transaction.current.bundle.read_bytes() == transaction.old_cert
+    assert transaction.current.key.read_bytes() == transaction.old_key
+
+
+def _assert_staged_pair(transaction: RotationTransactionFixture) -> None:
+    assert (
+        transaction.current.bundle.read_bytes()
+        == transaction.staged.bundle.read_bytes()
+    )
+    assert transaction.current.key.read_bytes() == transaction.staged.key.read_bytes()
+
+
+def _assert_recovery_failed(rejected: subprocess.CompletedProcess[str]) -> None:
+    assert rejected.returncode == 74
+    assert rejected.stdout == "mcp-client-rotation result=recovery_failed\n"
+    assert rejected.stderr == (
+        "mcp-client-rotation failed: transaction recovery failed\n"
+    )
+
+
+def _assert_passwords_absent(proc: subprocess.CompletedProcess[str]) -> None:
+    assert VALID_DB_PASSWORD.decode() not in proc.stdout + proc.stderr
+    assert VALID_ADMIN_PASSWORD.decode() not in proc.stdout + proc.stderr
+
+
+def _prepare_completion_recovery(transaction: RotationTransactionFixture, completion_result: str) -> None:
+    if completion_result == "committed_recovered":
+        committed = _run_rotator(
+            _fault_env(transaction.env, interrupt_after="committed"),
+            TRANSACTION_ACTION,
+        )
+        assert committed.returncode == 86
+
+
+def _assert_interrupted(interrupted: subprocess.CompletedProcess[str]) -> None:
+    assert interrupted.returncode == 86
+    assert interrupted.stdout == ""
+    assert interrupted.stderr == ""
+
+
 @pytest.mark.parametrize(
     ("seconds", "expected"),
     [
@@ -1722,12 +1832,7 @@ def test_renewal_stages_valid_replacement_with_hardened_exact_argv(
     current = _tls_fixture(
         tmp_path, remaining=remaining, expired=expired, stem="current"
     )
-    staged = _tls_fixture(
-        tmp_path,
-        remaining=dt.timedelta(hours=24),
-        stem="staged",
-        issuer=current,
-    )
+    staged = _staged_certificate(tmp_path, current)
     docker, record = _write_fake_docker(tmp_path, staged)
     stage = _stage_path(current, "issued-stage")
 
@@ -1805,12 +1910,7 @@ def test_issuance_failure_redacts_child_output_and_uses_fixed_exit(
     tmp_path: Path,
 ) -> None:
     current = _tls_fixture(tmp_path, remaining=dt.timedelta(hours=8))
-    staged = _tls_fixture(
-        tmp_path,
-        remaining=dt.timedelta(hours=24),
-        stem="staged",
-        issuer=current,
-    )
+    staged = _staged_certificate(tmp_path, current)
     child_canary = "child-output-canary-must-not-leak"
     docker, _ = _write_fake_docker(
         tmp_path, staged, fail_issuance=True, child_canary=child_canary
@@ -1860,12 +1960,7 @@ def test_preflight_rejects_untrusted_docker_runtime_without_issuance(
     cli_version: str,
 ) -> None:
     current = _tls_fixture(tmp_path, remaining=dt.timedelta(hours=8))
-    staged = _tls_fixture(
-        tmp_path,
-        remaining=dt.timedelta(hours=24),
-        stem="staged",
-        issuer=current,
-    )
+    staged = _staged_certificate(tmp_path, current)
     docker, record = _write_fake_docker(
         tmp_path,
         staged,
@@ -2168,12 +2263,7 @@ def test_preflight_staged_certificate_unsafe_mode_is_issuance_failure(
     tmp_path: Path,
 ) -> None:
     current = _tls_fixture(tmp_path, remaining=dt.timedelta(hours=8), stem="current")
-    staged = _tls_fixture(
-        tmp_path,
-        remaining=dt.timedelta(hours=24),
-        stem="staged",
-        issuer=current,
-    )
+    staged = _staged_certificate(tmp_path, current)
     docker, _ = _write_fake_docker(tmp_path, staged, staged_cert_mode=0o666)
 
     proc = _run_rotator(_rotator_env(current, docker, _stage_path(current)))
@@ -2187,12 +2277,7 @@ def test_preflight_stage_must_be_inside_canonical_rotation_directory(
     tmp_path: Path,
 ) -> None:
     current = _tls_fixture(tmp_path, remaining=dt.timedelta(hours=8), stem="current")
-    staged = _tls_fixture(
-        tmp_path,
-        remaining=dt.timedelta(hours=24),
-        stem="staged",
-        issuer=current,
-    )
+    staged = _staged_certificate(tmp_path, current)
     docker, record = _write_fake_docker(tmp_path, staged)
 
     proc = _run_rotator(_rotator_env(current, docker, tmp_path / "outside-stage"))
@@ -2204,12 +2289,7 @@ def test_preflight_stage_must_be_inside_canonical_rotation_directory(
 
 def test_preflight_existing_stage_is_never_overwritten(tmp_path: Path) -> None:
     current = _tls_fixture(tmp_path, remaining=dt.timedelta(hours=8))
-    staged = _tls_fixture(
-        tmp_path,
-        remaining=dt.timedelta(hours=24),
-        stem="staged",
-        issuer=current,
-    )
+    staged = _staged_certificate(tmp_path, current)
     docker, record = _write_fake_docker(tmp_path, staged)
     stage = _stage_path(current, "existing-stage")
     stage.mkdir()
@@ -2244,10 +2324,7 @@ def test_publish_journal_precedes_first_rename_and_is_strict_secret_free(
         },
     )
 
-    proc = _run_rotator(
-        _fault_env(transaction.env, interrupt_after="prepared"),
-        TRANSACTION_ACTION,
-    )
+    proc = _interrupt_at(transaction, "prepared")
 
     assert proc.returncode != 0
     journal_path = _journal_path(transaction)
@@ -2273,8 +2350,7 @@ def test_publish_journal_precedes_first_rename_and_is_strict_secret_free(
     assert journal["old_key_sha256"] == _sha256_bytes(transaction.old_key)
     assert journal["new_cert_sha256"] == _sha256_file(transaction.staged.bundle)
     assert journal["new_key_sha256"] == _sha256_file(transaction.staged.key)
-    assert transaction.current.bundle.read_bytes() == transaction.old_cert
-    assert transaction.current.key.read_bytes() == transaction.old_key
+    _assert_original_pair(transaction)
     for secret in (
         str(transaction.current.secrets),
         transaction.current.password.read_text(encoding="utf-8").strip(),
@@ -2392,10 +2468,7 @@ def test_publish_interrupt_recovers_before_source_validation_and_retains_generat
     expected_key: str,
 ) -> None:
     transaction = _transaction_fixture(tmp_path)
-    interrupted = _run_rotator(
-        _fault_env(transaction.env, interrupt_after=interrupt_after),
-        TRANSACTION_ACTION,
-    )
+    interrupted = _interrupt_at(transaction, interrupt_after)
 
     assert interrupted.returncode != 0
     journal_path = _journal_path(transaction)
@@ -2424,8 +2497,7 @@ def test_publish_interrupt_recovers_before_source_validation_and_retains_generat
 
     assert recovered.returncode == 0
     assert recovered.stdout == "mcp-client-rotation result=staged_only\n"
-    assert transaction.current.bundle.read_bytes() == transaction.old_cert
-    assert transaction.current.key.read_bytes() == transaction.old_key
+    _assert_original_pair(transaction)
     assert not journal_path.exists()
     assert all(path.exists() for path in generations.values())
     assert not any(
@@ -2450,10 +2522,7 @@ def test_recovery_interrupt_immediately_after_rename_is_resumable(
     expected_key: str,
 ) -> None:
     transaction = _transaction_fixture(tmp_path)
-    first_interrupt = _run_rotator(
-        _fault_env(transaction.env, interrupt_after="pair_published"),
-        TRANSACTION_ACTION,
-    )
+    first_interrupt = _interrupt_at(transaction, "pair_published")
     assert first_interrupt.returncode != 0
 
     recovery_env, _ = _recovery_env(
@@ -2479,8 +2548,7 @@ def test_recovery_interrupt_immediately_after_rename_is_resumable(
 
     assert resumed.returncode == 0
     assert resumed.stdout == "mcp-client-rotation result=staged_only\n"
-    assert transaction.current.bundle.read_bytes() == transaction.old_cert
-    assert transaction.current.key.read_bytes() == transaction.old_key
+    _assert_original_pair(transaction)
     assert not _journal_path(transaction).exists()
 
 
@@ -2488,10 +2556,7 @@ def test_recovery_intent_is_durable_before_first_restore_rename(
     tmp_path: Path,
 ) -> None:
     transaction = _transaction_fixture(tmp_path)
-    first_interrupt = _run_rotator(
-        _fault_env(transaction.env, interrupt_after="pair_published"),
-        TRANSACTION_ACTION,
-    )
+    first_interrupt = _interrupt_at(transaction, "pair_published")
     assert first_interrupt.returncode != 0
 
     recovery_env, _ = _recovery_env(
@@ -2504,19 +2569,14 @@ def test_recovery_intent_is_durable_before_first_restore_rename(
 
     assert intent_interrupt.returncode != 0
     assert _strict_json(_journal_path(transaction))["phase"] == "restoring_certificate"
-    assert (
-        transaction.current.bundle.read_bytes()
-        == transaction.staged.bundle.read_bytes()
-    )
-    assert transaction.current.key.read_bytes() == transaction.staged.key.read_bytes()
+    _assert_staged_pair(transaction)
 
     resumed_env, _ = _recovery_env(tmp_path, transaction, "intent-resumed")
     resumed = _run_rotator(resumed_env)
 
     assert resumed.returncode == 0
     assert resumed.stdout == "mcp-client-rotation result=staged_only\n"
-    assert transaction.current.bundle.read_bytes() == transaction.old_cert
-    assert transaction.current.key.read_bytes() == transaction.old_key
+    _assert_original_pair(transaction)
     assert not _journal_path(transaction).exists()
 
 
@@ -2543,10 +2603,7 @@ def test_recovery_interrupt_after_certificate_restore_is_resumable(
     tmp_path: Path,
 ) -> None:
     transaction = _transaction_fixture(tmp_path)
-    first_interrupt = _run_rotator(
-        _fault_env(transaction.env, interrupt_after="pair_published"),
-        TRANSACTION_ACTION,
-    )
+    first_interrupt = _interrupt_at(transaction, "pair_published")
     assert first_interrupt.returncode != 0
 
     recovery_env, _ = _recovery_env(
@@ -2567,8 +2624,7 @@ def test_recovery_interrupt_after_certificate_restore_is_resumable(
 
     assert resumed.returncode == 0
     assert resumed.stdout == "mcp-client-rotation result=staged_only\n"
-    assert transaction.current.bundle.read_bytes() == transaction.old_cert
-    assert transaction.current.key.read_bytes() == transaction.old_key
+    _assert_original_pair(transaction)
     assert not _journal_path(transaction).exists()
 
 
@@ -2602,10 +2658,7 @@ def test_recovery_rejects_malformed_unsafe_or_digest_mismatched_evidence(
     corruption: str,
 ) -> None:
     transaction = _transaction_fixture(tmp_path)
-    prepared = _run_rotator(
-        _fault_env(transaction.env, interrupt_after="prepared"),
-        TRANSACTION_ACTION,
-    )
+    prepared = _interrupt_at(transaction, "prepared")
     assert prepared.returncode != 0
     journal_path = _journal_path(transaction)
     journal = _strict_json(journal_path)
@@ -2802,8 +2855,7 @@ def test_publish_rebinds_every_generation_digest_before_canonical_rename(
     assert failed.stdout == "mcp-client-rotation result=publication_failed\n"
     journal_path = _journal_path(transaction)
     assert _strict_json(journal_path)["phase"] == "prepared"
-    assert transaction.current.bundle.read_bytes() == transaction.old_cert
-    assert transaction.current.key.read_bytes() == transaction.old_key
+    _assert_original_pair(transaction)
     assert not any(
         set(call) & {"up", "restart", "recreate", "operator", "blackbox-exporter"}
         for call in _docker_calls(transaction.record)
@@ -2815,14 +2867,9 @@ def test_ambiguous_published_validated_resume_fails_closed_without_consumer_work
 ) -> None:
     transaction = _transaction_fixture(tmp_path)
 
-    interrupted = _run_rotator(
-        _fault_env(transaction.env, interrupt_after="published_validated"),
-        TRANSACTION_ACTION,
-    )
+    interrupted = _interrupt_at(transaction, "published_validated")
 
-    assert interrupted.returncode == 86
-    assert interrupted.stdout == ""
-    assert interrupted.stderr == ""
+    _assert_interrupted(interrupted)
     journal_path = _journal_path(transaction)
     journal = _strict_json(journal_path)
     assert journal["phase"] == "published_validated"
@@ -2852,11 +2899,7 @@ def test_ambiguous_published_validated_resume_fails_closed_without_consumer_work
     )
     assert journal_path.read_bytes() == journal_bytes
     assert all(path.read_bytes() == generation_bytes[path] for path in generation_bytes)
-    assert (
-        transaction.current.bundle.read_bytes()
-        == transaction.staged.bundle.read_bytes()
-    )
-    assert transaction.current.key.read_bytes() == transaction.staged.key.read_bytes()
+    _assert_staged_pair(transaction)
     assert _docker_calls(recovery_record) == []
 
 
@@ -2868,20 +2911,7 @@ def test_transition_signal_style_status_propagates_without_terminal_result(
     tmp_path: Path,
     phase: str,
 ) -> None:
-    transaction = _transaction_fixture(
-        tmp_path,
-        docker_options={
-            "post_compose_containers": (
-                (
-                    RECREATED_BLACKBOX_CONTAINER_ID,
-                    "infra",
-                    "blackbox-exporter",
-                    "running",
-                ),
-            ),
-        },
-        curl_options={"responses": ("204", "299")},
-    )
+    transaction = _activation_fixture(tmp_path)
 
     interrupted = _run_rotator(
         _fault_env(
@@ -2897,11 +2927,7 @@ def test_transition_signal_style_status_propagates_without_terminal_result(
     assert interrupted.stderr == ""
     journal = _strict_json(_journal_path(transaction))
     assert journal["phase"] == phase
-    assert (
-        transaction.current.bundle.read_bytes()
-        == transaction.staged.bundle.read_bytes()
-    )
-    assert transaction.current.key.read_bytes() == transaction.staged.key.read_bytes()
+    _assert_staged_pair(transaction)
 
 
 def test_activation_started_resumes_verified_rollback_without_reissuing(
@@ -2916,23 +2942,14 @@ def test_activation_started_resumes_verified_rollback_without_reissuing(
         },
     )
 
-    interrupted = _run_rotator(
-        _fault_env(transaction.env, interrupt_after="activation_started"),
-        TRANSACTION_ACTION,
-    )
+    interrupted = _interrupt_at(transaction, "activation_started")
 
-    assert interrupted.returncode == 86
-    assert interrupted.stdout == ""
-    assert interrupted.stderr == ""
+    _assert_interrupted(interrupted)
     journal_path = _journal_path(transaction)
     journal = _strict_json(journal_path)
     assert journal["phase"] == "activation_started"
     assert journal["compose_env"] is None
-    assert (
-        transaction.current.bundle.read_bytes()
-        == transaction.staged.bundle.read_bytes()
-    )
-    assert transaction.current.key.read_bytes() == transaction.staged.key.read_bytes()
+    _assert_staged_pair(transaction)
     generations = _generation_paths(transaction, journal)
     generation_bytes = {path: path.read_bytes() for path in generations.values()}
     assert _dotenv_observations(transaction.record) == []
@@ -2945,21 +2962,13 @@ def test_activation_started_resumes_verified_rollback_without_reissuing(
         call in _blackbox_probe_calls() for call in _docker_calls(transaction.record)
     )
 
-    issuance_calls = [
-        call
-        for call in _docker_calls(transaction.record)
-        if "ca" in call and "certificate" in call
-    ]
+    issuance_calls = _issuance_calls(transaction)
     assert len(issuance_calls) == 1
     recovered = _run_rotator(transaction.env, TRANSACTION_ACTION)
 
     assert recovered.stderr == ""
     assert all(path.read_bytes() == generation_bytes[path] for path in generation_bytes)
-    assert [
-        call
-        for call in _docker_calls(transaction.record)
-        if "ca" in call and "certificate" in call
-    ] == issuance_calls
+    assert _issuance_calls(transaction) == issuance_calls
     _assert_completed_rollback(
         transaction,
         recovered,
@@ -3023,14 +3032,7 @@ def test_fixture_finalizes_activation_with_private_emitted_receipt(
         tmp_path,
         docker_options={
             "blackbox_sample_at_first_direct_probe": True,
-            "post_compose_containers": (
-                (
-                    RECREATED_BLACKBOX_CONTAINER_ID,
-                    "infra",
-                    "blackbox-exporter",
-                    "running",
-                ),
-            ),
+            "post_compose_containers": RECREATED_BLACKBOX,
         },
         curl_options={"responses": ("204", "299")},
     )
@@ -3042,11 +3044,7 @@ def test_fixture_finalizes_activation_with_private_emitted_receipt(
     assert completed.stderr == ""
     journal_path = _journal_path(transaction)
     assert not journal_path.exists()
-    assert (
-        transaction.current.bundle.read_bytes()
-        == transaction.staged.bundle.read_bytes()
-    )
-    assert transaction.current.key.read_bytes() == transaction.staged.key.read_bytes()
+    _assert_staged_pair(transaction)
     observations = _dotenv_observations(transaction.record)
     assert [str(observation["argv"][-1]) for observation in observations] == [
         "blackbox-exporter"
@@ -3122,32 +3120,11 @@ def test_fixture_finalizes_activation_with_private_emitted_receipt(
 def test_committed_resume_reproves_runtime_and_finalizes_without_reactivation(
     tmp_path: Path,
 ) -> None:
-    transaction = _transaction_fixture(
-        tmp_path,
-        docker_options={
-            "post_compose_containers": (
-                (
-                    RECREATED_BLACKBOX_CONTAINER_ID,
-                    "infra",
-                    "blackbox-exporter",
-                    "running",
-                ),
-            ),
-        },
-        curl_options={
-            "responses": ("204", "299", "204", "299"),
-            "returncodes": (0, 0, 0, 0),
-        },
-    )
+    transaction = _reproof_fixture(tmp_path)
 
-    interrupted = _run_rotator(
-        _fault_env(transaction.env, interrupt_after="committed"),
-        TRANSACTION_ACTION,
-    )
+    interrupted = _interrupt_at(transaction, "committed")
 
-    assert interrupted.returncode == 86
-    assert interrupted.stdout == ""
-    assert interrupted.stderr == ""
+    _assert_interrupted(interrupted)
     journal_path = _journal_path(transaction)
     journal = _strict_json(journal_path)
     assert journal["phase"] == "committed"
@@ -3162,11 +3139,7 @@ def test_committed_resume_reproves_runtime_and_finalizes_without_reactivation(
     generations = _generation_paths(transaction, journal)
     generation_bytes = {path: path.read_bytes() for path in generations.values()}
     compose_observations = _dotenv_observations(transaction.record)
-    issuance_calls = [
-        call
-        for call in _docker_calls(transaction.record)
-        if "ca" in call and "certificate" in call
-    ]
+    issuance_calls = _issuance_calls(transaction)
 
     recovery_env = dict(transaction.env)
     recovery_stage = _stage_path(
@@ -3189,17 +3162,9 @@ def test_committed_resume_reproves_runtime_and_finalizes_without_reactivation(
     assert receipt["transaction_id"] == transaction_id
     assert receipt["result"] == "committed_recovered"
     assert all(path.read_bytes() == generation_bytes[path] for path in generation_bytes)
-    assert (
-        transaction.current.bundle.read_bytes()
-        == transaction.staged.bundle.read_bytes()
-    )
-    assert transaction.current.key.read_bytes() == transaction.staged.key.read_bytes()
+    _assert_staged_pair(transaction)
     assert _dotenv_observations(transaction.record) == compose_observations
-    assert [
-        call
-        for call in _docker_calls(transaction.record)
-        if "ca" in call and "certificate" in call
-    ] == issuance_calls
+    assert _issuance_calls(transaction) == issuance_calls
     probe_calls = _curl_calls(transaction.probe_record)
     assert len(probe_calls) == 4
     assert [call["snapshot_count"] for call in probe_calls] == [1, 1, 3, 3]
@@ -3240,23 +3205,13 @@ def test_trusted_committed_reproof_failure_restores_and_reproves_old_pair(
     tmp_path: Path,
     failure: str,
 ) -> None:
-    blackbox_only = (
-        (
-            RECREATED_BLACKBOX_CONTAINER_ID,
-            "infra",
-            "blackbox-exporter",
-            "running",
-        ),
-    )
+    blackbox_only = RECREATED_BLACKBOX
     transaction = _transaction_fixture(
         tmp_path,
         docker_options={"post_compose_containers": blackbox_only},
         curl_options={"responses": ("204", "299")},
     )
-    interrupted = _run_rotator(
-        _fault_env(transaction.env, interrupt_after="committed"),
-        TRANSACTION_ACTION,
-    )
+    interrupted = _interrupt_at(transaction, "committed")
     assert interrupted.returncode == 86
     journal_path = _journal_path(transaction)
     journal = _strict_json(journal_path)
@@ -3273,11 +3228,7 @@ def test_trusted_committed_reproof_failure_restores_and_reproves_old_pair(
         intermediate_key=transaction.current.intermediate_key,
         intermediate_cert=transaction.current.intermediate_cert,
     )
-    issuance_calls = [
-        call
-        for call in _docker_calls(transaction.record)
-        if "ca" in call and "certificate" in call
-    ]
+    issuance_calls = _issuance_calls(transaction)
 
     expanded = blackbox_only + (
         (OPERATOR_CONTAINER_ID, "infra", "operator", "running"),
@@ -3330,16 +3281,11 @@ def test_trusted_committed_reproof_failure_restores_and_reproves_old_pair(
     assert recovered.stdout == "mcp-client-rotation result=rolled_back\n"
     assert recovered.stderr == ""
     assert not journal_path.exists()
-    assert transaction.current.bundle.read_bytes() == transaction.old_cert
-    assert transaction.current.key.read_bytes() == transaction.old_key
+    _assert_original_pair(transaction)
     assert all(
         path.read_bytes() == generation_bytes[path] for path in generations.values()
     )
-    assert [
-        call
-        for call in _docker_calls(transaction.record)
-        if "ca" in call and "certificate" in call
-    ] == issuance_calls
+    assert _issuance_calls(transaction) == issuance_calls
     assert len(_dotenv_observations(transaction.record)) == 2
     assert len(_curl_calls(transaction.probe_record)) == expected_probe_count
     assert len(_blackbox_observations(transaction.record)) == expected_blackbox_count
@@ -3363,38 +3309,12 @@ def test_completion_receipt_resumes_each_pre_pending_durability_window(
     temporary_remains: bool,
     completion_result: str,
 ) -> None:
-    transaction = _transaction_fixture(
-        tmp_path,
-        docker_options={
-            "post_compose_containers": (
-                (
-                    RECREATED_BLACKBOX_CONTAINER_ID,
-                    "infra",
-                    "blackbox-exporter",
-                    "running",
-                ),
-            ),
-        },
-        curl_options={
-            "responses": ("204", "299", "204", "299"),
-            "returncodes": (0, 0, 0, 0),
-        },
-    )
-    if completion_result == "committed_recovered":
-        committed = _run_rotator(
-            _fault_env(transaction.env, interrupt_after="committed"),
-            TRANSACTION_ACTION,
-        )
-        assert committed.returncode == 86
+    transaction = _reproof_fixture(tmp_path)
+    _prepare_completion_recovery(transaction, completion_result)
 
-    interrupted = _run_rotator(
-        _fault_env(transaction.env, interrupt_after=interrupt_after),
-        TRANSACTION_ACTION,
-    )
+    interrupted = _interrupt_at(transaction, interrupt_after)
 
-    assert interrupted.returncode == 86
-    assert interrupted.stdout == ""
-    assert interrupted.stderr == ""
+    _assert_interrupted(interrupted)
     journal_path = _journal_path(transaction)
     journal = _strict_json(journal_path)
     assert journal["phase"] == f"completion_authorized_{completion_result}"
@@ -3457,36 +3377,9 @@ def test_recovered_pending_receipt_is_resynced_before_journal_unlink(
     tmp_path: Path,
     completion_result: str,
 ) -> None:
-    transaction = _transaction_fixture(
-        tmp_path,
-        docker_options={
-            "post_compose_containers": (
-                (
-                    RECREATED_BLACKBOX_CONTAINER_ID,
-                    "infra",
-                    "blackbox-exporter",
-                    "running",
-                ),
-            ),
-        },
-        curl_options={
-            "responses": ("204", "299", "204", "299"),
-            "returncodes": (0, 0, 0, 0),
-        },
-    )
-    if completion_result == "committed_recovered":
-        committed = _run_rotator(
-            _fault_env(transaction.env, interrupt_after="committed"),
-            TRANSACTION_ACTION,
-        )
-        assert committed.returncode == 86
-    renamed = _run_rotator(
-        _fault_env(
-            transaction.env,
-            interrupt_after="completion_receipt_pending_renamed",
-        ),
-        TRANSACTION_ACTION,
-    )
+    transaction = _reproof_fixture(tmp_path)
+    _prepare_completion_recovery(transaction, completion_result)
+    renamed = _interrupt_at(transaction, "completion_receipt_pending_renamed")
     assert renamed.returncode == 86
     journal_path = _journal_path(transaction)
     journal = _strict_json(journal_path)
@@ -3506,13 +3399,7 @@ def test_recovered_pending_receipt_is_resynced_before_journal_unlink(
     docker_calls = _docker_calls(transaction.record)
     curl_calls = _curl_calls(transaction.probe_record)
 
-    resynced = _run_rotator(
-        _fault_env(
-            transaction.env,
-            interrupt_after="completion_receipt_revalidated_parent_fsynced",
-        ),
-        TRANSACTION_ACTION,
-    )
+    resynced = _interrupt_at(transaction, "completion_receipt_revalidated_parent_fsynced")
 
     assert resynced.returncode == 86
     assert resynced.stdout == ""
@@ -3562,27 +3449,8 @@ def test_untrusted_completion_temp_fails_closed_and_preserves_evidence(
     tmp_path: Path,
     corruption: str,
 ) -> None:
-    transaction = _transaction_fixture(
-        tmp_path,
-        docker_options={
-            "post_compose_containers": (
-                (
-                    RECREATED_BLACKBOX_CONTAINER_ID,
-                    "infra",
-                    "blackbox-exporter",
-                    "running",
-                ),
-            ),
-        },
-        curl_options={"responses": ("204", "299")},
-    )
-    interrupted = _run_rotator(
-        _fault_env(
-            transaction.env,
-            interrupt_after="completion_authorized_activated",
-        ),
-        TRANSACTION_ACTION,
-    )
+    transaction = _activation_fixture(tmp_path)
+    interrupted = _interrupt_at(transaction, "completion_authorized_activated")
     assert interrupted.returncode == 86
     journal_path = _journal_path(transaction)
     journal = _strict_json(journal_path)
@@ -3726,38 +3594,12 @@ def test_completion_receipt_recovers_each_pre_output_unlink_window_once(
     journal_remains: bool,
     completion_result: str,
 ) -> None:
-    transaction = _transaction_fixture(
-        tmp_path,
-        docker_options={
-            "post_compose_containers": (
-                (
-                    RECREATED_BLACKBOX_CONTAINER_ID,
-                    "infra",
-                    "blackbox-exporter",
-                    "running",
-                ),
-            ),
-        },
-        curl_options={
-            "responses": ("204", "299", "204", "299"),
-            "returncodes": (0, 0, 0, 0),
-        },
-    )
-    if completion_result == "committed_recovered":
-        committed = _run_rotator(
-            _fault_env(transaction.env, interrupt_after="committed"),
-            TRANSACTION_ACTION,
-        )
-        assert committed.returncode == 86
+    transaction = _reproof_fixture(tmp_path)
+    _prepare_completion_recovery(transaction, completion_result)
 
-    interrupted = _run_rotator(
-        _fault_env(transaction.env, interrupt_after=interrupt_after),
-        TRANSACTION_ACTION,
-    )
+    interrupted = _interrupt_at(transaction, interrupt_after)
 
-    assert interrupted.returncode == 86
-    assert interrupted.stdout == ""
-    assert interrupted.stderr == ""
+    _assert_interrupted(interrupted)
     journal_path = _journal_path(transaction)
     assert journal_path.exists() is journal_remains
     observations = _dotenv_observations(transaction.record)
@@ -3813,27 +3655,8 @@ def test_completion_receipt_recovers_each_pre_output_unlink_window_once(
 def test_activated_authorization_phase_resumes_without_repeating_runtime_proof(
     tmp_path: Path,
 ) -> None:
-    transaction = _transaction_fixture(
-        tmp_path,
-        docker_options={
-            "post_compose_containers": (
-                (
-                    RECREATED_BLACKBOX_CONTAINER_ID,
-                    "infra",
-                    "blackbox-exporter",
-                    "running",
-                ),
-            ),
-        },
-        curl_options={"responses": ("204", "299")},
-    )
-    interrupted = _run_rotator(
-        _fault_env(
-            transaction.env,
-            interrupt_after="completion_authorized_activated",
-        ),
-        TRANSACTION_ACTION,
-    )
+    transaction = _activation_fixture(tmp_path)
+    interrupted = _interrupt_at(transaction, "completion_authorized_activated")
     assert interrupted.returncode == 86
     journal_path = _journal_path(transaction)
     journal = _strict_json(journal_path)
@@ -3858,35 +3681,10 @@ def test_activated_authorization_phase_resumes_without_repeating_runtime_proof(
 def test_committed_recovery_authorization_resumes_without_repeating_reproof(
     tmp_path: Path,
 ) -> None:
-    transaction = _transaction_fixture(
-        tmp_path,
-        docker_options={
-            "post_compose_containers": (
-                (
-                    RECREATED_BLACKBOX_CONTAINER_ID,
-                    "infra",
-                    "blackbox-exporter",
-                    "running",
-                ),
-            ),
-        },
-        curl_options={
-            "responses": ("204", "299", "204", "299"),
-            "returncodes": (0, 0, 0, 0),
-        },
-    )
-    committed = _run_rotator(
-        _fault_env(transaction.env, interrupt_after="committed"),
-        TRANSACTION_ACTION,
-    )
+    transaction = _reproof_fixture(tmp_path)
+    committed = _interrupt_at(transaction, "committed")
     assert committed.returncode == 86
-    authorized = _run_rotator(
-        _fault_env(
-            transaction.env,
-            interrupt_after="completion_authorized_committed_recovered",
-        ),
-        TRANSACTION_ACTION,
-    )
+    authorized = _interrupt_at(transaction, "completion_authorized_committed_recovered")
     assert authorized.returncode == 86
     journal_path = _journal_path(transaction)
     journal = _strict_json(journal_path)
@@ -3915,36 +3713,11 @@ def test_completion_authorization_rejects_mismatched_receipt_result(
     tmp_path: Path,
     authorized_result: str,
 ) -> None:
-    transaction = _transaction_fixture(
-        tmp_path,
-        docker_options={
-            "post_compose_containers": (
-                (
-                    RECREATED_BLACKBOX_CONTAINER_ID,
-                    "infra",
-                    "blackbox-exporter",
-                    "running",
-                ),
-            ),
-        },
-        curl_options={
-            "responses": ("204", "299", "204", "299"),
-            "returncodes": (0, 0, 0, 0),
-        },
-    )
+    transaction = _reproof_fixture(tmp_path)
     if authorized_result == "committed_recovered":
-        committed = _run_rotator(
-            _fault_env(transaction.env, interrupt_after="committed"),
-            TRANSACTION_ACTION,
-        )
+        committed = _interrupt_at(transaction, "committed")
         assert committed.returncode == 86
-    interrupted = _run_rotator(
-        _fault_env(
-            transaction.env,
-            interrupt_after=f"completion_authorized_{authorized_result}",
-        ),
-        TRANSACTION_ACTION,
-    )
+    interrupted = _interrupt_at(transaction, f"completion_authorized_{authorized_result}")
     assert interrupted.returncode == 86
     journal_path = _journal_path(transaction)
     journal = _strict_json(journal_path)
@@ -3976,11 +3749,7 @@ def test_completion_authorization_rejects_mismatched_receipt_result(
 
     rejected = _run_rotator(transaction.env, TRANSACTION_ACTION)
 
-    assert rejected.returncode == 74
-    assert rejected.stdout == "mcp-client-rotation result=recovery_failed\n"
-    assert rejected.stderr == (
-        "mcp-client-rotation failed: transaction recovery failed\n"
-    )
+    _assert_recovery_failed(rejected)
     assert journal_path.read_bytes() == journal_bytes
     assert pending_receipt.read_bytes() == receipt_bytes
     assert _docker_calls(transaction.record) == docker_calls
@@ -4002,14 +3771,7 @@ def test_completion_recovery_enforces_the_six_hour_floor_before_success(
         tmp_path,
         staged_remaining=dt.timedelta(hours=5),
         docker_options={
-            "post_compose_containers": (
-                (
-                    RECREATED_BLACKBOX_CONTAINER_ID,
-                    "infra",
-                    "blackbox-exporter",
-                    "running",
-                ),
-            ),
+            "post_compose_containers": RECREATED_BLACKBOX,
         },
         curl_options={"responses": ("204", "299")},
     )
@@ -4020,9 +3782,7 @@ def test_completion_recovery_enforces_the_six_hour_floor_before_success(
         _fault_env(initial_env, interrupt_after=interrupt_after),
         TRANSACTION_ACTION,
     )
-    assert interrupted.returncode == 86
-    assert interrupted.stdout == ""
-    assert interrupted.stderr == ""
+    _assert_interrupted(interrupted)
     assert _run_diagnostic(transaction.current).returncode == 0
     journal_path = _journal_path(transaction)
     journal = _strict_json(journal_path)
@@ -4079,27 +3839,8 @@ def test_completion_recovery_enforces_the_six_hour_floor_before_success(
 def test_receipt_only_recovery_revalidates_canonical_pair_before_success(
     tmp_path: Path,
 ) -> None:
-    transaction = _transaction_fixture(
-        tmp_path,
-        docker_options={
-            "post_compose_containers": (
-                (
-                    RECREATED_BLACKBOX_CONTAINER_ID,
-                    "infra",
-                    "blackbox-exporter",
-                    "running",
-                ),
-            ),
-        },
-        curl_options={"responses": ("204", "299")},
-    )
-    interrupted = _run_rotator(
-        _fault_env(
-            transaction.env,
-            interrupt_after="completion_journal_parent_fsynced",
-        ),
-        TRANSACTION_ACTION,
-    )
+    transaction = _activation_fixture(tmp_path)
+    interrupted = _interrupt_at(transaction, "completion_journal_parent_fsynced")
     assert interrupted.returncode == 86
     assert not _journal_path(transaction).exists()
     journal = _dotenv_observations(transaction.record)[0]["journal"]
@@ -4115,11 +3856,7 @@ def test_receipt_only_recovery_revalidates_canonical_pair_before_success(
 
     rejected = _run_rotator(transaction.env, TRANSACTION_ACTION)
 
-    assert rejected.returncode == 74
-    assert rejected.stdout == "mcp-client-rotation result=recovery_failed\n"
-    assert rejected.stderr == (
-        "mcp-client-rotation failed: transaction recovery failed\n"
-    )
+    _assert_recovery_failed(rejected)
     assert pending_receipt.is_file()
     assert not _completion_receipt_path(transaction, transaction_id, "emitted").exists()
     assert _docker_calls(transaction.record) == docker_calls
@@ -4130,27 +3867,8 @@ def test_receipt_only_recovery_revalidates_canonical_pair_before_success(
 def test_receipt_only_recovery_rejects_a_different_valid_canonical_pair(
     tmp_path: Path,
 ) -> None:
-    transaction = _transaction_fixture(
-        tmp_path,
-        docker_options={
-            "post_compose_containers": (
-                (
-                    RECREATED_BLACKBOX_CONTAINER_ID,
-                    "infra",
-                    "blackbox-exporter",
-                    "running",
-                ),
-            ),
-        },
-        curl_options={"responses": ("204", "299")},
-    )
-    interrupted = _run_rotator(
-        _fault_env(
-            transaction.env,
-            interrupt_after="completion_journal_parent_fsynced",
-        ),
-        TRANSACTION_ACTION,
-    )
+    transaction = _activation_fixture(tmp_path)
+    interrupted = _interrupt_at(transaction, "completion_journal_parent_fsynced")
     assert interrupted.returncode == 86
     assert not _journal_path(transaction).exists()
     journal = _dotenv_observations(transaction.record)[0]["journal"]
@@ -4173,11 +3891,7 @@ def test_receipt_only_recovery_rejects_a_different_valid_canonical_pair(
 
     rejected = _run_rotator(transaction.env, TRANSACTION_ACTION)
 
-    assert rejected.returncode == 74
-    assert rejected.stdout == "mcp-client-rotation result=recovery_failed\n"
-    assert rejected.stderr == (
-        "mcp-client-rotation failed: transaction recovery failed\n"
-    )
+    _assert_recovery_failed(rejected)
     assert pending_receipt.is_file()
     assert not _completion_receipt_path(transaction, transaction_id, "emitted").exists()
     assert transaction.current.bundle.read_bytes() == replacement.bundle.read_bytes()
@@ -4190,20 +3904,7 @@ def test_receipt_only_recovery_rejects_a_different_valid_canonical_pair(
 def test_rotator_holds_process_lock_for_entire_invocation(tmp_path: Path) -> None:
     entered = tmp_path / "completion-mark-entered"
     release = tmp_path / "completion-mark-release"
-    transaction = _transaction_fixture(
-        tmp_path,
-        docker_options={
-            "post_compose_containers": (
-                (
-                    RECREATED_BLACKBOX_CONTAINER_ID,
-                    "infra",
-                    "blackbox-exporter",
-                    "running",
-                ),
-            ),
-        },
-        curl_options={"responses": ("204", "299")},
-    )
+    transaction = _activation_fixture(tmp_path)
     fake_bin = _write_blocking_python_after_completion_mark(
         tmp_path,
         entered,
@@ -4288,36 +3989,9 @@ def test_completion_replay_reuses_durable_transaction_id(
     tmp_path: Path,
     completion_result: str,
 ) -> None:
-    transaction = _transaction_fixture(
-        tmp_path,
-        docker_options={
-            "post_compose_containers": (
-                (
-                    RECREATED_BLACKBOX_CONTAINER_ID,
-                    "infra",
-                    "blackbox-exporter",
-                    "running",
-                ),
-            ),
-        },
-        curl_options={
-            "responses": ("204", "299", "204", "299"),
-            "returncodes": (0, 0, 0, 0),
-        },
-    )
-    if completion_result == "committed_recovered":
-        committed = _run_rotator(
-            _fault_env(transaction.env, interrupt_after="committed"),
-            TRANSACTION_ACTION,
-        )
-        assert committed.returncode == 86
-    interrupted = _run_rotator(
-        _fault_env(
-            transaction.env,
-            interrupt_after="completion_journal_parent_fsynced",
-        ),
-        TRANSACTION_ACTION,
-    )
+    transaction = _reproof_fixture(tmp_path)
+    _prepare_completion_recovery(transaction, completion_result)
+    interrupted = _interrupt_at(transaction, "completion_journal_parent_fsynced")
     assert interrupted.returncode == 86
     journal = _dotenv_observations(transaction.record)[0]["journal"]
     assert isinstance(journal, dict)
@@ -4328,13 +4002,7 @@ def test_completion_replay_reuses_durable_transaction_id(
     docker_calls = _docker_calls(transaction.record)
     curl_calls = _curl_calls(transaction.probe_record)
 
-    emitted = _run_rotator(
-        _fault_env(
-            transaction.env,
-            interrupt_after="completion_result_emitted",
-        ),
-        TRANSACTION_ACTION,
-    )
+    emitted = _interrupt_at(transaction, "completion_result_emitted")
 
     expected_line = _completion_result_line(completion_result, transaction_id)
     assert emitted.returncode == 86
@@ -4362,36 +4030,9 @@ def test_completion_emission_state_failure_is_nonzero_and_replayable(
     tmp_path: Path,
     completion_result: str,
 ) -> None:
-    transaction = _transaction_fixture(
-        tmp_path,
-        docker_options={
-            "post_compose_containers": (
-                (
-                    RECREATED_BLACKBOX_CONTAINER_ID,
-                    "infra",
-                    "blackbox-exporter",
-                    "running",
-                ),
-            ),
-        },
-        curl_options={
-            "responses": ("204", "299", "204", "299"),
-            "returncodes": (0, 0, 0, 0),
-        },
-    )
-    if completion_result == "committed_recovered":
-        committed = _run_rotator(
-            _fault_env(transaction.env, interrupt_after="committed"),
-            TRANSACTION_ACTION,
-        )
-        assert committed.returncode == 86
-    pending = _run_rotator(
-        _fault_env(
-            transaction.env,
-            interrupt_after="completion_journal_parent_fsynced",
-        ),
-        TRANSACTION_ACTION,
-    )
+    transaction = _reproof_fixture(tmp_path)
+    _prepare_completion_recovery(transaction, completion_result)
+    pending = _interrupt_at(transaction, "completion_journal_parent_fsynced")
     assert pending.returncode == 86
     journal = _dotenv_observations(transaction.record)[0]["journal"]
     assert isinstance(journal, dict)
@@ -4528,24 +4169,8 @@ def test_untrusted_completion_receipt_fails_closed_and_preserves_evidence(
     tmp_path: Path,
     corruption: str,
 ) -> None:
-    transaction = _transaction_fixture(
-        tmp_path,
-        docker_options={
-            "post_compose_containers": (
-                (
-                    RECREATED_BLACKBOX_CONTAINER_ID,
-                    "infra",
-                    "blackbox-exporter",
-                    "running",
-                ),
-            ),
-        },
-        curl_options={"responses": ("204", "299")},
-    )
-    interrupted = _run_rotator(
-        _fault_env(transaction.env, interrupt_after="committed"),
-        TRANSACTION_ACTION,
-    )
+    transaction = _activation_fixture(tmp_path)
+    interrupted = _interrupt_at(transaction, "committed")
     assert interrupted.returncode == 86
     journal_path = _journal_path(transaction)
     journal = _strict_json(journal_path)
@@ -4615,21 +4240,13 @@ def test_untrusted_completion_receipt_fails_closed_and_preserves_evidence(
 
     rejected = _run_rotator(transaction.env, TRANSACTION_ACTION)
 
-    assert rejected.returncode == 74
-    assert rejected.stdout == "mcp-client-rotation result=recovery_failed\n"
-    assert (
-        rejected.stderr == "mcp-client-rotation failed: transaction recovery failed\n"
-    )
+    _assert_recovery_failed(rejected)
     assert journal_path.read_bytes() == journal_bytes
     assert os.path.lexists(pending_receipt)
     assert all(
         path.read_bytes() == generation_bytes[path] for path in generations.values()
     )
-    assert (
-        transaction.current.bundle.read_bytes()
-        == transaction.staged.bundle.read_bytes()
-    )
-    assert transaction.current.key.read_bytes() == transaction.staged.key.read_bytes()
+    _assert_staged_pair(transaction)
     assert _docker_calls(transaction.record) == docker_calls
     assert _curl_calls(transaction.probe_record) == curl_calls
     assert "result=rolled_back" not in rejected.stdout
@@ -4645,21 +4262,11 @@ def test_committed_residue_is_rejected_and_preserved_without_cleanup(
         tmp_path,
         docker_options={
             "blackbox_sample_at_first_direct_probe": True,
-            "post_compose_containers": (
-                (
-                    RECREATED_BLACKBOX_CONTAINER_ID,
-                    "infra",
-                    "blackbox-exporter",
-                    "running",
-                ),
-            ),
+            "post_compose_containers": RECREATED_BLACKBOX,
         },
         curl_options={"responses": ("204", "299")},
     )
-    committed = _run_rotator(
-        _fault_env(transaction.env, interrupt_after="committed"),
-        TRANSACTION_ACTION,
-    )
+    committed = _interrupt_at(transaction, "committed")
     assert committed.returncode == 86
     assert committed.stdout == ""
     assert committed.stderr == ""
@@ -4698,11 +4305,7 @@ def test_committed_residue_is_rejected_and_preserved_without_cleanup(
     assert journal_path.read_bytes() == journal_bytes
     assert all(path.read_bytes() == artifact_bytes[path] for path in artifact_bytes)
     assert all(path.read_bytes() == generation_bytes[path] for path in generation_bytes)
-    assert (
-        transaction.current.bundle.read_bytes()
-        == transaction.staged.bundle.read_bytes()
-    )
-    assert transaction.current.key.read_bytes() == transaction.staged.key.read_bytes()
+    _assert_staged_pair(transaction)
     assert _docker_calls(recovery_record) == []
     assert _curl_calls(transaction.probe_record) == probe_calls
 
@@ -4722,10 +4325,7 @@ def test_committed_residue_is_rejected_and_preserved_without_cleanup(
         ),
         pytest.param(
             {
-                "containers": (
-                    (BLACKBOX_CONTAINER_ID, "infra", "blackbox-exporter", "running"),
-                    (OPERATOR_CONTAINER_ID, "infra", "operator", "running"),
-                ),
+                "containers": WITH_OPERATOR,
                 "post_compose_containers": (
                     (
                         RECREATED_BLACKBOX_CONTAINER_ID,
@@ -4769,14 +4369,7 @@ def test_fixture_blackbox_failure_rolls_back_recorded_consumers(
     transaction = _transaction_fixture(
         tmp_path,
         docker_options={
-            "post_compose_containers": (
-                (
-                    RECREATED_BLACKBOX_CONTAINER_ID,
-                    "infra",
-                    "blackbox-exporter",
-                    "running",
-                ),
-            ),
+            "post_compose_containers": RECREATED_BLACKBOX,
             **docker_options,
         },
         curl_options={
@@ -4844,18 +4437,8 @@ def test_fixture_blackbox_failure_rolls_back_recorded_consumers(
 def test_rollback_recreates_recorded_operator_after_blackbox_only_intermediate(
     tmp_path: Path,
 ) -> None:
-    initial_both = (
-        (BLACKBOX_CONTAINER_ID, "infra", "blackbox-exporter", "running"),
-        (OPERATOR_CONTAINER_ID, "infra", "operator", "running"),
-    )
-    rollback_blackbox = (
-        (
-            RECREATED_BLACKBOX_CONTAINER_ID,
-            "infra",
-            "blackbox-exporter",
-            "running",
-        ),
-    )
+    initial_both = WITH_OPERATOR
+    rollback_blackbox = RECREATED_BLACKBOX
     rollback_both = rollback_blackbox + (
         (OPERATOR_CONTAINER_ID, "infra", "operator", "running"),
     )
@@ -4949,20 +4532,11 @@ def test_rollback_consumer_divergence_retains_recovery_evidence(
     cause: str,
     expected_services: tuple[str, ...],
 ) -> None:
-    initial_blackbox = (
-        (BLACKBOX_CONTAINER_ID, "infra", "blackbox-exporter", "running"),
-    )
+    initial_blackbox = ORIGINAL_BLACKBOX
     initial_both = initial_blackbox + (
         (OPERATOR_CONTAINER_ID, "infra", "operator", "running"),
     )
-    rollback_blackbox = (
-        (
-            RECREATED_BLACKBOX_CONTAINER_ID,
-            "infra",
-            "blackbox-exporter",
-            "running",
-        ),
-    )
+    rollback_blackbox = RECREATED_BLACKBOX
     rollback_both = rollback_blackbox + (
         (OPERATOR_CONTAINER_ID, "infra", "operator", "running"),
     )
@@ -5096,17 +4670,8 @@ def test_rollback_recreation_or_probe_failure_retains_recovery_evidence(
     transaction = _transaction_fixture(
         tmp_path,
         docker_options={
-            "post_compose_containers": (
-                (
-                    RECREATED_BLACKBOX_CONTAINER_ID,
-                    "infra",
-                    "blackbox-exporter",
-                    "running",
-                ),
-            ),
-            "post_second_compose_containers": (
-                (BLACKBOX_CONTAINER_ID, "infra", "blackbox-exporter", "running"),
-            ),
+            "post_compose_containers": RECREATED_BLACKBOX,
+            "post_second_compose_containers": ORIGINAL_BLACKBOX,
             "blackbox_query_returncodes": (42,),
             **docker_options,
         },
@@ -5125,8 +4690,7 @@ def test_rollback_recreation_or_probe_failure_retains_recovery_evidence(
     journal = _strict_json(journal_path)
     assert journal["phase"] == "rollback_pair_restored"
     assert journal["compose_env"] is None
-    assert transaction.current.bundle.read_bytes() == transaction.old_cert
-    assert transaction.current.key.read_bytes() == transaction.old_key
+    _assert_original_pair(transaction)
     generations = _generation_paths(transaction, journal)
     assert all(path.exists() for path in generations.values())
     observations = _dotenv_observations(transaction.record)
@@ -5229,28 +4793,7 @@ def test_rollback_fsync_or_finalization_failure_retains_reachable_evidence(
     expected_probe_count: int,
     expected_blackbox_count: int,
 ) -> None:
-    transaction = _transaction_fixture(
-        tmp_path,
-        docker_options={
-            "post_compose_containers": (
-                (
-                    RECREATED_BLACKBOX_CONTAINER_ID,
-                    "infra",
-                    "blackbox-exporter",
-                    "running",
-                ),
-            ),
-            "post_second_compose_containers": (
-                (BLACKBOX_CONTAINER_ID, "infra", "blackbox-exporter", "running"),
-            ),
-            "blackbox_query_returncodes": (42, 0),
-        },
-        curl_options={
-            "expected_pair_sequence": ("new", "new", "old", "old"),
-            "responses": ("204", "299", "204", "299"),
-            "returncodes": (0, 0, 0, 0),
-        },
-    )
+    transaction = _rollback_fixture(tmp_path)
 
     failed = _run_rotator(
         _fault_env(transaction.env, **faults),
@@ -5310,11 +4853,7 @@ def test_rollback_fsync_or_finalization_failure_retains_reachable_evidence(
             )
         )
     assert _blackbox_observations(transaction.record) == expected_blackbox
-    issuance_calls = [
-        call
-        for call in _docker_calls(transaction.record)
-        if "ca" in call and "certificate" in call
-    ]
+    issuance_calls = _issuance_calls(transaction)
     assert len(issuance_calls) == 1
     assert VALID_DB_PASSWORD.decode() not in failed.stdout + failed.stderr
     assert VALID_ADMIN_PASSWORD.decode() not in failed.stdout + failed.stderr
@@ -5373,37 +4912,11 @@ def test_restart_resumes_across_rollback_restore_boundaries_without_reissuing(
     expected_phase: str,
     expected_pair: str,
 ) -> None:
-    transaction = _transaction_fixture(
-        tmp_path,
-        docker_options={
-            "post_compose_containers": (
-                (
-                    RECREATED_BLACKBOX_CONTAINER_ID,
-                    "infra",
-                    "blackbox-exporter",
-                    "running",
-                ),
-            ),
-            "post_second_compose_containers": (
-                (BLACKBOX_CONTAINER_ID, "infra", "blackbox-exporter", "running"),
-            ),
-            "blackbox_query_returncodes": (42, 0),
-        },
-        curl_options={
-            "expected_pair_sequence": ("new", "new", "old", "old"),
-            "responses": ("204", "299", "204", "299"),
-            "returncodes": (0, 0, 0, 0),
-        },
-    )
+    transaction = _rollback_fixture(tmp_path)
 
-    interrupted = _run_rotator(
-        _fault_env(transaction.env, interrupt_after=interrupt_after),
-        TRANSACTION_ACTION,
-    )
+    interrupted = _interrupt_at(transaction, interrupt_after)
 
-    assert interrupted.returncode == 86
-    assert interrupted.stdout == ""
-    assert interrupted.stderr == ""
+    _assert_interrupted(interrupted)
     journal_path = _journal_path(transaction)
     journal = _strict_json(journal_path)
     assert journal["phase"] == expected_phase
@@ -5422,11 +4935,7 @@ def test_restart_resumes_across_rollback_restore_boundaries_without_reissuing(
     assert transaction.current.key.read_bytes() == expected_key
     generations = _generation_paths(transaction, journal)
     generation_bytes = {path: path.read_bytes() for path in generations.values()}
-    issuance_calls = [
-        call
-        for call in _docker_calls(transaction.record)
-        if "ca" in call and "certificate" in call
-    ]
+    issuance_calls = _issuance_calls(transaction)
     assert len(issuance_calls) == 1
     activation_observations = _dotenv_observations(transaction.record)
     assert len(activation_observations) == 1
@@ -5457,13 +4966,8 @@ def test_restart_resumes_across_rollback_restore_boundaries_without_reissuing(
     assert recovered.stdout.count("mcp-client-rotation result=") == 1
     assert not journal_path.exists()
     assert all(path.read_bytes() == generation_bytes[path] for path in generation_bytes)
-    assert transaction.current.bundle.read_bytes() == transaction.old_cert
-    assert transaction.current.key.read_bytes() == transaction.old_key
-    assert [
-        call
-        for call in _docker_calls(transaction.record)
-        if "ca" in call and "certificate" in call
-    ] == issuance_calls
+    _assert_original_pair(transaction)
+    assert _issuance_calls(transaction) == issuance_calls
     probe_calls = _curl_calls(transaction.probe_record)
     assert len(probe_calls) == 4
     assert [call["snapshot_count"] for call in probe_calls] == [1, 1, 2, 2]
@@ -5517,32 +5021,8 @@ def test_rollback_restart_rejects_tampered_compose_identity_marker(
     tmp_path: Path,
     tamper: str,
 ) -> None:
-    transaction = _transaction_fixture(
-        tmp_path,
-        docker_options={
-            "post_compose_containers": (
-                (
-                    RECREATED_BLACKBOX_CONTAINER_ID,
-                    "infra",
-                    "blackbox-exporter",
-                    "running",
-                ),
-            ),
-            "post_second_compose_containers": (
-                (BLACKBOX_CONTAINER_ID, "infra", "blackbox-exporter", "running"),
-            ),
-            "blackbox_query_returncodes": (42, 0),
-        },
-        curl_options={
-            "expected_pair_sequence": ("new", "new", "old", "old"),
-            "responses": ("204", "299", "204", "299"),
-            "returncodes": (0, 0, 0, 0),
-        },
-    )
-    interrupted = _run_rotator(
-        _fault_env(transaction.env, interrupt_after="rollback_pair_restored"),
-        TRANSACTION_ACTION,
-    )
+    transaction = _rollback_fixture(tmp_path)
+    interrupted = _interrupt_at(transaction, "rollback_pair_restored")
     assert interrupted.returncode == 86
     journal_path = _journal_path(transaction)
     journal = _strict_json(journal_path)
@@ -5555,11 +5035,7 @@ def test_rollback_restart_rejects_tampered_compose_identity_marker(
         for call in _docker_calls(transaction.record)
         if call[:3] == ["--context", "colima", "compose"] and "up" in call
     ]
-    issuance_calls = [
-        call
-        for call in _docker_calls(transaction.record)
-        if "ca" in call and "certificate" in call
-    ]
+    issuance_calls = _issuance_calls(transaction)
     assert len(compose_calls_before) == 1
     assert len(issuance_calls) == 1
     probe_calls_before = _curl_calls(transaction.probe_record)
@@ -5596,18 +5072,13 @@ def test_rollback_restart_rejects_tampered_compose_identity_marker(
     assert failed.stdout == "mcp-client-rotation result=rollback_failed\n"
     assert journal_path.read_bytes() == journal_bytes
     assert all(path.read_bytes() == generation_bytes[path] for path in generation_bytes)
-    assert transaction.current.bundle.read_bytes() == transaction.old_cert
-    assert transaction.current.key.read_bytes() == transaction.old_key
+    _assert_original_pair(transaction)
     assert [
         call
         for call in _docker_calls(transaction.record)
         if call[:3] == ["--context", "colima", "compose"] and "up" in call
     ] == compose_calls_before
-    assert [
-        call
-        for call in _docker_calls(transaction.record)
-        if "ca" in call and "certificate" in call
-    ] == issuance_calls
+    assert _issuance_calls(transaction) == issuance_calls
     assert _curl_calls(transaction.probe_record) == probe_calls_before
     assert VALID_DB_PASSWORD.decode() not in failed.stdout + failed.stderr
     assert VALID_ADMIN_PASSWORD.decode() not in failed.stdout + failed.stderr
@@ -5635,17 +5106,8 @@ def test_direct_probe_rejects_transport_or_non_2xx_and_short_circuits(
     transaction = _transaction_fixture(
         tmp_path,
         docker_options={
-            "post_compose_containers": (
-                (
-                    RECREATED_BLACKBOX_CONTAINER_ID,
-                    "infra",
-                    "blackbox-exporter",
-                    "running",
-                ),
-            ),
-            "post_second_compose_containers": (
-                (BLACKBOX_CONTAINER_ID, "infra", "blackbox-exporter", "running"),
-            ),
+            "post_compose_containers": RECREATED_BLACKBOX,
+            "post_second_compose_containers": ORIGINAL_BLACKBOX,
             "blackbox_expected_direct_probe_counts": (initial_probe_count + 2,),
         },
         curl_options={
@@ -5679,8 +5141,7 @@ def test_direct_probe_rejects_transport_or_non_2xx_and_short_circuits(
     ]
     journal_path = _journal_path(transaction)
     assert not journal_path.exists()
-    assert transaction.current.bundle.read_bytes() == transaction.old_cert
-    assert transaction.current.key.read_bytes() == transaction.old_key
+    _assert_original_pair(transaction)
     observations = _dotenv_observations(transaction.record)
     assert len(observations) == 2
     for observation, phase in zip(
@@ -5801,10 +5262,7 @@ def test_recovery_validation_failure_retains_journal_and_generations(
     tmp_path: Path,
 ) -> None:
     transaction = _transaction_fixture(tmp_path)
-    interrupted = _run_rotator(
-        _fault_env(transaction.env, interrupt_after="pair_published"),
-        TRANSACTION_ACTION,
-    )
+    interrupted = _interrupt_at(transaction, "pair_published")
     assert interrupted.returncode != 0
     journal_path = _journal_path(transaction)
     journal = _strict_json(journal_path)
@@ -5825,8 +5283,7 @@ def test_recovery_validation_failure_retains_journal_and_generations(
         "old_pair_restored",
         "recovery_failed",
     }
-    assert transaction.current.bundle.read_bytes() == transaction.old_cert
-    assert transaction.current.key.read_bytes() == transaction.old_key
+    _assert_original_pair(transaction)
     assert all(path.exists() for path in generations.values())
     assert "committed" not in journal_path.read_text(encoding="utf-8")
     assert _docker_calls(recovery_record) == []
@@ -5898,8 +5355,7 @@ def test_consumer_discovery_and_private_dotenv_preserve_operator_absence(
         ]
     assert all(not dotenv.exists() for dotenv, _ in artifacts)
     assert all(not receipt.exists() for _, receipt in artifacts)
-    assert VALID_DB_PASSWORD.decode() not in proc.stdout + proc.stderr
-    assert VALID_ADMIN_PASSWORD.decode() not in proc.stdout + proc.stderr
+    _assert_passwords_absent(proc)
 
 
 @pytest.mark.parametrize(
@@ -5953,13 +5409,11 @@ def test_consumer_discovery_rejects_invalid_cardinality_before_rotation(
     calls = _docker_calls(transaction.record)
     assert proc.returncode != 0
     assert calls.count(_consumer_snapshot_call()) == 1
-    assert transaction.current.bundle.read_bytes() == transaction.old_cert
-    assert transaction.current.key.read_bytes() == transaction.old_key
+    _assert_original_pair(transaction)
     assert not transaction.record.exists()
     assert not _journal_path(transaction).exists()
     assert _dotenv_observations(transaction.record) == []
-    assert VALID_DB_PASSWORD.decode() not in proc.stdout + proc.stderr
-    assert VALID_ADMIN_PASSWORD.decode() not in proc.stdout + proc.stderr
+    _assert_passwords_absent(proc)
 
 
 @pytest.mark.parametrize(
@@ -5983,9 +5437,7 @@ def test_post_compose_rediscovery_rejects_changed_consumer_cardinality(
         tmp_path,
         docker_options={
             "post_compose_containers": post_compose_containers,
-            "post_second_compose_containers": (
-                (BLACKBOX_CONTAINER_ID, "infra", "blackbox-exporter", "running"),
-            ),
+            "post_second_compose_containers": ORIGINAL_BLACKBOX,
         },
         curl_options={
             "expected_pair_sequence": ("old", "old"),
@@ -5999,29 +5451,7 @@ def test_post_compose_rediscovery_rejects_changed_consumer_cardinality(
     assert proc.returncode == 75
     assert proc.stdout == "mcp-client-rotation result=rolled_back\n"
     observations = _dotenv_observations(transaction.record)
-    assert len(observations) == 2
-    artifacts = [
-        _assert_private_dotenv_observation(
-            observation,
-            "blackbox-exporter",
-            expected_phase=phase,
-        )
-        for observation, phase in zip(
-            observations,
-            ("activation_started", "rollback_pair_restored"),
-            strict=True,
-        )
-    ]
-    calls = _docker_calls(transaction.record)
-    snapshot_indices = [
-        index for index, call in enumerate(calls) if call == _consumer_snapshot_call()
-    ]
-    compose_indices = [
-        calls.index(list(observation["argv"])) for observation in observations
-    ]
-    assert len(snapshot_indices) == 3
-    assert snapshot_indices[0] < compose_indices[0] < snapshot_indices[1]
-    assert snapshot_indices[1] < compose_indices[1] < snapshot_indices[2]
+    artifacts = _assert_activation_and_rollback_order(transaction, observations)
     assert [str(observation["argv"][-1]) for observation in observations] == [
         "blackbox-exporter",
         "blackbox-exporter",
@@ -6030,8 +5460,7 @@ def test_post_compose_rediscovery_rejects_changed_consumer_cardinality(
     assert all(not receipt.exists() for _, receipt in artifacts)
     journal_path = _journal_path(transaction)
     assert not journal_path.exists()
-    assert transaction.current.bundle.read_bytes() == transaction.old_cert
-    assert transaction.current.key.read_bytes() == transaction.old_key
+    _assert_original_pair(transaction)
     first_snapshot = _consumer_snapshot_bytes(
         *(
             (identifier, service)
@@ -6046,19 +5475,8 @@ def test_post_compose_rediscovery_rejects_changed_consumer_cardinality(
         first_snapshot.hex(),
         _consumer_snapshot_bytes((BLACKBOX_CONTAINER_ID, "blackbox-exporter")).hex(),
     ]
-    probe_calls = _curl_calls(transaction.probe_record)
-    assert len(probe_calls) == 2
-    assert all(call["snapshot_count"] == 2 for call in probe_calls)
-    assert _blackbox_observations(transaction.record) == [
-        _expected_blackbox_observation(
-            "rollback_pair_restored",
-            0,
-            direct_probe_count=2,
-            snapshot_count=2,
-        )
-    ]
-    assert VALID_DB_PASSWORD.decode() not in proc.stdout + proc.stderr
-    assert VALID_ADMIN_PASSWORD.decode() not in proc.stdout + proc.stderr
+    _assert_rollback_probes(transaction)
+    _assert_passwords_absent(proc)
 
 
 @pytest.mark.parametrize(
@@ -6071,15 +5489,7 @@ def test_post_compose_rediscovery_rejects_changed_consumer_cardinality(
         ),
         pytest.param(
             {
-                "post_compose_containers": (
-                    (
-                        BLACKBOX_CONTAINER_ID,
-                        "infra",
-                        "blackbox-exporter",
-                        "running",
-                    ),
-                    (OPERATOR_CONTAINER_ID, "infra", "operator", "running"),
-                ),
+                "post_compose_containers": WITH_OPERATOR,
                 "post_compose_sequential_containers": (),
             },
             _consumer_snapshot_bytes(
@@ -6099,9 +5509,7 @@ def test_post_compose_consumer_snapshot_is_atomic_and_fail_closed(
         tmp_path,
         docker_options={
             **docker_options,
-            "post_second_compose_containers": (
-                (BLACKBOX_CONTAINER_ID, "infra", "blackbox-exporter", "running"),
-            ),
+            "post_second_compose_containers": ORIGINAL_BLACKBOX,
         },
         curl_options={
             "expected_pair_sequence": ("old", "old"),
@@ -6115,29 +5523,7 @@ def test_post_compose_consumer_snapshot_is_atomic_and_fail_closed(
     assert proc.returncode == 75
     assert proc.stdout == "mcp-client-rotation result=rolled_back\n"
     observations = _dotenv_observations(transaction.record)
-    assert len(observations) == 2
-    artifacts = [
-        _assert_private_dotenv_observation(
-            observation,
-            "blackbox-exporter",
-            expected_phase=phase,
-        )
-        for observation, phase in zip(
-            observations,
-            ("activation_started", "rollback_pair_restored"),
-            strict=True,
-        )
-    ]
-    calls = _docker_calls(transaction.record)
-    snapshot_indices = [
-        index for index, call in enumerate(calls) if call == _consumer_snapshot_call()
-    ]
-    compose_indices = [
-        calls.index(list(observation["argv"])) for observation in observations
-    ]
-    assert len(snapshot_indices) == 3
-    assert snapshot_indices[0] < compose_indices[0] < snapshot_indices[1]
-    assert snapshot_indices[1] < compose_indices[1] < snapshot_indices[2]
+    artifacts = _assert_activation_and_rollback_order(transaction, observations)
     assert [
         observation["payload_hex"]
         for observation in _snapshot_observations(transaction.record)
@@ -6148,21 +5534,9 @@ def test_post_compose_consumer_snapshot_is_atomic_and_fail_closed(
     assert all(not dotenv.exists() for dotenv, _ in artifacts)
     assert all(not receipt.exists() for _, receipt in artifacts)
     assert not _journal_path(transaction).exists()
-    assert transaction.current.bundle.read_bytes() == transaction.old_cert
-    assert transaction.current.key.read_bytes() == transaction.old_key
-    probe_calls = _curl_calls(transaction.probe_record)
-    assert len(probe_calls) == 2
-    assert all(call["snapshot_count"] == 2 for call in probe_calls)
-    assert _blackbox_observations(transaction.record) == [
-        _expected_blackbox_observation(
-            "rollback_pair_restored",
-            0,
-            direct_probe_count=2,
-            snapshot_count=2,
-        )
-    ]
-    assert VALID_DB_PASSWORD.decode() not in proc.stdout + proc.stderr
-    assert VALID_ADMIN_PASSWORD.decode() not in proc.stdout + proc.stderr
+    _assert_original_pair(transaction)
+    _assert_rollback_probes(transaction)
+    _assert_passwords_absent(proc)
 
 
 @pytest.mark.parametrize(
@@ -6214,9 +5588,7 @@ def test_post_compose_consumer_snapshot_rejects_untrusted_bytes(
                 post_compose_snapshot_bytes,
                 None,
             ),
-            "post_second_compose_containers": (
-                (BLACKBOX_CONTAINER_ID, "infra", "blackbox-exporter", "running"),
-            ),
+            "post_second_compose_containers": ORIGINAL_BLACKBOX,
         },
         curl_options={
             "expected_pair_sequence": ("old", "old"),
@@ -6230,29 +5602,7 @@ def test_post_compose_consumer_snapshot_rejects_untrusted_bytes(
     assert proc.returncode == 75
     assert proc.stdout == "mcp-client-rotation result=rolled_back\n"
     observations = _dotenv_observations(transaction.record)
-    assert len(observations) == 2
-    artifacts = [
-        _assert_private_dotenv_observation(
-            observation,
-            "blackbox-exporter",
-            expected_phase=phase,
-        )
-        for observation, phase in zip(
-            observations,
-            ("activation_started", "rollback_pair_restored"),
-            strict=True,
-        )
-    ]
-    calls = _docker_calls(transaction.record)
-    snapshot_indices = [
-        index for index, call in enumerate(calls) if call == _consumer_snapshot_call()
-    ]
-    compose_indices = [
-        calls.index(list(observation["argv"])) for observation in observations
-    ]
-    assert len(snapshot_indices) == 3
-    assert snapshot_indices[0] < compose_indices[0] < snapshot_indices[1]
-    assert snapshot_indices[1] < compose_indices[1] < snapshot_indices[2]
+    artifacts = _assert_activation_and_rollback_order(transaction, observations)
     assert [
         observation["payload_hex"]
         for observation in _snapshot_observations(transaction.record)
@@ -6263,37 +5613,20 @@ def test_post_compose_consumer_snapshot_rejects_untrusted_bytes(
     assert all(not dotenv.exists() for dotenv, _ in artifacts)
     assert all(not receipt.exists() for _, receipt in artifacts)
     assert not _journal_path(transaction).exists()
-    assert transaction.current.bundle.read_bytes() == transaction.old_cert
-    assert transaction.current.key.read_bytes() == transaction.old_key
-    probe_calls = _curl_calls(transaction.probe_record)
-    assert len(probe_calls) == 2
-    assert all(call["snapshot_count"] == 2 for call in probe_calls)
-    assert _blackbox_observations(transaction.record) == [
-        _expected_blackbox_observation(
-            "rollback_pair_restored",
-            0,
-            direct_probe_count=2,
-            snapshot_count=2,
-        )
-    ]
-    assert VALID_DB_PASSWORD.decode() not in proc.stdout + proc.stderr
-    assert VALID_ADMIN_PASSWORD.decode() not in proc.stdout + proc.stderr
+    _assert_original_pair(transaction)
+    _assert_rollback_probes(transaction)
+    _assert_passwords_absent(proc)
 
 
 def test_post_blackbox_full_set_rejects_unexpected_operator_appearance(
     tmp_path: Path,
 ) -> None:
-    post_compose_containers = (
-        (BLACKBOX_CONTAINER_ID, "infra", "blackbox-exporter", "running"),
-        (OPERATOR_CONTAINER_ID, "infra", "operator", "running"),
-    )
+    post_compose_containers = WITH_OPERATOR
     transaction = _transaction_fixture(
         tmp_path,
         docker_options={
             "post_compose_containers": post_compose_containers,
-            "post_second_compose_containers": (
-                (BLACKBOX_CONTAINER_ID, "infra", "blackbox-exporter", "running"),
-            ),
+            "post_second_compose_containers": ORIGINAL_BLACKBOX,
         },
         curl_options={
             "expected_pair_sequence": ("old", "old"),
@@ -6305,36 +5638,13 @@ def test_post_blackbox_full_set_rejects_unexpected_operator_appearance(
     proc = _run_rotator(transaction.env, TRANSACTION_ACTION)
 
     observations = _dotenv_observations(transaction.record)
-    assert len(observations) == 2
-    artifacts = [
-        _assert_private_dotenv_observation(
-            observation,
-            "blackbox-exporter",
-            expected_phase=phase,
-        )
-        for observation, phase in zip(
-            observations,
-            ("activation_started", "rollback_pair_restored"),
-            strict=True,
-        )
-    ]
-    calls = _docker_calls(transaction.record)
-    snapshot_indices = [
-        index for index, call in enumerate(calls) if call == _consumer_snapshot_call()
-    ]
-    compose_indices = [
-        calls.index(list(observation["argv"])) for observation in observations
-    ]
-    assert len(snapshot_indices) == 3
-    assert snapshot_indices[0] < compose_indices[0] < snapshot_indices[1]
-    assert snapshot_indices[1] < compose_indices[1] < snapshot_indices[2]
+    artifacts = _assert_activation_and_rollback_order(transaction, observations)
     assert proc.returncode == 75
     assert proc.stdout == "mcp-client-rotation result=rolled_back\n"
     assert all(not dotenv.exists() for dotenv, _ in artifacts)
     assert all(not receipt.exists() for _, receipt in artifacts)
     assert not _journal_path(transaction).exists()
-    assert transaction.current.bundle.read_bytes() == transaction.old_cert
-    assert transaction.current.key.read_bytes() == transaction.old_key
+    _assert_original_pair(transaction)
     assert [
         observation["payload_hex"]
         for observation in _snapshot_observations(transaction.record)
@@ -6345,26 +5655,12 @@ def test_post_blackbox_full_set_rejects_unexpected_operator_appearance(
         ).hex(),
         _consumer_snapshot_bytes((BLACKBOX_CONTAINER_ID, "blackbox-exporter")).hex(),
     ]
-    probe_calls = _curl_calls(transaction.probe_record)
-    assert len(probe_calls) == 2
-    assert all(call["snapshot_count"] == 2 for call in probe_calls)
-    assert _blackbox_observations(transaction.record) == [
-        _expected_blackbox_observation(
-            "rollback_pair_restored",
-            0,
-            direct_probe_count=2,
-            snapshot_count=2,
-        )
-    ]
-    assert VALID_DB_PASSWORD.decode() not in proc.stdout + proc.stderr
-    assert VALID_ADMIN_PASSWORD.decode() not in proc.stdout + proc.stderr
+    _assert_rollback_probes(transaction)
+    _assert_passwords_absent(proc)
 
 
 def test_post_operator_full_set_rejects_blackbox_loss(tmp_path: Path) -> None:
-    running_consumers = (
-        (BLACKBOX_CONTAINER_ID, "infra", "blackbox-exporter", "running"),
-        (OPERATOR_CONTAINER_ID, "infra", "operator", "running"),
-    )
+    running_consumers = WITH_OPERATOR
     transaction = _transaction_fixture(
         tmp_path,
         operator_running=True,
@@ -6431,8 +5727,7 @@ def test_post_operator_full_set_rejects_blackbox_loss(tmp_path: Path) -> None:
     assert all(not dotenv.exists() for dotenv, _ in artifacts)
     assert all(not receipt.exists() for _, receipt in artifacts)
     assert not _journal_path(transaction).exists()
-    assert transaction.current.bundle.read_bytes() == transaction.old_cert
-    assert transaction.current.key.read_bytes() == transaction.old_key
+    _assert_original_pair(transaction)
     both_consumers = _consumer_snapshot_bytes(
         (BLACKBOX_CONTAINER_ID, "blackbox-exporter"),
         (OPERATOR_CONTAINER_ID, "operator"),
@@ -6457,8 +5752,7 @@ def test_post_operator_full_set_rejects_blackbox_loss(tmp_path: Path) -> None:
             snapshot_count=4,
         )
     ]
-    assert VALID_DB_PASSWORD.decode() not in proc.stdout + proc.stderr
-    assert VALID_ADMIN_PASSWORD.decode() not in proc.stdout + proc.stderr
+    _assert_passwords_absent(proc)
 
 
 @pytest.mark.parametrize(
@@ -6539,13 +5833,11 @@ def test_private_dotenv_rejects_invalid_password_files_before_rotation(
     proc = _run_rotator(transaction.env, TRANSACTION_ACTION)
 
     assert proc.returncode != 0
-    assert transaction.current.bundle.read_bytes() == transaction.old_cert
-    assert transaction.current.key.read_bytes() == transaction.old_key
+    _assert_original_pair(transaction)
     assert not transaction.record.exists()
     assert not _journal_path(transaction).exists()
     assert _dotenv_observations(transaction.record) == []
-    assert VALID_DB_PASSWORD.decode() not in proc.stdout + proc.stderr
-    assert VALID_ADMIN_PASSWORD.decode() not in proc.stdout + proc.stderr
+    _assert_passwords_absent(proc)
 
 
 def test_private_dotenv_cleanup_refuses_valid_foreign_owner_replacement(
@@ -6579,11 +5871,7 @@ def test_private_dotenv_cleanup_refuses_valid_foreign_owner_replacement(
     assert proc.returncode == 74
     assert proc.stdout == "mcp-client-rotation result=rollback_failed\n"
     assert journal["phase"] == "activation_started"
-    assert (
-        transaction.current.bundle.read_bytes()
-        == transaction.staged.bundle.read_bytes()
-    )
-    assert transaction.current.key.read_bytes() == transaction.staged.key.read_bytes()
+    _assert_staged_pair(transaction)
     assert all(path.exists() for path in generations.values())
     assert not dotenv.exists()
     assert foreign_dotenv.exists()
@@ -6591,8 +5879,7 @@ def test_private_dotenv_cleanup_refuses_valid_foreign_owner_replacement(
     assert type(replacement_receipt["schema_version"]) is int
     assert replacement_receipt == expected_receipt
     assert os.lstat(foreign_dotenv).st_ino == observation["dotenv_inode"]
-    assert VALID_DB_PASSWORD.decode() not in proc.stdout + proc.stderr
-    assert VALID_ADMIN_PASSWORD.decode() not in proc.stdout + proc.stderr
+    _assert_passwords_absent(proc)
 
 
 def test_startup_preserves_foreign_dotenv_residue_and_fails_closed(
@@ -6633,13 +5920,7 @@ def test_private_dotenv_recovery_preserves_artifacts_for_invalid_schema_state(
     case: str,
 ) -> None:
     transaction = _transaction_fixture(tmp_path)
-    interrupted = _run_rotator(
-        _fault_env(
-            transaction.env,
-            interrupt_after="compose_receipt_link_parent_fsynced",
-        ),
-        TRANSACTION_ACTION,
-    )
+    interrupted = _interrupt_at(transaction, "compose_receipt_link_parent_fsynced")
     rotation = _stage_path(transaction.current).parent
     receipt = rotation / DOTENV_RECEIPT_NAME
     journal = _journal_path(transaction)
@@ -6690,11 +5971,7 @@ def test_private_dotenv_recovery_preserves_artifacts_for_invalid_schema_state(
     rejected = _run_rotator(recovery_env)
 
     assert interrupted.returncode == 74
-    assert rejected.returncode == 74
-    assert rejected.stdout == "mcp-client-rotation result=recovery_failed\n"
-    assert (
-        rejected.stderr == "mcp-client-rotation failed: transaction recovery failed\n"
-    )
+    _assert_recovery_failed(rejected)
     assert {
         path.name: path.read_bytes() for path in _compose_env_artifact_paths(rotation)
     } == artifacts_before
@@ -6718,11 +5995,7 @@ def test_startup_preserves_valid_receipt_without_matching_journal(
 
     rejected = _run_rotator(env)
 
-    assert rejected.returncode == 74
-    assert rejected.stdout == "mcp-client-rotation result=recovery_failed\n"
-    assert (
-        rejected.stderr == "mcp-client-rotation failed: transaction recovery failed\n"
-    )
+    _assert_recovery_failed(rejected)
     assert not (dotenv.parent / TRANSACTION_JOURNAL).exists()
     assert {
         path.name: path.read_bytes() for path in (dotenv, receipt)
@@ -6733,13 +6006,7 @@ def test_private_dotenv_recovery_rejects_compose_state_outside_activation_phase(
     tmp_path: Path,
 ) -> None:
     transaction = _transaction_fixture(tmp_path)
-    interrupted = _run_rotator(
-        _fault_env(
-            transaction.env,
-            interrupt_after="compose_receipt_link_parent_fsynced",
-        ),
-        TRANSACTION_ACTION,
-    )
+    interrupted = _interrupt_at(transaction, "compose_receipt_link_parent_fsynced")
     rotation = _stage_path(transaction.current).parent
     journal = _journal_path(transaction)
     journal_payload = _strict_json(journal)
@@ -6763,11 +6030,7 @@ def test_private_dotenv_recovery_rejects_compose_state_outside_activation_phase(
     rejected = _run_rotator(recovery_env)
 
     assert interrupted.returncode == 74
-    assert rejected.returncode == 74
-    assert rejected.stdout == "mcp-client-rotation result=recovery_failed\n"
-    assert (
-        rejected.stderr == "mcp-client-rotation failed: transaction recovery failed\n"
-    )
+    _assert_recovery_failed(rejected)
     assert journal.read_bytes() == journal_bytes
     assert {
         path.name: path.read_bytes() for path in _compose_env_artifact_paths(rotation)
@@ -6867,10 +6130,7 @@ def test_private_dotenv_crash_windows_recover_only_from_transaction_journal(
     foreign.write_bytes(b"foreign-data-must-survive")
     foreign.chmod(0o600)
 
-    interrupted = _run_rotator(
-        _fault_env(transaction.env, interrupt_after=interrupt_after),
-        TRANSACTION_ACTION,
-    )
+    interrupted = _interrupt_at(transaction, interrupt_after)
 
     journal_path = _journal_path(transaction)
     journal = _strict_json(journal_path)
@@ -6919,28 +6179,19 @@ def test_private_dotenv_crash_windows_recover_only_from_transaction_journal(
     generation_bytes = {path: path.read_bytes() for path in generations.values()}
     assert foreign.read_bytes() == b"foreign-data-must-survive"
 
-    issuance_calls = [
-        call
-        for call in _docker_calls(transaction.record)
-        if "ca" in call and "certificate" in call
-    ]
+    issuance_calls = _issuance_calls(transaction)
     assert len(issuance_calls) == 1
     recovered = _run_rotator(transaction.env, TRANSACTION_ACTION)
 
     assert recovered.returncode == 75
     assert recovered.stdout == "mcp-client-rotation result=rolled_back\n"
     assert recovered.stderr == ""
-    assert transaction.current.bundle.read_bytes() == transaction.old_cert
-    assert transaction.current.key.read_bytes() == transaction.old_key
+    _assert_original_pair(transaction)
     assert not journal_path.exists()
     assert all(path.read_bytes() == generation_bytes[path] for path in generation_bytes)
     assert _compose_env_artifact_paths(rotation) == []
     assert foreign.read_bytes() == b"foreign-data-must-survive"
-    assert [
-        call
-        for call in _docker_calls(transaction.record)
-        if "ca" in call and "certificate" in call
-    ] == issuance_calls
+    assert _issuance_calls(transaction) == issuance_calls
     observations = _dotenv_observations(transaction.record)
     assert observations
     assert observations[-1]["journal"]["phase"] == "rollback_pair_restored"
@@ -7006,8 +6257,7 @@ def test_private_dotenv_partial_receipt_recovery_survives_restrictive_umask(
     rotation = _stage_path(transaction.current).parent
     journal = _strict_json(_journal_path(transaction))
     assert journal["phase"] == "rollback_pair_restored"
-    assert transaction.current.bundle.read_bytes() == transaction.old_cert
-    assert transaction.current.key.read_bytes() == transaction.old_key
+    _assert_original_pair(transaction)
     compose_env = journal["compose_env"]
     assert isinstance(compose_env, dict)
     partial_receipt = rotation / (
@@ -7048,13 +6298,7 @@ def test_private_dotenv_recovery_rejects_receipt_from_another_transaction(
     tmp_path: Path,
 ) -> None:
     transaction = _transaction_fixture(tmp_path)
-    interrupted = _run_rotator(
-        _fault_env(
-            transaction.env,
-            interrupt_after="compose_receipt_link_parent_fsynced",
-        ),
-        TRANSACTION_ACTION,
-    )
+    interrupted = _interrupt_at(transaction, "compose_receipt_link_parent_fsynced")
     rotation = _stage_path(transaction.current).parent
     receipt = rotation / DOTENV_RECEIPT_NAME
     receipt_payload = _strict_json(receipt)
@@ -7080,11 +6324,7 @@ def test_private_dotenv_recovery_rejects_receipt_from_another_transaction(
     rejected = _run_rotator(recovery_env)
 
     assert interrupted.returncode == 74
-    assert rejected.returncode == 74
-    assert rejected.stdout == "mcp-client-rotation result=recovery_failed\n"
-    assert (
-        rejected.stderr == "mcp-client-rotation failed: transaction recovery failed\n"
-    )
+    _assert_recovery_failed(rejected)
     assert _strict_json(_journal_path(transaction)) == journal_payload
     assert {
         path.name: path.read_bytes() for path in _compose_env_artifact_paths(rotation)
@@ -7097,13 +6337,7 @@ def test_private_dotenv_recovery_preserves_unrecognized_owner_hardlink(
     target_kind: str,
 ) -> None:
     transaction = _transaction_fixture(tmp_path)
-    interrupted = _run_rotator(
-        _fault_env(
-            transaction.env,
-            interrupt_after="compose_receipt_link_parent_fsynced",
-        ),
-        TRANSACTION_ACTION,
-    )
+    interrupted = _interrupt_at(transaction, "compose_receipt_link_parent_fsynced")
     rotation = _stage_path(transaction.current).parent
     receipt = rotation / DOTENV_RECEIPT_NAME
     receipt_payload = _strict_json(receipt)
@@ -7126,11 +6360,7 @@ def test_private_dotenv_recovery_preserves_unrecognized_owner_hardlink(
     rejected = _run_rotator(recovery_env)
 
     assert interrupted.returncode == 74
-    assert rejected.returncode == 74
-    assert rejected.stdout == "mcp-client-rotation result=recovery_failed\n"
-    assert (
-        rejected.stderr == "mcp-client-rotation failed: transaction recovery failed\n"
-    )
+    _assert_recovery_failed(rejected)
     assert target.stat().st_nlink == alias.stat().st_nlink == 2
     assert target.read_bytes() == alias.read_bytes()
     assert _journal_path(transaction).read_bytes() == journal_bytes
@@ -7184,5 +6414,4 @@ def test_private_dotenv_cleanup_quarantines_then_preserves_same_uid_replacement_
         dotenv.name,
         receipt.name,
     }
-    assert VALID_DB_PASSWORD.decode() not in proc.stdout + proc.stderr
-    assert VALID_ADMIN_PASSWORD.decode() not in proc.stdout + proc.stderr
+    _assert_passwords_absent(proc)

@@ -75,6 +75,7 @@ from mnemosyne.retrieval import (
 )
 from mnemosyne.security import SessionIdentity
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.records import sample_hit
 from tests.e2e_mnemosyne.harness import (
     DeterministicCandidateExtractor,
     DeterministicEmbeddingProvider,
@@ -401,14 +402,8 @@ def test_tier3_f2_f8_knowledge_page_idf_gating_and_abstention_grounding(
     assert kp_hits == []
 
     # Unanswerable query with lexical entity overlap ("bike shop") fails F8 grounding / verifier
-    trap_hit = Hit(
-        id=cid_bike,
-        kind="evidence",
-        tenant_id=e2e_tenant_id,
-        branch="main",
-        text="I walked past a bike shop on my way to buy coffee.",
-        score=0.8,
-        channel="lexical",
+    trap_hit = sample_hit(
+        cid_bike, "I walked past a bike shop on my way to buy coffee.", 0.8, tenant_id=e2e_tenant_id,
         trust_tier=0,
     )
     supp = query_support("What is my favorite bicycle brand?", [trap_hit])

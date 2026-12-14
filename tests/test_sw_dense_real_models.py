@@ -5,6 +5,8 @@ from dataclasses import replace
 
 import pytest
 
+from mnemosyne import text as kernels
+
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.models import Evidence
 from mnemosyne.policy import OperatingPolicy
@@ -259,11 +261,13 @@ def test_same_width_model_switch_rejects_and_reembeds_old_vectors(backend, tmp_p
         engine.close()
 
 
-@pytest.mark.parametrize("backend", ["local", "sqlite"])
-def test_switch_keeps_item_vectors_in_their_own_space(backend, tmp_path):
+@pytest.mark.parametrize("backend", ["local", "sqlite"] + (["sqlite-python"] if kernels.NATIVE else []))
+def test_switch_keeps_item_vectors_in_their_own_space(backend, tmp_path, monkeypatch):
     from mnemosyne.models import Assertion
 
-    engine = SqliteEngine(tmp_path / "db") if backend == "sqlite" else LocalMemoryEngine()
+    if backend == "sqlite-python":
+        monkeypatch.setattr(kernels, "NATIVE", None)
+    engine = LocalMemoryEngine() if backend == "local" else SqliteEngine(tmp_path / "db")
     _use(engine, TopicEmbedding())
     cid = append(engine, "The garden plan is ready.")
     aid = engine.upsert_assertion(Assertion(
@@ -277,14 +281,13 @@ def test_switch_keeps_item_vectors_in_their_own_space(backend, tmp_path):
     targets = engine.list_unembedded_targets("t", space="topic-model-reversed:topic-v1@5")
     assert aid in {row["id"] for row in targets["assertions"]}
     assert not engine.list_unembedded_targets("t", space="topic-model:topic-v1@5")["assertions"]
-    if backend == "local":  # SQLite reads assertion vectors through the native packed scan only
-        hit_filter = {"tenant_id": "t", "branch": "main"}
-        assert any(h.kind == "assertion" and h.metadata.get("stored_embedding_used")
-                   for h in engine.vector_search("garden", 5, hit_filter))
-        _use(engine, ReversedTopicEmbedding())
-        assert not any(h.kind == "assertion" and h.metadata.get("stored_embedding_used")
-                       for h in engine.vector_search("garden", 5, hit_filter))
-    else:
+    try:
+        for model, stored in ((TopicEmbedding(), True), (ReversedTopicEmbedding(), False)):
+            _use(engine, model)
+            hits = engine.vector_search("garden", 5, {"tenant_id": "t", "branch": "main"})
+            [fact] = [h for h in hits if h.id == aid]
+            assert fact.metadata.get("stored_embedding_used") is stored
+    finally:
         engine.close()
 
 
@@ -313,7 +316,11 @@ def test_postgres_same_width_model_switch_reembeds_old_vectors():
             tenant_id=tenant, user_id="u", actor="user", source_type="document", content=text,
             trust_tier=0, access_policy={"tenant": tenant}))
             for text in ("The observatory roster.", "The garden plan.", "The invoice total.")]
-        assert maintain_retrieval_index(engine, tenant, "u")["indexed"] == 3
+        # Capture already embedded all three in the current space. Only the
+        # legacy (unstamped) vector should need repair before a model change.
+        assert maintain_retrieval_index(engine, tenant, "u")["indexed"] == 0
+        assert engine.set_evidence_embedding(tenant, cids[0], WideTopicEmbedding().embed("observatory"))
+        assert maintain_retrieval_index(engine, tenant, "u")["indexed"] == 1
         _use(engine, ReversedWideTopicEmbedding())
         filt = {"tenant_id": tenant, "branch": "main"}
         assert not [h for h in engine.vector_search("The garden plan.", 5, filt) if h.kind == "evidence"

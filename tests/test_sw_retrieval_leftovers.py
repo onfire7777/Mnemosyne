@@ -260,35 +260,46 @@ def test_score_cliff_is_shadow_only_by_default_and_never_cuts_protected_hits() -
     assert _score_cliff(hits, 0.5, "time_window")[0] is hits
 
 
-def test_relative_score_cutoff_policy_trims_the_tail_and_defaults_to_shadow() -> None:
+def _search_with_cutoff(query, ratio):
     from dataclasses import replace
 
     from mnemosyne.engine import LocalMemoryEngine
     from mnemosyne.mcp_tools import MemoryTools
+
+    with LocalMemoryEngine() as engine:
+        tools = MemoryTools(engine)
+        for text in ["My manager is Dana Whitfield.", "My sister lives in Denver.", "I drive a blue Subaru Outback.",
+                     "I am allergic to penicillin.", "My cat is called Miso."]:
+            tools.capture("t", "u", "user", "chat", text)
+        # Keep recency fixed so only the cutoff can change the scores.
+        instant = datetime.now(UTC).isoformat()
+        default = tools.search("t", query, user_id="u", evaluated_at=instant)
+        engine.policy = replace(engine.policy, relative_score_cutoff=ratio)
+        return default, tools.search("t", query, user_id="u", evaluated_at=instant)
+
+
+def test_relative_score_cutoff_policy_trims_the_tail_and_defaults_to_shadow() -> None:
     from mnemosyne.policy import OperatingPolicy
 
     with pytest.raises(ValueError):
         OperatingPolicy(relative_score_cutoff=0.0)
-    engine = LocalMemoryEngine()
-    tools = MemoryTools(engine)
-    try:
-        for text in ["My manager is Dana Whitfield.", "My sister lives in Denver.", "I drive a blue Subaru Outback.",
-                     "I am allergic to penicillin.", "My cat is called Miso."]:
-            tools.capture("t", "u", "user", "chat", text)
-        query = "Where does my sister live?"
-        default = tools.search("t", query, user_id="u")
-        shadow = default["explain"]["score_cliff"]
-        assert shadow["applied"] is False and shadow["ratio"] is None and shadow["cliff_after_rank"] >= 1
-        assert shadow["would_keep"] == len(default["hits"])
-        # The fact row scores close to its source since snake_case predicates index their parts.
-        engine.policy = replace(engine.policy, relative_score_cutoff=0.99)
-        cut = tools.search("t", query, user_id="u")
-        assert cut["explain"]["score_cliff"]["applied"] is True
-        assert [h["id"] for h in cut["hits"]] == [h["id"] for h in default["hits"]][: len(cut["hits"])]
-        assert 1 <= len(cut["hits"]) < len(default["hits"])
-        assert all(h["score"] >= 0.99 * cut["hits"][0]["score"] for h in cut["hits"])
-    finally:
-        engine.close()
+    default, cut = _search_with_cutoff("Where does my sister live?", 0.99)
+    shadow = default["explain"]["score_cliff"]
+    assert shadow["applied"] is False and shadow["ratio"] is None and shadow["cliff_after_rank"] >= 1
+    assert shadow["would_keep"] == len(default["hits"])
+    assert cut["explain"]["score_cliff"]["applied"] is True
+    assert 1 <= len(cut["hits"]) < len(default["hits"])
+    assert [h["id"] for h in cut["hits"]] == [h["id"] for h in default["hits"]][:len(cut["hits"])]
+    assert all(h["score"] >= 0.99 * cut["hits"][0]["score"] for h in cut["hits"])
+
+
+def test_relative_score_cutoff_never_cuts_an_abstained_result() -> None:
+    default, cut = _search_with_cutoff("What is my manager allergic to?", 1.0)
+    assert default["abstained"] and cut["abstained"]
+    assert len(default["hits"]) > 1
+    assert [(h["id"], h["score"]) for h in cut["hits"]] == [(h["id"], h["score"]) for h in default["hits"]]
+    assert cut["explain"]["score_cliff"]["skipped"] == "abstained"
+    assert cut["confidence"] == default["confidence"]
 
 
 # --- deeper-retrieval-ranking:4: a same-workspace hit is lifted inside the pipeline, boost only.
@@ -383,28 +394,3 @@ def test_degree_adverbs_do_not_count_against_an_instance_named_memory(question, 
     report = query_support(question, [hit])
     assert report["score"] >= QUERY_SUPPORT_THRESHOLD
     assert not {"most", "least"} & set(report["query_terms"])
-
-
-def test_relative_score_cutoff_never_cuts_an_abstained_result() -> None:
-    from dataclasses import replace
-
-    from mnemosyne.engine import LocalMemoryEngine
-    from mnemosyne.mcp_tools import MemoryTools
-
-    engine = LocalMemoryEngine()
-    tools = MemoryTools(engine)
-    try:
-        for text in ["My manager is Dana Whitfield.", "My sister lives in Denver.", "I drive a blue Subaru Outback.",
-                     "I am allergic to penicillin.", "My cat is called Miso."]:
-            tools.capture("t", "u", "user", "chat", text)
-        query = "What is my manager allergic to?"  # abstains with four hits of falling score
-        default = tools.search("t", query, user_id="u")
-        engine.policy = replace(engine.policy, relative_score_cutoff=1.0)
-        cut = tools.search("t", query, user_id="u")
-        assert default["abstained"] and cut["abstained"]
-        assert len(default["hits"]) > 1
-        assert [h["id"] for h in cut["hits"]] == [h["id"] for h in default["hits"]]
-        assert cut["explain"]["score_cliff"]["skipped"] == "abstained"
-        assert cut["confidence"] == default["confidence"]
-    finally:
-        engine.close()

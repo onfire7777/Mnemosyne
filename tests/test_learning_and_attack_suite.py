@@ -17,13 +17,13 @@ from mnemosyne.learning import (
     counterfactual_replay_score,
 )
 from mnemosyne.mcp_tools import MemoryTools
-from mnemosyne.models import Evidence
 from mnemosyne.parametric import (
     CommandParametricTrainer,
     ParametricArtifactStore,
     ParametricTier,
 )
 from mnemosyne.runtime_state import RuntimeState
+from tests.records import seed_evidence
 
 
 TENANT = "tenant-e"
@@ -189,16 +189,9 @@ def test_trajectory_failure_attribution_lesson_and_procedure_induction() -> None
 def test_legacy_lesson_promotion_requires_native_outcome_provenance() -> None:
     engine = LocalMemoryEngine()
     learning = LearningSystem(engine)
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="failure",
-            content="Off by one day failures require tool verification.",
-            trust_tier=3,
-            access_policy={"tenant": TENANT},
-        )
+    cid = seed_evidence(
+        engine, TENANT, USER, "Off by one day failures require tool verification.",
+        source_type="failure", trust_tier=3, access_policy={"tenant": TENANT},
     )
     trajectory = Trajectory(
         tenant_id=TENANT,

@@ -4,7 +4,6 @@ import asyncio
 import base64
 import datetime as dt
 import ipaddress
-import inspect
 import json
 import os
 import socket
@@ -40,7 +39,7 @@ from mnemosyne.consolidation import ConsolidationWorker
 from mnemosyne.engine import Intention, LocalMemoryEngine
 from mnemosyne.gate import RegressionCase
 from mnemosyne.mcp_tools import MemoryTools, TOOL_SPEC
-from mnemosyne.models import Assertion, Evidence, Hit, Relation
+from mnemosyne.models import Assertion, Evidence, Hit
 from mnemosyne.postgres_engine import PostgresEngine, _bytes_to_cid, _cid_to_bytes, _stable_uuid, _uuid_or_none, _vector_literal
 from mnemosyne.retrieval import (
     CommandMediaEmbeddingProvider,
@@ -51,6 +50,7 @@ from mnemosyne.retrieval import (
 )
 from mnemosyne.security import SessionIdentity, SessionTokenVerifier
 from mnemosyne.command_line import join_command
+from tests.records import sample_hit, seed_assertion, seed_evidence, seed_relation
 
 
 TENANT = "tenant-runtime"
@@ -74,17 +74,10 @@ def seed_grounded_gate_evidence(
     tenant_id: str = TENANT,
     user_id: str = USER,
 ) -> str:
-    return engine.append_evidence(
-        Evidence(
-            tenant_id=tenant_id,
-            user_id=user_id,
-            actor="user",
-            source_type="grounded-gate-fixture",
-            content=content,
-            metadata={"reality_class": "grounded"},
-            trust_tier=0,
-            access_policy={"tenant": tenant_id},
-        )
+    return seed_evidence(
+        engine, tenant_id, user_id, content,
+        source_type="grounded-gate-fixture", metadata={"reality_class": "grounded"}, trust_tier=0,
+        access_policy={"tenant": tenant_id},
     )
 
 
@@ -415,23 +408,13 @@ def test_semantic_entropy_distinguishes_identical_and_divergent_answers() -> Non
 def test_local_similarity_reranker_prefers_query_relevant_hits() -> None:
     reranker = LocalSimilarityReranker()
     hits = [
-        Hit(
-            id="unrelated",
-            kind="evidence",
-            tenant_id=TENANT,
-            branch="main",
-            text="The UI color palette should avoid one-note gradients.",
-            score=0.1,
+        sample_hit(
+            "unrelated", "The UI color palette should avoid one-note gradients.", 0.1, tenant_id=TENANT,
             channel="candidate",
         ),
-        Hit(
-            id="postgres",
-            kind="evidence",
-            tenant_id=TENANT,
-            branch="main",
-            text="The memory system stores durable evidence in local-first Postgres.",
-            score=0.1,
-            channel="candidate",
+        sample_hit(
+            "postgres", "The memory system stores durable evidence in local-first Postgres.", 0.1,
+            tenant_id=TENANT, channel="candidate",
         ),
     ]
 
@@ -652,16 +635,9 @@ def test_command_media_embedding_provider_validates_json_contract(tmp_path: Path
 def test_memory_tools_direct_confirm_promotes_proposal_branch() -> None:
     engine = LocalMemoryEngine()
     tools = MemoryTools(engine)
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="direct-confirm",
-            content="Direct confirm promotes a proposal branch into main.",
-            trust_tier=1,
-            access_policy={"tenant": TENANT},
-        )
+    cid = seed_evidence(
+        engine, TENANT, USER, "Direct confirm promotes a proposal branch into main.",
+        source_type="direct-confirm", trust_tier=1, access_policy={"tenant": TENANT},
     )
 
     proposal = tools.propose(
@@ -761,19 +737,10 @@ def test_memory_tools_confirm_fails_closed_on_ambiguous_candidate_branch() -> No
     # branch() preserves the assertion id), so auto-discovery cannot pick a single
     # authoritative candidate. confirm without an explicit branch must fail closed
     # rather than silently promote whichever branch is enumerated first.
-    shared_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id=TENANT,
-            user_id=USER,
-            subject="ambiguous fact",
-            predicate="lives in",
-            object="two branches",
-            confidence=0.8,
-            source_evidence_cids=["a" * 64],
-            status="active",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        ),
+    shared_id = seed_assertion(
+        engine, TENANT, "ambiguous fact", "lives in", "two branches",
+        user_id=USER, confidence=0.8, source_evidence_cids=["a" * 64], status="active", trust_tier=0,
+        access_policy={"tenant": TENANT},
     )
     tools.branch("candidate-one", role="operator", source_trust_tier=0, tenant_id=TENANT)
     tools.branch("candidate-two", role="operator", source_trust_tier=0, tenant_id=TENANT)
@@ -1016,45 +983,24 @@ def test_memory_tools_denied_auth_decision_persists_audit_only_event(tmp_path: P
 def test_local_engine_close_is_idempotent_and_hands_off_sequential_ownership(tmp_path: Path) -> None:
     store = tmp_path / "store.json"
     engine = LocalMemoryEngine(store_path=store)
-    first_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="chat",
-            content="Writer lifecycle evidence before handoff.",
-            trust_tier=3,
-            access_policy={"tenant": TENANT},
-        )
+    first_cid = seed_evidence(
+        engine, TENANT, USER, "Writer lifecycle evidence before handoff.",
+        trust_tier=3, access_policy={"tenant": TENANT},
     )
     engine.close()
     engine.close()
 
     with pytest.raises(RuntimeError, match="does not own its writable store"):
-        engine.append_evidence(
-            Evidence(
-                tenant_id=TENANT,
-                user_id=USER,
-                actor="user",
-                source_type="chat",
-                content="Write after close must fail.",
-                trust_tier=3,
-                access_policy={"tenant": TENANT},
-            )
+        seed_evidence(
+            engine, TENANT, USER, "Write after close must fail.",
+            trust_tier=3, access_policy={"tenant": TENANT},
         )
 
     with LocalMemoryEngine(store_path=store) as successor:
         assert f"{TENANT}:main:{first_cid}" in successor.evidence
-        successor_cid = successor.append_evidence(
-            Evidence(
-                tenant_id=TENANT,
-                user_id=USER,
-                actor="user",
-                source_type="chat",
-                content="Successor writes after sequential handoff.",
-                trust_tier=3,
-                access_policy={"tenant": TENANT},
-            )
+        successor_cid = seed_evidence(
+            successor, TENANT, USER, "Successor writes after sequential handoff.",
+            trust_tier=3, access_policy={"tenant": TENANT},
         )
 
     observer = LocalMemoryEngine(store_path=store, read_only=True)
@@ -1064,16 +1010,9 @@ def test_local_engine_close_is_idempotent_and_hands_off_sequential_ownership(tmp
 def test_memory_tools_direct_assert_fact_and_preference_write_paths() -> None:
     engine = LocalMemoryEngine()
     tools = MemoryTools(engine)
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="direct-write-facade",
-            content="Direct write facade coverage preserves source evidence.",
-            trust_tier=1,
-            access_policy={"tenant": TENANT},
-        )
+    cid = seed_evidence(
+        engine, TENANT, USER, "Direct write facade coverage preserves source evidence.",
+        source_type="direct-write-facade", trust_tier=1, access_policy={"tenant": TENANT},
     )
 
     asserted = tools.assert_fact(
@@ -1139,16 +1078,9 @@ def test_memory_tools_direct_assert_fact_and_preference_write_paths() -> None:
 def test_memory_tools_direct_correct_and_prefetch_facades() -> None:
     engine = LocalMemoryEngine()
     tools = MemoryTools(engine)
-    prefetch_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="direct-prefetch",
-            content="Direct prefetch warms correction context before the next task.",
-            trust_tier=1,
-            access_policy={"tenant": TENANT},
-        )
+    prefetch_cid = seed_evidence(
+        engine, TENANT, USER, "Direct prefetch warms correction context before the next task.",
+        source_type="direct-prefetch", trust_tier=1, access_policy={"tenant": TENANT},
     )
 
     corrected = tools.correct(
@@ -1211,55 +1143,23 @@ def test_memory_tools_direct_correct_and_prefetch_facades() -> None:
 def test_memory_tools_direct_profile_graph_learning_facade_methods() -> None:
     engine = LocalMemoryEngine()
     tools = MemoryTools(engine)
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="direct-facade",
-            content="Direct facade coverage links profile, graph, and learning.",
-            trust_tier=1,
-            access_policy={"tenant": TENANT},
-        )
+    cid = seed_evidence(
+        engine, TENANT, USER, "Direct facade coverage links profile, graph, and learning.",
+        source_type="direct-facade", trust_tier=1, access_policy={"tenant": TENANT},
     )
-    engine.upsert_assertion(
-        Assertion(
-            tenant_id=TENANT,
-            user_id=USER,
-            subject="Direct facade",
-            predicate="covers",
-            object="wrapper behavior",
-            confidence=0.92,
-            source_evidence_cids=[cid],
-            status="active",
-            trust_tier=1,
-            access_policy={"tenant": TENANT},
-        )
+    seed_assertion(
+        engine, TENANT, "Direct facade", "covers", "wrapper behavior",
+        user_id=USER, confidence=0.92, source_evidence_cids=[cid], status="active", trust_tier=1,
+        access_policy={"tenant": TENANT},
     )
-    superseded_source_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id=TENANT,
-            user_id=USER,
-            subject="Direct facade supersede",
-            predicate="tracks",
-            object="old wrapper behavior",
-            confidence=0.75,
-            source_evidence_cids=[cid],
-            status="active",
-            trust_tier=1,
-            access_policy={"tenant": TENANT},
-        )
+    superseded_source_id = seed_assertion(
+        engine, TENANT, "Direct facade supersede", "tracks", "old wrapper behavior",
+        user_id=USER, confidence=0.75, source_evidence_cids=[cid], status="active", trust_tier=1,
+        access_policy={"tenant": TENANT},
     )
-    engine.add_relation(
-        Relation(
-            tenant_id=TENANT,
-            source="Direct facade",
-            predicate="related_to",
-            target="Wrapper behavior",
-            confidence=0.88,
-            source_evidence_cids=[cid],
-            access_policy={"tenant": TENANT},
-        )
+    seed_relation(
+        engine, TENANT, "Direct facade", "related_to", "Wrapper behavior",
+        confidence=0.88, source_evidence_cids=[cid], access_policy={"tenant": TENANT},
     )
 
     recorded = tools.profile_record_explicit(
@@ -1522,6 +1422,10 @@ def test_mcp_server_initializes_lists_tools_and_calls_capture_search(tmp_path: P
     }
     tools_by_name = {tool["name"]: tool for tool in listed["result"]["tools"]}
     assert set(tools_by_name) == {item["name"] for item in TOOL_SPEC}
+    for command in ("worker_run", "worker-run"):
+        assert command not in tools_by_name
+        with pytest.raises(ValueError, match="Unknown tool"):
+            server.call_tool(command, {})
     capture_schema = tools_by_name["capture"]["inputSchema"]
     assert capture_schema["properties"]["trust_tier"]["type"] == "integer"
     assert "trust_tier" not in capture_schema["required"]
@@ -2412,35 +2316,23 @@ def test_mcp_search_surfaces_gist_only_abstention(tmp_path: Path) -> None:
 def test_mcp_deep_search_suppresses_gist_derived_graph_without_source(tmp_path: Path) -> None:
     server = MnemosyneMcpServer(store_path=tmp_path / "store.json")
     source_key = "mcp-deep-gist-source"
-    summary_cid = server.engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="system",
-            source_type="consolidation-summary",
-            source_identity="consolidation-summary:mcp-deep-gist",
-            content="MCP deep search generated summary support requires source inspection.",
-            metadata={
-                "summary": {
-                    "kind": "abstractive_gist",
-                    "source_evidence_cids": [source_key],
-                    "confabulation_risk": True,
-                }
-            },
-            trust_tier=2,
-            capability_tags=["consolidation-gist", "derived-summary"],
-            access_policy={"tenant": TENANT},
-        )
+    summary_cid = seed_evidence(
+        server.engine, TENANT, USER, "MCP deep search generated summary support requires source inspection.",
+        actor="system", source_type="consolidation-summary",
+        source_identity="consolidation-summary:mcp-deep-gist",
+        metadata={
+            "summary": {
+                "kind": "abstractive_gist",
+                "source_evidence_cids": [source_key],
+                "confabulation_risk": True,
+            }
+        },
+        trust_tier=2, capability_tags=["consolidation-gist", "derived-summary"],
+        access_policy={"tenant": TENANT},
     )
-    server.engine.add_relation(
-        Relation(
-            tenant_id=TENANT,
-            source=source_key,
-            predicate="summary-derived-gist",
-            target=summary_cid,
-            source_evidence_cids=[source_key],
-            access_policy={"tenant": TENANT},
-        )
+    seed_relation(
+        server.engine, TENANT, source_key, "summary-derived-gist", summary_cid,
+        source_evidence_cids=[source_key], access_policy={"tenant": TENANT},
     )
 
     deep_searched = mcp_call(server, "deep_search", {"tenant_id": TENANT, "user_id": USER, "query": source_key})
@@ -2537,7 +2429,8 @@ def test_mcp_prepare_tool_arguments_strips_metadata_and_binds_session(tmp_path: 
         session_secret=MCP_SESSION_SECRET,
         require_session=True,
     )
-    token = mcp_session_token(session_id="prepare-tool-arguments-session")
+    token = mcp_session_token(session_id="prepare-tool-arguments-session", agent_id="desktop")
+    reusable_metadata = {"project": "Atlas"}
 
     prepared_capture = server.prepare_tool_arguments(
         "capture",
@@ -2550,6 +2443,7 @@ def test_mcp_prepare_tool_arguments_strips_metadata_and_binds_session(tmp_path: 
             "actor": "user",
             "source_type": "prepare-tool-arguments",
             "content": "Session-bound prepare_tool_arguments input.",
+            "metadata": reusable_metadata,
             "trust_tier": 5,
         },
     )
@@ -2569,6 +2463,8 @@ def test_mcp_prepare_tool_arguments_strips_metadata_and_binds_session(tmp_path: 
         },
     )
 
+    assert prepared_capture["metadata"] == {"project": "Atlas", "agent_id": "desktop"}
+    assert reusable_metadata == {"project": "Atlas"}
     assert "_meta" not in prepared_capture
     assert "auth_token" not in prepared_capture
     assert "session_token" not in prepared_capture
@@ -2877,35 +2773,24 @@ def test_mcp_http_transport_suppresses_gist_derived_graph_without_source(tmp_pat
     store = tmp_path / "store.json"
     source_key = "hosted-http-deep-gist-source"
     with LocalMemoryEngine(store_path=store) as engine:
-        summary_cid = engine.append_evidence(
-            Evidence(
-                tenant_id=TENANT,
-                user_id=USER,
-                actor="system",
-                source_type="consolidation-summary",
-                source_identity="consolidation-summary:http-deep-gist",
-                content="Hosted MCP HTTP deep search generated summary support requires source inspection.",
-                metadata={
-                    "summary": {
-                        "kind": "abstractive_gist",
-                        "source_evidence_cids": [source_key],
-                        "confabulation_risk": True,
-                    }
-                },
-                trust_tier=2,
-                capability_tags=["consolidation-gist", "derived-summary"],
-                access_policy={"tenant": TENANT},
-            )
+        summary_cid = seed_evidence(
+            engine, TENANT, USER,
+            "Hosted MCP HTTP deep search generated summary support requires source inspection.",
+            actor="system", source_type="consolidation-summary",
+            source_identity="consolidation-summary:http-deep-gist",
+            metadata={
+                "summary": {
+                    "kind": "abstractive_gist",
+                    "source_evidence_cids": [source_key],
+                    "confabulation_risk": True,
+                }
+            },
+            trust_tier=2, capability_tags=["consolidation-gist", "derived-summary"],
+            access_policy={"tenant": TENANT},
         )
-        engine.add_relation(
-            Relation(
-                tenant_id=TENANT,
-                source=source_key,
-                predicate="summary-derived-gist",
-                target=summary_cid,
-                source_evidence_cids=[source_key],
-                access_policy={"tenant": TENANT},
-            )
+        seed_relation(
+            engine, TENANT, source_key, "summary-derived-gist", summary_cid,
+            source_evidence_cids=[source_key], access_policy={"tenant": TENANT},
         )
 
     server, thread, base = start_mcp_http_server(store_path=store)
@@ -3955,16 +3840,9 @@ def test_mcp_server_stateless_scope_replacement_closes_previous_bundle(tmp_path:
 
         assert len(server._stateless_tools_cache) == 1
         with pytest.raises(RuntimeError, match="does not own its writable store"):
-            first_engine.append_evidence(
-                Evidence(
-                    tenant_id=TENANT,
-                    user_id=USER,
-                    actor="user",
-                    source_type="chat",
-                    content="Evicted bundle must not write the shared store.",
-                    trust_tier=3,
-                    access_policy={"tenant": TENANT},
-                )
+            seed_evidence(
+                first_engine, TENANT, USER, "Evicted bundle must not write the shared store.",
+                trust_tier=3, access_policy={"tenant": TENANT},
             )
         with pytest.raises(RuntimeError, match="already has a writer"):
             LocalMemoryEngine(store_path=store)
@@ -4714,60 +4592,30 @@ def test_pyproject_exposes_mcp_script_and_postgres_extra() -> None:
     assert "psycopg[binary]>=3.2" in project["project"]["optional-dependencies"]["postgres"]
 
 
-def test_worker_run_heartbeat_mount_is_public_runtime_scoped() -> None:
-    import mnemosyne.cli as cli
-
-    source = inspect.getsource(cli.cmd_worker_run)
-    assert "_runtime_workspace_service" not in source
-    assert "workspace_heartbeat" not in source
-    assert "cmd_worker_run" not in inspect.getsource(MnemosyneMcpServer)
-
-
 def test_postgres_cid_helpers_and_audit_uuid_guard() -> None:
     cid = "28e581ee79af77abbdfc97e1d9c9c65a7970bbb7bc06858280303c01c70847de"
 
     assert _bytes_to_cid(_cid_to_bytes(cid)) == cid
     assert _uuid_or_none("019ee1ba-9d93-7ca1-bde5-0afa93e73e98") == "019ee1ba-9d93-7ca1-bde5-0afa93e73e98"
     assert _uuid_or_none(cid) is None
-    assert _stable_uuid("tenant", "tenant-a") == _stable_uuid("tenant", "tenant-a")
-    assert _stable_uuid("tenant", "tenant-a") != _stable_uuid("tenant", "tenant-b")
-    assert _vector_literal([0.25, -0.5, 1.0]) == "[0.25,-0.5,1]"
+    # Existing databases retain these distinct keys even if two names are identical.
+    assert _stable_uuid("tenant", "tenant-a") == "8dd2bfd2-997a-5ce3-8bdd-80d6ba244f34"
+    assert _stable_uuid("user", "tenant-a") == "d8ba32aa-3190-542e-be1e-62abb0126e12"
+    assert _stable_uuid("tenant", "tenant-b") != "8dd2bfd2-997a-5ce3-8bdd-80d6ba244f34"
+    assert _vector_literal([0., 0., -0., 0.25, -0.5, 1., .1234567891, -1.23456789e-5, 0.]) == (
+        "[0,0,-0,0.25,-0.5,1,0.12345679,-1.2345679e-05,0]"
+    )
 
 
-def test_postgres_adapter_uses_sql_retrieval_backends() -> None:
-    source = inspect.getsource(PostgresEngine)
-
-    assert "plainto_tsquery('english'" in source
-    assert "embedding <=> %s::vector" in source
-    assert "postgres_graph_ppr" in source
-    vector_source = inspect.getsource(PostgresEngine.vector_search)
-    assert "FROM assertions" in vector_source
-    assert "ORDER BY embedding <=> %s::vector" in vector_source
-    # Missing tenant context must fail closed before connecting to PostgreSQL.
-    assert PostgresEngine("unused").vector_search("query", 5, {}) == []
-    assert "del seeds" not in inspect.getsource(PostgresEngine.graph_ppr)
-    assert "FROM relations" in inspect.getsource(PostgresEngine.graph_ppr)
-
-
-def test_postgres_adapter_sets_rls_tenant_context() -> None:
-    source = inspect.getsource(PostgresEngine)
-
-    assert "set_config('mnemosyne.tenant_id'" in source
-    assert "PostgresEngine.branch requires tenant_id" in source
-    assert "PostgresEngine.merge requires tenant_id" in source
-    assert "PostgresEngine.discard requires tenant_id" in source
-
-
-def test_postgres_merge_replays_clones_without_moving_source_rows() -> None:
-    source = inspect.getsource(PostgresEngine.merge)
-
-    assert "UPDATE assertions src" not in source
-    assert "UPDATE relations SET branch" not in source
-    assert "_upsert_assertion_with_cursor" in source
-    assert "INSERT INTO relations" in source
-    assert "gen_random_uuid()" in source
-    assert "_merge_clone_assertion_id" in source
-    assert "actual_assertion_ids" in source
+def test_postgres_requires_tenant_before_connecting(monkeypatch: pytest.MonkeyPatch) -> None:
+    engine = PostgresEngine("unused")
+    monkeypatch.setattr(engine, "connect", lambda: pytest.fail("unscoped PostgreSQL connection"))
+    assert engine.lexical_search("query", 5, {}) == []
+    assert engine.vector_search("query", 5, {}) == []
+    assert engine.graph_ppr(["seed"], 5) == []
+    for operation in (engine.branch, engine.merge, engine.discard):
+        with pytest.raises(ValueError, match="requires tenant_id"):
+            operation("candidate")
 
 
 def test_postgres_engine_exposes_memory_tools_runtime_surface() -> None:

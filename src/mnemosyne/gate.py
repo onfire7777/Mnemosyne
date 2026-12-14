@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass
 from hashlib import sha256
 from typing import Any, Callable, Literal, Mapping, Sequence
 
+from mnemosyne._callables import call_for_tenant
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.payloads import discard_branch
 from mnemosyne.policy import OperatingPolicy
@@ -225,6 +226,11 @@ def canary_branch_name(signature: str) -> str:
     return f"canary-{sha256(str(signature).encode('utf-8')).hexdigest()[:16]}"
 
 
+def _gate_branches(engine, tenant_id, name=None):
+    lookup = getattr(engine, "_gate_branches", None)
+    return lookup(tenant_id, name) if callable(lookup) else getattr(engine, "branches", None)
+
+
 def sweep_stale_canaries(engine: Any, tenant_id: str, *, older_than_seconds: float = 3600.0, now: Any = None) -> list[str]:
     """Discard canary branches left behind by an interrupted evaluation.
 
@@ -236,7 +242,7 @@ def sweep_stale_canaries(engine: Any, tenant_id: str, *, older_than_seconds: flo
 
     from mnemosyne.models import parse_dt
 
-    registry = getattr(engine, "branches", None)
+    registry = _gate_branches(engine, tenant_id)
     if not isinstance(registry, Mapping):
         return []
     current = now or datetime.now(UTC)
@@ -249,10 +255,7 @@ def sweep_stale_canaries(engine: Any, tenant_id: str, *, older_than_seconds: flo
         if created_at is None or (current - created_at).total_seconds() < older_than_seconds:
             continue
         try:
-            try:
-                engine.discard(name, tenant_id=tenant_id)
-            except TypeError:
-                engine.discard(name)
+            discard_branch(engine, name, tenant_id, always_discard=True)
         except (KeyError, ValueError):
             continue  # another tenant's branch or already gone
         removed.append(name)
@@ -583,24 +586,19 @@ class PromotionGate:
         }
 
     def _reset_branch(self, branch: str, tenant_id: str) -> None:
-        branches = getattr(self.engine, "branches", None)
-        if isinstance(branches, dict):
-            if branch in branches:
-                self._discard(branch, tenant_id)
-            return
+        branches = _gate_branches(self.engine, tenant_id, branch)
+        if isinstance(branches, Mapping):
+            if branch not in branches:
+                return
+            if (branches[branch] or {}).get("kind", "canary") != "canary":
+                raise ValueError("a canary cannot replace a user branch")
         self._discard(branch, tenant_id)
 
     def _branch(self, branch: str, tenant_id: str) -> None:
-        try:
-            self.engine.branch(branch, frm="main", kind="canary", tenant_id=tenant_id)
-        except TypeError:
-            self.engine.branch(branch, frm="main", kind="canary")
+        call_for_tenant(self.engine.branch, tenant_id, branch, frm="main", kind="canary")
 
     def _merge(self, branch: str, tenant_id: str) -> None:
-        try:
-            self.engine.merge(branch, into="main", tenant_id=tenant_id)
-        except TypeError:
-            self.engine.merge(branch, into="main")
+        call_for_tenant(self.engine.merge, tenant_id, branch, into="main")
         if not isinstance(self.engine, LocalMemoryEngine):
             # A row store (SQLite, Postgres) copies the whole tenant into a canary and keeps the
             # copy after the merge, so every promoted fact used to leave a full copy behind. The
@@ -609,11 +607,8 @@ class PromotionGate:
             self._discard(branch, tenant_id)
 
     def _discard_quietly(self, branch: str, tenant_id: str) -> None:
-        branches = getattr(self.engine, "branches", None)
-        if isinstance(branches, dict) and branch not in branches:
-            return
         try:
-            self._discard(branch, tenant_id)
+            self._reset_branch(branch, tenant_id)
         except Exception:
             pass  # the original error is the one worth reporting
 

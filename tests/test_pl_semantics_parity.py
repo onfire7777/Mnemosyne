@@ -391,6 +391,30 @@ def test_numbered_name_observations_are_resynthesized_under_the_numbered_key(sto
     assert _repair(engine, tenant, kind, apply=False)["counts"]["numbered_name_observations"] == 0
 
 
+def test_reprojection_corrects_an_excluded_citation_without_exporting_the_tenant(store, monkeypatch):
+    from mnemosyne import memory_formation as formation
+
+    engine, tenant, _ = store
+    quote = "I work at Globex."
+    text = f"> {quote}\n{quote}"
+    cid = _say(engine, tenant, text, 0)
+    with monkeypatch.context() as legacy:
+        legacy.setattr(formation, "_clause_offsets", lambda _: {quote: 2})
+        [identifier] = formation.project_direct_user_memory(engine, tenant, cid)["assertion_ids"]
+    assert _row(engine, tenant, identifier)["calibration"]["source_spans"][0]["start"] == 2
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(engine, "export_tenant", lambda *_: pytest.fail("a scoped repair read the full tenant archive"))
+        repair = formation.reproject_direct_user_memory(engine, tenant, cid)
+        again = formation.reproject_direct_user_memory(engine, tenant, cid)
+    row = _row(engine, tenant, identifier)
+    assert repair["retired_assertion_ids"] == [identifier] and row["status"] == "active"
+    assert row["calibration"]["source_spans"] == [
+        {"cid": cid, "quote": quote, "start": text.rindex(quote), "end": len(text)}
+    ]
+    assert again["retired_assertion_ids"] == [] and again["retired_relation_ids"] == []
+
+
 def test_reprojection_regenerates_a_retired_fact_under_its_own_id(store, monkeypatch):
     from mnemosyne import semantic_memory
     from mnemosyne.memory_formation import project_direct_user_memory, reproject_direct_user_memory
@@ -460,6 +484,20 @@ def test_a_stale_copy_of_a_partly_erased_row_never_re_adds_the_erased_source(sto
     assert row["expired_at"] is not None
 
 
+def test_merge_copies_only_live_evidence_missing_from_its_destination(store):
+    engine, tenant, _ = store
+    existing = _say(engine, tenant, "The ticket is for Tuesday.", 0)
+    engine.branch("draft", tenant_id=tenant)
+    gone, fresh = [engine.append_evidence(Evidence(tenant, "alice", "user", "chat", text), "draft")
+                   for text in ("The old gate was A3.", "The new gate is C9.")]
+    assert engine.forget(tenant, gone, branch="draft", requested_by="alice")["erased"]
+    assert engine.merge("draft", tenant_id=tenant).evidence_added == 1
+    assert engine.merge("draft", tenant_id=tenant).evidence_added == 0
+    assert engine.get_evidence(tenant, gone) is None
+    assert {row["cid"] for row in engine.export_tenant(tenant)["evidence"]
+            if row["branch"] == "main"} == {existing, fresh}
+
+
 @pytest.mark.parametrize("kind", ["scratch", "canary"])
 def test_merging_a_branch_forked_before_an_erasure_never_re_adds_the_erased_source(store, kind):
     engine, tenant, _ = store
@@ -483,21 +521,17 @@ def test_merging_a_branch_forked_before_an_erasure_never_re_adds_the_erased_sour
 
 
 def test_re_upserting_an_existing_id_replaces_its_content_on_every_engine(store):
-    engine, tenant, kind = store
+    engine, tenant, _ = store
     item = Assertion(tenant_id=tenant, subject="Cy", predicate="drives", object="a van", user_id="alice",
                      valid_from=T0, scope={"place": "home"}, access_policy=_policy(tenant))
     engine.upsert_assertion(item)
     later = T0 + timedelta(days=3)
     engine.upsert_assertion(Assertion.from_dict({
-        **item.to_dict(), "subject": "Cyrus", "predicate": "rides", "object": "a bike", "user_id": "bob",
+        **item.to_dict(), "subject": "Cyrus", "predicate": "rides", "object": "a bike",
         "scope": {"place": "work"}, "valid_from": later.isoformat(), "version": 4}))
     row = _row(engine, tenant, item.id)
-    if kind == "postgres":  # Postgres keeps an owner it never saw as its stable key
-        from mnemosyne.postgres_engine import _stable_uuid
-
-        row["user_id"] = {str(_stable_uuid("user", "bob")): "bob"}.get(row["user_id"], row["user_id"])
     assert (row["subject"], row["predicate"], row["object"], row["user_id"], row["scope"], row["version"]) == (
-        "Cyrus", "rides", "a bike", "bob", {"place": "work"}, 4)
+        "Cyrus", "rides", "a bike", "alice", {"place": "work"}, 4)
     assert _end(row, "valid_from") == later
 
 
@@ -521,6 +555,52 @@ def _retract(engine, item, expired_at, branch="main"):
 def _on(engine, tenant, branch, subject):
     [row] = [row for row in _rows(engine, tenant) if row["branch"] == branch and row["subject"] == subject]
     return row
+
+
+def test_interrupted_relation_merge_leaves_no_partial_evidence_or_facts(store, monkeypatch):
+    engine, tenant, _ = store
+    _say(engine, tenant, "The studio is in Sydney.", 1)
+    engine.branch("draft", tenant_id=tenant)
+    cid = engine.append_evidence(Evidence(tenant, "alice", "user", "chat", "The studio moved to Osaka."),
+                                 branch="draft")
+    engine.upsert_assertion(Assertion(tenant, "studio", "location", "Osaka", user_id="alice",
+                                      source_evidence_cids=[cid]), branch="draft")
+    engine.add_relation(Relation(tenant, "studio", "location", "Osaka", source_evidence_cids=[cid]),
+                        branch="draft")
+    original = engine.export_tenant(tenant)
+
+    def interrupt(*args):
+        raise OSError("interrupted merge")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(f"{type(engine).__module__}._merge_relation_overlap_component", interrupt)
+        with pytest.raises(OSError, match="interrupted merge"):
+            engine.merge("draft", tenant_id=tenant)
+    assert engine.export_tenant(tenant) == original
+    report = engine.merge("draft", tenant_id=tenant)
+    assert (report.evidence_added, report.assertions_added, report.relations_added) == (1, 1, 1)
+
+
+def test_fork_and_merge_preserve_both_directions_of_a_correction(store):
+    engine, tenant, _ = store
+    old = _say(engine, tenant, "The studio is in Sydney.", 1)
+    engine.branch("other", tenant_id=tenant)
+    new = _say(engine, tenant, "The studio moved to Osaka.", 2)
+    previous = _legacy(engine, tenant, "studio", "location", "Sydney", old, 1, status="active")
+    current = _legacy(engine, tenant, "studio", "location", "Osaka", new, 2, status="active",
+                      calibration={"replaces_assertion_id": previous.id})
+    _supersede(engine, previous, current)
+    engine.branch("draft", tenant_id=tenant)
+    engine.branch("review", frm="draft", tenant_id=tenant)
+    engine.merge("review", into="other", tenant_id=tenant)
+    rows = _rows(engine, tenant)
+    for branch in ("main", "draft", "review", "other"):
+        facts = {row["object"]: row for row in rows if row["branch"] == branch}
+        assert set(facts) == {"Sydney", "Osaka"}
+        first, second = facts["Sydney"], facts["Osaka"]
+        assert first["status"] == "superseded" and second["status"] == "active"
+        assert first["superseded_by"] == second["id"], branch
+        assert second["calibration"]["replaces_assertion_id"] == first["id"], branch
 
 
 def _reopen_on(engine, tenant, branch, subject):
@@ -697,6 +777,173 @@ def _pg_sql(engine, tenant, sql, args=()):
 
 
 _TENANT = object()
+
+
+def _relation_sql(store, sql, *args):
+    engine, tenant, kind = store
+    if kind == "postgres":
+        return _pg_sql(engine, tenant, sql.replace("?", "%s"), args)
+    with engine._connect(tenant) as db:
+        return [tuple(row) for row in db.execute(sql, tuple(tenant if x is _TENANT else x for x in args))]
+
+
+def _atlas_graph(store, branch="main", at=None):
+    engine, tenant, _ = store
+    return engine.graph_ppr(["Atlas"], 1, tenant_id=tenant, branch=branch, as_of=at, use_cache=True,
+                            filt={"user_id": "alice", "principal": "alice"})
+
+
+def _route(store, **shortcut):
+    from mnemosyne.mcp_tools import MemoryTools
+
+    engine, tenant, _ = store
+    cid = _say(engine, tenant, "Travel itinerary.", 1)
+
+    def add(start, end, **history):
+        return engine.add_relation(Relation(tenant, start, "links", end, valid_from=T0,
+                                            source_evidence_cids=[cid], **history))
+
+    stops = ["Atlas", "Bora", "Calla", "Denali", "Everest"]
+    ids = [add(a, b) for a, b in zip(stops, stops[1:])]
+    if shortcut:
+        add("Atlas", "Denali", **shortcut)
+    return MemoryTools(engine), ids
+
+
+def test_hop_count_uses_the_same_live_edges_as_ranking(store):
+    _, tenant, _ = store
+    tools, ids = _route(store, valid_to=T0 + timedelta(days=1))
+    result = tools.graph_query(tenant, ["Atlas"], hops=2, user_id="alice")
+    assert {h["id"] for h in result["hits"]} == set(ids[:2])
+    assert result["beyond_hop_limit"] == 2
+
+
+def test_masked_endpoints_are_not_searchable_or_shared_graph_nodes(store):
+    engine, tenant, _ = store
+    tools, ids = _route(store)
+    cid = _say(engine, tenant, "Restricted stops.", 2)
+    mask = {"min_role_for_raw": "operator", "redact_fields": ["target"]}
+
+    def masked(start, end):
+        return engine.add_relation(Relation(tenant, start, "links", end, valid_from=T0,
+                                            access_policy=mask, source_evidence_cids=[cid]))
+
+    spur = masked("Atlas", "Secret-stop")
+    masked("Denali", "Secret-stop")
+    mask = {**mask, "redact_fields": [".target"]}
+    masked("Everest", "Other-stop")
+
+    def query(name, role="reader"):
+        return {hit.id for hit in engine.graph_ppr([name], 12, tenant_id=tenant, branch="main",
+                                                   filt={"role": role, "user_id": "alice"})}
+
+    assert spur in query("Secret-stop", "operator")
+    assert query("Secret-stop") == set()
+    assert query("Other-stop") == set()
+    hits = tools.graph_query(tenant, ["Atlas"], hops=2, user_id="alice")["hits"]
+    assert {h["id"] for h in hits} == {spur, *ids[:2]}
+    assert next(h for h in hits if h["id"] == spur)["metadata"]["target"] == "[REDACTED:target]"
+
+
+def test_quarantined_shortcut_is_ignored_even_with_a_masked_edge(store):
+    from mnemosyne.retrieval import RetrievalAdapters
+
+    engine, tenant, _ = store
+    tools, ids = _route(store, access_policy={"min_role_for_raw": "operator", "redact_fields": ["target"]})
+    cid = engine.append_evidence(Evidence(tenant, "alice", "user", "chat", "Unconfirmed shortcut.",
+                                          metadata={"quarantine_reason": "unconfirmed"}, created_at=T0))
+    engine.add_relation(Relation(tenant, "Atlas", "skips", "Denali", valid_from=T0, source_evidence_cids=[cid]))
+    ranked = [hit for hit in engine.graph_ppr(["Atlas"], 12, tenant_id=tenant, branch="main",
+                                               filt={"user_id": "alice"}) if hit.kind == "relation"]
+
+    class Replay:
+        def search(self, *args, **kwargs):
+            return ranked
+
+    assert len(ranked) == 5
+    [masked] = {hit.id for hit in ranked} - set(ids)
+    for adapter in (None, Replay()):
+        engine.adapters = RetrievalAdapters(graph_retriever=adapter)
+        result = tools.graph_query(tenant, ["Atlas"], hops=2, user_id="alice")
+        assert {h["id"] for h in result["hits"]} == {masked, *ids[:2]}
+        assert result["beyond_hop_limit"] == 2
+
+
+def test_hop_limited_query_never_exports_unrelated_memories(store, monkeypatch):
+    engine, tenant, _ = store
+    tools, ids = _route(store)
+    monkeypatch.setattr(engine, "export_tenant_filtered", lambda *_: pytest.fail("exported every record"))
+    for hops, k in ((1, 4), (3, 1), (4, 8)):
+        result = tools.graph_query(tenant, ["Atlas"], hops=hops, k=k, user_id="alice")
+        assert {h["id"] for h in result["hits"]} == set(ids[:min(hops, k)])
+        assert result["beyond_hop_limit"] == len(ids) - hops
+
+
+def test_replaying_public_relation_fields_cannot_resurrect_a_withdrawal(store):
+    engine, tenant, _ = store
+    cid = _say(engine, tenant, "Atlas hosts events.", 1)
+    rel = Relation(tenant, "Atlas", "hosts", "events", valid_from=T0, source_evidence_cids=[cid])
+    assert "status" not in rel.to_dict()  # still readable as an old public record
+    engine.add_relation(rel)
+    assert [r.id for r in _atlas_graph(store)] == [rel.id]
+    engine.add_relation(Relation.from_dict({**rel.to_dict(), "status": "retracted"}))
+    assert not _atlas_graph(store)
+    rel.confidence = 0.8
+    engine.add_relation(rel)
+    assert not _atlas_graph(store)
+    [stored] = [r for r in engine.export_tenant(tenant)["relations"] if r["id"] == rel.id]
+    assert stored["status"] == "retracted" and stored["confidence"] == pytest.approx(0.8)
+
+
+@pytest.mark.parametrize("store", ["sqlite", "postgres"], indirect=True)
+def test_sql_branch_keeps_relationship_history_and_hides_withdrawn_edges(store):
+    engine, tenant, _ = store
+    cid = _say(engine, tenant, "Atlas hosts events.", 1)
+    engine.add_relation(Relation(tenant, "Atlas", "hosts", "events", source_evidence_cids=[cid]))
+    [active] = _atlas_graph(store)
+    assert active.kind == "relation"
+    _relation_sql(store, "UPDATE relations SET weight=0.25, status='retracted', recorded_at=?, expired_at=?, "
+                  "justification_id=? WHERE tenant_id=? AND branch='main' AND id=?", T0.isoformat(),
+                  (T0 + timedelta(days=1)).isoformat(), str(uuid4()), _TENANT, active.id)
+    engine.branch("draft", tenant_id=tenant)
+    sql = "SELECT weight, status, recorded_at, expired_at, justification_id FROM relations WHERE tenant_id=? AND branch=?"
+    [original] = _relation_sql(store, sql, _TENANT, "main")
+    assert original[1] == "retracted"
+    assert _relation_sql(store, sql, _TENANT, "draft") == [original]
+    for branch in ("main", "draft"):
+        assert _atlas_graph(store, branch) == []
+
+
+@pytest.mark.parametrize("store", ["sqlite", "postgres"], indirect=True)
+def test_expiry_cuts_off_cached_relationships_at_the_same_instant_after_merge(store):
+    engine, tenant, _ = store
+    cid = _say(engine, tenant, "Atlas hosts events.", 1)
+    engine.branch("draft", tenant_id=tenant)
+    rid = engine.add_relation(Relation(tenant, "Atlas", "hosts", "events", valid_from=T0,
+                                       source_evidence_cids=[cid]), branch="draft")
+    end = T0 + timedelta(days=1)
+    assert [r.id for r in _atlas_graph(store, "draft", end)] == [rid]
+    _relation_sql(store, "UPDATE relations SET expired_at=?, weight=0.5, recorded_at=?, justification_id=? "
+                  "WHERE tenant_id=? AND id=?", end.isoformat(), T0.isoformat(), str(uuid4()), _TENANT, rid)
+    assert engine.merge("draft", tenant_id=tenant).relations_added == 1
+    for branch in ("main", "draft"):
+        for at, expected in ((end - timedelta(microseconds=1), 1), (end, 0), (end - timedelta(hours=1), 1)):
+            assert len(_atlas_graph(store, branch, at)) == expected, (branch, at)
+    sql = "SELECT weight, recorded_at, expired_at, justification_id FROM relations WHERE tenant_id=? AND branch=?"
+    assert _relation_sql(store, sql, _TENANT, "main") == _relation_sql(store, sql, _TENANT, "draft")
+
+
+@pytest.mark.parametrize("store", ["postgres"], indirect=True)
+def test_postgres_relation_id_cannot_overwrite_the_copy_on_another_branch(store):
+    engine, tenant, _ = store
+    cid = _say(engine, tenant, "Atlas hosts events.", 1)
+    rid = engine.add_relation(Relation(tenant, "Atlas", "hosts", "events", source_evidence_cids=[cid]))
+    engine.branch("draft", tenant_id=tenant)
+    changed = Relation(tenant, "Atlas", "hosts", "workshops", source_evidence_cids=[cid], id=rid)
+    with pytest.raises(ValueError, match="branch"):
+        engine.add_relation(changed, branch="draft")
+    rows = _relation_sql(store, "SELECT branch,target FROM relations WHERE tenant_id=? ORDER BY branch", _TENANT)
+    assert rows == [("draft", "events"), ("main", "events")]
 
 
 def _pg_has_origin(engine):

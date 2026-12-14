@@ -85,7 +85,7 @@ def embed_server() -> Iterator[ThreadingHTTPServer]:
     server.batch_error_status = 400  # type: ignore[attr-defined]
     server.reverse_batch_order = False  # type: ignore[attr-defined]
     server.requests = []  # type: ignore[attr-defined]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
     thread.start()
     try:
         yield server
@@ -296,6 +296,8 @@ def test_http_embedding_durable_cache_skips_secret_like_text(
         model_revision="sha256:secret-a",
     )
     provider.embed(secret_text)
+    provider.embed(secret_text)
+    assert embed_server.requests == [secret_text] * 2
     _clear_http_embedding_cache()
     embed_server.requests.clear()
 
@@ -430,3 +432,155 @@ def test_embedder_pass_batched_vectors_match_per_item_hashing(monkeypatch: pytes
     ]
     for item in pending:
         assert item.embedding == hashing_embedding(item.content, dims=dims)
+
+
+@pytest.mark.parametrize("provider_kind", ["hashing", "shared-output"])
+def test_missing_vectors_are_independently_mutable_and_preserve_holes(provider_kind):
+    from mnemosyne.retrieval_maintenance import embed_missing
+
+    expected = hashing_embedding("orchard", dims=8)
+    shared = expected.copy()
+    provider = (HashingEmbeddingProvider(dims=8) if provider_kind == "hashing" else
+                SimpleNamespace(embed_many=lambda texts: [shared] * len(texts)))
+    items = [("orchard", "public"), ("never embed", "none"), ("orchard", "public")]
+    first, blocked, last = embed_missing(provider, items)
+    assert blocked is None and first == last == expected
+    first[0] += 10
+    assert last == shared == expected
+    assert embed_missing(provider, items)[0] == expected
+
+
+def test_hashing_consolidation_keeps_private_sources_out_of_cache_and_respects_opt_out():
+    from mnemosyne.text import _hashing_embedding_cached
+
+    engine = _StubEmbedEngine(dims=32)
+    private = _evidence(1, sensitivity=2)
+    blocked = _evidence(2, access_policy={"embed_ok": False})
+    derived = _evidence(3, metadata={"source_evidence_cids": [blocked.cid]})
+    engine.get_evidence = lambda tenant, cid, branch: blocked if cid == blocked.cid else None
+    _hashing_embedding_cached.cache_clear()
+    result = ConsolidationWorker(engine, gate_cases=[])._embed_evidence(
+        "tenant-batch", "main", [private, blocked, derived],
+    )
+    assert _hashing_embedding_cached.cache_info().currsize == 0
+    assert engine.calls == [(private.cid, hashing_embedding(private.content, dims=32))]
+    assert result["embedded_cids"] == [private.cid]
+    assert blocked.embedding is None and derived.embedding is None
+
+
+@pytest.mark.parametrize("provider_kind", ["one-at-a-time", "batch-iterator"])
+def test_reused_provider_buffer_cannot_change_previous_vectors(provider_kind, monkeypatch):
+    from mnemosyne.retrieval_maintenance import embed_missing, fill_embeddings
+
+    monkeypatch.setenv("MNEMOSYNE_EMBED_BATCH_SIZE", "2")
+    buffer = [0.0, 1.0]
+
+    def embed(text):
+        buffer[0] = float(text)
+        return buffer
+
+    provider = SimpleNamespace(embed=embed)
+    if provider_kind == "batch-iterator":
+        provider.embed_many = lambda texts: map(embed, texts)
+    texts = ["1", "2", "3"]
+    expected = [[1.0, 1.0], [2.0, 1.0], [3.0, 1.0]]
+    items = [(text, "public") for text in texts]
+    ranked = [None] * len(items)
+    fill_embeddings(provider, ranked, ((i, text, part) for i, (text, part) in enumerate(items)))
+    returned = embed_missing(provider, items)
+    stored = embed_texts_batched(provider, texts)
+    buffer[0] = -1.0
+    assert ranked == returned == stored == expected
+
+
+@pytest.mark.parametrize("store", ["local", "sqlite"])
+def test_consolidation_keeps_a_concurrent_vector_in_another_space(tmp_path, store):
+    from dataclasses import replace
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    with (LocalMemoryEngine() if store == "local" else SqliteEngine(tmp_path)) as engine:
+        engine.adapters = replace(engine.adapters, embedding=HashingEmbeddingProvider(dims=32))
+        item = _evidence(1)
+        cid = engine.append_evidence(item)
+        snapshot = engine.get_evidence(item.tenant_id, cid)
+        assert snapshot.embedding is None
+        current = [0.0, 1.0] * 16
+        assert engine.set_evidence_embedding(item.tenant_id, cid, current, space="adopted-model")
+        result = ConsolidationWorker(engine, gate_cases=[])._embed_evidence(item.tenant_id, "main", [snapshot])
+        saved = engine.get_evidence(item.tenant_id, cid)
+        assert saved.embedding == current and saved.metadata["embedding_space"] == "adopted-model"
+        assert snapshot.embedding is None and not result["embedded_cids"]
+
+
+def test_cold_duplicates_pay_once_and_never_alias(embed_server, tmp_path):
+    provider = _provider(embed_server, cache_size=20, cache_path=str(tmp_path / "batch.db"), cache_scope="pay-once")
+    embed_server.reverse_batch_order = True
+    texts = ["copper", "bronze", "bronze", "copper", "silver"]
+    expected = _provider(embed_server).embed_many(texts)
+    embed_server.requests.clear()
+    got = provider.embed_many(texts)
+    assert got == expected
+    assert embed_server.requests == [["copper", "bronze", "silver"]]
+    got[0][0] += 100
+    assert got[3] == expected[3]
+    assert provider.embed_many(texts) == expected
+    _clear_http_embedding_cache()
+    assert provider.embed_many(texts) == expected
+    assert len(embed_server.requests) == 1
+
+
+def test_batch_reopen_uses_one_cache_read_and_one_write_transaction(embed_server, tmp_path):
+    from mnemosyne.retrieval import _http_embedding_disk_cache_connect
+
+    provider = _provider(embed_server, cache_size=300, cache_path=str(tmp_path / "batch.db"), cache_scope="batch-io")
+    conn = _http_embedding_disk_cache_connect(provider)
+    sql = []
+    conn.set_trace_callback(lambda s: sql.append(s.split()[0].upper()))
+    try:
+        texts = [f"paper planet {i}" for i in range(180)]
+        expected = provider.embed_many(texts)
+        assert len(expected) == len(texts) and provider.cache_report()["durable_entries"] == len(texts)
+        assert sql.count("COMMIT") == 1
+        _clear_http_embedding_cache()
+        sql.clear()
+        assert provider.embed_many(texts) == expected and len(embed_server.requests) == 1
+        assert sql.count("SELECT") == 1
+    finally:
+        conn.set_trace_callback(None)
+
+
+def test_warm_vector_expires_at_the_original_disk_deadline(embed_server, tmp_path, monkeypatch):
+    from mnemosyne import retrieval
+
+    provider = _provider(embed_server, cache_path=str(tmp_path / "cache.db"), cache_size=8, cache_ttl_seconds=100)
+    monkeypatch.setattr(retrieval, "time", SimpleNamespace(time=lambda: now))
+    now = 100
+    first = provider.embed("stale")
+    _clear_http_embedding_cache()
+    now = 199
+    assert provider.embed("stale") == first and len(embed_server.requests) == 1
+    now = 201
+    assert provider.embed("stale") == first and len(embed_server.requests) == 2
+
+
+@pytest.mark.parametrize("raw", ["[NaN, 0, 1, 0]", "[true, 1, 2, 3]", '"abcd"', '{"1":1,"2":2,"3":3,"4":4}',
+                                 "[0, 0, 0, 0]", "f32", "f16", "f64", "time"])
+def test_corrupt_cache_value_is_replaced_by_real_embedding(embed_server, tmp_path, raw):
+    import struct
+
+    path = tmp_path / "bad-cache.sqlite"
+    provider = _provider(embed_server, cache_size=8, cache_path=str(path))
+    first = provider.embed("recover")
+    _clear_http_embedding_cache()
+    with sqlite3.connect(path) as conn:
+        if raw in ("f16", "f32", "f64"):
+            blob = struct.pack("<4" + {"f16": "e", "f32": "f", "f64": "d"}[raw], 1, 2, 3, float("inf"))
+            conn.execute("UPDATE http_embedding_cache SET vector_blob=?", (blob,))
+        elif raw == "time":
+            conn.execute("UPDATE http_embedding_cache SET created_at='broken'")
+        else:
+            conn.execute("UPDATE http_embedding_cache SET vector_blob=NULL, vector_json=?", (raw,))
+    assert provider.embed("recover") == first and len(embed_server.requests) == 2
+    _clear_http_embedding_cache()
+    assert provider.embed("recover") == first and len(embed_server.requests) == 2

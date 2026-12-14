@@ -241,13 +241,15 @@ def _reset_read_caches(engine: Any) -> None:
         engine._retrieval_result_cache_nonce = secrets.token_hex(16)
 
 
-def _retract_observations(engine: Any, conn, tenant_id: str, branch: str, observation_ids: list[str]) -> int:
+def _retract_observations(conn, tenant_id: str, branch: str, observation_ids: list[str]) -> int:
     """Retract and wipe observations, and the subject/topic slugs their audit rows kept."""
     from mnemosyne.sqlite_schema import json_text
 
+    from mnemosyne._engine_custody import erase_observation_ids_sqlite
+
     if not observation_ids:
         return 0
-    engine._erase_observations(conn, tenant_id, branch, observation_ids)
+    erase_observation_ids_sqlite(conn, tenant_id, branch, observation_ids)
     targets = set(observation_ids)
     for seq, raw in conn.execute("SELECT seq, record FROM audit_log WHERE tenant_id = ?", (tenant_id,)).fetchall():
         record = _loads(raw, {})
@@ -350,7 +352,7 @@ def _rewrite_mixed_turn(engine: Any, tenant_id: str, branch: str, cid: str, forg
     ``stored`` is the clean turn's cid, None when the turn held nothing the
     person typed.
     """
-    from mnemosyne.memory_formation import _scoped_assertions, project_direct_user_memory
+    from mnemosyne.memory_formation import _scoped_rows, project_direct_user_memory
     from mnemosyne.models import Evidence
     from mnemosyne.sqlite_engine import _relation_from_row
 
@@ -376,7 +378,7 @@ def _rewrite_mixed_turn(engine: Any, tenant_id: str, branch: str, cid: str, forg
             capability_tags=list(source.capability_tags), trust_tier=source.trust_tier,
         ), branch=branch)
     before = {(row["subject"], row["predicate"], row["object"]): row
-              for row in _scoped_assertions(engine, tenant_id, branch) if cid in row.get("source_evidence_cids", [])}
+              for row in _scoped_rows(engine, tenant_id, branch, citing=cid) if cid in row.get("source_evidence_cids", [])}
     was_scheduled = {item.intention_id for item in engine.list_intentions(tenant_id) if item.status == "scheduled"}
     with engine._lock:
         relations = [relation for relation in map(_relation_from_row, engine._connect(tenant_id).execute(
@@ -442,7 +444,7 @@ def apply_memory_repair(
                     conn, "assertions", "id", tenant_id, branch, targets["assertion_ids"]
                 )
                 report["retracted_observations"] = _retract_observations(
-                    engine, conn, tenant_id, branch,
+                    conn, tenant_id, branch,
                     targets["orphaned_observation_ids"] + targets["host_text_observation_ids"],
                 )
                 orphaned = set(targets["assertion_ids"])

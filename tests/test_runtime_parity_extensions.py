@@ -42,7 +42,7 @@ from mnemosyne.learning import LearningSystem, Lesson, Procedure, Trajectory
 from mnemosyne.lifecycle import FidelityTier
 from mnemosyne.media import MEDIA_EXTRACT_JOB, MediaExtractionResult
 from mnemosyne.mcp_tools import MemoryTools
-from mnemosyne.models import Assertion, Contradiction, Evidence, Preference, Relation
+from mnemosyne.models import Assertion, Contradiction, Evidence, Preference
 from mnemosyne.observability import MetricsRegistry, build_ops_report, render_ops_dashboard
 from mnemosyne.parametric import ParametricArtifactStore, ParametricTier
 from mnemosyne.prefetch import AnticipatoryPrefetcher, PrefetchCandidate
@@ -61,6 +61,7 @@ from mnemosyne.user_model import (
     UserModelEntry,
 )
 from mnemosyne.command_line import join_command
+from tests.records import seed_evidence, seed_relation
 
 
 TENANT = "tenant-runtime-extensions"
@@ -374,15 +375,9 @@ def test_command_provider_disclosure_policy_keeps_s2_gist_for_zero_retention_in_
 
 def test_command_provider_records_and_replays_proposals_before_consumption(tmp_path) -> None:
     engine = LocalMemoryEngine()
-    source_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="chat",
-            content="Atlas release status is green.",
-            access_policy={"tenant": TENANT},
-        )
+    source_cid = seed_evidence(
+        engine, TENANT, USER, "Atlas release status is green.",
+        access_policy={"tenant": TENANT},
     )
     source = engine.get_evidence(TENANT, source_cid)
     assert source is not None
@@ -435,15 +430,9 @@ def test_command_provider_records_and_replays_proposals_before_consumption(tmp_p
 
 def test_consolidation_worker_auto_attaches_provider_proposal_ledger(tmp_path) -> None:
     engine = LocalMemoryEngine()
-    source_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="chat",
-            content="Atlas rollout status is steady.",
-            access_policy={"tenant": TENANT},
-        )
+    source_cid = seed_evidence(
+        engine, TENANT, USER, "Atlas rollout status is steady.",
+        access_policy={"tenant": TENANT},
     )
     counter_path = tmp_path / "counter.txt"
     provider = tmp_path / "provider.py"
@@ -490,16 +479,9 @@ def test_consolidation_worker_auto_attaches_provider_proposal_ledger(tmp_path) -
 
 def test_provider_proposal_records_withhold_sensitive_output(tmp_path) -> None:
     engine = LocalMemoryEngine()
-    source_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="chat",
-            content="S3 diagnosis zebra fever with raw treatment detail.",
-            sensitivity=3,
-            access_policy={"tenant": TENANT, "max_sensitivity": 3},
-        )
+    source_cid = seed_evidence(
+        engine, TENANT, USER, "S3 diagnosis zebra fever with raw treatment detail.",
+        sensitivity=3, access_policy={"tenant": TENANT, "max_sensitivity": 3},
     )
     source = engine.get_evidence(TENANT, source_cid)
     assert source is not None
@@ -1243,19 +1225,10 @@ def test_media_extract_job_rejects_oversized_payload_before_extractor(tmp_path) 
     engine = LocalMemoryEngine()
     object_store = LocalObjectStore(tmp_path / "objects")
     media = object_store.put_bytes(b"12345", tenant_id=TENANT, kind="image", media_type="image/png")
-    source_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="camera",
-            content="",
-            content_pointer=media.uri,
-            modality="image",
-            metadata={"media_type": "image/png"},
-            trust_tier=1,
-            access_policy={"tenant": TENANT},
-        )
+    source_cid = seed_evidence(
+        engine, TENANT, USER, "",
+        source_type="camera", content_pointer=media.uri, modality="image",
+        metadata={"media_type": "image/png"}, trust_tier=1, access_policy={"tenant": TENANT},
     )
     extractor = StaticMediaExtractor("should not run")
     handlers = RuntimeJobHandlers(
@@ -1504,16 +1477,9 @@ def test_media_extract_job_appends_derived_evidence_without_mutating_source(tmp_
 def test_projection_recompute_schedules_summary_refresh_for_affected_gist(tmp_path) -> None:
     engine = LocalMemoryEngine()
     queue = InProcessQueue()
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="chat",
-            content="Projection recompute source for a refreshable gist.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    cid = seed_evidence(
+        engine, TENANT, USER, "Projection recompute source for a refreshable gist.",
+        trust_tier=0, access_policy={"tenant": TENANT},
     )
     summary_run = ConsolidationWorker(engine, gate_cases=[]).run_queue_payload(
         {
@@ -1611,15 +1577,9 @@ def test_forget_transitively_erases_media_derived_evidence_and_assertions(tmp_pa
             source_evidence_cids=[derived_cid],
         )
     )
-    relation_id = engine.add_relation(
-        Relation(
-            tenant_id=TENANT,
-            source="Mnemosyne",
-            predicate="remains",
-            target="separate",
-            source_evidence_cids=[derived_cid],
-            access_policy={"tenant": TENANT},
-        )
+    relation_id = seed_relation(
+        engine, TENANT, "Mnemosyne", "remains", "separate",
+        source_evidence_cids=[derived_cid], access_policy={"tenant": TENANT},
     )
 
     forgotten = engine.forget(TENANT, result.cid)
@@ -1766,17 +1726,9 @@ def test_consolidation_replayer_prioritizes_importance_novelty_surprise_reward()
     engine = LocalMemoryEngine()
 
     def append(label: str, scores: dict[str, float]) -> str:
-        return engine.append_evidence(
-            Evidence(
-                tenant_id=TENANT,
-                user_id=USER,
-                actor="user",
-                source_type="chat",
-                content=f"Replay priority evidence {label}.",
-                metadata={"consolidation": scores},
-                trust_tier=0,
-                access_policy={"tenant": TENANT},
-            )
+        return seed_evidence(
+            engine, TENANT, USER, f"Replay priority evidence {label}.",
+            metadata={"consolidation": scores}, trust_tier=0, access_policy={"tenant": TENANT},
         )
 
     low = append("low", {"importance": 0.9, "novelty": 0.1, "surprise": 0.1, "reward": 0.1})
@@ -1801,17 +1753,10 @@ def test_consolidation_replayer_prioritizes_importance_novelty_surprise_reward()
 def test_consolidation_updates_latent_user_model_profile() -> None:
     engine = LocalMemoryEngine()
     user_model = UserModel()
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="chat",
-            content="Preferred deployment target is local-first CLI.",
-            metadata={"consolidation": {"importance": 0.9, "novelty": 0.8, "surprise": 0.7, "reward": 0.6}},
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    cid = seed_evidence(
+        engine, TENANT, USER, "Preferred deployment target is local-first CLI.",
+        metadata={"consolidation": {"importance": 0.9, "novelty": 0.8, "surprise": 0.7, "reward": 0.6}},
+        trust_tier=0, access_policy={"tenant": TENANT},
     )
 
     result = ConsolidationWorker(engine, gate_cases=[], user_model=user_model).run_queue_payload(
@@ -1834,16 +1779,9 @@ def test_consolidation_updates_latent_user_model_profile() -> None:
 
 def test_consolidation_embedder_persists_missing_evidence_embeddings() -> None:
     engine = LocalMemoryEngine()
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="chat",
-            content="Embedding pass should persist deterministic vectors.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    cid = seed_evidence(
+        engine, TENANT, USER, "Embedding pass should persist deterministic vectors.",
+        trust_tier=0, access_policy={"tenant": TENANT},
     )
     before = engine.get_evidence(TENANT, cid)
 
@@ -1871,48 +1809,34 @@ def test_consolidation_embedder_persists_missing_evidence_embeddings() -> None:
 
 def test_consolidation_forgetter_demotes_stale_low_utility_evidence_lifecycle() -> None:
     engine = LocalMemoryEngine()
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="chat",
-            content="Stale low utility note should be demoted to gist.",
-            metadata={
-                "lifecycle": {
-                    "tier": FidelityTier.EXTRACTIVE_SUMMARY.value,
-                    "salience": 0.01,
-                    "importance": 0.01,
-                    "access_count": 0,
-                    "last_accessed": "2020-01-01T00:00:00Z",
-                }
-            },
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    cid = seed_evidence(
+        engine, TENANT, USER, "Stale low utility note should be demoted to gist.",
+        metadata={
+            "lifecycle": {
+                "tier": FidelityTier.EXTRACTIVE_SUMMARY.value,
+                "salience": 0.01,
+                "importance": 0.01,
+                "access_count": 0,
+                "last_accessed": "2020-01-01T00:00:00Z",
+            }
+        },
+        trust_tier=0, access_policy={"tenant": TENANT},
     )
-    must_keep_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="chat",
-            content="Must keep validated skill should be rehearsed instead of silently decaying.",
-            metadata={
-                "lifecycle": {
-                    "tier": FidelityTier.VERBATIM.value,
-                    "salience": 0.01,
-                    "importance": 0.7,
-                    "access_count": 1,
-                    "last_accessed": "2026-06-01T00:00:00Z",
-                    "must_keep": True,
-                    "successful_rehearsals": 1,
-                    "next_rehearsal_at": "2026-06-20T00:00:00Z",
-                }
-            },
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    must_keep_cid = seed_evidence(
+        engine, TENANT, USER, "Must keep validated skill should be rehearsed instead of silently decaying.",
+        metadata={
+            "lifecycle": {
+                "tier": FidelityTier.VERBATIM.value,
+                "salience": 0.01,
+                "importance": 0.7,
+                "access_count": 1,
+                "last_accessed": "2026-06-01T00:00:00Z",
+                "must_keep": True,
+                "successful_rehearsals": 1,
+                "next_rehearsal_at": "2026-06-20T00:00:00Z",
+            }
+        },
+        trust_tier=0, access_policy={"tenant": TENANT},
     )
 
     result = ConsolidationWorker(engine, gate_cases=[]).run_queue_payload(
@@ -1958,16 +1882,9 @@ def test_consolidation_worker_extracts_and_promotes_direct_user_fact_with_gate(t
         )
     )
     # Second independent source on the same job path via explicit run_job after extract.
-    cid_b = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="note",
-            content="Independent confirmation: Project codename is Mnemosyne.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    cid_b = seed_evidence(
+        engine, TENANT, USER, "Independent confirmation: Project codename is Mnemosyne.",
+        source_type="note", trust_tier=0, access_policy={"tenant": TENANT},
     )
     consolidator = ConsolidationWorker(
         engine,
@@ -2905,18 +2822,10 @@ def test_runtime_job_handler_public_methods_return_structured_results() -> None:
     queue = InProcessQueue()
     metrics = MetricsRegistry()
     handlers = RuntimeJobHandlers(engine, queue, metrics=metrics)
-    source_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="direct-media",
-            content="image bytes are externalized elsewhere",
-            modality="image",
-            metadata={"media_type": "image/png"},
-            trust_tier=1,
-            access_policy={"tenant": TENANT},
-        )
+    source_cid = seed_evidence(
+        engine, TENANT, USER, "image bytes are externalized elsewhere",
+        source_type="direct-media", modality="image", metadata={"media_type": "image/png"}, trust_tier=1,
+        access_policy={"tenant": TENANT},
     )
 
     media_result = handlers.run_media_extract(
@@ -3214,16 +3123,9 @@ def test_ops_dashboard_renderer_escapes_snapshot_values() -> None:
 
 def test_prefetch_gate_warms_only_predictable_safe_queries() -> None:
     engine = LocalMemoryEngine()
-    engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="seed",
-            content="The predictable next task uses Postgres retrieval.",
-            trust_tier=3,
-            access_policy={"tenant": TENANT},
-        )
+    seed_evidence(
+        engine, TENANT, USER, "The predictable next task uses Postgres retrieval.",
+        source_type="seed", trust_tier=3, access_policy={"tenant": TENANT},
     )
     prefetcher = AnticipatoryPrefetcher(engine)
     results = prefetcher.prefetch(
@@ -3372,60 +3274,77 @@ def test_parametric_invariant_rails_reject_low_gate_margin(tmp_path) -> None:
     assert "gate margin below noise rail" in decision.reason
 
 
-def test_postgres_user_model_save_merges_writers_instead_of_overwriting() -> None:
-    # Two servers on one tenant each hold a stale copy of the user model; no live database needed.
-    import copy
-
+@pytest.fixture(params=["file", "postgres"])
+def profile_store(request, tmp_path):
     from mnemosyne.postgres_runtime_state import PostgresRuntimeState
+    from mnemosyne.runtime_state import RuntimeState
 
-    db: dict = {"blob": None, "prefs": {}}
+    tenant = f"writers-{uuid4()}"
+    backend = request.param
 
-    class Cursor:
-        def __init__(self, work): self.work, self.row = work, None
-        def __enter__(self): return self
-        def __exit__(self, *exc): return False
-        def fetchall(self): return []
-        def fetchone(self): return self.row
-        def execute(self, sql, params=()):
-            sql = " ".join(sql.split())
-            if sql.startswith("SELECT payload FROM runtime_state"):
-                self.row = None if self.work["blob"] is None else (copy.deepcopy(self.work["blob"]),)
-            elif sql.startswith("INSERT INTO runtime_state"):
-                self.work["blob"] = json.loads(json.dumps(params[-1]))
-            elif sql.startswith("UPDATE preferences SET status = 'retracted'"):  # tombstone dropped entries
-                self.work["prefs"] = {key: value for key, value in self.work["prefs"].items() if key in params[-1]}
-            elif sql.startswith("INSERT INTO preferences"):
-                self.work["prefs"][params[0]] = params[4]
+    def server():
+        if backend == "file":
+            return RuntimeState(tmp_path / "profile.json")
+        dsn = os.getenv("MNEMOSYNE_POSTGRES_APP_DSN") or os.getenv("MNEMOSYNE_POSTGRES_DSN")
+        if not dsn:
+            pytest.skip("needs PostgreSQL")
+        return PostgresRuntimeState(dsn, tenant_id=tenant)
 
-    class Connection:
-        def __enter__(self):
-            self.work = copy.deepcopy(db)
-            return self
-        def __exit__(self, exc_type, *exc):
-            if exc_type is None:
-                db.update(self.work)
-            return False
-        def cursor(self, **_kwargs): return Cursor(self.work)
+    return backend, tenant, server
 
-    def server() -> PostgresRuntimeState:
-        state = object.__new__(PostgresRuntimeState)
-        state.tenant_id, state.db_tenant_id, state._jsonb, state.connect = "acme", "tenant-uuid", (lambda value: value), Connection
-        return state
+
+def test_profile_reload_is_not_new_corroboration(profile_store):
+    from dataclasses import replace
+    from mnemosyne.user_model import UserModel
+
+    _, tenant, server = profile_store
+    model = UserModel()
+    first = UserModelEntry(tenant, "alice", UserMemoryKind.EXPLICIT_PREFERENCE, "Respond concisely",
+                           scope={"room": ["work"]}, source_evidence_cids=["0" * 64])
+    second = replace(first, id=str(uuid4()), statement="Use metric units", scope={"room": ["home"]})
+    for entry in (first, second, replace(second, statement=first.statement, scope=first.scope, source_evidence_cids=["1" * 64])):
+        model.add_entry(entry)
+    server().save_user_model(model)
+    state = server()
+    saved = state.load_user_model()
+    assert saved.entries == model.entries
+    saved.entries[first.id].scope["room"].append("private")
+    assert state.load_user_model().entries == model.entries
+
+
+def test_retracted_preference_cannot_supersede_an_active_inference():
+    from mnemosyne.user_model import UserModel
+
+    model = UserModel()
+    guess = UserModelEntry("t", "owner", UserMemoryKind.INFERRED_PREFERENCE, "Draft in French")
+    model.add_entry(guess)
+    model.add_entry(UserModelEntry("t", "owner", UserMemoryKind.EXPLICIT_PREFERENCE, "Draft in German",
+                                   status="retracted"))
+    assert (guess.status, guess.valid_to) == ("active", None)
+
+
+def test_stale_profile_replay_preserves_another_writers_additions_and_erasures(profile_store):
+    backend, tenant, server = profile_store
+
+    def check(*statements):
+        fresh = server()
+        assert sorted(e.statement for e in fresh.load_user_model().entries.values()) == sorted(statements)
+        if backend == "postgres":
+            mirror = fresh._load_user_model_from_tables()
+            assert sorted(e.statement for e in mirror.entries.values() if e.status == "active") == sorted(statements)
 
     a, b = server(), server()
-    db["blob"] = {"entries": [], "latent_profiles": [], "mistake_events": [], "support_strategies": []}
     model_a, model_b = a.load_user_model(), b.load_user_model()
-    tabs = UserModelEntry("acme", "alice", UserMemoryKind.EXPLICIT_PREFERENCE, "always use tabs")
+    kind = UserMemoryKind.EXPLICIT_PREFERENCE
+    tabs = UserModelEntry(tenant, "alice", kind, "always use tabs")
     model_a.add_entry(tabs)
     a.save_user_model(model_a)
-    model_b.add_entry(UserModelEntry("acme", "bob", UserMemoryKind.EXPLICIT_PREFERENCE, "reply in German"))
+    model_b.add_entry(UserModelEntry(tenant, "bob", kind, "reply in German"))
     b.save_user_model(model_b)
-    b.save_user_model(model_b)  # B's model never held A's entry; a repeat save must not delete it
-    assert sorted(db["prefs"].values()) == ["always use tabs", "reply in German"]
-
-    del model_a.entries[tabs.id]  # A erases its entry; B's later stale save must not bring it back
+    b.save_user_model(model_b)  # B has never seen Alice's entry.
+    check("always use tabs", "reply in German")
+    del model_a.entries[tabs.id]
     a.save_user_model(model_a)
-    model_b.add_entry(UserModelEntry("acme", "bob", UserMemoryKind.EXPLICIT_PREFERENCE, "use metric units"))
+    model_b.add_entry(UserModelEntry(tenant, "bob", kind, "use metric units"))
     b.save_user_model(model_b)
-    assert sorted(db["prefs"].values()) == ["reply in German", "use metric units"]
-    assert sorted(row["statement"] for row in db["blob"]["entries"]) == ["reply in German", "use metric units"]
+    check("reply in German", "use metric units")

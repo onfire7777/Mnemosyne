@@ -42,6 +42,7 @@ from mnemosyne.models import (
 )
 from mnemosyne.calibration import CalibrationSet
 from mnemosyne.retrieval import RetrievalAdapters
+from tests.records import sample_hit, seed_assertion, seed_relation
 
 from _portability import ParityHarness, assert_parity, live_dsn
 
@@ -102,17 +103,10 @@ class _AdapterParityReranker:
         self.calls.append({"query": query, "hit_ids": [hit.id for hit in hits], "k": k})
         ordered = sorted(hits, key=lambda hit: ("beacon" not in hit.text.lower(), -hit.score))
         return [
-            Hit(
-                id=hit.id,
-                kind=hit.kind,
-                tenant_id=hit.tenant_id,
-                branch=hit.branch,
-                text=hit.text,
-                score=hit.score,
-                channel=f"{hit.channel}+adapter-rerank",
-                provenance=list(hit.provenance),
-                trust_tier=hit.trust_tier,
-                sensitivity=hit.sensitivity,
+            sample_hit(
+                hit.id, hit.text, hit.score, kind=hit.kind, tenant_id=hit.tenant_id, branch=hit.branch,
+                channel=f"{hit.channel}+adapter-rerank", provenance=list(hit.provenance),
+                trust_tier=hit.trust_tier, sensitivity=hit.sensitivity,
                 metadata={**hit.metadata, "reranker": self.name, "adapter_parity": True},
             )
             for hit in ordered[:k]
@@ -149,14 +143,9 @@ class _AdapterParityLexicalRetriever:
             }
         )
         return [
-            Hit(
-                id=self.evidence_cid,
-                kind="evidence",
-                tenant_id=tenant_id,
-                branch=branch,
-                text="Configured lexical adapter returns the jade beacon memory.",
-                score=0.97,
-                channel="command_lexical",
+            sample_hit(
+                self.evidence_cid, "Configured lexical adapter returns the jade beacon memory.", 0.97,
+                tenant_id=tenant_id, branch=branch, channel="command_lexical",
                 metadata={"backend": "paradedb-bm25", "command_retrieval": True},
             )
         ]
@@ -188,14 +177,9 @@ class _AdapterParityGraphRetriever:
             }
         )
         return [
-            Hit(
-                id="adapter-graph-hit",
-                kind="relation",
-                tenant_id=tenant_id,
-                branch=branch,
-                text="Configured graph adapter returns the jade beacon relation.",
-                score=0.91,
-                channel="command_graph_ppr",
+            sample_hit(
+                "adapter-graph-hit", "Configured graph adapter returns the jade beacon relation.", 0.91,
+                kind="relation", tenant_id=tenant_id, branch=branch, channel="command_graph_ppr",
                 provenance=list(self.source_evidence_cids),
                 metadata={
                     "backend": "apache-age",
@@ -371,18 +355,10 @@ def test_parity_upsert_assertion_and_export() -> None:
 
     def scenario(engine: Any, tenant: str, user: str) -> dict[str, Any]:
         cid = engine.append_evidence(_evidence(tenant, user, "Portability assertion backing evidence."))
-        assertion_id = engine.upsert_assertion(
-            Assertion(
-                tenant_id=tenant,
-                user_id=user,
-                subject="lantern",
-                predicate="emits",
-                object="amber light",
-                confidence=0.95,
-                source_evidence_cids=[cid],
-                trust_tier=0,
-                access_policy={"tenant": tenant},
-            )
+        assertion_id = seed_assertion(
+            engine, tenant, "lantern", "emits", "amber light",
+            user_id=user, confidence=0.95, source_evidence_cids=[cid], trust_tier=0,
+            access_policy={"tenant": tenant},
         )
         row = next(
             item for item in engine.export_tenant(tenant)["assertions"] if item["id"] == assertion_id
@@ -400,29 +376,13 @@ def test_parity_add_justification_and_contradiction() -> None:
 
     def scenario(engine: Any, tenant: str, user: str) -> dict[str, Any]:
         cid = engine.append_evidence(_evidence(tenant, user, "Portability TMS support evidence."))
-        first = engine.upsert_assertion(
-            Assertion(
-                tenant_id=tenant,
-                user_id=user,
-                subject="conflict",
-                predicate="has_answer",
-                object="alpha",
-                confidence=0.7,
-                source_evidence_cids=[cid],
-                access_policy={"tenant": tenant},
-            )
+        first = seed_assertion(
+            engine, tenant, "conflict", "has_answer", "alpha",
+            user_id=user, confidence=0.7, source_evidence_cids=[cid], access_policy={"tenant": tenant},
         )
-        second = engine.upsert_assertion(
-            Assertion(
-                tenant_id=tenant,
-                user_id=user,
-                subject="conflict",
-                predicate="has_answer",
-                object="beta",
-                confidence=0.6,
-                source_evidence_cids=[cid],
-                access_policy={"tenant": tenant},
-            )
+        second = seed_assertion(
+            engine, tenant, "conflict", "has_answer", "beta",
+            user_id=user, confidence=0.6, source_evidence_cids=[cid], access_policy={"tenant": tenant},
         )
         engine.add_justification(
             Justification(
@@ -459,33 +419,15 @@ def test_parity_bitemporal_as_of() -> None:
     def scenario(engine: Any, tenant: str, user: str) -> dict[str, Any]:
         cid_a = engine.append_evidence(_evidence(tenant, user, "Bitemporal alpha source."))
         cid_b = engine.append_evidence(_evidence(tenant, user, "Bitemporal beta source."))
-        engine.upsert_assertion(
-            Assertion(
-                tenant_id=tenant,
-                user_id=user,
-                subject="weather",
-                predicate="is",
-                object="alpha",
-                confidence=0.9,
-                valid_from=anchor,
-                source_evidence_cids=[cid_a],
-                status="active",
-                access_policy={"tenant": tenant},
-            )
+        seed_assertion(
+            engine, tenant, "weather", "is", "alpha",
+            user_id=user, confidence=0.9, valid_from=anchor, source_evidence_cids=[cid_a],
+            status="active", access_policy={"tenant": tenant},
         )
-        engine.upsert_assertion(
-            Assertion(
-                tenant_id=tenant,
-                user_id=user,
-                subject="weather",
-                predicate="is",
-                object="beta",
-                confidence=0.92,
-                valid_from=anchor + timedelta(minutes=5),
-                source_evidence_cids=[cid_b],
-                status="active",
-                access_policy={"tenant": tenant},
-            )
+        seed_assertion(
+            engine, tenant, "weather", "is", "beta",
+            user_id=user, confidence=0.92, valid_from=anchor + timedelta(minutes=5),
+            source_evidence_cids=[cid_b], status="active", access_policy={"tenant": tenant},
         )
         past = engine.as_of("weather", "is", anchor + timedelta(minutes=1), tenant_id=tenant)
         current = engine.as_of("weather", "is", anchor + timedelta(minutes=10), tenant_id=tenant)
@@ -507,15 +449,9 @@ def test_parity_add_relation_and_graph_ppr() -> None:
 
     def scenario(engine: Any, tenant: str, user: str) -> dict[str, Any]:
         cid = engine.append_evidence(_evidence(tenant, user, "Portability relation backing evidence."))
-        rel_id = engine.add_relation(
-            Relation(
-                tenant_id=tenant,
-                source="beacon seed",
-                predicate="points_to",
-                target="beacon target",
-                source_evidence_cids=[cid],
-                access_policy={"tenant": tenant},
-            )
+        rel_id = seed_relation(
+            engine, tenant, "beacon seed", "points_to", "beacon target",
+            source_evidence_cids=[cid], access_policy={"tenant": tenant},
         )
         graph = engine.graph_ppr(["beacon seed"], 5, tenant_id=tenant, branch="main")
         return {
@@ -544,15 +480,9 @@ def test_parity_graph_ppr_filters_relation_source_trust_boundary() -> None:
                 sensitivity=3,
             )
         )
-        relation_id = engine.add_relation(
-            Relation(
-                tenant_id=tenant,
-                source="restricted seed",
-                predicate="points_to",
-                target="restricted target",
-                source_evidence_cids=[cid],
-                access_policy={"tenant": tenant},
-            )
+        relation_id = seed_relation(
+            engine, tenant, "restricted seed", "points_to", "restricted target",
+            source_evidence_cids=[cid], access_policy={"tenant": tenant},
         )
         default_hits = engine.graph_ppr(["restricted seed"], 5, tenant_id=tenant, branch="main")
         permissive_hits = engine.graph_ppr(
@@ -587,15 +517,9 @@ def test_parity_graph_ppr_suppresses_unbacked_relations() -> None:
     harness = _harness("relation-unbacked")
 
     def scenario(engine: Any, tenant: str, _user: str) -> dict[str, Any]:
-        relation_id = engine.add_relation(
-            Relation(
-                tenant_id=tenant,
-                source="unbacked seed",
-                predicate="points_to",
-                target="unbacked target",
-                source_evidence_cids=[],
-                access_policy={"tenant": tenant},
-            )
+        relation_id = seed_relation(
+            engine, tenant, "unbacked seed", "points_to", "unbacked target",
+            source_evidence_cids=[], access_policy={"tenant": tenant},
         )
         hits = engine.graph_ppr(["unbacked seed"], 5, tenant_id=tenant, branch="main")
         return {
@@ -621,15 +545,9 @@ def test_parity_deep_search_abstains_on_self_generated_graph_relation() -> None:
                 metadata={"reality_class": "self_generated"},
             )
         )
-        engine.add_relation(
-            Relation(
-                tenant_id=tenant,
-                source="synthetic seed",
-                predicate="points_to",
-                target="MirageTarget",
-                source_evidence_cids=[cid],
-                access_policy={"tenant": tenant},
-            )
+        seed_relation(
+            engine, tenant, "synthetic seed", "points_to", "MirageTarget",
+            source_evidence_cids=[cid], access_policy={"tenant": tenant},
         )
         result = engine.deep_search("synthetic seed", tenant)
         relation_hit = next(hit for hit in result.hits if hit.kind == "relation")
@@ -661,28 +579,15 @@ def test_parity_graph_ppr_skips_expired_relations() -> None:
         active_cid = engine.append_evidence(
             _evidence(tenant, user, "Active temporal graph relation backing evidence.")
         )
-        engine.add_relation(
-            Relation(
-                tenant_id=tenant,
-                source=seed,
-                predicate="expired_edge",
-                target="expired target",
-                valid_from=now - timedelta(days=3),
-                valid_to=now - timedelta(days=2),
-                source_evidence_cids=[expired_cid],
-                access_policy={"tenant": tenant},
-            )
+        seed_relation(
+            engine, tenant, seed, "expired_edge", "expired target",
+            valid_from=now - timedelta(days=3), valid_to=now - timedelta(days=2),
+            source_evidence_cids=[expired_cid], access_policy={"tenant": tenant},
         )
-        engine.add_relation(
-            Relation(
-                tenant_id=tenant,
-                source=seed,
-                predicate="active_edge",
-                target="active target",
-                valid_from=now - timedelta(days=1),
-                source_evidence_cids=[active_cid],
-                access_policy={"tenant": tenant},
-            )
+        seed_relation(
+            engine, tenant, seed, "active_edge", "active target",
+            valid_from=now - timedelta(days=1), source_evidence_cids=[active_cid],
+            access_policy={"tenant": tenant},
         )
         current = engine.graph_ppr([seed], 10, tenant_id=tenant, branch="main")
         historical = engine.graph_ppr(
@@ -712,17 +617,9 @@ def test_parity_lexical_and_vector_search() -> None:
         cid = engine.append_evidence(
             _evidence(tenant, user, "Portability primitive search stores the garnet needle phrase.")
         )
-        engine.upsert_assertion(
-            Assertion(
-                tenant_id=tenant,
-                user_id=user,
-                subject="primitive",
-                predicate="finds",
-                object="garnet needle",
-                confidence=0.92,
-                source_evidence_cids=[cid],
-                access_policy={"tenant": tenant},
-            )
+        seed_assertion(
+            engine, tenant, "primitive", "finds", "garnet needle",
+            user_id=user, confidence=0.92, source_evidence_cids=[cid], access_policy={"tenant": tenant},
         )
         filt = {"tenant_id": tenant, "branch": "main", "max_trust_tier": 3, "max_sensitivity": 2}
         lexical = engine.lexical_search("garnet needle", 10, filt)
@@ -1008,17 +905,9 @@ def test_parity_retrieval_records_assertion_access() -> None:
 
     def scenario(engine: Any, tenant: str, user: str) -> dict[str, Any]:
         cid = engine.append_evidence(_evidence(tenant, user, "Portability activation backs telemetry."))
-        assertion_id = engine.upsert_assertion(
-            Assertion(
-                tenant_id=tenant,
-                user_id=user,
-                subject="activation",
-                predicate="requires",
-                object="read telemetry",
-                confidence=0.95,
-                source_evidence_cids=[cid],
-                access_policy={"tenant": tenant},
-            )
+        assertion_id = seed_assertion(
+            engine, tenant, "activation", "requires", "read telemetry",
+            user_id=user, confidence=0.95, source_evidence_cids=[cid], access_policy={"tenant": tenant},
         )
 
         def access_count() -> int:
@@ -1055,15 +944,9 @@ def test_parity_deep_search_tenant_and_branch() -> None:
         cid = engine.append_evidence(
             _evidence(tenant, user, "Portability deep search anchor about the deep graph.")
         )
-        engine.add_relation(
-            Relation(
-                tenant_id=tenant,
-                source="deep graph",
-                predicate="links",
-                target="deep target",
-                source_evidence_cids=[cid],
-                access_policy={"tenant": tenant},
-            )
+        seed_relation(
+            engine, tenant, "deep graph", "links", "deep target",
+            source_evidence_cids=[cid], access_policy={"tenant": tenant},
         )
         result = engine.deep_search("deep graph", tenant)
         return {

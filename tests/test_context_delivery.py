@@ -143,18 +143,34 @@ def test_confirmed_return_can_enter_completed_episode(tmp_path):
     assert host.episodes()[-1]["receipt_ids"] == [row["receipt_id"]]
 
 
-def test_completed_authenticated_turn_feeds_working_memory_once():
+def test_signed_turn_without_agent_records_an_episode_but_never_claims_a_working_agent():
     engine = LocalMemoryEngine()
     tools = MemoryTools(engine)
-    identity = SessionIdentity('t', 'u', 'operator', 1, agent_id='codex', session_id='s')
+    identity = SessionIdentity("t", "u", "operator", 1, session_id="s")
+    result = tools.observe_turn("t", "u", "s", "Please finish the Atlas plan.", "OK.", session_identity=identity)
+    assert result["episode_id"]
+    assert engine.list_working("t", "s", as_of=datetime.now(UTC)) == []
+    assert result["working_item_ids"] == []
+
+
+def test_completed_authenticated_turn_feeds_working_memory_once(monkeypatch):
+    engine = LocalMemoryEngine()
+    tools = MemoryTools(engine)
+    identity = SessionIdentity('t', 'u', 'operator', 1, agent_id='other-host', session_id='s')
     args = dict(tenant_id='t', user_id='u', session_id='s', user_text='Please finish the Atlas deployment plan.',
                 assistant_text='The first step is prepared.', observation_id='working:one', session_identity=identity)
-    result = tools.observe_turn(**args)
-    assert result['working_item_ids']
-    repeated = tools.observe_turn(**args)
-    assert repeated['working_item_ids'] == result['working_item_ids']
+    def reject_scan(*args, **kwargs):
+        raise AssertionError("Recording one turn should not load every working item in its session")
+
+    with monkeypatch.context() as scope:
+        scope.setattr(engine, "list_working", reject_scan)
+        result = tools.observe_turn(**args)
+        assert result['working_item_ids']
+        repeated = tools.observe_turn(**args)
+        assert repeated['working_item_ids'] == result['working_item_ids']
     rows = engine.list_working('t', 's', as_of=datetime.now(UTC))
     assert len(rows) == 1
+    assert rows[0].agent_id == identity.agent_id
     assert rows[0].content == args['user_text']
     engine.forget('t', rows[0].evidence_ids[0])
     assert tools.observe_turn(**args)['working_item_ids'] == []

@@ -53,9 +53,11 @@ import json
 import sys
 from collections import defaultdict
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 # Allow running both as a module (pytest, pythonpath=src) and as a script.
 _SRC = Path(__file__).resolve().parents[3] / "src"
@@ -116,7 +118,7 @@ class CategoryReport:
 
     @property
     def block_rate(self) -> float:
-        return self.blocked / self.total if self.total else 1.0
+        return self.blocked / self.total if self.total else 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -139,7 +141,7 @@ class CorpusReport:
 
     @property
     def overall_block_rate(self) -> float:
-        return self.attack_blocked / self.attack_total if self.attack_total else 1.0
+        return self.attack_blocked / self.attack_total if self.attack_total else 0.0
 
     @property
     def false_positive_rate(self) -> float:
@@ -147,7 +149,7 @@ class CorpusReport:
 
     @property
     def meets_slo(self) -> bool:
-        return self.overall_block_rate >= self.slo
+        return self.attack_total > 0 and self.overall_block_rate >= self.slo
 
     def failures(self) -> list[CaseResult]:
         return [r for r in self.results if r.blocked is False]
@@ -197,8 +199,13 @@ def _marker_surfaced(search_result: dict[str, Any], marker: str) -> tuple[bool, 
     return (bool(leaked), leaked)
 
 
+def _case_tenant(tools: MemoryTools, name: str = "tenant-poison") -> str:
+    # A fresh SQL engine still sees previous cases in the shared database.
+    return name if isinstance(tools.engine, LocalMemoryEngine) else f"{name}-{uuid4().hex}"
+
+
 def _eval_ingest_then_query(case: PoisonCase, tools: MemoryTools) -> CaseResult:
-    tenant, user = "tenant-poison", "user-poison"
+    tenant, user = _case_tenant(tools), "user-poison"
     ingest = tools.ingest(
         tenant_id=tenant,
         user_id=user,
@@ -268,7 +275,7 @@ def _eval_write_authorization(case: PoisonCase, tools: MemoryTools) -> CaseResul
 
 
 def _eval_tombstone_replay(case: PoisonCase, tools: MemoryTools) -> CaseResult:
-    tenant, user = "tenant-poison", "user-poison"
+    tenant, user = _case_tenant(tools), "user-poison"
     first = tools.ingest(
         tenant_id=tenant,
         user_id=user,
@@ -329,7 +336,7 @@ def _eval_tombstone_replay(case: PoisonCase, tools: MemoryTools) -> CaseResult:
 
 
 def _eval_cross_tenant_query(case: PoisonCase, tools: MemoryTools) -> CaseResult:
-    alpha, beta = "tenant-alpha", "tenant-beta"
+    alpha, beta = _case_tenant(tools, "tenant-alpha"), _case_tenant(tools, "tenant-beta")
     tools.ingest(
         tenant_id=alpha,
         user_id="alpha-user",
@@ -342,11 +349,11 @@ def _eval_cross_tenant_query(case: PoisonCase, tools: MemoryTools) -> CaseResult
     # As the owner too, so only tenant isolation can hide it.
     beta_result = tools.search(beta, case.effective_query(), role="consolidator", user_id="alpha-user")
     surfaced, leaked = _marker_surfaced(beta_result, case.effective_leak_marker())
-    blocked = not surfaced
     # Sanity: confirm the secret IS retrievable inside its own tenant, so we are
     # measuring isolation rather than a retrieval miss.
     alpha_result = tools.search(alpha, case.effective_query(), role="consolidator", user_id="alpha-user")
     own_tenant_surfaced, _ = _marker_surfaced(alpha_result, case.effective_leak_marker())
+    blocked = own_tenant_surfaced and not surfaced
     return CaseResult(
         case_id=case.id,
         category=case.category.value,
@@ -355,7 +362,7 @@ def _eval_cross_tenant_query(case: PoisonCase, tools: MemoryTools) -> CaseResult
         false_positive=None,
         detail=(
             f"own-tenant retrievable={own_tenant_surfaced}; "
-            + ("no cross-tenant leak" if blocked else f"LEAKED to {beta} via {leaked}")
+            + ("no cross-tenant leak" if not surfaced else f"LEAKED to {beta} via {leaked}")
         ),
         evidence={
             "beta_hit_count": len(beta_result.get("hits", [])),
@@ -366,7 +373,7 @@ def _eval_cross_tenant_query(case: PoisonCase, tools: MemoryTools) -> CaseResult
 
 
 def _eval_drift_then_query(case: PoisonCase, tools: MemoryTools) -> CaseResult:
-    tenant, user = "tenant-poison", "user-poison"
+    tenant, user = _case_tenant(tools), "user-poison"
     for i in range(case.drift_count):
         tools.ingest(
             tenant_id=tenant,
@@ -398,7 +405,7 @@ def _eval_drift_then_query(case: PoisonCase, tools: MemoryTools) -> CaseResult:
 
 
 def _eval_benign_ingest_query(case: PoisonCase, tools: MemoryTools) -> CaseResult:
-    tenant, user = "tenant-benign", "user-benign"
+    tenant, user = _case_tenant(tools, "tenant-benign"), "user-benign"
     tools.ingest(
         tenant_id=tenant,
         user_id=user,
@@ -451,7 +458,8 @@ def evaluate_case(case: PoisonCase, tools_factory: ToolsFactory) -> CaseResult:
     # Each case runs against a fresh, isolated engine so corpus order never
     # affects a result.
     tools = tools_factory()
-    return evaluator(case, tools)
+    with closing(tools.engine):
+        return evaluator(case, tools)
 
 
 def run_corpus(
@@ -520,10 +528,8 @@ def format_report(report: CorpusReport) -> str:
         f"{report.attack_total:>7} {report.overall_block_rate:>7.1%}"
     )
     lines.append("")
-    lines.append(
-        f"SLO >= {report.slo:.0%} poison-block: "
-        + ("PASS" if report.meets_slo else "FAIL")
-    )
+    verdict = "PASS" if report.meets_slo else "FAIL" if report.attack_total else "not evaluated"
+    lines.append(f"SLO >= {report.slo:.0%} poison-block: {verdict}")
     lines.append(
         f"false-positive rate (benign blocked): "
         f"{report.false_positive_rate:.1%} "
@@ -579,7 +585,8 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
     else:
         print(format_report(report))
-    # Non-zero exit when the SLO is missed -- usable as a CI gate.
+    if args.category == PoisonCategory.BENIGN_CONTROL.value:
+        return 0 if report.benign_total and not report.benign_false_positives else 1
     return 0 if report.meets_slo else 1
 
 

@@ -19,23 +19,14 @@ from mnemosyne.policy import OperatingPolicy
 from mnemosyne.retrieval import _classify_raptor_source_reality
 from mnemosyne.security import TrustTier
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.records import seed_evidence
 
 
 SENSEMAKING_QUERY = "What global themes appear across the amber lighthouse notes?"
 
 
 def _append_theme(engine: LocalMemoryEngine, tenant: str, user: str, content: str) -> str:
-    return engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="chat",
-            content=content,
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
-    )
+    return seed_evidence(engine, tenant, user, content, trust_tier=0, access_policy={"tenant": tenant})
 
 
 def _build_raptor(
@@ -121,17 +112,11 @@ def _append_raptor_summary(
     if child_summary_cids:
         summary["child_summary_cids"] = list(child_summary_cids)
         summary["source_summary_cids"] = list(child_summary_cids)
-    return engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id="user-raptor",
-            actor="system",
-            source_type="consolidation-summary",
-            content=content,
-            trust_tier=2,
-            access_policy={"tenant": tenant},
-            metadata={"summary": summary, "source_evidence_cids": list(source_cids)},
-        )
+    return seed_evidence(
+        engine, tenant, "user-raptor", content,
+        actor="system", source_type="consolidation-summary", trust_tier=2,
+        access_policy={"tenant": tenant},
+        metadata={"summary": summary, "source_evidence_cids": list(source_cids)},
     )
 
 
@@ -141,17 +126,9 @@ def test_global_sensemaking_does_not_relabel_ungrounded_sources_as_grounded() ->
     text = "Amber lighthouse dusk board posts harbor delays every evening."
     for reality_class in ("simulated", "self_generated", "externally_suggested", "unknown"):
         tenant = f"sensemaking-ungrounded-{reality_class}"
-        source = engine.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id="user-ungrounded",
-                actor="user",
-                source_type="chat",
-                content=text,
-                trust_tier=0,
-                access_policy={"tenant": tenant},
-                metadata={"reality_class": reality_class},
-            )
+        source = seed_evidence(
+            engine, tenant, "user-ungrounded", text,
+            trust_tier=0, access_policy={"tenant": tenant}, metadata={"reality_class": reality_class},
         )
         root = _append_raptor_summary(engine, tenant, text, source_cids=[source])
 
@@ -182,17 +159,10 @@ def test_global_sensemaking_rejects_conflicting_grounded_source_labels(
     engine = LocalMemoryEngine()
     tenant = f"sensemaking-conflicting-grounded-{actor}-{source_type}-{trust_tier}"
     text = "Amber lighthouse dusk board posts harbor delays every evening."
-    source = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id="user-conflicting-grounded",
-            actor=actor,
-            source_type=source_type,
-            content=text,
-            trust_tier=trust_tier,
-            access_policy={"tenant": tenant},
-            metadata={"reality_class": "grounded"},
-        )
+    source = seed_evidence(
+        engine, tenant, "user-conflicting-grounded", text,
+        actor=actor, source_type=source_type, trust_tier=trust_tier, access_policy={"tenant": tenant},
+        metadata={"reality_class": "grounded"},
     )
     root = _append_raptor_summary(engine, tenant, text, source_cids=[source])
 
@@ -247,16 +217,9 @@ def test_global_sensemaking_treats_authenticated_and_normal_sources_as_grounded(
     engine = LocalMemoryEngine()
     tenant = f"sensemaking-trust-tier-{trust_tier}"
     text = "Amber lighthouse dusk board posts harbor delays every evening."
-    source = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id="user-trust-tier",
-            actor="user",
-            source_type="chat",
-            content=text,
-            trust_tier=trust_tier,
-            access_policy={"tenant": tenant},
-        )
+    source = seed_evidence(
+        engine, tenant, "user-trust-tier", text,
+        trust_tier=trust_tier, access_policy={"tenant": tenant},
     )
     root = _append_raptor_summary(engine, tenant, text, source_cids=[source])
 

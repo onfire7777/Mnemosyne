@@ -17,7 +17,7 @@ from mnemosyne.answering import (
     _comparison,
 )
 from mnemosyne.engine import LocalMemoryEngine
-from mnemosyne.models import Evidence, Hit, Relation, RetrievalResult
+from mnemosyne.models import Evidence, Hit, RetrievalResult
 from mnemosyne.providers.compact_answering import CompactAnsweringProvider
 from mnemosyne.providers.extractive_decomposer import (
     CONTENT_SHA256 as DECOMPOSER_SHA256,
@@ -27,6 +27,7 @@ from mnemosyne.providers.grounded_reader import (
     CommandGroundedProvider,
     ComposedGroundedProvider,
 )
+from tests.records import seed_evidence, seed_relation
 
 
 class RecordingDecomposer:
@@ -108,33 +109,19 @@ def _context() -> AnswerReadContext:
 
 def _engine() -> LocalMemoryEngine:
     engine = LocalMemoryEngine()
-    engine.append_evidence(
-        Evidence(
-            tenant_id="tenant-a",
-            user_id="user-a",
-            actor="user",
-            source_type="chat",
-            source_identity="chat-source",
-            session_id="session-a",
-            created_at=datetime(2026, 7, 11, 12, tzinfo=UTC),
-            content="Ada owns project Zephyr.",
-            metadata={"episode": {"session_id": "session-a", "source_identity": "chat-source", "turn_index": 0}},
-            access_policy={"tenant": "tenant-a", "allow_principals": ["user-a"], "purposes": ["support"]},
-        )
+    seed_evidence(
+        engine, "tenant-a", "user-a", "Ada owns project Zephyr.",
+        source_identity="chat-source", session_id="session-a",
+        created_at=datetime(2026, 7, 11, 12, tzinfo=UTC),
+        metadata={"episode": {"session_id": "session-a", "source_identity": "chat-source", "turn_index": 0}},
+        access_policy={"tenant": "tenant-a", "allow_principals": ["user-a"], "purposes": ["support"]},
     )
-    engine.append_evidence(
-        Evidence(
-            tenant_id="tenant-a",
-            user_id="user-a",
-            actor="user",
-            source_type="chat",
-            source_identity="chat-source",
-            session_id="session-a",
-            created_at=datetime(2026, 7, 11, 12, 1, tzinfo=UTC),
-            content="Project Zephyr launches Friday.",
-            metadata={"episode": {"session_id": "session-a", "source_identity": "chat-source", "turn_index": 1}},
-            access_policy={"tenant": "tenant-a", "allow_principals": ["user-a"], "purposes": ["support"]},
-        )
+    seed_evidence(
+        engine, "tenant-a", "user-a", "Project Zephyr launches Friday.",
+        source_identity="chat-source", session_id="session-a",
+        created_at=datetime(2026, 7, 11, 12, 1, tzinfo=UTC),
+        metadata={"episode": {"session_id": "session-a", "source_identity": "chat-source", "turn_index": 1}},
+        access_policy={"tenant": "tenant-a", "allow_principals": ["user-a"], "purposes": ["support"]},
     )
     return engine
 
@@ -348,6 +335,7 @@ def test_narrow_cannot_widen_any_authorization_field() -> None:
         {"branch": "other"},
         {"user_id": "other"},
         {"role": "operator"},
+        {"source_trust_tier": 0},
         {"residency": "eu"},
         {"region": "eu-west"},
         {"as_of": "2026-07-12T00:00:00Z"},
@@ -368,6 +356,14 @@ def test_context_rejects_unknown_role_and_naive_temporal_scope() -> None:
         replace(_context(), role="root")
     with pytest.raises(ValueError, match="timezone"):
         replace(_context(), as_of="2026-07-11T00:00:00")
+
+
+@pytest.mark.parametrize("value", [1, 0, "false", "true", None])
+def test_context_break_glass_requires_a_boolean(value) -> None:
+    with pytest.raises(ValueError, match="break_glass"):
+        replace(_context(), break_glass=value)
+    with pytest.raises(ValueError, match="break_glass"):
+        _context().narrow(break_glass=value)
 
 
 def test_legacy_min_trust_alias_is_canonicalized_as_an_upper_ceiling() -> None:
@@ -875,15 +871,9 @@ def test_graph_relation_id_is_never_cited_and_authorized_source_is_hydrated() ->
     engine = _engine()
     source_cid = next(iter(engine.evidence.values())).cid
     assert source_cid is not None
-    relation_id = engine.add_relation(
-        Relation(
-            tenant_id="tenant-a",
-            source="Ada",
-            predicate="owns",
-            target="Zephyr",
-            source_evidence_cids=[source_cid],
-            access_policy={"tenant": "tenant-a"},
-        )
+    relation_id = seed_relation(
+        engine, "tenant-a", "Ada", "owns", "Zephyr",
+        source_evidence_cids=[source_cid], access_policy={"tenant": "tenant-a"},
     )
     result = GroundedAnswerOrchestrator(
         engine, RecordingDecomposer({"queries": []})

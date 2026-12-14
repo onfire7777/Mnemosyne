@@ -2,8 +2,12 @@
 """Shared retrieval-algorithm module: characterization + delegation tests."""
 from __future__ import annotations
 
-import copy
+import json
 from types import SimpleNamespace
+
+import pytest
+
+from mnemosyne.algorithms import interleave_fusion, rrf_fuse
 
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.postgres_engine import PostgresEngine
@@ -29,56 +33,37 @@ def _sample_lists() -> list[list[Hit]]:
     return [dense, lexical, graph]
 
 
-def test_rrf_fuse_matches_engine_private_rrf():
-    from mnemosyne.algorithms import rrf_fuse
-
-    engine = LocalMemoryEngine()
+@pytest.mark.parametrize("backend, annotated", [(LocalMemoryEngine, False), (PostgresEngine, True)])
+def test_rrf_sums_reciprocal_ranks_and_keeps_each_backends_channel_contract(backend, annotated):
+    engine = backend() if backend is LocalMemoryEngine else backend("unused")
     lists = _sample_lists()
-    expected = engine._rrf(copy.deepcopy(lists), k=4)
-    actual = rrf_fuse(copy.deepcopy(lists), k=4, rrf_k=engine.policy.rrf_k)
-    assert [(h.kind, h.id, h.score, h.channel) for h in actual] == [
-        (h.kind, h.id, h.score, h.channel) for h in expected
-    ]
+    # Dense puts a first, lexical puts b first. Only b occurs in both.
+    hits = engine._rrf(lists, k=3)
+    scale = engine.policy.rrf_k
+    assert [h.id for h in hits] == ["b", "a", "c"]
+    assert [h.score for h in hits] == pytest.approx([1 / (scale + 1) + 1 / (scale + 2),
+                                                     1 / (scale + 1), 1 / (scale + 2)])
+    assert hits[0].channel == "dense_hash+lexical"
+    if annotated:
+        assert hits[0].metadata["channels"] == ["dense_hash", "lexical"]
+        assert hits[0].metadata["channel_scores"] == {"dense_hash": .7, "lexical": 3}
+    else:
+        assert hits[0].metadata == {}
+    assert lists[1][0].metadata == {} and lists[1][0].score == 3
 
 
-def test_rrf_fuse_merges_channels_and_dedups_by_kind_id():
-    from mnemosyne.algorithms import rrf_fuse
-
-    fused = rrf_fuse(_sample_lists(), k=10, rrf_k=60.0)
-    b = next(h for h in fused if h.id == "b")
-    assert b.channel == "dense_hash+lexical"
-    assert len([h for h in fused if h.id == "b"]) == 1
-    # rank-1 in one list + rank-2 in another beats a single rank-1
-    assert fused[0].id == "b"
+def test_rrf_duplicate_result_in_one_ranking_cannot_outvote_independent_channels():
+    single = _hit("evidence", "echo", .9, "graph")
+    other = _hit("evidence", "supported", .8, "dense")
+    second = _hit("evidence", "supported", 3, "lexical")
+    result = rrf_fuse([[single] * 5, [other], [second]], 2, rrf_k=60)
+    assert [(h.id, h.score) for h in result] == [("supported", 2 / 61), ("echo", 1 / 61)]
 
 
-def test_rrf_fuse_matches_postgres_private_rrf():
-    """The Postgres `_rrf` seam carries extra channel-score annotation logic;
-    comparing it against rrf_fuse(annotate_channel_scores=True) pins the
-    delegation wiring (characterized pre-delegation)."""
-    from mnemosyne.algorithms import rrf_fuse
-
-    fake_self = SimpleNamespace(policy=SimpleNamespace(rrf_k=60.0))
-    lists = _sample_lists()
-    expected = PostgresEngine._rrf(fake_self, copy.deepcopy(lists), k=4)
-    actual = rrf_fuse(
-        copy.deepcopy(lists), k=4, rrf_k=60.0, annotate_channel_scores=True
-    )
-    assert [h.to_dict() for h in actual] == [h.to_dict() for h in expected]
-
-
-def test_rrf_fuse_channel_score_annotation():
-    from mnemosyne.algorithms import rrf_fuse
-
-    fused = rrf_fuse(_sample_lists(), k=10, rrf_k=60.0, annotate_channel_scores=True)
-    b = next(h for h in fused if h.id == "b")
-    assert b.metadata["channels"] == ["dense_hash", "lexical"]
-    assert b.metadata["channel_scores"] == {"dense_hash": 0.7, "lexical": 3.0}
-    # default path leaves metadata untouched
-    plain = rrf_fuse(_sample_lists(), k=10, rrf_k=60.0)
-    b_plain = next(h for h in plain if h.id == "b")
-    assert "channels" not in b_plain.metadata
-    assert "channel_scores" not in b_plain.metadata
+@pytest.mark.parametrize("rrf_k", [-1, float("inf"), float("nan")])
+def test_rrf_rejects_invalid_rank_constants(rrf_k):
+    with pytest.raises(ValueError):
+        rrf_fuse(_sample_lists(), 3, rrf_k=rrf_k)
 
 
 def test_u_curve_order_interleaves_front_back():
@@ -102,13 +87,11 @@ def test_fit_budget_skips_items_over_budget_and_reports_usage():
     assert used == approx_tokens("tiny")
 
 
-def test_extracted_helpers_match_engine_statics():
-    from mnemosyne.algorithms import fit_budget, u_curve_order
-
-    engine = LocalMemoryEngine()
-    hits = [_hit("evidence", str(i), 1.0 - i * 0.05, "lexical") for i in range(7)]
-    assert [h.id for h in u_curve_order(hits)] == [h.id for h in engine._u_curve_order(hits)]
-    assert fit_budget(hits, 50) == engine._fit_budget(hits, 50)
+def test_even_u_curve_puts_two_strongest_at_opposite_ends_without_changing_input():
+    hits = [_hit("evidence", str(i), 1 - i / 10, "lexical") for i in range(6)]
+    assert [h.id for h in LocalMemoryEngine._u_curve_order(hits)] == list("024531")
+    assert [h.id for h in hits] == list("012345")
+    assert LocalMemoryEngine._fit_budget(hits, 0) == ([], 0)
 
 
 def test_ppr_power_iteration_constants_and_ranking():
@@ -161,11 +144,11 @@ def test_mmr_select_matches_local_engine_mmr():
     for h in hits:
         h.text = f"unique text {h.id}"
     expected = engine._mmr("some query", list(hits), k=3)
-    query_vec = engine._embed_text("some query")
+    query_vec = engine.adapters.embedding.embed("some query")
     actual = mmr_select(
         list(hits), 3,
         query_vec=query_vec,
-        embed_hit=lambda h: engine._embedding_for_hit(h, allow_fallback=True),
+        embed_hit=lambda h: engine.adapters.embedding.embed(h.text),
         mmr_lambda=engine.policy.mmr_lambda,
     )
     assert [h.id for h in actual] == [h.id for h in expected]
@@ -211,7 +194,6 @@ def test_mmr_select_missing_vector_means_zero_relevance_no_penalty():
 
 
 def test_interleave_fusion_protects_semantic_rank1_near_twin():
-    from mnemosyne.algorithms import interleave_fusion, rrf_fuse
 
     # Near-twin 'a' is rank 1 in dense, absent in lexical
     dense = [_hit("evidence", "a", 0.99, "dense_hash"), _hit("evidence", "b", 0.70, "dense_hash")]
@@ -229,7 +211,6 @@ def test_interleave_fusion_protects_semantic_rank1_near_twin():
 
 
 def test_interleave_fusion_round_robin_and_dedup():
-    from mnemosyne.algorithms import interleave_fusion
 
     list1 = [_hit("evidence", "1", 1.0, "ch1"), _hit("evidence", "2", 0.8, "ch1")]
     list2 = [_hit("evidence", "3", 2.0, "ch2"), _hit("evidence", "1", 1.5, "ch2")]
@@ -245,7 +226,6 @@ def test_interleave_fusion_round_robin_and_dedup():
 
 
 def test_interleave_fusion_empty_and_zero_k():
-    from mnemosyne.algorithms import interleave_fusion
 
     assert interleave_fusion([], k=5) == []
     assert interleave_fusion([[]], k=5) == []
@@ -254,7 +234,6 @@ def test_interleave_fusion_empty_and_zero_k():
 
 
 def test_interleave_fusion_annotates_channel_scores():
-    from mnemosyne.algorithms import interleave_fusion
 
     list1 = [_hit("evidence", "a", 0.9, "ch1")]
     list2 = [_hit("evidence", "a", 2.5, "ch2")]
@@ -265,23 +244,55 @@ def test_interleave_fusion_annotates_channel_scores():
     assert fused[0].metadata["channel_scores"] == {"ch1": 0.9, "ch2": 2.5}
 
 
-def test_interleave_does_not_merge_identities_across_tenants_or_branches():
-    from mnemosyne.algorithms import interleave_fusion
+@pytest.mark.parametrize("fuse", [interleave_fusion, rrf_fuse])
+def test_fusion_does_not_merge_identities_across_tenants_or_branches(fuse):
     first = _hit('evidence', 'same', 1, 'lexical')
     other_tenant = _hit('evidence', 'same', 2, 'dense')
     other_tenant.tenant_id = 'tenant-b'
     other_branch = _hit('evidence', 'same', 3, 'graph')
     other_branch.branch = 'private'
-    result = interleave_fusion([[first], [other_tenant], [other_branch]], 3)
+    kwargs = {} if fuse is interleave_fusion else {"rrf_k": 60}
+    result = fuse([[first], [other_tenant], [other_branch]], 3, **kwargs)
     assert [(h.tenant_id, h.branch, h.channel) for h in result] == [
         ('tenant-a', 'main', 'lexical'), ('tenant-b', 'main', 'dense'), ('tenant-a', 'private', 'graph')]
 
 
-def test_interleave_annotations_remain_valid_json_with_nonfinite_scores():
-    import json
-    from mnemosyne.algorithms import interleave_fusion
+@pytest.mark.parametrize("fuse", [interleave_fusion, rrf_fuse])
+def test_fusion_preserves_negative_scores_and_omits_nonfinite_annotations(fuse):
+    kwargs = {} if fuse is interleave_fusion else {"rrf_k": 60}
     hits = [_hit('evidence', str(i), score, 'lexical') for i, score in enumerate([float('nan'), float('inf'), -4])]
-    result = interleave_fusion([hits], 3, annotate_channel_scores=True)
+    result = fuse([hits], 3, annotate_channel_scores=True, **kwargs)
     json.dumps([h.to_dict() for h in result], allow_nan=False)
     assert result[-1].metadata['channel_scores'] == {'lexical': -4}
-    assert all(h.metadata['score_scale'] == 'reciprocal_rank' for h in result)
+    assert [h.metadata["channel_scores"] for h in result[:2]] == [{}, {}]
+    if fuse is interleave_fusion:
+        assert all(h.metadata["score_scale"] == "reciprocal_rank" for h in result)
+    assert fuse([hits], -1, **kwargs) == []
+
+
+@pytest.mark.parametrize("fuse", [interleave_fusion, rrf_fuse])
+def test_fusion_bindings_cannot_mutate_an_inputs_citations_or_privacy(fuse):
+    hit = _hit("evidence", "x", .7, "lexical")
+    hit.metadata["privacy"] = {"redactions": ["name"]}
+    hit.provenance.append("source")
+    result, = fuse([[hit]], 1, **({} if fuse is interleave_fusion else {"rrf_k": 60}))
+    result.metadata["privacy"]["redactions"].clear()
+    result.provenance.append("revision")
+    assert hit.metadata == {"privacy": {"redactions": ["name"]}}
+    assert hit.provenance == ["source"]
+
+
+def test_rrf_only_materializes_the_requested_prefix():
+    class TrackedCitations(list):
+        copies = 0
+
+        def __iter__(self):
+            TrackedCitations.copies += 1
+            return super().__iter__()
+
+    hits = [_hit("assertion", str(i), 1, "graph") for i in range(200)]
+    for hit in hits:
+        hit.provenance = TrackedCitations(["a", "b"])
+    result = rrf_fuse([hits], 2, rrf_k=60)
+    assert [(h.id, h.provenance) for h in result] == [("0", ["a", "b"]), ("1", ["a", "b"])]
+    assert TrackedCitations.copies <= 2

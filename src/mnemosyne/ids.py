@@ -6,7 +6,14 @@ import hashlib
 import json
 import re
 import uuid
-from typing import Any
+from collections.abc import Iterable
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from mnemosyne.models import Evidence
+
+
+_canonical = json.JSONEncoder(sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode
 
 
 def new_id() -> str:
@@ -14,15 +21,45 @@ def new_id() -> str:
 
 
 def canonical_json(value: Any) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return _canonical(value)
+
+
+def _content_hash(content: str):
+    # Canonical JSON sorts "content" before "metadata". Keep the hash state at
+    # that boundary so checking historical IDs needs just one pass over the text.
+    state = hashlib.sha256(b'{"content":')
+    state.update(_canonical(content).encode())
+    state.update(b',"metadata":')
+    return state
+
+
+def _finish_cid(state, metadata) -> str:
+    state.update(_canonical(metadata).encode())
+    state.update(b'}')
+    return state.hexdigest()
 
 
 def content_cid(content: str, metadata: dict[str, Any] | None = None) -> str:
-    payload = {
-        "content": content,
-        "metadata": metadata or {},
-    }
-    return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
+    return _finish_cid(_content_hash(content), metadata or {})
+
+
+def _evidence_fields(tenant_id, source_type, pointer, modality):
+    return {"tenant_id": tenant_id, "source_type": source_type, "content_pointer": pointer, "modality": modality}
+
+
+def _scope(content, fields, user_id, sensitivity, segment):
+    if segment is not None:
+        fields["document_segment"] = {"version": 1, "id": validate_document_segment_id(segment)}
+    if segment is not None or int(sensitivity) >= 2 or _contains_detected_pii(content):
+        fields.update(subject_scope="user", user_id=user_id)
+    return fields
+
+
+def capture_candidates(ev: Evidence, segments: Iterable[str | None]) -> list[tuple[str | None, str]]:
+    state = _content_hash(ev.content)
+    fields = _evidence_fields(ev.tenant_id, ev.source_type, ev.content_pointer, ev.modality)
+    return [(segment, _finish_cid(state.copy(), _scope(ev.content, fields.copy(), ev.user_id, ev.sensitivity, segment)))
+            for segment in segments]
 
 
 def evidence_cid(
@@ -38,21 +75,8 @@ def evidence_cid(
 ) -> str:
     """Content address evidence without making sensitive content a shared oracle."""
 
-    metadata: dict[str, Any] = {
-        "tenant_id": tenant_id,
-        "source_type": source_type,
-        "content_pointer": content_pointer,
-        "modality": modality,
-    }
-    segment_id = validate_document_segment_id(document_segment_id)
-    if segment_id is not None:
-        # Optional and versioned: legacy evidence retains its exact hash payload.
-        # Document segments must never share custody across different owners.
-        metadata["document_segment"] = {"version": 1, "id": segment_id}
-    if segment_id is not None or int(sensitivity) >= 2 or _contains_detected_pii(content):
-        metadata["subject_scope"] = "user"
-        metadata["user_id"] = user_id
-    return content_cid(content, metadata)
+    fields = _evidence_fields(tenant_id, source_type, content_pointer, modality)
+    return content_cid(content, _scope(content, fields, user_id, sensitivity, document_segment_id))
 
 
 def validate_document_segment_id(value: str | None) -> str | None:
@@ -79,15 +103,48 @@ def evidence_unscoped_cid(
 ) -> str:
     """Legacy evidence CID without subject scoping, for replay collision checks."""
 
-    return content_cid(
-        content,
-        {
-            "tenant_id": tenant_id,
-            "source_type": source_type,
-            "content_pointer": content_pointer,
-            "modality": modality,
-        },
-    )
+    return content_cid(content, _evidence_fields(tenant_id, source_type, content_pointer, modality))
+
+
+def erased_replay_cid(
+    rows: Iterable[tuple[str, str | None, int, str | None]], *, content: str, tenant_id: str,
+    source_type: str, content_pointer: str | None, modality: str, user_id: str | None,
+    document_segment_id: str | None,
+) -> str | None:
+    """Match ordered tombstones already scoped to branch, source type, pointer and modality.
+
+    An unsegmented tombstone blocks every unsegmented replay and its owner's
+    segments. A segment is otherwise independent across generations and owners.
+    """
+    # Tombstones from before NUL normalization may address the original bytes.
+    texts = {content, content.replace("\ufffd", "\x00")}
+    unscoped: set[str] | None = None
+    probes: dict[tuple[str, int, str | None], set[str]] = {}
+    for cid, owner, sensitivity, segment in rows:
+        if segment is None:
+            if document_segment_id is not None and owner and owner != user_id:
+                continue
+            if unscoped is None:
+                unscoped = {evidence_unscoped_cid(
+                    text, tenant_id=tenant_id, source_type=source_type,
+                    content_pointer=content_pointer, modality=modality,
+                ) for text in texts}
+            if cid in unscoped:
+                return cid
+        elif segment != document_segment_id or owner != user_id:
+            continue
+        if not isinstance(owner, str):
+            continue
+        scope = owner, sensitivity, segment
+        if scope not in probes:
+            probes[scope] = {evidence_cid(
+                text, tenant_id=tenant_id, user_id=owner, source_type=source_type,
+                content_pointer=content_pointer, modality=modality, sensitivity=int(sensitivity),
+                document_segment_id=segment,
+            ) for text in texts}
+        if cid in probes[scope]:
+            return cid
+    return None
 
 
 def bytes_cid(data: bytes) -> str:

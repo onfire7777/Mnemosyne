@@ -164,8 +164,6 @@ def test_in_place_text_edit_drops_the_stale_vector_but_metadata_edit_keeps_it(tm
     engine.add_preference(pref)
     for _ in range(3):
         maintain_retrieval_index(engine, tenant, "u")
-    # Postgres lists preference owners by internal id, so maintenance skips them; index directly.
-    engine.set_preference_embedding(tenant, pref.id, [1.0, 0.0], only_if_missing=True)
     assert _pending(engine, tenant) == {"assertions": set(), "observations": set(), "knowledge_pages": set(), "preferences": set()}
 
     engine.observation_upsert(tenant, replace(obs, salience=0.9))  # metadata only: vector kept
@@ -184,7 +182,7 @@ def test_in_place_text_edit_drops_the_stale_vector_but_metadata_edit_keeps_it(tm
         assert pending["assertions"] == {assertion.id}
     for _ in range(3):
         maintain_retrieval_index(engine, tenant, "u")
-    assert _pending(engine, tenant)["observations"] == set()
+    assert not any(_pending(engine, tenant).values())
 
 
 @pytest.mark.parametrize("mode", ["quarantine", "fail"])

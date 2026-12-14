@@ -178,6 +178,8 @@ def test_source_erasure_removes_canonical_and_audit_copies_and_stale_views():
     assert not system.trajectories
     assert not system.lessons
     assert not system.procedures
+    assert not system.attributions
+    assert not any(system._baselines.values())  # stale edit guards must not retain the erased payload
     assert "sensitive source" not in json.dumps(state)
 
 
@@ -349,9 +351,66 @@ def test_parametric_export_requires_admitted_native_snapshot_and_unchanged_conte
     procedure.status = "active"  # An unsaved caller claim cannot skip probation.
     tier = ParametricTier()
     assert tier.propose_from_lessons("t", [], [procedure]).source_ids == []
+    original = procedure.body
+    procedure.body = "not persisted"
+    system.load_native(["t"])
+    assert procedure.status == "probation" and procedure.body == original
     native = runtime.engine._learning_data["t"]["artifacts"][key]
     native["state"] = "active"  # The activation algorithm has separate end-to-end coverage.
     system.load_native(["t"])
     assert tier.propose_from_lessons("t", [], [procedure]).source_ids == [key]
     procedure.body = "unadmitted replacement content"
     assert tier.propose_from_lessons("t", [], [procedure]).source_ids == []
+
+
+@pytest.mark.parametrize("engine", ["postgres"], indirect=True)
+def test_postgres_learning_reads_do_not_allocate_or_alias_tenants(engine):
+    from uuid import uuid4
+    from mnemosyne.ids import stable_uuid
+
+    tenant = f"owner-{uuid4()}"
+    alias = stable_uuid("tenant", tenant)
+    runtime = LearningRuntime(engine)
+    assert not runtime.writer.read(tenant)["episodes"]
+    with engine.connect() as conn:
+        assert conn.execute("SELECT name FROM tenants WHERE id=%s", (alias,)).fetchone() is None
+    key = runtime.observe_turn(tenant, "u", "s", "Check the deployment", "")["episode_id"]
+    assert key in runtime.writer.read(tenant)["episodes"]
+    with pytest.raises(ValueError, match="tenant"):
+        runtime.writer.read(alias)
+    with pytest.raises(ValueError, match="tenant"):
+        runtime.writer.store.history(alias)
+    with pytest.raises(ValueError, match="tenant"):
+        runtime.writer.apply(alias, "capture", lambda state: state["episodes"].clear())
+    assert key in runtime.writer.read(tenant)["episodes"]
+
+
+def test_sqlite_learning_read_never_combines_two_commits(tmp_path):
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    with SqliteEngine(tmp_path) as a, SqliteEngine(tmp_path) as b:
+        store = LearningRuntime(a).writer.store
+        c, other = a._connect("t"), b._connect("t")
+        with other:
+            for table in ("learning_receipts", "learning_episodes"):
+                other.execute(f"""INSERT INTO {table} VALUES('t','first','{{"version":1}}')""")
+        changed = False
+
+        def write_between_tables(sql):
+            nonlocal changed
+            if not changed and "FROM learning_episodes WHERE" in sql:
+                with other:
+                    for table in ("learning_receipts", "learning_episodes"):
+                        other.execute(f"""UPDATE {table} SET payload='{{"version":2}}'""")
+                changed = True
+
+        c.set_trace_callback(write_between_tables)
+        try:
+            snapshot = store.read("t")
+        finally:
+            c.set_trace_callback(None)
+        assert changed
+        assert [snapshot[k]["first"]["version"] for k in ("receipts", "episodes")] == [1, 1]
+        latest = store.read("t")
+        assert [latest[k]["first"]["version"] for k in ("receipts", "episodes")] == [2, 2]
+        assert not c.in_transaction

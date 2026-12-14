@@ -4,19 +4,23 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 import json
 import math
+import os
 import secrets
 from typing import Any
 from urllib.error import HTTPError, URLError
 
+from mnemosyne._callables import accepts_keywords
+from mnemosyne._engine_custody import _readable_citations, citation_ids
 from mnemosyne.access_policy import (
-    VECTOR_PARTITION_PUBLIC, may_embed_item, may_read_item, vector_partition_for_item,
+    VECTOR_PARTITION_NONE, VECTOR_PARTITION_PUBLIC, may_read_item, vector_partition_for_item,
 )
 from mnemosyne.assertion_semantics import assertion_object_key, assertion_value_key
 from mnemosyne.models import OPERATIONAL_SOURCE_TYPES, Assertion, parse_dt
 from mnemosyne.passages import segment_spans
 from mnemosyne.retrieval import (
-    HashingEmbeddingProvider, embedding_space_id, embeddings_writable, evidence_current_for_context,
-    is_hashing_embedding_provider, pinned_embedding_space, projection_sources_readable, stored_vector_stale,
+    EmbeddingScope, HashingEmbeddingProvider, _evidence_sources_readable, _item_field,
+    embedding_space_id, embeddings_writable,
+    is_hashing_embedding_provider, pinned_embedding_space, stored_vector_stale,
 )
 
 
@@ -67,10 +71,32 @@ def _embed_text_for_partition(provider: Any, text: str, partition: str, *, force
         embed = getattr(provider, "embed", None)
         return list(embed(text)) if callable(embed) else None
     if type(provider) is HashingEmbeddingProvider:
-        from mnemosyne.text import _hashing_embedding_pure
-        return list(_hashing_embedding_pure(text, provider.dims))
+        from mnemosyne.text import _hashing_vector
+        return _hashing_vector(text, provider.dims)
     embed_sensitive = getattr(provider, "embed_sensitive", None)
     return list(embed_sensitive(text)) if callable(embed_sensitive) else None
+
+
+DEFAULT_EMBED_BATCH_SIZE = 32
+
+
+def _embed_batch_size() -> int:
+    try:
+        size = int(os.environ.get("MNEMOSYNE_EMBED_BATCH_SIZE", ""))
+    except ValueError:
+        return DEFAULT_EMBED_BATCH_SIZE
+    return size if size > 0 else DEFAULT_EMBED_BATCH_SIZE
+
+
+def _embed_chunk(provider, texts):
+    """Own each vector before advancing providers that reuse a scratch buffer."""
+    count = len(texts)
+    many = getattr(provider, "embed_many", None)
+    result = many(texts) if callable(many) else map(provider.embed, texts)
+    batch = result if type(provider) is HashingEmbeddingProvider else [list(v) for v in result]
+    if len(batch) != count:
+        raise ValueError("embed_many must return exactly one vector per input text")
+    return batch
 
 
 def embed_missing(provider: Any, items: list[tuple[str, str]]) -> list[list[float] | None]:
@@ -82,16 +108,42 @@ def embed_missing(provider: Any, items: list[tuple[str, str]]) -> list[list[floa
     text never enters a shared embedding cache. ``none`` partitions are never embedded.
     """
     vectors: list[list[float] | None] = [None] * len(items)
-    public = [i for i, (_, partition) in enumerate(items) if partition == VECTOR_PARTITION_PUBLIC]
-    if public:
-        from mnemosyne.consolidation import embed_texts_batched  # consolidation imports the engines
-
-        for i, vec in zip(public, embed_texts_batched(provider, [items[i][0] for i in public]), strict=True):
-            vectors[i] = list(vec)
-    for i, (text, partition) in enumerate(items):
-        if partition not in (VECTOR_PARTITION_PUBLIC, "none"):
-            vectors[i] = _embed_text_for_partition(provider, text, partition)
+    fill_embeddings(provider, vectors, ((i, text, part) for i, (text, part) in enumerate(items)), owned=True)
     return vectors
+
+
+def fill_embeddings(provider, vectors, missing, *, owned=False):
+    """Fill positions in place. Only internal read-only consumers may share vectors."""
+    if type(provider) is HashingEmbeddingProvider:
+        from mnemosyne.text import _hashing_embedding_cached, _hashing_vector, hashing_embedding
+
+        public = hashing_embedding if owned else _hashing_embedding_cached
+        for i, text, partition in missing:
+            if partition != VECTOR_PARTITION_NONE:
+                embed = public if partition == VECTOR_PARTITION_PUBLIC else _hashing_vector
+                vectors[i] = embed(text, provider.dims)
+        return
+
+    size = _embed_batch_size()
+    indices, texts, private = [], [], []
+
+    def flush():
+        for i, vec in zip(indices, _embed_chunk(provider, texts), strict=True):
+            vectors[i] = vec
+
+    for i, text, partition in missing:
+        if partition == VECTOR_PARTITION_PUBLIC:
+            indices.append(i)
+            texts.append(text)
+            if len(texts) == size:
+                flush()
+                indices, texts = [], []
+        elif partition != VECTOR_PARTITION_NONE:
+            private.append((i, text, partition))
+    if texts:
+        flush()
+    for i, text, partition in private:
+        vectors[i] = _embed_text_for_partition(provider, text, partition)
 
 
 def _embedding_input_chars(provider: Any) -> int | None:
@@ -126,29 +178,38 @@ def _pool_windows(vectors: list[list[float]]) -> list[float]:
     return [value / norm for value in total]
 
 
+def _source_partition(engine, source, filt) -> str:
+    """Validate the row in hand and its inputs in a single traversal."""
+    scope = EmbeddingScope()
+    if source is None or _item_field(source, "user_id") != filt["user_id"] or not _evidence_sources_readable(
+        engine, [(_item_field(source, "cid"), source, False)], tenant_id=filt["tenant_id"], branch=filt["branch"],
+        filt=filt, policy=engine.policy, embedding=scope,
+    ):
+        return VECTOR_PARTITION_NONE
+    return scope.partition
+
+
 def _embed_evidence_segments(engine, provider, tenant_id, branch, filt, sources, max_chars, clock, report) -> bool:
     """Store per-segment vectors for long embedded rows; True when the provider is down."""
     setter = getattr(engine, "set_evidence_segment_vectors", None)
-    if not callable(setter):
+    if not sources or not callable(setter):
         return False
+    space = embedding_space_id(provider)
+    options = {"space": space} if accepts_keywords(setter, "space", explicit=True) else {}
     for source in sources:
         spans = segment_spans(source.content)
         if not spans:
             continue
-        partition = vector_partition_for_item(sensitivity=source.sensitivity, access_policy=source.access_policy)
-        embed = provider.embed if partition == VECTOR_PARTITION_PUBLIC else getattr(provider, "embed_sensitive", None)
-        if embed is None:
+        current = engine.get_evidence(tenant_id, source.cid, branch)
+        partition = _source_partition(engine, current, filt)
+        if partition == VECTOR_PARTITION_NONE or current.content != source.content:
             continue
         try:
             windows = [_embedding_windows(source.content[start:end], max_chars) for start, end in spans]
-            embed_many = getattr(provider, "embed_many", None)
             texts = [window for parts in windows for window in parts]
-            flat = (
-                list(embed_many(texts)) if partition == VECTOR_PARTITION_PUBLIC and callable(embed_many)
-                else [embed(text) for text in texts]
-            )
-            if len(flat) != len(texts):
-                raise ValueError("embed_many returned mismatched vector count")
+            flat = embed_missing(provider, [(text, partition) for text in texts])
+            if any(vector is None for vector in flat):
+                continue
             vectors, at = [], 0
             for parts in windows:
                 vectors.append(_pool_windows([list(v) for v in flat[at:at + len(parts)]]))
@@ -161,15 +222,12 @@ def _embed_evidence_segments(engine, provider, tenant_id, branch, filt, sources,
             continue
         # Recheck after provider I/O, as for the row's own vector.
         current = engine.get_evidence(tenant_id, source.cid, branch)
-        if current is None or current.content != source.content or not evidence_current_for_context(
-            current, filt,
-        ) or not projection_sources_readable(
-            engine, [source.cid], tenant_id=tenant_id, branch=branch, filt=filt, policy=engine.policy,
-        ):
+        if (_source_partition(engine, current, filt) != partition or current.content != source.content
+                or current.metadata.get("embedding_space", space) != space):
             continue
         if setter(
             tenant_id, source.cid, [(start, end, vector) for (start, end), vector in zip(spans, vectors)],
-            branch=branch, actor="retrieval-maintenance", source="configured-embedding-provider",
+            branch=branch, actor="retrieval-maintenance", source="configured-embedding-provider", **options,
         ):
             report["segments_indexed"] += 1
     return False
@@ -224,31 +282,44 @@ def _resolve_target_owner_and_sources(
     row: dict[str, Any],
     branch: str,
 ) -> tuple[str | None, list[str]]:
-    owner = row.get("user_id") if "user_id" in row else None
-    source_cids = row.get("source_evidence_cids") if "source_evidence_cids" in row else None
-    if owner is not None and source_cids is not None:
-        return owner, [cid for cid in (source_cids or []) if isinstance(cid, str) and cid]
-    if kind == "assertions" and hasattr(engine, "assertions") and hasattr(engine, "_branch_key"):
-        obj = engine.assertions.get(engine._branch_key(tenant_id, branch, item_id))
-        if obj is not None:
-            owner = owner if owner is not None else getattr(obj, "user_id", None)
-            source_cids = source_cids if source_cids is not None else getattr(obj, "source_evidence_cids", [])
-    elif kind == "observations" and isinstance(getattr(engine, "observations", None), dict):
-        obj = engine.observations.get((tenant_id, item_id, branch))
-        if isinstance(obj, dict):
-            owner = owner if owner is not None else obj.get("user_id")
-            source_cids = source_cids if source_cids is not None else obj.get("source_evidence_cids", [])
-    elif kind == "preferences" and isinstance(getattr(engine, "preferences", None), dict):
-        obj = engine.preferences.get(item_id)
-        if obj is not None:
-            owner = owner if owner is not None else getattr(obj, "user_id", None)
-            source_cids = source_cids if source_cids is not None else getattr(obj, "source_evidence_cids", [])
-    elif kind == "knowledge_pages" and callable(getattr(engine, "knowledge_page_get", None)):
-        obj = engine.knowledge_page_get(tenant_id, item_id, branch, validate_custody=False)
-        if obj is not None:
-            owner = owner if owner is not None else getattr(obj, "user_id", None)
-            source_cids = source_cids if source_cids is not None else getattr(obj, "source_evidence_cids", [])
-    return owner, [cid for cid in (source_cids or []) if isinstance(cid, str) and cid]
+    owner = row.get("user_id")
+    if owner is not None and "source_evidence_cids" in row:
+        return owner, citation_ids(row, "source_evidence_cids")
+    # Older adapters can omit the owner or the citation list. Missing custody
+    # must never turn a source-backed row into an independent one.
+    obj = None
+    if kind in ("assertions", "preferences") and hasattr(engine, "_get_projection_for_adapter"):
+        obj = engine._get_projection_for_adapter(tenant_id, branch, kind[:-1], item_id)
+    elif kind == "observations" and hasattr(engine, "observation_get"):
+        obj = engine.observation_get(tenant_id, item_id, branch=branch, validate_custody=False)
+    elif kind == "knowledge_pages" and hasattr(engine, "knowledge_page_get"):
+        obj = engine.knowledge_page_get(tenant_id, item_id, branch=branch, validate_custody=False)
+    if obj is None:
+        return None, []
+    from mnemosyne._engine_custody import direct_citations
+
+    return obj.user_id, direct_citations(obj.to_dict())
+
+
+def _projection_partition(engine, filt, row, cids):
+    """Check the projection and every direct or indirect input before provider I/O."""
+    policy = row.get("access_policy")
+    status = str(row.get("status") or "active")
+    sensitivity = int(row.get("sensitivity") or 0)
+    scope = EmbeddingScope(vector_partition_for_item(sensitivity=sensitivity, access_policy=policy, status=status))
+    if scope.partition == VECTOR_PARTITION_NONE:
+        return VECTOR_PARTITION_NONE
+    decision = may_read_item(
+        item_tenant_id=filt["tenant_id"], sensitivity=sensitivity, access_policy=policy,
+        context=filt, policy_max_sensitivity=engine.policy.max_sensitivity, status=status,
+    )
+    if not decision.allowed or decision.redacted:
+        return VECTOR_PARTITION_NONE
+    readable = _readable_citations(
+        engine, filt, filt["branch"], cids, citation_ids(row, "source_observation_ids"),
+        citation_ids(row, "source_assertion_ids"), embedding=scope,
+    )
+    return scope.partition if readable is not None else VECTOR_PARTITION_NONE
 
 
 def _embed_structured_targets(
@@ -276,7 +347,7 @@ def _embed_structured_targets(
         return False
 
     branch = filt["branch"]
-    eligible: list[tuple[str, str, list[str], str]] = []
+    eligible = []
     for row in rows:
         if len(eligible) >= limit:
             break
@@ -289,28 +360,9 @@ def _embed_structured_targets(
         owner, source_cids = _resolve_target_owner_and_sources(engine, tenant_id, kind, item_id, row, branch)
         if owner != user_id:
             continue
-        sensitivity = int(row.get("sensitivity", 0) or 0)
-        access_policy = row.get("access_policy") if isinstance(row.get("access_policy"), dict) else {}
-        status = str(row.get("status") or "active")
-        if not may_embed_item(sensitivity=sensitivity, access_policy=access_policy, erased=False):
-            continue
-        decision = may_read_item(
-            item_tenant_id=tenant_id,
-            sensitivity=sensitivity,
-            access_policy=access_policy,
-            context=filt,
-            policy_max_sensitivity=engine.policy.max_sensitivity,
-            status=status,
-            erased=False,
-        )
-        if not decision.allowed or decision.redacted:
-            continue
-        if source_cids and not projection_sources_readable(
-            engine, source_cids, tenant_id=tenant_id, branch=branch, filt=filt, policy=engine.policy,
-        ):
-            continue
-        partition = vector_partition_for_item(sensitivity=sensitivity, access_policy=access_policy)
-        eligible.append((item_id, text, source_cids, partition))
+        partition = _projection_partition(engine, filt, row, source_cids)
+        if partition != VECTOR_PARTITION_NONE:
+            eligible.append((item_id, text, (row, source_cids), partition))
 
     if not eligible:
         return False
@@ -319,28 +371,25 @@ def _embed_structured_targets(
     public_items = [item for item in eligible if not force_sensitive and item[3] == VECTOR_PARTITION_PUBLIC]
     private_items = [item for item in eligible if force_sensitive or item[3] != VECTOR_PARTITION_PUBLIC]
 
-    def persist_vector(item_id: str, source_cids: list[str], vector: list[float]) -> None:
-        if source_cids and not projection_sources_readable(
-            engine, source_cids, tenant_id=tenant_id, branch=branch, filt=filt, policy=engine.policy,
-        ):
+    compare_target = accepts_keywords(setter, "_expected", explicit=True)
+    space = embedding_space_id(provider)
+    options = {"branch": branch} if pass_branch else {}
+
+    def persist_vector(item, vector: list[float]) -> None:
+        item_id, _, (row, source_cids), partition = item
+        if _projection_partition(engine, filt, row, source_cids) != partition:
             return
-        wrote = (
-            setter(tenant_id, item_id, vector, branch=branch, only_if_missing=True,
-                   space=embedding_space_id(provider))
-            if pass_branch
-            else setter(tenant_id, item_id, vector, only_if_missing=True, space=embedding_space_id(provider))
-        )
+        if compare_target:
+            options["_expected"] = row
+        wrote = setter(tenant_id, item_id, vector, only_if_missing=True, space=space, **options)
         if wrote is not False:
             report[counter_key] += 1
 
-    embed_many = getattr(provider, "embed_many", None)
-    if len(public_items) > 1 and callable(embed_many):
+    if len(public_items) > 1 and callable(getattr(provider, "embed_many", None)):
         try:
-            vectors = list(embed_many([text for _, text, _, _ in public_items]))
-            if len(vectors) != len(public_items):
-                raise ValueError("embed_many returned mismatched vector count")
-            for (item_id, _, source_cids, _), vector in zip(public_items, vectors):
-                persist_vector(item_id, source_cids, list(vector))
+            vectors = _embed_chunk(provider, [item[1] for item in public_items])
+            for item, vector in zip(public_items, vectors, strict=True):
+                persist_vector(item, vector)
             public_items = []
         except Exception as error:
             if _provider_unavailable(error):
@@ -348,12 +397,13 @@ def _embed_structured_targets(
                 return True
             # Fall back to per-item embedding so one bad record does not starve the rest.
 
-    for item_id, text, source_cids, partition in [*public_items, *private_items]:
+    for item in [*public_items, *private_items]:
+        item_id, text, _, partition = item
         try:
             vector = _embed_text_for_partition(provider, text, partition, force_sensitive=force_sensitive)
             if vector is None:
                 continue
-            persist_vector(item_id, source_cids, vector)
+            persist_vector(item, vector)
         except Exception as error:
             report["errors"].append({"kind": kind, "id": item_id, "error": type(error).__name__})
             if _provider_unavailable(error):
@@ -492,19 +542,26 @@ def maintain_retrieval_index(engine, tenant_id, user_id, *, limit=16, branch="ma
             source.metadata.get("embedding_space"), space, restamp)
 
     list_targets = getattr(engine, "list_unembedded_targets", None)
-    targets = (
-        # A random start each tick: rows the worker always skips cannot pin the window.
-        list_targets(tenant_id, branch=branch, limit=max(limit * 4, 128), start=secrets.token_hex(4),
-                     space=space, restamp_unstamped=restamp)
-        if callable(list_targets)
-        else None
-    )
+    targets = None
+    if callable(list_targets):
+        # Older adapters filter owners in the worker. Native stores can do so before
+        # the limit, keeping another user's backlog out of this user's window.
+        scoped = accepts_keywords(list_targets, "_user_id", explicit=True)
+        targets = list_targets(
+            tenant_id, branch=branch, limit=max(limit * 4, 128), start=secrets.token_hex(4),
+            space=space, restamp_unstamped=restamp, **({"_user_id": user_id} if scoped else {}),
+        )
 
     pending, segment_pending = [], []
-    segment_cids = set(_evidence_candidates(
+    partitions = {}
+    evidence = _evidence_candidates(engine, tenant_id, user_id, targets, branch)
+    segments = _evidence_candidates(
         engine, tenant_id, user_id, {"evidence": (targets or {}).get("evidence_segments", [])}, branch,
-    ))
-    for cid in [*_evidence_candidates(engine, tenant_id, user_id, targets, branch), *segment_cids]:
+    )
+    # A model switch can make a long row due for both jobs. Replace its main
+    # vector first. A successful write schedules its segments exactly once.
+    segment_cids = set(segments).difference(evidence)
+    for cid in dict.fromkeys([*evidence, *segments]):
         source = engine.get_evidence(tenant_id, cid, branch)
         if source is None or source.user_id != user_id or source.modality != "text" or not source.content:
             continue
@@ -512,17 +569,10 @@ def maintain_retrieval_index(engine, tenant_id, user_id, *, limit=16, branch="ma
             continue
         if source.source_type in OPERATIONAL_SOURCE_TYPES or source.metadata.get("quarantine_reason"):
             continue
-        if not evidence_current_for_context(source, filt) or not may_embed_item(
-            sensitivity=source.sensitivity, access_policy=source.access_policy, erased=source.erased,
-        ):
+        partition = _source_partition(engine, source, filt)
+        if partition == VECTOR_PARTITION_NONE:
             continue
-        decision = may_read_item(item_tenant_id=tenant_id, sensitivity=source.sensitivity,
-            access_policy=source.access_policy, context=filt,
-            policy_max_sensitivity=engine.policy.max_sensitivity, erased=source.erased)
-        if not decision.allowed or decision.redacted or not projection_sources_readable(
-            engine, [source.cid], tenant_id=tenant_id, branch=branch, filt=filt, policy=engine.policy,
-        ):
-            continue
+        partitions[cid] = partition
         attempts, after = _retry(source)
         if cid in segment_cids:
             # Embedded already (engines need not return the vector); listed for the
@@ -547,9 +597,8 @@ def maintain_retrieval_index(engine, tenant_id, user_id, *, limit=16, branch="ma
         # Recheck after provider I/O; erased/expired sources never reappear.
         current = engine.get_evidence(tenant_id, source.cid, branch)
         # A vector another writer stored during provider I/O is never replaced.
-        if current is None or indexed(current) or current.embedding != source.embedding or not evidence_current_for_context(current, filt) or not projection_sources_readable(
-            engine, [source.cid], tenant_id=tenant_id, branch=branch, filt=filt, policy=engine.policy,
-        ):
+        if (current is None or indexed(current) or current.embedding != source.embedding
+                or current.content != source.content or _source_partition(engine, current, filt) != partitions[source.cid]):
             return
         if engine.set_evidence_embedding(
             tenant_id, source.cid, vector, branch=branch,
@@ -559,26 +608,18 @@ def maintain_retrieval_index(engine, tenant_id, user_id, *, limit=16, branch="ma
             report["indexed"] += 1
             segment_pending.append(source)
 
-    batch = pending[:limit]
-    public_batch = [
-        source for source in batch
-        if vector_partition_for_item(sensitivity=source.sensitivity, access_policy=source.access_policy) == VECTOR_PARTITION_PUBLIC
-    ]
-    private_batch = [
-        source for source in batch
-        if vector_partition_for_item(sensitivity=source.sensitivity, access_policy=source.access_policy) != VECTOR_PARTITION_PUBLIC
-    ]
+    public_batch, private_batch = [], []
+    for source in pending[:limit]:
+        group = public_batch if partitions[source.cid] == VECTOR_PARTITION_PUBLIC else private_batch
+        group.append(source)
 
-    embed_many = getattr(provider, "embed_many", None)
-    if len(public_batch) > 1 and callable(embed_many):
+    if len(public_batch) > 1 and callable(getattr(provider, "embed_many", None)):
         try:
             windows = [_embedding_windows(source.content, max_chars) for source in public_batch]
-            vectors = list(embed_many([window for parts in windows for window in parts]))
-            if len(vectors) != sum(len(parts) for parts in windows):
-                raise ValueError("embed_many returned mismatched vector count")
+            vectors = _embed_chunk(provider, [window for parts in windows for window in parts])
             start = 0
-            for source, parts in zip(public_batch, windows):
-                persist_evidence(source, _pool_windows([list(v) for v in vectors[start:start + len(parts)]]))
+            for source, parts in zip(public_batch, windows, strict=True):
+                persist_evidence(source, _pool_windows(vectors[start:start + len(parts)]))
                 start += len(parts)
             public_batch = []
         except Exception as error:
@@ -593,11 +634,11 @@ def maintain_retrieval_index(engine, tenant_id, user_id, *, limit=16, branch="ma
     if not provider_down:
         for source in [*public_batch, *private_batch]:
             try:
-                partition = vector_partition_for_item(sensitivity=source.sensitivity, access_policy=source.access_policy)
-                embed = provider.embed if partition == VECTOR_PARTITION_PUBLIC else getattr(provider, "embed_sensitive", None)
-                if embed is None:
+                parts = _embedding_windows(source.content, max_chars)
+                vectors = [_embed_text_for_partition(provider, part, partitions[source.cid]) for part in parts]
+                if any(vector is None for vector in vectors):
                     continue
-                vector = _pool_windows([list(embed(window)) for window in _embedding_windows(source.content, max_chars)])
+                vector = _pool_windows(vectors)
                 persist_evidence(source, vector)
             except Exception as error:
                 report["errors"].append({"cid": source.cid, "error": type(error).__name__})

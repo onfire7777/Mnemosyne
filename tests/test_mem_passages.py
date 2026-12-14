@@ -7,17 +7,12 @@ import pytest
 from mnemosyne import passages as passages_module
 from mnemosyne.models import Hit
 from mnemosyne.passages import rank_passages
+from tests.records import sample_hit
 
 
 def _passage(hit_id: str, text: str, created_at: str) -> Hit:
-    return Hit(
-        id=hit_id,
-        kind="evidence",
-        tenant_id="tenant-test",
-        branch="main",
-        text=text,
-        score=0.0,
-        channel="evidence",
+    return sample_hit(
+        hit_id, text, 0.0, tenant_id="tenant-test", channel="evidence",
         metadata={"source_type": "session", "_candidate_created_at": created_at},
     )
 
@@ -51,6 +46,16 @@ def test_newer_same_topic_chatter_does_not_outrank_the_older_answer() -> None:
         object(), "Where is the router admin password for the garage network?", [answer, *chatter, *other], k=5
     )
     assert ranked[0].id == "answer"
+
+
+def test_earliest_tied_passage_survives_the_search_cutoff() -> None:
+    notes = [
+        _passage("a", "I visited silver station.", "2024-07-12T10:00:00Z"),
+        _passage("b", "I visited purple station.", "unknown"),
+        _passage("z", "I visited yellow station.", "2024-06-01T08:00:00Z"),
+    ]
+    hits = rank_passages(object(), "Which station did I visit first?", notes, k=1)
+    assert [h.id for h in hits] == ["z"]
 
 
 def test_same_coverage_update_still_surfaces_newest_first() -> None:
@@ -248,3 +253,49 @@ def test_explicit_token_budget_search_returns_the_window_and_keeps_the_parent_ci
         assert next(h for h in default.hits if h.id == cid).text == content
     finally:
         engine.close()
+
+
+@pytest.mark.parametrize(("text", "query", "needle", "cap"), [
+    ("snowfall " * 1700 + "Saturn's heliopause project went to Priya.", "heliopause", "Priya", 80),
+    ("Z" * 12000 + " Orion key 4755", "Orion key", "4755", 120),
+    ("k" * 670 + "The Northwind project telescope is managed by Priya." + "k" * 4000,
+     "Which colleague manages the Northwind project telescope?", "Priya.", 80),
+    ("海辺の天気。" * 400 + "灯台の色は緑です。" + "波の音。" * 600, "灯台の色", "灯台の色は緑", 125),
+    (" ".join(f"directory-{i:05d}-exports" for i in range(300)), "directory-00271-exports", "00271", 150),
+    ("background " * 500 + "Orion 4755", "Orion", "4755", 15),
+    ("weather\n" * 99 + "Status: northern mission\r\n\r\nLead:\t雅美.\n" + "traffic\n" * 99,
+     "northern mission", "雅美", 160),
+], ids=["tail", "no-breaks", "embedded", "japanese", "identifiers", "tiny", "whitespace"])
+def test_trimmed_bodies_keep_the_answer_with_exact_source_offsets(text, query, needle, cap):
+    from mnemosyne.pipeline import _trim_hit_window
+    from mnemosyne.text import approx_tokens
+
+    hit = sample_hit("id", text, 1.0)
+    result = _trim_hit_window(hit, query, cap)
+    assert needle in result.text and approx_tokens(result.text) <= cap
+    window = result.metadata["text_window"]
+    body = result.text.removeprefix("[... truncated for budget ...]\n\n").removesuffix("\n\n[... truncated for budget ...]")
+    assert body == text[window["char_start"]:window["char_end"]]
+    assert not hit.metadata and hit.text == text
+
+
+def test_repacking_session_windows_uses_original_offsets_and_only_one_set_of_markers():
+    from mnemosyne.pipeline import _fit_budget_packed
+
+    text = "\n\n".join([f"{i} route change traffic report" for i in range(280)]
+                       + ["The backup antenna belongs to Yasmin."] + ["afternoon forecast"] * 150)
+    hits = [sample_hit(str(i), text, 1.0) for i in range(5)]
+    kept, used = _fit_budget_packed(None, hits, 1250, "backup antenna", cap_oversized=True)
+    assert len(kept) == 5 and used <= 1250
+    for hit in kept:
+        window = hit.metadata["text_window"]
+        assert window["char_start"] < text.index("Yasmin") < window["char_end"]
+        assert hit.text.count("[... truncated for budget ...]") == 2 and "Yasmin" in hit.text
+
+
+def test_invalid_round_score_leaves_lexical_evidence_available():
+    from mnemosyne.pipeline import _trim_hit_window
+
+    hit = sample_hit("id", "rain " * 400 + "heliopause forecast", .7, metadata={
+        "multi_granularity": {"max_round_score": "unknown", "best_round_text": "rain"}})
+    assert "heliopause" in _trim_hit_window(hit, "heliopause", 180).text

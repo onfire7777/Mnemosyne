@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 from mnemosyne.engine import LocalMemoryEngine
-from mnemosyne.models import Evidence, Hit
+from mnemosyne.models import Evidence
 from mnemosyne.policy import OperatingPolicy
 from mnemosyne.retrieval import answer_grounding_floor_report, workspace_broadcast_from_context
 from mnemosyne.workspace import ShadowWorkspaceController, WorkspaceItem
+from tests.records import sample_hit
 
 
 def test_tiered_heartbeat_reports_bounded_engaged_and_idle_compute() -> None:
@@ -128,42 +129,24 @@ def test_answer_grounding_floor_abstains_on_low_grounded_self_dominance() -> Non
         answer_grounding_low_groundedness_threshold=0.5,
     )
     low_self_hits = [
-        Hit(
-            id="self-a",
-            kind="evidence",
-            tenant_id="tenant-heartbeat",
-            branch="main",
-            text="weak self hypothesis a",
-            score=0.9,
-            channel="fixture",
+        sample_hit(
+            "self-a", "weak self hypothesis a", 0.9, tenant_id="tenant-heartbeat", channel="fixture",
             trust_tier=5,
             metadata={
                 "reality_class": "self_generated",
                 "standing": {"groundedness": 0.1, "authority": False},
             },
         ),
-        Hit(
-            id="self-b",
-            kind="evidence",
-            tenant_id="tenant-heartbeat",
-            branch="main",
-            text="weak self hypothesis b",
-            score=0.8,
-            channel="fixture",
+        sample_hit(
+            "self-b", "weak self hypothesis b", 0.8, tenant_id="tenant-heartbeat", channel="fixture",
             trust_tier=5,
             metadata={
                 "reality_class": "self_generated",
                 "standing": {"groundedness": 0.1, "authority": False},
             },
         ),
-        Hit(
-            id="grounded-a",
-            kind="evidence",
-            tenant_id="tenant-heartbeat",
-            branch="main",
-            text="grounded support",
-            score=0.7,
-            channel="fixture",
+        sample_hit(
+            "grounded-a", "grounded support", 0.7, tenant_id="tenant-heartbeat", channel="fixture",
             trust_tier=0,
             metadata={
                 "reality_class": "grounded",
@@ -172,28 +155,16 @@ def test_answer_grounding_floor_abstains_on_low_grounded_self_dominance() -> Non
         ),
     ]
     grounded_hits = [
-        Hit(
-            id="grounded-a",
-            kind="evidence",
-            tenant_id="tenant-heartbeat",
-            branch="main",
-            text="grounded support a",
-            score=0.9,
-            channel="fixture",
+        sample_hit(
+            "grounded-a", "grounded support a", 0.9, tenant_id="tenant-heartbeat", channel="fixture",
             trust_tier=0,
             metadata={
                 "reality_class": "grounded",
                 "standing": {"groundedness": 0.9, "authority": True},
             },
         ),
-        Hit(
-            id="grounded-b",
-            kind="evidence",
-            tenant_id="tenant-heartbeat",
-            branch="main",
-            text="grounded support b",
-            score=0.8,
-            channel="fixture",
+        sample_hit(
+            "grounded-b", "grounded support b", 0.8, tenant_id="tenant-heartbeat", channel="fixture",
             trust_tier=0,
             metadata={
                 "reality_class": "grounded",

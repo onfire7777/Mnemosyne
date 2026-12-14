@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import os
-import types
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -9,16 +8,17 @@ from uuid import uuid4
 
 import pytest
 
-from mnemosyne.models import Evidence
-from mnemosyne.policy import OperatingPolicy
+from mnemosyne._engine_working_memory import WorkingSources
 from mnemosyne.postgres_engine import (
     PostgresEngine,
     PostgresUnavailableError,
     WorkingMemoryItem,
     _stable_uuid,
     _working_audit_diff,
+    _working_event_id,
     _working_payload,
 )
+from tests.records import seed_evidence
 
 
 CREATED_AT = datetime(2026, 7, 18, 8, 0, tzinfo=UTC)
@@ -42,64 +42,15 @@ def _item(**overrides: object) -> WorkingMemoryItem:
     return WorkingMemoryItem(**values)
 
 
-def _read_context(tenant_id: str, user_id: str) -> dict[str, object]:
-    return {"tenant_id": tenant_id, "user_id": user_id, "role": "agent"}
-
-
-class _RecordingCursor:
-    def __init__(self, connection: "_RecordingConnection") -> None:
-        self.connection = connection
-
-    def __enter__(self) -> "_RecordingCursor":
-        return self
-
-    def __exit__(self, *_args: object) -> bool:
-        return False
-
-    def execute(self, sql: str, _params: object = None, **_kwargs: object) -> None:
-        normalized = " ".join(sql.split())
-        self.connection.statements.append(normalized)
-        if normalized.startswith("INSERT INTO working_memory"):
-            self.connection.pending_rows += 1
-
-
-class _RecordingConnection:
-    def __init__(self) -> None:
-        self.pending_rows = 0
-        self.persisted_rows = 0
-        self.commits = 0
-        self.rollbacks = 0
-        self.statements: list[str] = []
-
-    def __enter__(self) -> "_RecordingConnection":
-        return self
-
-    def __exit__(self, exc_type: object, _exc: object, _tb: object) -> bool:
-        if exc_type is None:
-            self.commit()
-        else:
-            self.rollback()
-        return False
-
-    def cursor(self, **_kwargs: object) -> _RecordingCursor:
-        return _RecordingCursor(self)
-
-    def commit(self) -> None:
-        self.persisted_rows += self.pending_rows
-        self.pending_rows = 0
-        self.commits += 1
-
-    def rollback(self) -> None:
-        self.pending_rows = 0
-        self.rollbacks += 1
-
-
-def _live_engine() -> PostgresEngine:
+@pytest.fixture
+def engine(request: pytest.FixtureRequest) -> PostgresEngine:
     pytest.importorskip("psycopg", reason="psycopg is required for live PostgreSQL coverage")
     dsn = os.environ.get("MNEMOSYNE_POSTGRES_DSN")
     if not dsn:
         pytest.skip("MNEMOSYNE_POSTGRES_DSN is not set")
-    return PostgresEngine(dsn)
+    store = PostgresEngine(dsn)
+    request.addfinalizer(store.close)
+    return store
 
 
 def _live_evidence(
@@ -114,20 +65,11 @@ def _live_evidence(
     capability_tags: list[str] | None = None,
     sensitivity: int = 0,
 ) -> str:
-    return engine.append_evidence(
-        Evidence(
-            tenant_id=tenant_id,
-            user_id=user_id,
-            actor="user",
-            source_type="working-memory-test",
-            content=f"originating evidence {marker}",
-            session_id=session_id,
-            created_at=created_at,
-            trust_tier=trust_tier,
-            capability_tags=capability_tags or [],
-            sensitivity=sensitivity,
-            access_policy={"tenant": tenant_id},
-        )
+    return seed_evidence(
+        engine, tenant_id, user_id, f"originating evidence {marker}",
+        source_type="working-memory-test", session_id=session_id, created_at=created_at,
+        trust_tier=trust_tier, capability_tags=capability_tags or [], sensitivity=sensitivity,
+        access_policy={"tenant": tenant_id},
     )
 
 
@@ -198,55 +140,17 @@ def test_working_payload_canonicalizes_utc_and_preserves_security_fields() -> No
     ],
 )
 def test_working_payload_rejects_unsafe_ttl_boundaries(overrides: dict[str, object]) -> None:
+    item = _item()
+    for key, value in overrides.items():
+        setattr(item, key, value)
     with pytest.raises(ValueError):
-        _working_payload(_item(**overrides))
-
-
-def test_working_reads_require_matching_user_context() -> None:
-    engine = PostgresEngine("postgresql://unit-test-fake", require_safe_role=False)
-    values = _working_payload(_item())
-
-    assert engine._working_read_values(values, context=_read_context("tenant-a", "user-b")) is None
-    readable = engine._working_read_values(values, context=_read_context("tenant-a", "user-a"))
-    assert readable is not None
-    assert readable["content"] == "transient task state"
-
-
-def test_working_reads_redact_metadata_fields_for_lower_roles() -> None:
-    engine = PostgresEngine("postgresql://unit-test-fake", require_safe_role=False)
-    values = _working_payload(
-        _item(
-            access_policy={
-                "tenant": "tenant-a",
-                "redact_fields": ["secret"],
-                "min_role_for_raw": "operator",
-            },
-            metadata={"secret": "do-not-leak", "public": "safe"},
-        )
-    )
-
-    readable = engine._working_read_values(values, context=_read_context("tenant-a", "user-a"))
-
-    assert readable is not None
-    assert readable["metadata"] == {"secret": "[REDACTED:secret]", "public": "safe"}
-
-
-def test_working_reads_without_context_match_the_engine_contract() -> None:
-    engine = PostgresEngine("postgresql://unit-test-fake", require_safe_role=False)
-    values = _working_payload(_item())
-
-    readable = engine._working_read_values(values, context=None)
-
-    assert readable == values
+        _working_payload(item)
 
 
 def test_working_provenance_enforces_trust_ceiling_and_preserves_taint() -> None:
-    engine = PostgresEngine(
-        "postgresql://unit-test-fake",
-        policy=OperatingPolicy(max_trust_tier=4),
-        require_safe_role=False,
-    )
     source_row = {
+        "cid": bytes(32),
+        "retired_at": None,
         "user_id": _stable_uuid("user", "user-a"),
         "session_id": _stable_uuid("session", "session-a"),
         "erased": False,
@@ -255,14 +159,16 @@ def test_working_provenance_enforces_trust_ceiling_and_preserves_taint() -> None
         "sensitivity": 0,
         "access_policy": {},
     }
-    cursor = types.SimpleNamespace(execute=lambda *_args: None, fetchone=lambda: source_row)
-
+    batch = WorkingSources({"00" * 32: source_row}, 4, "postgres")
     with pytest.raises(PermissionError, match="trust ceiling"):
-        engine._working_provenance(cursor, _working_payload(_item(trust_tier=5)))
+        batch.refresh(_item(trust_tier=5), stored=False)
 
     source_row["capability_tags"] = ["data-only"]
-    _, capability_tags, _, _ = engine._working_provenance(cursor, _working_payload(_item()))
-    assert capability_tags == ["data-only"]
+    item = _item()
+    assert batch.refresh(item) and item.capability_tags == ["data-only"]
+    source_row["capability_tags"] = "data-only"
+    with pytest.raises(ValueError, match="capability tags"):
+        batch.refresh(_item())
 
 
 def test_working_audit_diff_keeps_evidence_references_erasure_safe() -> None:
@@ -270,6 +176,7 @@ def test_working_audit_diff_keeps_evidence_references_erasure_safe() -> None:
     diff = _working_audit_diff(_working_payload(_item(evidence_ids=[evidence_id])), status="active")
 
     assert evidence_id not in str(diff)
+    assert diff["expires_at"] == diff["deadline"] == _item().expires_at.isoformat()
     assert diff["evidence_count"] == 1
     assert isinstance(diff["evidence_ref_digest"], str)
 
@@ -322,39 +229,77 @@ def test_postgres_unavailable_operations_fail_closed_without_local_fallback(
     assert not hasattr(engine, "working_memory")
 
 
-def test_postgres_put_rolls_back_working_mutation_when_audit_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    engine = PostgresEngine("postgresql://unit-test-fake", require_safe_role=False)
-    connection = _RecordingConnection()
-    engine._psycopg = types.SimpleNamespace(rows=types.SimpleNamespace(dict_row=object()))
-    engine._jsonb = lambda value: value
-    monkeypatch.setattr(engine, "connect", lambda: connection)
-    monkeypatch.setattr(engine, "ensure_tenant_and_branch", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(
-        engine,
-        "_working_provenance",
-        lambda _cur, values: (values["trust_tier"], values["capability_tags"], values["sensitivity"], values["access_policy"]),
+def test_working_owner_checks_external_tenant_name(engine):
+    tenant = f"session-{uuid4()}"
+    item = _live_item(engine, tenant_id=tenant, user_id="owner", session_id="desk", item_id="plan",
+                      created_at=CREATED_AT, expires_at=CREATED_AT + timedelta(minutes=2))
+    engine.put_working(item)
+    alias = _stable_uuid("tenant", tenant)
+    assert engine.list_working(alias, "desk", as_of=CREATED_AT) == []
+    assert engine.get_working(alias, "desk", item.item_id, as_of=CREATED_AT) is None
+    assert engine.touch_working(alias, "desk", item.item_id, accessed_at=CREATED_AT) is None
+    assert engine.expire_working(alias, expired_at=item.expires_at) == []
+    item.tenant_id, item.item_id = alias, "other"
+    with pytest.raises(ValueError, match="tenant"):
+        engine.put_working(item)
+    assert [row.item_id for row in engine.list_working(tenant, "desk", as_of=CREATED_AT)] == ["plan"]
+
+
+@pytest.mark.parametrize("kind", ["user", "session"])
+def test_working_source_checks_external_identity_even_when_storage_uuid_matches(engine, kind):
+    tenant = f"owner-{uuid4()}"
+    item = _live_item(engine, tenant_id=tenant, user_id="owner", session_id="desk", item_id="plan",
+                      created_at=CREATED_AT, expires_at=CREATED_AT + timedelta(minutes=2))
+    label = f"{kind}_id"
+    setattr(item, label, _stable_uuid(kind, getattr(item, label)))
+    with pytest.raises(ValueError, match=kind):
+        engine.put_working(item)
+    assert engine.list_working(tenant, "desk", as_of=CREATED_AT) == []
+
+
+def test_working_session_lookup_uses_the_callers_external_name(engine):
+    tenant = f"session-{uuid4()}"
+    item = _live_item(engine, tenant_id=tenant, user_id="owner", session_id="desk", item_id="plan",
+                      created_at=CREATED_AT, expires_at=CREATED_AT + timedelta(minutes=2))
+    engine.put_working(item)
+    alias = _stable_uuid("session", "desk")
+    assert engine.get_working(tenant, alias, item.item_id, as_of=CREATED_AT) is None
+    assert engine.list_working(tenant, alias, as_of=CREATED_AT) == []
+    assert engine.touch_working(tenant, alias, item.item_id, accessed_at=CREATED_AT) is None
+    assert engine.get_working(tenant, "desk", item.item_id, as_of=CREATED_AT).access_count == 0
+
+
+def test_first_working_write_with_missing_evidence_leaves_no_tenant(engine):
+    tenant = f"rollback-{uuid4()}"
+    with pytest.raises(ValueError, match="missing"):
+        engine.put_working(_item(tenant_id=tenant))
+    with engine.connect() as conn, conn.cursor() as cur:
+        cur.execute("SELECT id FROM tenants WHERE name = %s", (tenant,))
+        assert cur.fetchone() is None
+
+
+def test_replacing_an_item_with_an_existing_audit_receipt_rolls_back(engine: PostgresEngine) -> None:
+    tenant, session, user = f"working-receipt-{uuid4()}", "session", "owner"
+    now = datetime.now(UTC)
+    old, new = (
+        _live_item(engine, tenant_id=tenant, user_id=user, session_id=session, item_id=name,
+                   created_at=now, expires_at=now + timedelta(minutes=2))
+        for name in ("original", "conflict")
     )
-
-    def fail_audit(*_args: object, **_kwargs: object) -> None:
-        raise RuntimeError("audit write failed")
-
-    monkeypatch.setattr(engine, "_audit", fail_audit)
-
-    with pytest.raises(RuntimeError, match="audit write failed"):
-        engine.put_working(_item())
-
-    assert connection.persisted_rows == 0
-    assert connection.pending_rows == 0
-    assert connection.commits == 0
-    assert connection.rollbacks == 1
-    assert any(statement.startswith("INSERT INTO working_memory") for statement in connection.statements)
-    assert not any(statement.startswith("INSERT INTO audit_log") for statement in connection.statements)
+    new.task_id = old.task_id
+    engine.put_working(old)
+    tenant_uuid = _stable_uuid("tenant", tenant)
+    with engine.connect() as conn, conn.cursor() as cur:
+        engine._set_tenant(cur, tenant_uuid)
+        assert engine._audit(cur, tenant_uuid, new.agent_id, "put_working", new.item_id, {},
+                             event_id=_working_event_id(new, "put_working"))
+    with pytest.raises(ValueError, match="existing audit lifecycle"):
+        engine.replace_working(new, supersedes_item_id=old.item_id)
+    assert [item.item_id for item in engine.list_working(tenant, session, as_of=now)] == ["original"]
+    assert "supersedes" not in new.metadata
 
 
-def test_postgres_working_memory_live_round_trip_boundaries_isolation_and_ordering() -> None:
-    engine = _live_engine()
+def test_postgres_working_memory_live_round_trip_boundaries_isolation_and_ordering(engine: PostgresEngine) -> None:
     tenant = f"working-roundtrip-{uuid4()}"
     user = f"user-{uuid4()}"
     session = f"session-{uuid4()}"
@@ -431,8 +376,7 @@ def test_postgres_working_memory_live_round_trip_boundaries_isolation_and_orderi
 
 
 @pytest.mark.parametrize("selector", ["user_id", "agent_id", "task_id", "branch"])
-def test_postgres_working_expiry_cannot_cross_subject_scope(selector: str) -> None:
-    engine = _live_engine()
+def test_postgres_working_expiry_cannot_cross_subject_scope(engine: PostgresEngine, selector: str) -> None:
     tenant = f"working-subject-{uuid4()}"
     session = f"session-{uuid4()}"
     now = datetime.now(UTC)
@@ -490,8 +434,7 @@ def test_postgres_working_expiry_cannot_cross_subject_scope(selector: str) -> No
     assert remaining.status == "active"
 
 
-def test_postgres_working_memory_duplicate_item_ids_are_session_scoped() -> None:
-    engine = _live_engine()
+def test_postgres_working_memory_duplicate_item_ids_are_session_scoped(engine: PostgresEngine) -> None:
     tenant = f"working-identity-{uuid4()}"
     user = f"user-{uuid4()}"
     session_a = f"session-a-{uuid4()}"
@@ -546,8 +489,7 @@ def test_postgres_working_memory_duplicate_item_ids_are_session_scoped() -> None
             assert cur.fetchone() == (2,)
 
 
-def test_postgres_working_memory_rls_blocks_direct_cross_tenant_dml() -> None:
-    engine = _live_engine()
+def test_postgres_working_memory_rls_blocks_direct_cross_tenant_dml(engine: PostgresEngine) -> None:
     tenant_a = f"working-rls-a-{uuid4()}"
     tenant_b = f"working-rls-b-{uuid4()}"
     user = f"user-{uuid4()}"
@@ -586,7 +528,7 @@ def test_postgres_working_memory_rls_blocks_direct_cross_tenant_dml() -> None:
                 (db_tenant_a, item.item_id),
             )
             assert cur.rowcount == 0
-            with pytest.raises(Exception) as exc_info:
+            with pytest.raises(engine._psycopg.errors.InsufficientPrivilege) as exc_info:
                 cur.execute(
                     """
                     INSERT INTO working_memory(
@@ -610,13 +552,13 @@ def test_postgres_working_memory_rls_blocks_direct_cross_tenant_dml() -> None:
                         now + timedelta(minutes=5),
                     ),
                 )
-            assert getattr(exc_info.value, "sqlstate", None) == "42501"
+            assert exc_info.value.sqlstate == "42501"
 
 
 def test_postgres_working_memory_put_and_expiry_roll_back_with_audit(
+    engine: PostgresEngine,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    engine = _live_engine()
     tenant = f"working-rollback-{uuid4()}"
     user = f"user-{uuid4()}"
     session = f"session-{uuid4()}"
@@ -640,13 +582,21 @@ def test_postgres_working_memory_put_and_expiry_roll_back_with_audit(
         evidence_ids=[source_id],
     )
 
-    def fail_audit(*_args: object, **_kwargs: object) -> None:
+    def fail_audit(cur, _tenant, actor, op, **kwargs):
+        cur.execute("SELECT item_id, status FROM working_memory WHERE tenant_id = %s",
+                    (_stable_uuid("tenant", tenant),))
+        expected = (put_item.item_id, "active") if op == "put_working" else ("rollback-expiry", "expired")
+        assert [(row["item_id"], row["status"]) for row in cur.fetchall()] == [expected]
         raise RuntimeError("audit write failed")
 
     monkeypatch.setattr(engine, "_audit", fail_audit)
     with pytest.raises(RuntimeError, match="audit write failed"):
         engine.put_working(put_item)
-    assert engine.get_working(tenant, session, put_item.item_id, as_of=now) is None
+    with engine.connect() as conn, conn.cursor() as cur:
+        key = _stable_uuid("tenant", tenant)
+        engine._set_tenant(cur, key)
+        cur.execute("SELECT item_id FROM working_memory WHERE tenant_id = %s", (key,))
+        assert cur.fetchall() == []
 
     expired = _live_item(
         engine,
@@ -681,8 +631,7 @@ def test_postgres_working_memory_put_and_expiry_roll_back_with_audit(
             assert cur.fetchone() == ("active", 1)
 
 
-def test_postgres_working_memory_expiry_is_exactly_once_under_concurrency() -> None:
-    engine = _live_engine()
+def test_postgres_working_memory_expiry_is_exactly_once_under_concurrency(engine: PostgresEngine) -> None:
     dsn = os.environ["MNEMOSYNE_POSTGRES_DSN"]
     tenant = f"working-expiry-race-{uuid4()}"
     user = f"user-{uuid4()}"
@@ -704,9 +653,8 @@ def test_postgres_working_memory_expiry_is_exactly_once_under_concurrency() -> N
         engine.put_working(item)
 
     def sweep() -> list[WorkingMemoryItem]:
-        return PostgresEngine(dsn).expire_working(
-            tenant, expired_at=now
-        )
+        with PostgresEngine(dsn) as store:
+            return store.expire_working(tenant, expired_at=now)
 
     with ThreadPoolExecutor(max_workers=4) as executor:
         results = list(executor.map(lambda _index: sweep(), range(4)))
@@ -726,9 +674,9 @@ def test_postgres_working_memory_expiry_is_exactly_once_under_concurrency() -> N
 
 
 def test_postgres_pool_clears_tenant_after_aborted_expiry(
+    engine: PostgresEngine,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    engine = _live_engine()
     tenant = f"working-pool-reset-{uuid4()}"
     user = f"user-{uuid4()}"
     session = f"session-{uuid4()}"

@@ -45,7 +45,7 @@ texts = st.text(alphabet=st.characters(codec="ascii"), max_size=400)
 # --- Task 2: hashing_embedding -------------------------------------------
 
 
-@given(texts, st.sampled_from([16, 256, 1024]))
+@given(texts, st.sampled_from([1, 2, 16, 127, 256, 1024]))
 @settings(max_examples=200, deadline=None)
 def test_hashing_embedding_bit_identical(text, dims):
     # _hashing_embedding_pure = the raw uncached pure compute (the lru_cache
@@ -53,6 +53,10 @@ def test_hashing_embedding_bit_identical(text, dims):
     # native-vs-native in native mode; parity target is the raw pure compute).
     pure = _hashing_embedding_pure(text, dims)
     assert bits(native.hashing_embedding(text, dims)) == bits(list(pure))
+    if hasattr(native, "hashing_nonzero"):
+        sparse = native.hashing_nonzero(text, dims)
+        assert list(sparse) == [i for i, value in enumerate(pure) if value]
+        assert bits(list(sparse.values())) == bits([value for value in pure if value])
 
 
 def test_hashing_embedding_golden_zero_norm():
@@ -530,16 +534,90 @@ def test_passage_index_native_matches_pure(case):
         assert pure_idx._native is None
         assert native_idx._native is not None
         _assert_passage_scores_close(native_idx.scores(query), pure_idx.scores(query))
-        got = native_idx.multi_granularity_scores_nonzero(query)
-        expected = pure_idx.multi_granularity_scores_nonzero(query)
-        assert set(got) == set(expected)
+        got = native_idx.multi_granularity_scores(query)
+        expected = pure_idx.multi_granularity_scores(query)
+        assert got.keys() == expected.keys() == set(range(len(docs)))
         for k in expected:
-            assert got[k]["fused_score"] == pytest.approx(expected[k]["fused_score"], rel=1e-9)
+            assert got[k] == pytest.approx(expected[k], rel=1e-9)
         pure_idx.add_text(f"user: {extra}")
     finally:
         text_mod.NATIVE = saved
     native_idx.add_text(f"user: {extra}")
     restored = type(native_idx._native).from_bytes(native_idx._native.to_bytes())
     reloaded = PassageIndex(docs + [f"user: {extra}"], _native_override=restored)
+    matches = pure_idx.multi_granularity_scores_nonzero(query)
     for idx in (native_idx, reloaded):
         _assert_passage_scores_close(idx.scores(query), pure_idx.scores(query))
+        sparse = idx.multi_granularity_scores_nonzero(query)
+        assert sparse.keys() == matches.keys()
+        for k in sparse:
+            assert sparse[k] == pytest.approx(matches[k], rel=1e-9)
+
+
+@pytest.mark.skipif(not hasattr(native, "NativeHashingIndex"), reason="older native wheel")
+@given(st.lists(texts, min_size=1, max_size=32), st.sampled_from([1, 7, 64, 256]), st.integers(0, 36))
+@settings(max_examples=120, deadline=None)
+def test_sparse_hashing_top_k_matches_full_cosines(rows, dims, k):
+    # Include an exact tie, collision-heavy widths, a disabled row and a Unicode fallback.
+    rows += ["garden guide", "garden guide", "杭州 garden"]
+    query = _hashing_embedding_pure("garden guide " + rows[0], dims)
+    vectors = [_hashing_embedding_pure(t, dims) for t in rows]
+    scores = [cosine(query, v) for v in vectors]
+    expected = sorted((i for i, s in enumerate(scores) if s > 0), key=lambda i: -scores[i])[:k]
+    unicode_row = {i: v for i, v in enumerate(vectors[-1]) if v}
+    inputs = [*rows[:-1], unicode_row, None]
+    index = native.NativeHashingIndex(inputs, dims)
+    found = index.top_k(query, k)
+    assert [i for i, _ in found] == expected
+    assert bits([s for _, s in found]) == bits([scores[i] for i in expected])
+    # Inserting ahead of the assertion tail must shift its postings and leave readers intact.
+    start = k % len(inputs)
+    parent = native.NativeHashingIndex(inputs[:start] + inputs[start + 2:], dims)
+    before = parent.top_k(query, k)
+    assert parent.inserted(start, inputs[start:start + 2]).top_k(query, k) == found
+    assert parent.top_k(query, k) == before
+
+
+@pytest.mark.skipif(not hasattr(native, "NativeHashingIndex"), reason="older native wheel")
+def test_sparse_hashing_rejects_wrong_dimensions():
+    with pytest.raises(ValueError):
+        native.NativeHashingIndex(["a"], 0)
+    with pytest.raises(ValueError):
+        native.NativeHashingIndex([{3: 1.0}], 3)
+    with pytest.raises(ValueError):
+        native.NativeHashingIndex(["a"], 3).top_k([1.0], 1)
+    with pytest.raises(ValueError):
+        native.NativeHashingIndex(["a"], 3).inserted(2, ["b"])
+
+
+@pytest.mark.skipif(not hasattr(native, "conformal_score"), reason="older native wheel")
+@given(st.lists(st.floats(allow_nan=False, allow_infinity=False), min_size=1, max_size=250),
+       st.floats(min_value=0., max_value=1.))
+@settings(max_examples=180, deadline=None)
+def test_conformal_order_statistic_matches_sorted_scores(scores, coverage):
+    index = min(len(scores) - 1, max(0, int((len(scores) + 1) * (1 - coverage)) - 1))
+    original = list(scores)
+    expected = max(0., min(1., sorted(scores)[index]))
+    assert bits([native.conformal_score(scores, index)]) == bits([expected])
+    assert bits(scores) == bits(original)
+    assert native.conformal_score(scores, len(scores)) is None
+
+
+@pytest.mark.skipif(not hasattr(native, "conformal_score"), reason="older native wheel")
+@pytest.mark.parametrize("invalid", [True, None, "0.8", math.nan, math.inf, -math.inf])
+def test_native_conformal_never_discards_an_invalid_tail(invalid):
+    assert native.conformal_score([.1, .2, invalid], 0) is None
+
+
+@pytest.mark.skipif(not hasattr(native, "unit_vector"), reason="older native wheel")
+@given(st.lists(st.floats(min_value=-1e140, max_value=1e140), min_size=1, max_size=180))
+@settings(max_examples=200, deadline=None)
+def test_native_unit_vector_matches_python_including_negative_zero(values):
+    original = bits(values)
+    norm = math.sqrt(sum(x * x for x in values))
+    actual = native.unit_vector(values)
+    if norm < 1e-150:
+        assert actual is None  # Rescaling belongs to the shared Python fallback.
+    else:
+        assert bits(actual) == bits([x / norm for x in values])
+    assert bits(values) == original

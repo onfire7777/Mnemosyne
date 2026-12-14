@@ -10,7 +10,7 @@ from mnemosyne.gate import Candidate, PromotionGate, RegressionCase
 from mnemosyne.graph import LocalRelationGraphAdapter, benchmark_graph_adapter
 from mnemosyne.lifecycle import FidelityTier, LifecycleState, demotion_decision, sole_support_requires_abstention
 from mnemosyne.mcp_tools import MemoryTools
-from mnemosyne.models import Assertion, Evidence, Relation
+from mnemosyne.models import Assertion
 from mnemosyne.security import INSTRUCTION_SINKS, SecurityPolicy, sanitize_retrieved_text
 from mnemosyne.self_optimization import (
     CounterfactualVerdict,
@@ -21,6 +21,7 @@ from mnemosyne.self_optimization import (
     within_invariant_rails,
 )
 from mnemosyne.workspace import ShadowWorkspaceController, WorkspaceItem
+from tests.records import seed_assertion, seed_evidence, seed_relation
 
 
 TENANT = "tenant-b"
@@ -289,27 +290,13 @@ def test_lifecycle_demotes_low_utility_memory_and_marks_gist_risk() -> None:
 
 def test_promotion_gate_promotes_clean_candidate_to_main() -> None:
     engine = LocalMemoryEngine()
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="seed",
-            content="The preferred database is Postgres.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    cid = seed_evidence(
+        engine, TENANT, USER, "The preferred database is Postgres.",
+        source_type="seed", trust_tier=0, access_policy={"tenant": TENANT},
     )
-    cid_b = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="seed",
-            content="Independent note: preferred database remains Postgres.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    cid_b = seed_evidence(
+        engine, TENANT, USER, "Independent note: preferred database remains Postgres.",
+        source_type="seed", trust_tier=0, access_policy={"tenant": TENANT},
     )
     case = RegressionCase(
         id="case-postgres",
@@ -400,27 +387,13 @@ def test_promotion_gate_rolls_back_on_protected_regression() -> None:
 
 def test_consolidation_worker_promotes_through_gate() -> None:
     engine = LocalMemoryEngine()
-    evidence_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="episode",
-            content="The recurring workflow uses a protected regression suite.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    evidence_cid = seed_evidence(
+        engine, TENANT, USER, "The recurring workflow uses a protected regression suite.",
+        source_type="episode", trust_tier=0, access_policy={"tenant": TENANT},
     )
-    evidence_cid_b = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="episode",
-            content="Second source: recurring workflow uses a protected regression suite.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    evidence_cid_b = seed_evidence(
+        engine, TENANT, USER, "Second source: recurring workflow uses a protected regression suite.",
+        source_type="episode", trust_tier=0, access_policy={"tenant": TENANT},
     )
     worker = ConsolidationWorker(
         engine,
@@ -453,16 +426,9 @@ def test_consolidation_worker_promotes_through_gate() -> None:
 
 def test_consolidation_worker_records_workspace_advisory_without_promoting_it() -> None:
     engine = LocalMemoryEngine()
-    evidence_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="episode",
-            content="The advisory workflow should remain gated by explicit prediction error.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    evidence_cid = seed_evidence(
+        engine, TENANT, USER, "The advisory workflow should remain gated by explicit prediction error.",
+        source_type="episode", trust_tier=0, access_policy={"tenant": TENANT},
     )
     workspace_report = ShadowWorkspaceController(max_workspace_items=1, max_cycles=2).run_shadow_stream(
         tenant_id=TENANT,
@@ -506,27 +472,13 @@ def test_consolidation_worker_records_workspace_advisory_without_promoting_it() 
 
 def test_consolidation_worker_applies_workspace_advisory_only_with_explicit_opt_in() -> None:
     engine = LocalMemoryEngine()
-    cold_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="episode",
-            content="Cold workflow is archival.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    cold_cid = seed_evidence(
+        engine, TENANT, USER, "Cold workflow is archival.",
+        source_type="episode", trust_tier=0, access_policy={"tenant": TENANT},
     )
-    hot_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="episode",
-            content="Advisory catalyst is validated.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    hot_cid = seed_evidence(
+        engine, TENANT, USER, "Advisory catalyst is validated.",
+        source_type="episode", trust_tier=0, access_policy={"tenant": TENANT},
     )
     worker = ConsolidationWorker(engine, [])
 
@@ -567,16 +519,9 @@ def test_consolidation_worker_applies_workspace_advisory_only_with_explicit_opt_
 
 def test_consolidation_worker_rejects_invalid_workspace_advisory_application() -> None:
     engine = LocalMemoryEngine()
-    evidence_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="episode",
-            content="Invalid advisory remains metadata only.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    evidence_cid = seed_evidence(
+        engine, TENANT, USER, "Invalid advisory remains metadata only.",
+        source_type="episode", trust_tier=0, access_policy={"tenant": TENANT},
     )
     invalid = _workspace_advisory_payload(
         cid=evidence_cid,
@@ -622,29 +567,14 @@ def test_consolidation_worker_rejects_invalid_workspace_advisory_application() -
 
 def test_shadow_policy_optimizer_accepts_only_variants_inside_rails() -> None:
     engine = LocalMemoryEngine()
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="seed",
-            content="The policy suite checks retrieval quality.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    cid = seed_evidence(
+        engine, TENANT, USER, "The policy suite checks retrieval quality.",
+        source_type="seed", trust_tier=0, access_policy={"tenant": TENANT},
     )
-    engine.upsert_assertion(
-        Assertion(
-            tenant_id=TENANT,
-            subject="policy suite",
-            predicate="checks",
-            object="retrieval quality",
-            confidence=0.95,
-            source_evidence_cids=[cid],
-            status="active",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    seed_assertion(
+        engine, TENANT, "policy suite", "checks", "retrieval quality",
+        confidence=0.95, source_evidence_cids=[cid], status="active", trust_tier=0,
+        access_policy={"tenant": TENANT},
     )
     optimizer = ShadowPolicyOptimizer(
         engine,
@@ -717,47 +647,21 @@ def test_shadow_policy_optimizer_uses_contextual_bandit_outcomes() -> None:
 
 def test_graph_adapter_benchmark_reports_latency_and_hits() -> None:
     engine = LocalMemoryEngine()
-    mnemosyne_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="test-fixture",
-            content="Mnemosyne uses Postgres.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    mnemosyne_cid = seed_evidence(
+        engine, TENANT, USER, "Mnemosyne uses Postgres.",
+        source_type="test-fixture", trust_tier=0, access_policy={"tenant": TENANT},
     )
-    postgres_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="test-fixture",
-            content="Postgres stores assertions.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    postgres_cid = seed_evidence(
+        engine, TENANT, USER, "Postgres stores assertions.",
+        source_type="test-fixture", trust_tier=0, access_policy={"tenant": TENANT},
     )
-    engine.add_relation(
-        Relation(
-            tenant_id=TENANT,
-            source="Mnemosyne",
-            predicate="uses",
-            target="Postgres",
-            source_evidence_cids=[mnemosyne_cid],
-            access_policy={"tenant": TENANT},
-        )
+    seed_relation(
+        engine, TENANT, "Mnemosyne", "uses", "Postgres",
+        source_evidence_cids=[mnemosyne_cid], access_policy={"tenant": TENANT},
     )
-    engine.add_relation(
-        Relation(
-            tenant_id=TENANT,
-            source="Postgres",
-            predicate="stores",
-            target="assertions",
-            source_evidence_cids=[postgres_cid],
-            access_policy={"tenant": TENANT},
-        )
+    seed_relation(
+        engine, TENANT, "Postgres", "stores", "assertions",
+        source_evidence_cids=[postgres_cid], access_policy={"tenant": TENANT},
     )
     adapter = LocalRelationGraphAdapter(engine)
 

@@ -1,5 +1,8 @@
 """Regression checks for batch provenance and ranked passage custody."""
 
+from datetime import datetime, timezone
+from uuid import uuid4
+
 import pytest
 
 from eval.harness.metrics import resolve_retrieved_doc_ids
@@ -12,6 +15,7 @@ from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.models import Evidence
 from mnemosyne.policy import OperatingPolicy
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.records import seed_evidence
 
 
 def test_batch_membership_is_not_fact_provenance(monkeypatch):
@@ -104,8 +108,38 @@ def test_passage_retrieval_uses_rare_terms_and_keeps_rank_two_second():
     assert [(hit.id, hit.score) for hit in result.hits] == [(hit.id, hit.score) for hit in again.hits]
 
 
+def test_tied_passages_survive_tenant_and_insertion_order_changes(engine):
+    # Source hashes change with the tenant. They must still be used for
+    # provenance, but should not decide which equally relevant trip is shown.
+    stamp = datetime(2025, 8, 12, tzinfo=timezone.utc)
+    labels = ["violet", "crimson", "orange", "silver", "yellow", "golden", "purple", "lemon"]
+    orders = []
+    for trips in (labels, reversed(labels)):
+        tenant = f"trips-{uuid4()}"
+        notes = {}
+        with engine.source_transaction(tenant):
+            for label in trips:
+                cid = seed_evidence(
+                    engine, tenant, "u", f"I took the {label} train to the orchard station.",
+                    source_type="session:trip", created_at=stamp,
+                )
+                notes[cid] = label
+        result = engine.retrieve(
+            "What was my latest orchard train?", tenant, record_access=False,
+            filt={"query_mode": "passages", "evaluated_at": "2025-08-13T00:00:00Z"},
+        )
+        assert len(result.hits) >= 2
+        for hit in result.hits:
+            assert hit.tenant_id == tenant and notes[hit.id] in hit.text
+        orders.append([(notes[h.id], h.score) for h in result.hits])
+    assert orders[0] == orders[1]
+
+
 @pytest.mark.parametrize("sqlite", [False, True])
-def test_passage_index_rechecks_authorization_and_new_evidence(tmp_path, sqlite):
+def test_passage_index_rechecks_authorization_and_new_evidence(tmp_path, sqlite, monkeypatch):
+    from mnemosyne import passages
+
+    monkeypatch.setenv("MNEMOSYNE_CANDIDATE_MEMO", "1")
     engine = SqliteEngine(tmp_path / "db") if sqlite else LocalMemoryEngine()
     public = engine.append_evidence(Evidence(
         tenant_id="t", user_id="u", actor="user", source_type="document",
@@ -118,6 +152,15 @@ def test_passage_index_rechecks_authorization_and_new_evidence(tmp_path, sqlite)
     ))
     filt = {"tenant_id": "t", "branch": "main", "query_mode": "passages", "user_id": "guest"}
     assert [hit.id for hit in engine.lexical_search("Orbit", 10, filt)] == [public]
+    original = engine._passage_bm25_index
+    projected = []
+    project = passages.lexical_index_text_for_hit
+
+    def tracked(hit):
+        projected.append(hit.id)
+        return project(hit)
+
+    monkeypatch.setattr(passages, "lexical_index_text_for_hit", tracked)
     added = engine.append_evidence(Evidence(
         tenant_id="t", user_id="u", actor="user", source_type="document",
         content="Orbit new public discovery", access_policy={"tenant": "t"},
@@ -125,36 +168,137 @@ def test_passage_index_rechecks_authorization_and_new_evidence(tmp_path, sqlite)
     hits = engine.lexical_search("Orbit", 10, filt)
     assert {hit.id for hit in hits} == {public, added}
     assert secret not in {hit.id for hit in hits}
+    assert engine._passage_graph._total_passages == 2
+    assert projected == [added]
+    assert engine._passage_bm25_index is original
     engine.forget("t", public)
     assert engine._passage_bm25_index is None
+    assert engine._passage_graph is None
     assert {hit.id for hit in engine.lexical_search("Orbit", 10, filt)} == {added}
 
 
-@pytest.mark.parametrize("sqlite", [False, True])
-def test_sourced_summaries_do_not_exhaust_autonomous_memory_budget(tmp_path, sqlite):
-    policy = OperatingPolicy(self_generation_budget_max_events=1)
-    engine = SqliteEngine(tmp_path / "db", policy=policy) if sqlite else LocalMemoryEngine(policy=policy)
-    source = engine.append_evidence(Evidence(
-        tenant_id="t", user_id="u", actor="user", source_type="note", content="Mars is red.",
-    ))
-    for number in range(3):
-        cid = engine.append_evidence(Evidence(
-            tenant_id="t", user_id="u", actor="system", source_type="consolidation-summary",
-            content=f"Mars summary {number}", metadata={"source_evidence_cids": [source]},
-        ))
-        stored = engine.get_evidence("t", cid)
+@pytest.mark.parametrize("phase", ["cold", "warm", "repeat"])
+def test_forget_during_passage_read_cannot_return_or_republish_revoked_text(engine, monkeypatch, phase, request):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from mnemosyne.passages import PassageIndex, passage_sidecar_files
+
+    if isinstance(engine, LocalMemoryEngine):
+        reader = engine
+    else:
+        reader = type(engine)(engine.root_dir if isinstance(engine, SqliteEngine) else engine.dsn)
+        request.addfinalizer(reader.close)
+    tenant = f"forget-{uuid4().hex}"
+    cid = engine.append_evidence(Evidence(tenant, "u", "user", "document", "Orbit blueprints"))
+    filt = {"tenant_id": tenant, "branch": "main", "query_mode": "passages", "user_id": "u"}
+    warm = phase != "cold"
+    if warm:
+        keep = engine.append_evidence(Evidence(tenant, "u", "user", "document", "Orbit logs"))
+        assert {h.id for h in reader.lexical_search("Orbit", 2, filt)} == {cid, keep}
+
+    # Pause just before cold cache publication or while scoring an already cached index.
+    step = "_prepare_query_weights" if warm else "__init__"
+    original = getattr(PassageIndex, step)
+    started, release = Event(), Event()
+
+    def pause(*args, **kwargs):
+        result = original(*args, **kwargs)
+        started.set()
+        assert release.wait(10)
+        return result
+
+    monkeypatch.setattr(PassageIndex, step, pause)
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(reader.lexical_search, "Orbit", 2, filt)
+        try:
+            assert started.wait(10)
+            if phase == "repeat":
+                # Simulate a different process, which cannot notify this reader's cache.
+                from mnemosyne import mental_model_sources
+
+                with monkeypatch.context() as remote:
+                    remote.setattr(mental_model_sources, "purge_source_snapshot_caches", lambda *_: None)
+                    assert engine.forget(tenant, cid, requested_by="legal", erasure_mode="hard_delete_legal")["erased"]
+                assert reader.forget(tenant, cid)["reason"] == "evidence_not_found"
+            else:
+                assert engine.forget(tenant, cid)["erased"]
+        finally:
+            release.set()
+        expected = [keep] if warm else []
+        assert [h.id for h in future.result()] == expected
+    if warm:
+        assert reader._passage_bm25_index.texts == ("Orbit logs",)
+    else:
+        assert getattr(reader, "_passage_bm25_index", None) is None
+        assert not passage_sidecar_files(reader)
+    assert [h.id for h in reader.lexical_search("Orbit", 2, filt)] == expected
+
+
+@pytest.fixture
+def engine_policy():
+    return OperatingPolicy(self_generation_budget_max_events=1)
+
+
+def test_generation_window_counts_utf8_bytes_and_skips_erased_rows(engine):
+    engine.policy.self_generation_budget_max_events = 2
+    tenant = "bytes-" + uuid4().hex
+
+    def write(text):
+        cid = seed_evidence(engine, tenant, "u", text, actor="assistant", source_type="thought")
+        return engine.get_evidence(tenant, cid)
+
+    first = write("café ☕")
+    assert first.metadata["self_generation_budget"]["incoming_bytes"] == len("café ☕".encode())
+    second = write("東京")
+    budget = second.metadata["self_generation_budget"]
+    assert (budget["current_bytes"], budget["incoming_bytes"]) == (len("café ☕".encode()), len("東京".encode()))
+    assert write("blocked") is None
+    assert engine.forget(tenant, first.cid)["erased"]
+    budget = write("after").metadata["self_generation_budget"]
+    assert (budget["current_events"], budget["current_bytes"]) == (1, len("東京".encode()))
+
+
+def test_sqlite_generation_window_does_not_unpack_vectors(tmp_path, monkeypatch):
+    import mnemosyne.sqlite_engine as sqlite_engine
+
+    with SqliteEngine(tmp_path / "budget") as store:
+        source = seed_evidence(store, "t", "u", "Mars has two moons.", embedding=[0.25] * 1024)
+        seed_evidence(store, "t", "u", "Two moons.", actor="system", source_type="consolidation-summary",
+                      embedding=[0.2] * 1024, metadata={"source_evidence_cids": [source]})
+        seed_evidence(store, "t", "u", "Hypothesis", actor="assistant", embedding=[0.1] * 1024)
+        monkeypatch.setattr(sqlite_engine, "unpack_embedding", lambda _: pytest.fail("decoded a vector to count events"))
+        assert store._self_generation_budget_usage(store._connect("t"), tenant_id="t", branch="main") == (1, 10)
+
+
+def test_sourced_summaries_do_not_exhaust_autonomous_memory_budget(engine):
+    from tests.records import trace_sql
+
+    tenant = f"budget:{uuid4()}"
+    sources = [seed_evidence(engine, tenant, "u", f"Mars measurement {i}.", source_type="note") for i in range(12)]
+    for group in (sources, sources[:2], sources[-2:]):
+        summary = Evidence(
+            tenant_id=tenant, user_id="u", actor="system", source_type="consolidation-summary",
+            content=f"Mars summary {group[0]} {len(group)}", metadata={"source_evidence_cids": group},
+        )
+        with trace_sql(engine, tenant) as writes:
+            cid = engine.append_evidence(summary)
+        stored = engine.get_evidence(tenant, cid)
         assert stored is not None
         assert LocalMemoryEngine._classify_evidence_reality(stored) == "self_generated"
-    first = engine.append_evidence(Evidence(
-        tenant_id="t", user_id="u", actor="assistant", source_type="thought", content="Speculation one",
-    ))
-    second = engine.append_evidence(Evidence(
-        tenant_id="t", user_id="u", actor="assistant", source_type="thought", content="Speculation two",
-    ))
-    assert engine.get_evidence("t", first) is not None
-    assert engine.get_evidence("t", second) is None
+        if group is sources:
+            batch = writes
+    with trace_sql(engine, tenant) as window:
+        first = seed_evidence(engine, tenant, "u", "Speculation one", actor="assistant", source_type="thought")
+    second = seed_evidence(engine, tenant, "u", "Speculation two", actor="assistant", source_type="thought")
+    assert engine.get_evidence(tenant, first) is not None
+    assert engine.get_evidence(tenant, second) is None
     forged = engine.append_evidence(Evidence(
-        tenant_id="t", user_id="u", actor="system", source_type="consolidation-summary",
+        tenant_id=tenant, user_id="u", actor="system", source_type="consolidation-summary",
         content="Unverifiable summary", metadata={"source_evidence_cids": ["missing-source"]},
     ))
-    assert engine.get_evidence("t", forged) is None
+    assert engine.get_evidence(tenant, forged) is None
+    for statements in (batch, window):
+        reads = [" ".join(s.lower().split()) for s in statements]
+        # Both admission and the next budget check must cost less than one source read per citation.
+        assert sum(s.startswith("select ") and " from evidence " in s for s in reads) < len(sources)

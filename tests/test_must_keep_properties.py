@@ -19,7 +19,7 @@ from mnemosyne.lifecycle import (
     demotion_decision,
     sole_support_requires_abstention,
 )
-from mnemosyne.models import Evidence
+from tests.records import seed_evidence
 
 TENANT = "tenant-must-keep"
 USER = "user-must-keep"
@@ -141,17 +141,10 @@ def test_forgetter_never_demotes_must_keep_cold_evidence() -> None:
         must_keep=True,
         next_rehearsal_at=now + timedelta(days=120),
     )
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="chat",
-            content="Durable must-keep memory that is cold.",
-            metadata={"lifecycle": {**state.to_dict(), "item_id": "pending"}},
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    cid = seed_evidence(
+        engine, TENANT, USER, "Durable must-keep memory that is cold.",
+        metadata={"lifecycle": {**state.to_dict(), "item_id": "pending"}}, trust_tier=0,
+        access_policy={"tenant": TENANT},
     )
     # Bind item_id to the real CID after append (forgetter uses cid as item_id).
     lifecycle = engine.get_evidence(TENANT, cid).metadata["lifecycle"]  # type: ignore[union-attr]
@@ -199,17 +192,10 @@ def test_forgetter_persists_explicit_verbatim_pointer_across_reload_demotion() -
         must_keep=False,
         verbatim_pointer="cid-verbatim-original",
     )
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="chat",
-            content="Summary backed by a distinct verbatim original.",
-            metadata={"lifecycle": {**state.to_dict(), "item_id": "pending"}},
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    cid = seed_evidence(
+        engine, TENANT, USER, "Summary backed by a distinct verbatim original.",
+        metadata={"lifecycle": {**state.to_dict(), "item_id": "pending"}}, trust_tier=0,
+        access_policy={"tenant": TENANT},
     )
     lifecycle = engine.get_evidence(TENANT, cid).metadata["lifecycle"]  # type: ignore[union-attr]
     lifecycle["item_id"] = cid
@@ -270,27 +256,20 @@ def test_forgetter_honors_top_level_must_keep_metadata() -> None:
     """When must_keep is only on evidence.metadata (not nested lifecycle), still honor it."""
     now = datetime(2026, 6, 1, tzinfo=UTC)
     engine = LocalMemoryEngine()
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="chat",
-            content="Top-level must_keep flag.",
-            metadata={
-                "must_keep": True,
-                "lifecycle": {
-                    "tier": FidelityTier.VERBATIM.value,
-                    "salience": 0.01,
-                    "importance": 0.0,
-                    "access_count": 0,
-                    "last_accessed": (now - timedelta(days=400)).isoformat(),
-                    "next_rehearsal_at": (now + timedelta(days=90)).isoformat(),
-                },
+    cid = seed_evidence(
+        engine, TENANT, USER, "Top-level must_keep flag.",
+        metadata={
+            "must_keep": True,
+            "lifecycle": {
+                "tier": FidelityTier.VERBATIM.value,
+                "salience": 0.01,
+                "importance": 0.0,
+                "access_count": 0,
+                "last_accessed": (now - timedelta(days=400)).isoformat(),
+                "next_rehearsal_at": (now + timedelta(days=90)).isoformat(),
             },
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+        },
+        trust_tier=0, access_policy={"tenant": TENANT},
     )
     worker = ConsolidationWorker(engine, [], consolidation_min_steps=0)
     worker.run_queue_payload(
@@ -311,16 +290,9 @@ def test_forgetter_honors_top_level_must_keep_metadata() -> None:
 
 def test_forgetter_keeps_fresh_evidence_verbatim_and_heals_legacy_demotion() -> None:
     engine = LocalMemoryEngine()
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="chat",
-            content="Brand-new memory with no lifecycle metadata.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    cid = seed_evidence(
+        engine, TENANT, USER, "Brand-new memory with no lifecycle metadata.",
+        trust_tier=0, access_policy={"tenant": TENANT},
     )
     worker = ConsolidationWorker(engine, [], consolidation_min_steps=0)
     payload = {"tenant_id": TENANT, "source_evidence_cids": [cid], "passes": ["forgetter"]}

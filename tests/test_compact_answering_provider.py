@@ -480,3 +480,19 @@ def test_raw_answering_ort_enforces_component_bounds_before_transport() -> None:
             "evidence": [{"cid": f"e{index}", "content": "x"} for index in range(21)],
         })
     assert transport.requests == []
+
+
+@pytest.mark.parametrize("magnitude", [1.7e308, 1e-300, 0.0, 10**330])
+def test_extreme_embeddings_keep_direction_or_raise_a_protocol_error(magnitude):
+    class Extreme(_FixtureTransport):
+        def __call__(self, *args):
+            response = json.loads(super().__call__(*args))
+            response["result"]["embedding"] = [magnitude, -magnitude]
+            return json.dumps(response).encode()
+
+    provider = _provider(Extreme())
+    if magnitude in (0.0, 10**330):
+        with pytest.raises(CompactProtocolError):
+            provider.embed("zero or unrepresentable")
+    else:
+        assert provider.embed("extreme finite") == pytest.approx([2**-0.5, -(2**-0.5)])

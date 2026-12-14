@@ -28,6 +28,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Iterable
 
+from mnemosyne._callables import call_for_tenant
 from mnemosyne.storage import _registry_key, registry_id
 
 logger = logging.getLogger(__name__)
@@ -681,11 +682,7 @@ def _branch_only_pointers(engine: Any, branch: str, tenant_id: str | None) -> se
                                                       (tenant_id, branch, tenant_id)).fetchall()
         return {row[0] for row in rows}
     if kind == "PostgresEngine" and tenant_id is not None:
-        from mnemosyne.ids import stable_uuid
-
-        db_tenant_id = stable_uuid("tenant", tenant_id)
-        with engine.connect() as conn, conn.cursor() as cur:
-            engine._set_tenant(cur, db_tenant_id)
+        with engine._tenant_cursor(tenant_id) as (cur, db_tenant_id):
             cur.execute(pointer_on_branch.format(p="%s", live="erased = false"), (db_tenant_id, branch, db_tenant_id))
             return {row[0] for row in cur.fetchall()}
     evidence = getattr(engine, "evidence", {})
@@ -700,13 +697,6 @@ def _branch_only_pointers(engine: Any, branch: str, tenant_id: str | None) -> se
             if ev.branch == "main" and not ev.erased and (tenant_id is None or ev.tenant_id == tenant_id)}
     return {row["content_pointer"] for row in rows
             if row.get("content_pointer") and row.get("branch", "main") == branch} - kept
-
-
-def _engine_discard(engine: Any, branch: str, tenant_id: str | None) -> None:
-    try:
-        engine.discard(branch, tenant_id=tenant_id)
-    except TypeError:
-        engine.discard(branch)
 
 
 def discard_branch(engine: Any, branch: str, tenant_id: str | None = None,
@@ -730,7 +720,7 @@ def discard_branch(engine: Any, branch: str, tenant_id: str | None = None,
         # The rows go now; their payloads, unnamed from here on, are left to residue-cleanup's orphan pass.
         logger.warning("could not list branch %r's payloads; discarding it without shredding", branch, exc_info=True)
         pointers, report["payload_query_failed"] = set(), True
-    _engine_discard(engine, branch, tenant_id)
+    call_for_tenant(engine.discard, tenant_id, branch)
     try:
         report.update(_shred_discarded(engine, object_store, sorted(pointers)))
     except Exception:

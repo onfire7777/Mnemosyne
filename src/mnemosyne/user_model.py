@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
 import re
 from typing import Any
 
 from mnemosyne.ids import new_id
-from mnemosyne.models import parse_dt
+from mnemosyne.models import parse_dt, record_dict
 from mnemosyne.text import hashing_embedding, tokenize
 
 
@@ -99,11 +99,8 @@ class UserModelEntry:
         )
 
     def to_dict(self) -> dict[str, Any]:
-        data = asdict(self)
-        data["kind"] = self.kind.value
-        data["valid_from"] = self.valid_from.astimezone(UTC).isoformat()
-        data["valid_to"] = self.valid_to.astimezone(UTC).isoformat() if self.valid_to else None
-        return data
+        return record_dict(self, kind=self.kind.value, valid_from=self.valid_from.astimezone(UTC).isoformat(),
+                           valid_to=self.valid_to.astimezone(UTC).isoformat() if self.valid_to else None)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "UserModelEntry":
@@ -601,9 +598,7 @@ class UserMistakeEvent:
     id: str = field(default_factory=new_id)
 
     def to_dict(self) -> dict[str, Any]:
-        data = asdict(self)
-        data["occurred_at"] = self.occurred_at.astimezone(UTC).isoformat()
-        return data
+        return record_dict(self, occurred_at=self.occurred_at.astimezone(UTC).isoformat())
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "UserMistakeEvent":
@@ -632,9 +627,7 @@ class SupportStrategy:
     id: str = field(default_factory=new_id)
 
     def to_dict(self) -> dict[str, Any]:
-        data = asdict(self)
-        data["created_at"] = self.created_at.astimezone(UTC).isoformat()
-        return data
+        return record_dict(self, created_at=self.created_at.astimezone(UTC).isoformat())
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "SupportStrategy":
@@ -664,63 +657,60 @@ class UserModel:
         self._source_custody = resolver
 
     def add_entry(self, entry: UserModelEntry) -> str:
-        # Updating/reloading an existing entry by ID stores it verbatim without
-        # triggering duplicate corroboration or drift decay.
-        if entry.id in self.entries:
+        # Neither a same-id update nor a withdrawn statement is a new signal.
+        if entry.id in self.entries or entry.status != "active" or entry.statement == ERASED_STATEMENT:
             self.entries[entry.id] = entry
             return entry.id
 
         entry_scope = _user_scope(entry.scope)
         normalized_stmt = entry.statement.strip().lower()
-        is_active_live = entry.status == "active" and entry.statement != ERASED_STATEMENT
 
-        if is_active_live:
-            # Corroborate an already-active identical preference/entry when new
-            # independent evidence or session provenance arrives, auto-graduating
-            # inferred/situational preferences after >=3 independent sources.
-            new_cids = [
-                cid.strip()
-                for cid in (entry.source_evidence_cids or [])
-                if isinstance(cid, str) and cid.strip()
-            ]
-            raw_sessions = (entry.scope or {}).get("independent_sessions", [])
-            new_sessions = (
-                [s.strip() for s in raw_sessions if isinstance(s, str) and s.strip()]
-                if isinstance(raw_sessions, (list, tuple, set))
-                else []
-            )
-            if new_cids or new_sessions:
-                for current in self.entries.values():
-                    if (
-                        current.tenant_id == entry.tenant_id
-                        and current.user_id == entry.user_id
-                        and _user_scope(current.scope) == entry_scope
-                        and current.exceptions == entry.exceptions
-                        and current.status == "active"
-                        and current.statement.strip().lower() == normalized_stmt
-                    ):
-                        existing_cids = set(current.source_evidence_cids or [])
-                        existing_sessions = set(
-                            (current.scope or {}).get("independent_sessions", [])
-                            if isinstance((current.scope or {}).get("independent_sessions"), (list, tuple, set))
-                            else []
-                        )
-                        unseen_cids = [c for c in new_cids if c not in existing_cids]
-                        unseen_sessions = [s for s in new_sessions if s not in existing_sessions]
-                        if unseen_cids or unseen_sessions:
-                            for idx in range(max(len(unseen_cids), len(unseen_sessions))):
-                                cid_arg = unseen_cids[idx] if idx < len(unseen_cids) else ""
-                                sess_arg = unseen_sessions[idx] if idx < len(unseen_sessions) else None
-                                corroborate_entry(
-                                    current,
-                                    evidence_cid=cid_arg,
-                                    session_id=sess_arg,
-                                    auto_graduate=True,
-                                )
-                            if entry.authority() > current.authority():
-                                current.kind = entry.kind
-                            current.confidence = max(current.confidence, entry.confidence)
-                            return current.id
+        # Corroborate an already-active identical preference/entry when new
+        # independent evidence or session provenance arrives, auto-graduating
+        # inferred/situational preferences after >=3 independent sources.
+        new_cids = [
+            cid.strip()
+            for cid in (entry.source_evidence_cids or [])
+            if isinstance(cid, str) and cid.strip()
+        ]
+        raw_sessions = (entry.scope or {}).get("independent_sessions", [])
+        new_sessions = (
+            [s.strip() for s in raw_sessions if isinstance(s, str) and s.strip()]
+            if isinstance(raw_sessions, (list, tuple, set))
+            else []
+        )
+        if new_cids or new_sessions:
+            for current in self.entries.values():
+                if (
+                    current.tenant_id == entry.tenant_id
+                    and current.user_id == entry.user_id
+                    and _user_scope(current.scope) == entry_scope
+                    and current.exceptions == entry.exceptions
+                    and current.status == "active"
+                    and current.statement.strip().lower() == normalized_stmt
+                ):
+                    existing_cids = set(current.source_evidence_cids or [])
+                    existing_sessions = set(
+                        (current.scope or {}).get("independent_sessions", [])
+                        if isinstance((current.scope or {}).get("independent_sessions"), (list, tuple, set))
+                        else []
+                    )
+                    unseen_cids = [c for c in new_cids if c not in existing_cids]
+                    unseen_sessions = [s for s in new_sessions if s not in existing_sessions]
+                    if unseen_cids or unseen_sessions:
+                        for idx in range(max(len(unseen_cids), len(unseen_sessions))):
+                            cid_arg = unseen_cids[idx] if idx < len(unseen_cids) else ""
+                            sess_arg = unseen_sessions[idx] if idx < len(unseen_sessions) else None
+                            corroborate_entry(
+                                current,
+                                evidence_cid=cid_arg,
+                                session_id=sess_arg,
+                                auto_graduate=True,
+                            )
+                        if entry.authority() > current.authority():
+                            current.kind = entry.kind
+                        current.confidence = max(current.confidence, entry.confidence)
+                        return current.id
 
         preference_kinds = {
             UserMemoryKind.INFERRED_PREFERENCE,
@@ -757,8 +747,7 @@ class UserModel:
                 # Wire preference drift detection for active same-scope preference
                 # entries of equal or lower authority (idempotent across reloads).
                 if (
-                    is_active_live
-                    and current.kind in preference_kinds
+                    current.kind in preference_kinds
                     and current.authority() <= entry.authority()
                     and current.valid_from <= entry.valid_from
                     and current.statement.strip().lower() != normalized_stmt

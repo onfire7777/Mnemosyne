@@ -310,3 +310,57 @@ def test_a_chat_export_reimport_stays_blocked_after_a_fresh_statement(tmp_path):
         assert engine.get_evidence(record.tenant_id, fresh["cid"]).content == target.content
     finally:
         engine.close()
+
+
+@pytest.mark.parametrize("store", ["postgres"], indirect=True)
+@pytest.mark.parametrize("record", ["assertion", "relation", "preference", "entity"])
+def test_postgres_tombstones_cover_every_accepted_spelling_of_a_citation(store, record):
+    from mnemosyne.models import Preference
+    from tests.records import seed_assertion
+
+    engine, tenant, _ = store
+    gone = _say(engine, tenant, "Ann keeps orchids.", 0)
+    engine.forget(tenant, gone)
+    refs = [gone, "cidv1:" + gone, gone.upper()]
+    if record == "entity":
+        assert engine.register_entity(tenant, "orchids", source_evidence_cids=refs) == {}
+        return
+    if record == "relation":
+        engine.add_relation(_edge(tenant, "Ann", "orchids", refs))
+    elif record == "preference":
+        engine.add_preference(Preference(tenant, "alice", "domain", "orchids", source_evidence_cids=refs))
+    else:
+        seed_assertion(engine, tenant, "Ann", "keeps", "orchids", user_id="alice", source_evidence_cids=refs)
+    row, = engine.export_tenant(tenant)[record + "s"]
+    assert not row["source_evidence_cids"]
+    assert "orchids" not in str(row)
+
+
+@pytest.mark.parametrize("store", ["postgres"], indirect=True)
+@pytest.mark.parametrize("alias_in", ["request", "dependency"])
+def test_forget_alias_cascades_through_canonical_dependencies(store, alias_in):
+    from tests.records import seed_assertion
+
+    engine, tenant, _ = store
+    cid = _say(engine, tenant, "Ari shared the registry.", 0)
+    alias = "cidv1:" + cid.upper()
+    child = engine.append_evidence(Evidence(
+        tenant, "alice", "assistant", "consolidation-summary", "Ari shared the registry.",
+        metadata={"source_evidence_cids": [alias if alias_in == "dependency" else cid]},
+    ))
+    seed_assertion(engine, tenant, "Ari", "shared", "the registry", source_evidence_cids=[cid])
+    assert engine.forget(tenant, alias if alias_in == "request" else cid)["erased"]
+    assert engine.evidence_is_erased(tenant, child)
+    row, = engine.export_tenant(tenant)["assertions"]
+    assert row["status"] == "retracted" and row["object"] == "[erased]"
+
+
+def test_bad_lineage_entry_does_not_mask_a_real_parent_during_forget(store):
+    engine, tenant, _ = store
+    cid = _say(engine, tenant, "Eva keeps a sketchbook.", 0)
+    child = engine.append_evidence(Evidence(
+        tenant, "alice", "assistant", "summary", "Eva keeps a sketchbook.",
+        metadata={"summary": {"source_evidence_cids": [None, cid]}},
+    ))
+    engine.forget(tenant, cid)
+    assert engine.evidence_is_erased(tenant, child)

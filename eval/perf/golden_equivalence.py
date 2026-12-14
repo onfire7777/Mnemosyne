@@ -466,6 +466,7 @@ SCENARIOS = ["synthetic-growth", "synthetic-rails", "synthetic-conflicts", "g0-w
 
 
 def _main_state(store: Path, tenant: str) -> dict[str, Any]:
+    from mnemosyne.branch_index import merge_payload
     from mnemosyne.engine import LocalMemoryEngine
 
     engine = LocalMemoryEngine(store_path=store, read_only=True)
@@ -475,6 +476,20 @@ def _main_state(store: Path, tenant: str) -> dict[str, Any]:
 
     def of_tenant(items: Any) -> list[dict[str, Any]]:
         return [item.to_dict() for item in items if getattr(item, "tenant_id", None) == tenant]
+
+    # Legacy dumps keep the store-wide sequence of public merge reports. Check
+    # ownership and the tenant projection before rendering that same sequence.
+    audits = (row for row in engine.audit_log if row["op"] == "merge")
+    reports, scoped = [], []
+    for row, audit in zip(engine.merge_log, audits, strict=True):
+        if (row["tenant_id"] or "*", row["from_branch"]) != (audit["tenant_id"], audit["target_id"]):
+            raise AssertionError("merge owner or branch differs from its audit")
+        data = merge_payload(row)
+        reports.append({k: v for k, v in data.items() if k not in MERGE_REPLAY_KEYS})
+        if row["tenant_id"] == tenant:
+            scoped.append(data)
+    if list(engine._merge_history(tenant)) != scoped:
+        raise AssertionError("tenant merge history differs from its audited reports")
 
     state = {
         "evidence": on_main(engine.evidence.values()),
@@ -489,7 +504,7 @@ def _main_state(store: Path, tenant: str) -> dict[str, Any]:
         "audit": [row for row in engine.audit_log
                   if row.get("tenant_id") in {tenant, "*"} and row.get("op") not in BOOKKEEPING_OPS
                   and not row.get(REPLAY_MARK) and not row.get(CANARY_MARK)],
-        "merges": [{k: v for k, v in row.items() if k not in MERGE_REPLAY_KEYS} for row in engine.merge_log],
+        "merges": reports,
         "branches": sorted(name for name, meta in engine.branches.items() if (meta or {}).get("kind") != "canary"),
     }
     del engine

@@ -184,3 +184,76 @@ def test_runtime_claims_agent_trust_only_for_non_user_captures() -> None:
     assert claimed_trust("capture", {"actor": "assistant", "trust_tier": 1}) == 1
     for name in ("correct", "forget", "observe_turn"):
         assert claimed_trust(name, {}) == 0
+
+
+def test_tool_listing_cannot_rewrite_future_calls_or_another_server(tmp_path: Path) -> None:
+    def fields(server: MnemosyneMcpServer) -> dict[str, Any]:
+        tools = server.handle({"id": 1, "method": "tools/list"})["result"]["tools"]
+        return {tool["name"]: tool["inputSchema"]["properties"] for tool in tools}
+
+    first = MnemosyneMcpServer(store_path=tmp_path / "one", stateless=True, lean_reads_default=True)
+    second = MnemosyneMcpServer(store_path=tmp_path / "two", stateless=True)
+    listed = fields(first)
+    listed["search"]["query"]["type"] = "integer"
+    item = listed["prefetch"]["candidates"]["items"]["properties"]["probability"]
+    try:
+        item["maximum"] = 5
+        assert fields(second)["prefetch"]["candidates"]["items"]["properties"]["probability"]["maximum"] == 1
+        assert fields(first)["search"]["lean"]["default"] is True
+        assert fields(second)["search"]["lean"]["default"] is False
+        assert _rpc(first, "search", {"tenant_id": TENANT, "query": "billing"})["hits"] == []
+    finally:
+        item["maximum"] = 1
+        first.close()
+        second.close()
+
+
+def test_single_tool_dispatch_only_resolves_the_requested_schema(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from mnemosyne import mcp_server
+
+    reflected = []
+    resolve = mcp_server.get_type_hints
+
+    def track(method):
+        reflected.append(method.__name__)
+        return resolve(method)
+
+    monkeypatch.setattr(mcp_server, "get_type_hints", track)
+    server = MnemosyneMcpServer(store_path=tmp_path / "store.json", stateless=True)
+    try:
+        for _ in range(2):
+            result = server.handle({"id": 1, "method": "tools/call", "params": {
+                "name": "search", "arguments": {"tenant_id": TENANT, "query": "billing", "token_budget": 0},
+            }})["result"]
+            assert result["isError"] and "Input validation error" in result["content"][0]["text"]
+        assert reflected in ([], ["search"])
+    finally:
+        server.close()
+
+
+@pytest.mark.parametrize("name", ["search", "deep_search"])
+def test_lean_export_skips_discarded_diagnostics_but_keeps_metrics_and_origins(name, monkeypatch):
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.mcp_tools import MemoryTools
+    from mnemosyne.models import RetrievalResult
+    from tests.records import sample_hit
+
+    class Diagnostic:
+        def __deepcopy__(self, memo):
+            raise AssertionError("excluded diagnostics should never be serialized")
+
+    engine = LocalMemoryEngine()
+    tools = MemoryTools(engine)
+    hit = sample_hit("a", "billing", 0.98765, provenance=["a"],
+                     metadata={"standing": Diagnostic(), "origin": {"ids": ["doc"]}})
+    reply = RetrievalResult("billing", [hit], 0.9, False, None, 100, 8,
+                            {"channels": {"lexical": 1}, "enumeration": {"total": 1}, "ranking": Diagnostic()})
+    monkeypatch.setattr(engine, "retrieve" if name == "search" else name, lambda **kwargs: reply)
+    lean = getattr(tools, name)(TENANT, "billing", lean=True)
+    assert lean["hits"][0]["metadata"] == {"origin": {"ids": ["doc"]}}
+    assert lean["hits"][0]["score"] == 0.988 and lean["enumeration"] == {"total": 1}
+    lean["enumeration"].clear()
+    lean["hits"][0]["metadata"]["origin"]["ids"].clear()
+    assert reply.explain["enumeration"] == {"total": 1}
+    assert hit.metadata["origin"]["ids"] == ["doc"]
+    assert tools.metrics.counters["retrieval.channel.lexical.hits"] == 1

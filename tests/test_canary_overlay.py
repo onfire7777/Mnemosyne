@@ -234,3 +234,129 @@ def test_retracted_trusted_fact_is_replayed_from_the_canary_copy(monkeypatch: py
     assert not diff(full, thin)
     statuses = {row["object"]: row["status"] for row in thin["state"][TENANT]["assertions"]}
     assert statuses["blue"] == "active" and statuses["red"] == "retracted"
+
+
+def test_corrected_fact_survives_immediate_and_deferred_canary_replay(monkeypatch):
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.models import Assertion, Evidence
+
+    monkeypatch.setenv(THIN_CANARIES_ENV, "1")
+    engine = LocalMemoryEngine()
+    cids = [engine.append_evidence(Evidence(TENANT, "u", "user", "chat", f"The studio is in {city}."))
+            for city in ("Sydney", "Osaka")]
+    previous = engine.upsert_assertion(Assertion(
+        TENANT, "studio", "location", "Sydney", user_id="u", status="active", source_evidence_cids=cids[:1]))
+    engine.branch("move", kind="canary", tenant_id=TENANT)
+    current = engine.upsert_assertion(Assertion(
+        TENANT, "studio", "location", "Osaka", user_id="u", status="active", source_evidence_cids=cids[1:],
+        calibration={"replaces_assertion_id": previous}), "move")
+    engine.merge("move", tenant_id=TENANT)
+    # Unrelated promotions defer replay of stable groups until the next physical read.
+    for name in ("next", "later"):
+        engine.branch(name, kind="canary", tenant_id=TENANT)
+        engine.merge(name, tenant_id=TENANT)
+    facts = {row["id"]: row for row in engine.export_tenant(TENANT)["assertions"] if row["branch"] == "main"}
+    assert engine.overlay_stats["merged"] == 3
+    assert set(facts) == {previous, current}
+    assert (facts[previous]["status"], facts[previous]["superseded_by"]) == ("superseded", current)
+    assert (facts[current]["status"], facts[current]["calibration"]["replaces_assertion_id"]) == ("active", previous)
+
+
+def test_interrupted_canary_publication_is_atomic_and_retryable(monkeypatch):
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.models import Assertion, Relation
+
+    monkeypatch.setenv(THIN_CANARIES_ENV, "1")
+    engine = LocalMemoryEngine()
+    engine.branch("draft", kind="canary", tenant_id=TENANT)
+    aid = engine.upsert_assertion(Assertion(TENANT, "studio", "location", "Osaka"), "draft")
+    rid = engine.add_relation(Relation(TENANT, "studio", "location", "Osaka"), "draft")
+    before = list(engine.audit_log)
+    original = engine._record_merge
+
+    def fail(*args):
+        original(*args)
+        raise OSError("interrupted merge")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, "_record_merge", fail)
+        with pytest.raises(OSError, match="interrupted merge"):
+            engine.merge("draft", tenant_id=TENANT)
+    assert not engine.merge_log and engine.audit_log == before
+    for store, key in ((engine._assertion_items, aid), (engine._relation_items, rid)):
+        assert not store.in_branch(TENANT, "main")
+        assert {r.id for r in store.in_branch(TENANT, "draft").values()} == {key}
+    report = engine.merge("draft", tenant_id=TENANT)
+    assert (report.assertions_added, report.relations_added) == (1, 1)
+    assert len(engine.merge_log) == engine.overlay_stats["merged"] == 1
+
+
+def test_canary_publication_removes_only_its_private_vector_copies(monkeypatch):
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.models import Assertion
+
+    monkeypatch.setenv(THIN_CANARIES_ENV, "1")
+    engine = LocalMemoryEngine()
+    fact = Assertion(TENANT, "studio", "location", "Sydney")
+    aid = engine.upsert_assertion(fact)
+    assert engine.set_assertion_embedding(TENANT, aid, [1.0] * 1024, space="stored-studio-v1")
+    engine.branch("work", kind="canary", tenant_id=TENANT)
+    engine.upsert_assertion(fact, "work")
+    draft, main = [("assertion", TENANT, branch, aid) for branch in ("work", "main")]
+    assert draft in engine._item_embeddings and engine._item_embedding_spaces[draft] == "stored-studio-v1"
+    engine.merge("work", tenant_id=TENANT)
+    assert engine.overlay_stats["merged"] == 1
+    for table in (engine._item_embeddings, engine._item_embedding_spaces):
+        assert draft not in table and main in table
+
+
+@pytest.mark.parametrize("operation", ["branch", "discard"])
+def test_failed_canary_registry_write_keeps_branch_and_receipts_in_sync(operation, monkeypatch):
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.models import Assertion
+
+    monkeypatch.setenv(THIN_CANARIES_ENV, "1")
+    engine = LocalMemoryEngine()
+    if operation == "discard":
+        engine.branch("trial", kind="canary", tenant_id=TENANT)
+        engine.upsert_assertion(Assertion(TENANT, "studio", "location", "Osaka"), "trial")
+    audit = engine._audit
+    before = list(engine.audit_log)
+
+    def fail(*args, **kwargs):
+        audit(*args, **kwargs)
+        raise OSError("receipt failed")
+
+    def write():
+        if operation == "branch":
+            engine.branch("trial", kind="canary", tenant_id=TENANT)
+        else:
+            engine.discard("trial", tenant_id=TENANT)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, "_audit", fail)
+        with pytest.raises(OSError, match="receipt failed"):
+            write()
+    assert engine.audit_log == before
+    assert ("trial" in engine.list_branches(TENANT)) == ("trial" in engine._overlays) == (operation == "discard")
+    assert len(engine._assertion_items.in_branch(TENANT, "trial")) == (1 if operation == "discard" else 0)
+    write()
+    assert ("trial" in engine.list_branches(TENANT)) == (operation == "branch")
+    assert not engine._assertion_items.in_branch(TENANT, "trial")
+
+
+def test_saving_a_maintained_answer_keeps_the_canary_addressable_until_discard(monkeypatch):
+    from mnemosyne.engine import LocalMemoryEngine
+    from tests.test_mental_model_storage import record
+
+    monkeypatch.setenv(THIN_CANARIES_ENV, "1")
+    engine = LocalMemoryEngine()
+    engine.branch("trial", kind="canary", tenant_id=TENANT)
+    saved = engine.save_mental_model_record(TENANT, "m", record(TENANT, branch="trial"), branch="trial")
+    engine.merge("trial", tenant_id=TENANT)
+    assert "trial" in engine.list_branches(TENANT)
+    assert engine.get_mental_model_record(TENANT, "m", "trial") == saved
+    assert engine.get_mental_model_record(TENANT, "m") is None
+    engine.discard("trial", tenant_id=TENANT)
+    engine.branch("trial", kind="canary", tenant_id=TENANT)
+    assert engine.get_mental_model_record(TENANT, "m", "trial") is None

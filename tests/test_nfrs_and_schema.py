@@ -9,13 +9,13 @@ import pytest
 from mnemosyne.benchmarks import retrieval_latency_benchmark
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.ingestion import IngestionPipeline, IngestRequest
-from mnemosyne.models import Assertion, Evidence
 from mnemosyne.observability import MetricsRegistry
 from mnemosyne.privacy import ErasureMode, classify_privacy, redact_pii_text
 from mnemosyne.provenance import HowProvenance, how_provenance_for_sources
 from mnemosyne.queue import InProcessQueue
 from mnemosyne.source_truth import SOURCE_TRUTH_FENCE, parse_markdown_git_blocks
 from mnemosyne.storage import LocalObjectStore
+from tests.records import seed_assertion, seed_evidence
 
 
 TENANT = "tenant-g"
@@ -24,29 +24,14 @@ USER = "user-g"
 
 def seeded_engine() -> LocalMemoryEngine:
     engine = LocalMemoryEngine()
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="seed",
-            content="Fast retrieval should stay below the local benchmark budget.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    cid = seed_evidence(
+        engine, TENANT, USER, "Fast retrieval should stay below the local benchmark budget.",
+        source_type="seed", trust_tier=0, access_policy={"tenant": TENANT},
     )
-    engine.upsert_assertion(
-        Assertion(
-            tenant_id=TENANT,
-            subject="fast retrieval",
-            predicate="stays below",
-            object="local benchmark budget",
-            confidence=0.9,
-            source_evidence_cids=[cid],
-            status="active",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    seed_assertion(
+        engine, TENANT, "fast retrieval", "stays below", "local benchmark budget",
+        confidence=0.9, source_evidence_cids=[cid], status="active", trust_tier=0,
+        access_policy={"tenant": TENANT},
     )
     return engine
 
@@ -230,32 +215,18 @@ def test_section7_c_pg_residual_pins_evidence_collapse_and_relation_preference_c
     assert "ALTER TABLE preferences ADD COLUMN IF NOT EXISTS superseded_by" in schema
 
 
-def test_section7_c_sqlite_residual_pins_evidence_collapse_and_relation_columns() -> None:
-    """Lease C residual #2/#3 on SQLite DDL (schema.py ENSURE_STATEMENTS).
+def test_section7_c_sqlite_residual_pins_evidence_collapse_and_relation_columns(tmp_path) -> None:
+    """Check the effective columns on the two tables, including migrations."""
+    from contextlib import closing
+    from mnemosyne.sqlite_engine import SqliteEngine
 
-    Evidence collapses to created_at only (same documented collapse as Postgres).
-    Relations carry weight/recorded_at/expired_at/justification_id/status for
-    storage parity with Postgres residual #3 (model field expansion remains CR).
-    """
-    from mnemosyne.sqlite_schema import ENSURE_STATEMENTS
-
-    joined = "\n".join(ENSURE_STATEMENTS)
-    evidence = re.search(
-        r"CREATE TABLE IF NOT EXISTS evidence \((.*?)\);", joined, re.S
-    )
-    assert evidence is not None
-    body = evidence.group(1)
-    assert re.search(r"\bcreated_at\b", body)
-    assert not re.search(r"\bevent_time\b", body)
-    assert not re.search(r"\brecorded_time\b", body)
-
-    relations = re.search(
-        r"CREATE TABLE IF NOT EXISTS relations \((.*?)\);", joined, re.S
-    )
-    assert relations is not None
-    rbody = relations.group(1)
-    for col in ("weight", "recorded_at", "expired_at", "justification_id", "status"):
-        assert re.search(rf"\b{col}\b", rbody), col
+    with closing(SqliteEngine(tmp_path)) as engine:
+        conn = engine._connect(TENANT)
+        evidence = {r[1] for r in conn.execute("PRAGMA table_info(evidence)")}
+        relations = {r[1] for r in conn.execute("PRAGMA table_info(relations)")}
+    assert "created_at" in evidence
+    assert not evidence.intersection({"event_time", "recorded_time"})
+    assert {"weight", "recorded_at", "expired_at", "justification_id", "status"} <= relations
 
 
 def test_schema_enables_tenant_row_level_security() -> None:
@@ -363,19 +334,10 @@ def test_tier0_user_correction_applies_ungated_in_same_turn(tmp_path: Path) -> N
         object_store=LocalObjectStore(tmp_path / "obj"),
         queue=InProcessQueue(),
     )
-    engine.upsert_assertion(
-        Assertion(
-            tenant_id=TENANT,
-            user_id=USER,
-            subject=USER,
-            predicate="manager",
-            object="Bob",
-            confidence=0.6,
-            source_evidence_cids=[],
-            status="active",
-            trust_tier=3,
-            access_policy={"tenant": TENANT},
-        )
+    seed_assertion(
+        engine, TENANT, USER, "manager", "Bob",
+        user_id=USER, confidence=0.6, source_evidence_cids=[], status="active", trust_tier=3,
+        access_policy={"tenant": TENANT},
     )
 
     result = pipeline.ingest(

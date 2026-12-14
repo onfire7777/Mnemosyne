@@ -6,6 +6,7 @@ The Postgres half runs only when MNEMOSYNE_POSTGRES_DSN is set (and psycopg is i
 from __future__ import annotations
 
 import os
+from functools import wraps
 from uuid import uuid4
 
 import pytest
@@ -14,31 +15,9 @@ from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.ingestion import IngestionPipeline
 from mnemosyne.mcp_tools import MemoryTools
 from mnemosyne.queue import InProcessQueue
-from mnemosyne.sqlite_engine import SqliteEngine
 from mnemosyne.storage import LocalObjectStore
 
 ACTORS = ("user", "assistant", "tool", "external")
-
-
-@pytest.fixture(params=["local", "sqlite", "postgres"])
-def engine(request, tmp_path):
-    if request.param == "local":
-        value = LocalMemoryEngine()
-    elif request.param == "sqlite":
-        value = SqliteEngine(tmp_path / "db")
-    else:
-        dsn = os.environ.get("MNEMOSYNE_POSTGRES_DSN")
-        if not dsn:
-            pytest.skip("live PostgreSQL DSN not configured")
-        pytest.importorskip("psycopg")
-        from mnemosyne.postgres_engine import PostgresEngine
-
-        value = PostgresEngine(dsn)
-    yield value
-    if hasattr(value, "close_connections"):
-        value.close_connections()
-    else:
-        value.close()
 
 
 def _tools(engine, tmp_path) -> MemoryTools:
@@ -179,3 +158,168 @@ def test_owner_scope_captures_limits_legacy_tenant_wide_captures_to_their_owner(
     assert any(hit["id"] == legacy for hit in alice)
     assert run("get", "--tenant", tenant, "--user", "bob", "--id", shared)["record"]  # unowned rows stay shared
     assert run("owner-scope-captures", "--tenant", tenant)["candidate_count"] == 0
+
+
+def test_offline_capture_acknowledges_distinct_document_segments(engine, tmp_path) -> None:
+    from mnemosyne.models import Evidence
+
+    tenant = f"seg-{uuid4().hex[:10]}"
+    tools = _tools(engine, tmp_path)
+    cids = set()
+    for segment in ("doc:one", "doc:two"):
+        def replay():
+            row = Evidence(tenant, "alice", "user", "document", "I prefer green tea.",
+                           document_segment_id=segment)
+            return tools._capture_evidence(row, "main", None, None)
+
+        cid, created, repeated, _ = replay()
+        assert created and not repeated
+        assert engine.get_evidence(tenant, cid).document_segment_id == segment
+        assert replay()[:3] == (cid, False, True)
+        cids.add(cid)
+    assert len(cids) == 2
+
+
+def test_capture_hashes_large_text_once_for_all_identity_probes(monkeypatch):
+    import hashlib
+    import json
+    from types import SimpleNamespace
+
+    from mnemosyne import ids
+
+    marker = "🧭Zürich" * 4096
+    text = f'Header\n"{marker}"\\\tend'
+    data = {"tenant_id": "t", "source_type": "chat", "content_pointer": None, "modality": "text"}
+    encoded = json.dumps({"content": text, "metadata": data}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    processed = []
+
+    class CountingHash:
+        def __init__(self, initial=b""):
+            self.hash = hashlib.sha256()
+            self.update(initial)
+
+        def update(self, chunk):
+            processed.append(len(chunk))
+            self.hash.update(chunk)
+
+        def __getattr__(self, key):
+            return getattr(self.hash, key)
+
+    monkeypatch.setattr(ids, "hashlib", SimpleNamespace(sha256=CountingHash))
+    with LocalMemoryEngine() as engine:
+        receipt = MemoryTools(engine).capture("t", "alice", "assistant", "chat", text, session_id="one")
+        assert receipt["created"] and receipt["cid"] == hashlib.sha256(encoded.encode()).hexdigest()
+    # One pass for all candidate keys and one independent pass by the store.
+    assert sum(processed) < 2 * len(encoded.encode()) + 4096
+
+
+@pytest.mark.parametrize("collision", ["retry", "owner", "session"])
+def test_racing_capture_reports_the_row_it_actually_admitted(engine, monkeypatch, collision):
+    """Let a second real capture commit after the first caller's empty legacy lookup."""
+    tenant = "race-" + uuid4().hex
+    tools, append = MemoryTools(engine), engine.append_evidence
+    winner = {}
+
+    def capture(owner="alice", session="s1"):
+        return tools.capture(tenant, owner, "assistant", "conversation", "The launch is green.", session_id=session)
+
+    @wraps(append)
+    def interleave(*args, **kwargs):
+        if not winner:
+            winner["receipt"] = None
+            winner["receipt"] = capture()
+        return append(*args, **kwargs)
+
+    owner = "bob" if collision == "owner" else "alice"
+    session = "s2" if collision == "session" else "s1"
+    monkeypatch.setattr(engine, "append_evidence", interleave)
+    result = capture(owner, session)
+    first = winner["receipt"]
+    assert first["created"] and not first["idempotent"]
+    assert result["created"] == (collision != "retry")
+    assert result["idempotent"] == (collision == "retry")
+    assert (result["cid"] == first["cid"]) == (collision == "retry")
+    row = engine.get_evidence(tenant, result["cid"])
+    assert (row.user_id, row.session_id) == (owner, session)
+    assert capture(owner, session)["idempotent"]
+    assert capture()["cid"] == first["cid"]
+
+
+@pytest.mark.parametrize("erased", [False, True])
+def test_removing_another_writers_copy_cannot_rename_or_revive_a_capture(engine, erased):
+    tenant, tools = "stable-" + uuid4().hex, MemoryTools(engine)
+
+    def write(owner):
+        return tools.capture(tenant, owner, "assistant", "chat", "The bakery opens at seven.",
+                             session_id="today", trust_tier=2)
+
+    alice, bob = write("alice")["cid"], write("bob")["cid"]
+    if erased:
+        assert engine.forget(tenant, bob)["erased"]
+    assert engine.forget(tenant, alice, requested_by="legal", erasure_mode="hard_delete_legal")["erased"]
+    again = write("bob")
+    assert (again["cid"], again["created"], again["idempotent"]) == (bob, False, not erased)
+    live = [row["cid"] for row in engine.export_tenant(tenant)["evidence"] if not row["erased"]]
+    assert live == ([] if erased else [bob])
+
+
+def test_identical_text_keeps_each_writers_provenance_after_owner_collision(engine):
+    tenant, tools = "actors-" + uuid4().hex, MemoryTools(engine)
+
+    def write(owner, actor, tier):
+        return tools.capture(tenant, owner, actor, "chat", "The bakery opens at seven.",
+                             session_id="today", trust_tier=tier)
+
+    # The legacy CID, then the owner/session CID, are already occupied.
+    writers = [("alice", "assistant", 2), ("bob", "assistant", 2), ("bob", "user", 1), ("bob", "tool", 3)]
+    first = [write(*args) for args in writers]
+    assert len({r["cid"] for r in first if r["created"]}) == len(writers)
+    for args, receipt in zip(writers, first, strict=True):
+        row = engine.get_evidence(tenant, receipt["cid"])
+        assert (row.user_id, row.actor, row.trust_tier) == args
+        again = write(*args)
+        assert again["idempotent"] and again["cid"] == receipt["cid"]
+
+
+def test_fresh_statements_keep_their_session_after_an_unscoped_erasure(engine):
+    tenant, tools = "fresh-" + uuid4().hex, MemoryTools(engine)
+
+    def write(session, fresh=True):
+        return tools.capture(tenant, "alice", "user", "chat", "The bakery opens at seven.",
+                             session_id=session, fresh_user_statement=fresh)
+
+    original = write("old", False)["cid"]
+    assert engine.forget(tenant, original)["erased"]
+    first, second = write("today"), write("tomorrow")
+    assert first["created"] and second["created"] and first["cid"] != second["cid"]
+    for session, receipt in [("today", first), ("tomorrow", second)]:
+        assert engine.get_evidence(tenant, receipt["cid"]).session_id == session
+        assert write(session)["cid"] == receipt["cid"]
+    assert engine.forget(tenant, first["cid"])["erased"]
+    assert write("tomorrow")["cid"] == second["cid"]
+    replay = write("old", False)
+    assert not replay["created"] and not replay["idempotent"] and engine.evidence_is_erased(tenant, original)
+
+
+@pytest.mark.parametrize("erase", [False, True])
+def test_duplicate_and_blocked_replay_do_not_reembed(engine, monkeypatch, erase):
+    from tests.records import seed_evidence
+
+    tenant = "repeat-" + uuid4().hex
+    text = "The amber mountain is visible."
+
+    def write():
+        return seed_evidence(engine, tenant, "alice", text)
+
+    cid = write()
+    if erase:
+        assert engine.forget(tenant, cid)["erased"]
+
+    def offline(self, incoming):
+        pytest.fail("a duplicate or erased body was sent to the embedding provider")
+
+    monkeypatch.setattr(type(engine.adapters.embedding), "embed", offline)
+    assert write() == cid
+    assert (engine.get_evidence(tenant, cid) is None) == erase
+    ops = [e["op"] for e in engine.export_tenant(tenant)["audit_log"]]
+    assert ("append_evidence.blocked_erased_replay" if erase else "append_evidence.noop_dedup") in ops

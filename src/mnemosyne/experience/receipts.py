@@ -28,12 +28,11 @@ ROUTE_OF_CHANNEL = {
 }
 
 
+_canonical = json.JSONEncoder(sort_keys=True, separators=(",", ":"), allow_nan=False).encode
+
+
 def digest(value: object) -> str:
-    return hashlib.sha256(
-        json.dumps(
-            value, sort_keys=True, separators=(",", ":"), allow_nan=False
-        ).encode()
-    ).hexdigest()
+    return hashlib.sha256(_canonical(value).encode()).hexdigest()
 
 
 def reporting_references(items):
@@ -48,14 +47,23 @@ def reporting_references(items):
         field = fields.get(row["kind"])
         if not field or identifier in references:
             continue
-        reference = identifier
-        if re.fullmatch(r"[0-9a-fA-F]{64}", identifier):
-            while f"[M{next_handle}]" in occupied:
+        reference = row.get("reporting_reference", identifier)
+        if reference == identifier and re.fullmatch(r"[0-9a-fA-F]{64}", identifier):
+            while f"[M{next_handle}]" in occupied or f"M{next_handle}" in occupied:
                 next_handle += 1
             reference = f"[M{next_handle}]"
             next_handle += 1
         references[identifier] = (field, reference)
     return references
+
+
+def reporting_aliases(references):
+    """Map both displayed [M1] and shorthand M1 to the same served ID."""
+    aliases = {}
+    for identifier, (_, reference) in references.items():
+        if reference != identifier:
+            aliases[reference] = aliases[reference[1:-1]] = identifier
+    return aliases
 
 
 def source_segment_id(tenant: str, user: str, session: str, actor: str) -> str:

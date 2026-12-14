@@ -1,5 +1,6 @@
-from pathlib import Path
+import os
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from threading import Barrier, Event
 
 import pytest
@@ -7,6 +8,7 @@ import pytest
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.journal import CIDJournal, journal_filename
 from mnemosyne.models import Evidence
+from tests.records import seed_evidence
 
 
 def test_local_append_rejects_journal_alias_before_ledger_mutation(
@@ -73,6 +75,24 @@ def test_journal_owner_can_reopen_and_legacy_untagged_records_remain_supported(
     ]
 
 
+@pytest.mark.parametrize("replace", [False, True])
+def test_owner_check_detects_same_size_edit_with_restored_mtime(tmp_path, replace):
+    path = tmp_path / "scoped.journal"
+    journal = CIDJournal(path)
+    journal.append({"cid": "first", "tenant_id": "alpha"})
+    journal.append({"cid": "second", "tenant_id": "alpha"})
+    before = path.stat()
+    edited = path.read_bytes().replace(b"alpha", b"bravo", 1)
+    target = tmp_path / "replacement" if replace else path
+    target.write_bytes(edited)
+    if replace:
+        target.replace(path)
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    with pytest.raises(ValueError, match="tenant ownership"):
+        journal.append({"cid": "third", "tenant_id": "alpha"})
+    assert path.read_bytes() == edited
+
+
 def test_concurrent_first_appends_cannot_mix_journal_tenants(tmp_path: Path) -> None:
     path = tmp_path / "shared.journal"
     barrier = Barrier(2)
@@ -112,16 +132,7 @@ def test_separate_local_engines_reject_alias_before_losing_ledger_commit(
     def append(engine: LocalMemoryEngine, tenant: str) -> str:
         if engine is second:
             second_started.set()
-        return engine.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id="user",
-                actor="user",
-                source_type="chat",
-                content="private memory",
-                access_policy={"tenant": tenant},
-            )
-        )
+        return seed_evidence(engine, tenant, "user", "private memory", access_policy={"tenant": tenant})
 
     with ThreadPoolExecutor(max_workers=2) as executor:
         winner = executor.submit(append, first, owner)

@@ -10,8 +10,8 @@ from mnemosyne.cli import build_parser
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.mcp_server import MnemosyneMcpServer, _to_mcp_tool_spec
 from mnemosyne.mcp_tools import TOOL_SPEC, MemoryTools
-from mnemosyne.models import Evidence
 from mnemosyne.security import SessionIdentity
+from tests.records import seed_evidence
 
 
 NOW = datetime(2026, 7, 18, 12, 0, tzinfo=UTC)
@@ -27,12 +27,9 @@ SCOPE = {
 
 def seeded_tools() -> tuple[MemoryTools, str]:
     engine = LocalMemoryEngine()
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id="tenant-a", user_id="user-a", actor="user",
-            source_type="episode", content="Finish the scoped task",
-            session_id="session-a", trust_tier=1, access_policy={"tenant": "tenant-a"},
-        )
+    cid = seed_evidence(
+        engine, "tenant-a", "user-a", "Finish the scoped task",
+        source_type="episode", session_id="session-a", trust_tier=1, access_policy={"tenant": "tenant-a"},
     )
     return MemoryTools(engine), cid
 
@@ -244,12 +241,9 @@ def test_expire_cannot_cross_authenticated_subject_scope(selector: str) -> None:
     tools, cid = seeded_tools()
     seed(tools, cid)
     other_scope = {**SCOPE, selector: f"{selector}-b"}
-    other_cid = tools.engine.append_evidence(
-        Evidence(
-            tenant_id="tenant-a", user_id=other_scope["user_id"], actor="user",
-            source_type="episode", content="Preserve the other scoped task",
-            session_id="session-a", trust_tier=1, access_policy={"tenant": "tenant-a"},
-        )
+    other_cid = seed_evidence(
+        tools.engine, "tenant-a", other_scope["user_id"], "Preserve the other scoped task",
+        source_type="episode", session_id="session-a", trust_tier=1, access_policy={"tenant": "tenant-a"},
     )
     seed(
         tools,

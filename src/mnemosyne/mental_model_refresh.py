@@ -244,8 +244,8 @@ class MentalModelRefreshWorker:
         due = []
         change_candidates = []
         now = utc_now()
-        for record in self.service.engine.list_mental_model_records(self.context.tenant_id, self.context.branch):
-            if record.get("owner_id") != self.context.user_id or record.get("scope") != scope:
+        for record in self.service._records(self.context.tenant_id, self.context.branch, self.context.user_id):
+            if record.get("scope") != scope:
                 continue
             try:
                 schedule = parse_schedule(record.get("refresh_schedule"))
@@ -331,13 +331,14 @@ class MentalModelRefreshWorker:
         force: bool = False,
     ) -> dict[str, Any]:
         """Trigger targeted delta refresh of affected models in this worker's scope."""
-        self._authorize()
-        return trigger_on_consolidation(
-            self.service,
-            self.context,
-            new_evidence_cids,
-            force=force,
-        )
+        return trigger_on_consolidation(self.service, self.context, new_evidence_cids, force=force,
+                                        authorize=self._authorize, validate_authority=self._validate)
+
+
+def check_delta_options(refresh_now: bool, force: bool) -> None:
+    for name, value in (("refresh_now", refresh_now), ("force", force)):
+        if type(value) is not bool:
+            raise ValueError(f"{name} must be a boolean")
 
 
 def trigger_on_consolidation(
@@ -352,6 +353,8 @@ def trigger_on_consolidation(
     consolidated_evidence: Sequence[Any] | None = None,
     refresh_now: bool = True,
     force: bool = False,
+    authorize: Callable[[], None] | None = None,
+    validate_authority: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Run targeted delta refresh for all models affected by consolidation output CIDs."""
     from mnemosyne.mental_models import MentalModelService, _scope
@@ -359,106 +362,69 @@ def trigger_on_consolidation(
     if not isinstance(service, MentalModelService):
         service = MentalModelService(service)
 
-    resolved_context: AnswerReadContext | None = None
-    items: list[Any] = []
-    if isinstance(context, AnswerReadContext):
-        resolved_context = context
-        items.extend(new_evidence_cids or ())
-    elif isinstance(context, Sequence) and not isinstance(context, (str, bytes)):
-        items.extend(context)
-        items.extend(new_evidence_cids or ())
-    else:
-        items.extend(new_evidence_cids or ())
+    check_delta_options(refresh_now, force)
+    if authorize is not None:
+        authorize()
+    items = [*(new_evidence_cids or ()), *(new_evidence or ()), *(consolidated_evidence or ())]
+    if context is not None and not isinstance(context, AnswerReadContext):
+        if isinstance(context, (str, bytes)) or not isinstance(context, Sequence):
+            raise ValueError("invalid consolidation context")
+        items[:0] = context
+        context = None
 
-    if new_evidence is not None:
-        items.extend(new_evidence)
-    if consolidated_evidence is not None:
-        items.extend(consolidated_evidence)
-
-    records: list[dict[str, Any]] = []
-    if resolved_context is not None:
-        service._write(resolved_context)
-        scope = _scope(resolved_context)
-        records = [
-            rec
-            for rec in service.engine.list_mental_model_records(
-                resolved_context.tenant_id, resolved_context.branch
-            )
-            if rec.get("owner_id") == resolved_context.user_id and rec.get("scope") == scope
-        ]
-    elif tenant_id and callable(getattr(service.engine, "list_mental_model_records", None)):
-        records = [
-            rec
-            for rec in service.engine.list_mental_model_records(tenant_id, branch)
-            if isinstance(rec, dict) and (user_id is None or rec.get("owner_id") == user_id)
-        ]
-    else:
-        mm_store = getattr(service.engine, "mental_models", None)
-        if isinstance(mm_store, dict):
-            records = [
-                rec
-                for rec in mm_store.values()
-                if isinstance(rec, dict)
-                and (tenant_id is None or rec.get("tenant_id") == tenant_id)
-                and (user_id is None or rec.get("owner_id") == user_id)
-            ]
-
-    report: dict[str, Any] = {
-        "processed": 0,
-        "refreshed": 0,
-        "skipped": 0,
-        "unchanged": 0,
-        "failed": 0,
-        "affected_count": 0,
-        "refreshed_count": 0,
-        "skipped_count": 0,
-        "affected_model_ids": [],
-        "skipped_model_ids": [],
-        "models": [],
-    }
-    for record in records:
-        model_id = record.get("model_id")
-        if not isinstance(model_id, str) or not model_id:
-            continue
-        model_ctx = resolved_context or service._context_from_record(record)
-        report["processed"] += 1
-        res = service.delta_refresh(
-            model_ctx,
-            model_id,
-            items,
-            refresh_now=refresh_now,
-            force=force,
-        )
-        if res.get("skipped"):
-            report["skipped"] += 1
-            report["skipped_count"] += 1
-            report["unchanged"] += 1
-            report["skipped_model_ids"].append(model_id)
-            outcome = "skipped"
-        elif res.get("refreshed"):
-            report["refreshed"] += 1
-            report["refreshed_count"] += 1
-            report["affected_count"] += 1
-            report["affected_model_ids"].append(model_id)
-            outcome = "refreshed"
+    with service._lock():
+        if context is not None:
+            service._check_delta_scope(context, tenant_id, user_id, branch)
+            tenant_id, user_id, branch = context.tenant_id, context.user_id, context.branch
+        if tenant_id is None:
+            records = getattr(service.engine, "mental_models", {}).values()
         else:
-            report["affected_count"] += 1
+            records = service._records(tenant_id, branch, user_id)
+        grouped: dict[AnswerReadContext, list[dict]] = {}
+        scopes, ordered = {}, []
+        for record in records:
+            if (record.get("branch") != branch or user_id is not None and record.get("owner_id") != user_id
+                    or tenant_id is not None and record.get("tenant_id") != tenant_id):
+                continue
+            own = context or service._context_from_record(record)
+            if own not in scopes:
+                service._write(own)
+                scopes[own] = _scope(own)
+            if record.get("scope") != scopes[own]:
+                continue
+            group = grouped.setdefault(own, [])
+            ordered.append((own, len(group)))
+            group.append(record)
+        previews = {own: service._delta_previews(own, rows, items, force) for own, rows in grouped.items()}
+
+    # Re-authorize before generation and again at publication, outside the batch lock.
+    affected, skipped, models = [], [], []
+    refreshed = failed = 0
+    for own, index in ordered:
+        res = previews[own][index]
+        model_id = res["model_id"]
+        if res["skipped"]:
+            skipped.append(model_id)
+            outcome = "skipped"
+        else:
+            affected.append(model_id)
+            outcome = "affected"
             if refresh_now:
-                report["failed"] += 1
-                outcome = "preserved" if res.get("preserved_previous_answer") else "failed"
-            else:
-                outcome = "affected"
-            report["affected_model_ids"].append(model_id)
-        report["models"].append({
-            "model_id": model_id,
-            "outcome": outcome,
-            "affected": bool(res.get("affected")),
-            "refreshed": bool(res.get("refreshed")),
-            "skipped": bool(res.get("skipped")),
-            "preserved_previous_answer": bool(res.get("preserved_previous_answer")),
-            "status": res.get("status"),
-        })
-    return report
+                res = service._refresh(own, model_id, force=True, delta_cids=res["affected_cids"],
+                                       authorize=authorize, validate_authority=validate_authority)
+                if res["refreshed"]:
+                    refreshed += 1
+                    outcome = "refreshed"
+                else:
+                    failed += 1
+                    outcome = "preserved" if res["preserved_previous_answer"] else "failed"
+        models.append({"model_id": model_id, "outcome": outcome, **{
+            key: res[key] for key in ("affected", "refreshed", "skipped", "preserved_previous_answer", "status")}})
+    return {
+        "processed": len(models), "refreshed": refreshed, "skipped": len(skipped), "unchanged": len(skipped),
+        "failed": failed, "affected_count": len(affected), "refreshed_count": refreshed, "skipped_count": len(skipped),
+        "affected_model_ids": affected, "skipped_model_ids": skipped, "models": models,
+    }
 
 
 def bootstrap_recurring_models(

@@ -32,7 +32,8 @@ DEV_DATASET = _REPO / "eval" / "datasets" / "quality_gate" / "quality_gate_dev.j
 FAMILIES: dict[str, tuple[str, int]] = {
     "5c_attribute_focal": ("missing_focal.append(attr_norm", 1),
     "5d_verb_focal": ("missing_focal.append(q_verb", 1),
-    "date_entity_co_support": ('missing_arguments.append("date_entity_co_support"', 3),
+    # The single-date and undated checks share a write. Multi-date clauses have their own.
+    "date_entity_co_support": ('missing_arguments.append("date_entity_co_support"', 2),
     "or_disjunction_co_support": ('missing_arguments.append("or_disjunction_co_support"', 1),
     "wh_ambig_pair_co_support": ('missing_arguments.append("wh_ambig_pair_co_support"', 1),
     "split_entity_support": ('missing_arguments.append("split_entity_support"', 1),

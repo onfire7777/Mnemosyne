@@ -10,6 +10,22 @@ from datetime import UTC, date, datetime, timedelta, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo
 
+_TEMPORAL_INTERVENING_MODS = frozenset((
+    "other", "single", "alternate", "alternating", "first", "second", "third", "fourth", "fifth",
+    "sixth", "seventh", "eighth", "ninth", "tenth", "last", "next", "past", "previous", "following",
+    "coming", "early", "mid", "late", "entire", "whole", "full", "one", "two", "three", "four",
+    "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen",
+    "fifteen", "sixteen", "seventeen", "eighteen", "nineteen", "twenty", "thirty", "forty", "fifty",
+    "hundred", "few", "several", "couple", "pair", "many", "multiple", "half",
+))
+_WEEKDAY_NIGHT_TITLE_FOLLOWS = frozenset((
+    "lights", "live", "fever", "football", "special", "show", "movie", "movies", "game", "games",
+    "club", "series", "edition", "massacre", "news", "report", "reports", "broadcast", "program",
+    "programme", "hour", "update", "briefing", "roundup", "review", "journal", "magazine", "digest",
+    "comedy", "cinema", "concert", "opera", "fights", "boxing", "hockey", "baseball", "basketball",
+    "soccer", "countdown", "sports", "talk", "replay", "lineup",
+))
+
 _NUMBER_WORDS: dict[str, int] = {
     "a": 1,
     "an": 1,
@@ -85,7 +101,7 @@ _MONTH_MAP: dict[str, int] = {
 }
 
 # Bump when resolution rules change so stores recompute persisted anchor and interval text once.
-TEMPORAL_ANCHOR_VERSION = 4
+TEMPORAL_ANCHOR_VERSION = 5
 
 _IRREGULAR_PAST_TO_BASE: dict[str, str] = {
     "slept": "sleep",
@@ -451,7 +467,7 @@ def _foreign_day_offset(m: re.Match[str], text: str) -> int | None:
     word = m.group(0).lower()
     if word == "hier" and not _FRENCH_CUE_RE.search(text):
         return None
-    return _FOREIGN_DAY_OFFSETS[word]
+    return _FOREIGN_DAY_OFFSETS.get(word)
 
 
 def to_english_day_words(text: str, today: date) -> str:
@@ -475,14 +491,71 @@ def to_english_day_words(text: str, today: date) -> str:
     return _CJK_MONTH_DAY_RE.sub(_month_day, _FOREIGN_DAY_RE.sub(_day, text))
 
 
-_TEMPORAL_FAST_PRECHECK_RE = re.compile(
-    r"(?:ago|earlier|before|prior|later|after|yesterday|tomorrow|"
-    r"days?|weeks?|months?|years?|night|morning|afternoon|evening|"
-    r"monday|tuesday|wednesday|thursday|friday|saturday|sunday|"
-    r"jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec|\d-\d|\d/\d|\d\.\d|年|月|"
-    r"ayer|gestern|hier|ontem|ieri|вчера|demain|昨|前天|明天)",
-    re.IGNORECASE,
-)
+# Match whole words once for both days and periods. These are necessary
+# cues only: the actual patterns check grammar, spans and case on the original.
+_DATE_WORDS = re.compile(r"\w+")
+_NUMERIC_CUE = re.compile(r"\d(?:/\d|-\d\d-\d\d|\.\d{1,2}\.(?:19|20)\d\d)")
+_EAST_CUE = re.compile("昨|前天|明天|月|年")
+# Preserve Python re.IGNORECASE equivalences and word boundaries (İ.lower() expands).
+_DATE_FOLD = str.maketrans("İıſ", "iis")
+_WEEKDAYS = frozenset(w for w in _WEEKDAY_MAP if w.endswith("day"))
+_RELATIVE_UNITS = frozenset("day days week weeks month months year years".split())
+_PERIOD_WORDS = frozenset(("week", "weekend", "month", "year"))
+_CONTEXT_WORDS = _RELATIVE_UNITS | _PERIOD_WORDS | frozenset(_MONTH_MAP)
+_INTERVAL_CUES = frozenset(("period", "approx", "end", "quarter", "in_month"))
+
+
+def _temporal_cues(text: str) -> set[str]:
+    folded = (text if text.isascii() else text.translate(_DATE_FOLD)).lower()
+    tokens = _DATE_WORDS.findall(folded)
+    words = set(tokens)
+    cues: set[str] = set()
+    if not words.isdisjoint(("yesterday", "tomorrow")):
+        cues.add("near")
+    if (
+        "tonight" in words or {"earlier", "today"} <= words or {"last", "night"} <= words
+        or ("this" in words and not words.isdisjoint(("morning", "afternoon", "evening")))
+    ):
+        cues.add("deictic")
+    if not _WEEKDAYS.isdisjoint(words):
+        cues.add("weekday")
+    if not words.isdisjoint(_FOREIGN_DAY_OFFSETS):
+        cues.add("foreign")
+    if _NUMERIC_CUE.search(text):
+        cues.add("numeric")
+    if not text.isascii() and _EAST_CUE.search(text):
+        cues.add("east")
+    if "ago" in words and ("few" in words or "several" in words):
+        cues.add("approx")
+    if "month" in words and "end" in words:
+        cues.add("end")
+    if "q" in folded and re.search(r"\b(?:q[1-4]|quarter)", folded):
+        cues.add("quarter")
+
+    # A bare "may" or "day" is common prose. Check neighboring tokens
+    # before running the expensive grammar over a whole conversation.
+    if not _CONTEXT_WORDS.isdisjoint(words):
+        for i, word in enumerate(tokens):
+            if word not in _CONTEXT_WORDS:
+                continue
+            prev = tokens[i - 1] if i else ""
+            after = tokens[i + 1] if i + 1 < len(tokens) else ""
+            if word in _MONTH_MAP:
+                if after[:1].isdecimal() or prev[:1].isdecimal() or prev == "of":
+                    cues.add("named")
+                if prev in {"in", "during"}:
+                    cues.add("in_month")
+            if word in _PERIOD_WORDS and prev in {"last", "past", "this", "next"}:
+                cues.add("period")
+            if word in _RELATIVE_UNITS:
+                if after in {"ago", "earlier", "before", "prior"}:
+                    cues.add("ago")
+                # Longest prefix in _REL_AHEAD_RE is "in a couple of".
+                if after in {"later", "after", "afterward", "afterwards"} or "in" in tokens[max(0, i - 4):i]:
+                    cues.add("ahead")
+    return cues
+
+
 _ISO_DATE_EXACT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _ISO_DATE_TOKEN_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
 _SPEAKER_TAG_LINE_RE = re.compile(
@@ -524,6 +597,16 @@ def _shift_months(base: date, months_delta: int) -> date:
     m = m0 + 1
     max_d = calendar.monthrange(y, m)[1]
     return date(y, m, min(base.day, max_d))
+
+
+def _relative_date(base: date, amount: int, unit: str = "day") -> date | None:
+    """Ignore out-of-calendar expressions without losing other dates in the same text."""
+    try:
+        if unit.startswith(("day", "week")):
+            return base + timedelta(days=amount * (7 if unit.startswith("week") else 1))
+        return _shift_months(base, amount * (12 if unit.startswith("year") else 1))
+    except (OverflowError, ValueError):
+        return None
 
 
 def _format_date_with_wd(d: date) -> str:
@@ -608,6 +691,7 @@ def resolve_inline_temporal_expressions(
     speaker: str,
     anchor_date: date,
     query_date: date,
+    _cues: set[str] | None = None,
 ) -> list[ResolvedTemporalAnchor]:
     """Resolve dates with source spans; ambiguous numeric candidates are not facts.
 
@@ -616,14 +700,20 @@ def resolve_inline_temporal_expressions(
     """
     if not text:
         return []
-    if len(text) > 12000:
-        text = text[:12000]
+    text = text[:12000]
+    cues = _temporal_cues(text) if _cues is None else _cues
+    if not cues:
+        return []
+
+    def matches(pattern: re.Pattern, cue: str):
+        return pattern.finditer(text) if cue in cues else ()
+
     found: list[ResolvedTemporalAnchor] = []
     seen_keys: set[tuple[int, int, date]] = set()
     event_relative: list[tuple[re.Match[str], int, str]] = []
 
-    def _add(expr: str, res_d: date, note: str, span: tuple[int, int], *, ambiguous: bool = False) -> None:
-        if _in_negated_clause(text, span):
+    def _add(expr: str, res_d: date | None, note: str, span: tuple[int, int], *, ambiguous: bool = False) -> None:
+        if res_d is None or _in_negated_clause(text, span):
             return
         key = (*span, res_d)
         if key in seen_keys:
@@ -645,29 +735,24 @@ def resolve_inline_temporal_expressions(
             )
         )
 
-    for m in _YESTERDAY_TOMORROW_RE.finditer(text):
-        kw = " ".join(m.group("kw").lower().split())
-        if kw == "yesterday":
-            d = anchor_date - timedelta(days=1)
-        elif kw in {"the day before yesterday", "day before yesterday"}:
-            d = anchor_date - timedelta(days=2)
-        elif kw == "tomorrow":
-            d = anchor_date + timedelta(days=1)
-        else:
-            d = anchor_date + timedelta(days=2)
-        _add(m.group(0), d, f"relative to {_format_date_with_wd(anchor_date)}", m.span())
+    def add_relative(match: re.Match, days: int) -> None:
+        _add(match.group(), _relative_date(anchor_date, days),
+             f"relative to {_format_date_with_wd(anchor_date)}", match.span())
 
-    for m in _FOREIGN_DAY_RE.finditer(text):
-        offset = _foreign_day_offset(m, text)
-        if offset is not None:
-            _add(m.group(0), anchor_date + timedelta(days=offset), f"relative to {_format_date_with_wd(anchor_date)}", m.span())
-
-    for m in _DAY_DEICTIC_RE.finditer(text):
+    for m in matches(_YESTERDAY_TOMORROW_RE, "near"):
         kw = m.group("kw").lower()
-        d = anchor_date - timedelta(days=1) if kw.startswith("last") else anchor_date
-        _add(m.group(0), d, f"relative to {_format_date_with_wd(anchor_date)}", m.span())
+        days = 1 if kw in {"yesterday", "tomorrow"} else 2
+        add_relative(m, -days if kw.endswith("yesterday") else days)
 
-    for m in _REL_AGO_RE.finditer(text):
+    if cues & {"foreign", "east"}:
+        for m in _FOREIGN_DAY_RE.finditer(text):
+            if (offset := _foreign_day_offset(m, text)) is not None:
+                add_relative(m, offset)
+
+    for m in matches(_DAY_DEICTIC_RE, "deictic"):
+        add_relative(m, -1 if m.group("kw").lower().startswith("last") else 0)
+
+    for m in matches(_REL_AGO_RE, "ago"):
         n = _parse_num_word(m.group("num"))
         if n is None or n <= 0 or n > 3650:
             continue
@@ -675,17 +760,10 @@ def resolve_inline_temporal_expressions(
         if m.group("dir").lower() != "ago":
             event_relative.append((m, -n, unit))
             continue
-        if unit.startswith("day"):
-            d = anchor_date - timedelta(days=n)
-        elif unit.startswith("week"):
-            d = anchor_date - timedelta(days=7 * n)
-        elif unit.startswith("month"):
-            d = _shift_months(anchor_date, -n)
-        else:
-            d = _shift_months(anchor_date, -12 * n)
+        d = _relative_date(anchor_date, -n, unit)
         _add(m.group(0), d, f"{n} {unit} before {_format_date_with_wd(anchor_date)}", m.span())
 
-    for m in _REL_AHEAD_RE.finditer(text):
+    for m in matches(_REL_AHEAD_RE, "ahead"):
         raw_n = m.group("in_num") or m.group("lat_num") or ""
         unit = (m.group("in_unit") or m.group("lat_unit") or "").lower()
         n = _parse_num_word(raw_n)
@@ -696,25 +774,20 @@ def resolve_inline_temporal_expressions(
             continue
         if _clause_tense(text, m.start()) == "past":
             continue  # "finished it in 3 days" is a duration, not a future date
-        if unit.startswith("day"):
-            d = anchor_date + timedelta(days=n)
-        elif unit.startswith("week"):
-            d = anchor_date + timedelta(days=7 * n)
-        elif unit.startswith("month"):
-            d = _shift_months(anchor_date, n)
-        else:
-            d = _shift_months(anchor_date, 12 * n)
+        d = _relative_date(anchor_date, n, unit)
         _add(m.group(0), d, f"{n} {unit} after {_format_date_with_wd(anchor_date)}", m.span())
 
-    for m in _LAST_NEXT_WEEKDAY_RE.finditer(text):
+    for m in matches(_LAST_NEXT_WEEKDAY_RE, "weekday"):
         mod = " ".join(m.group("mod").lower().split())
         wd_name = m.group("wd")
-        target_wd = _WEEKDAY_MAP[wd_name.lower()]
+        target_wd = _WEEKDAY_MAP.get(wd_name.lower())
+        if target_wd is None:
+            continue
         if mod in {"last", "this past"}:
             days_back = (anchor_date.weekday() - target_wd) % 7
             if days_back == 0:
                 days_back = 7
-            d = anchor_date - timedelta(days=days_back)
+            d = _relative_date(anchor_date, -days_back)
             _add(
                 m.group(0),
                 d,
@@ -724,15 +797,15 @@ def resolve_inline_temporal_expressions(
         elif mod == "this":
             # Bare "this <weekday>": the one in the current week, ahead unless the clause is past.
             if _clause_tense(text, m.start()) == "past":
-                d = anchor_date - timedelta(days=(anchor_date.weekday() - target_wd) % 7)
+                d = _relative_date(anchor_date, -((anchor_date.weekday() - target_wd) % 7))
             else:
-                d = anchor_date + timedelta(days=(target_wd - anchor_date.weekday()) % 7)
+                d = _relative_date(anchor_date, (target_wd - anchor_date.weekday()) % 7)
             _add(m.group(0), d, f"{wd_name} in week of {_format_date_with_wd(anchor_date)}", m.span())
         else:
             days_fwd = (target_wd - anchor_date.weekday()) % 7
             if days_fwd == 0:
                 days_fwd = 7
-            d = anchor_date + timedelta(days=days_fwd)
+            d = _relative_date(anchor_date, days_fwd)
             _add(
                 m.group(0),
                 d,
@@ -740,11 +813,13 @@ def resolve_inline_temporal_expressions(
                 m.span(),
             )
 
-    for m in _ON_WEEKDAY_RE.finditer(text):
+    for m in matches(_ON_WEEKDAY_RE, "weekday"):
         if speaker != "user":
             continue
         wd_name = m.group("wd")
-        target_wd = _WEEKDAY_MAP[wd_name.lower()]
+        target_wd = _WEEKDAY_MAP.get(wd_name.lower())
+        if target_wd is None:
+            continue
         ctx_before = text[max(0, m.start() - 50) : m.start()].lower()
         tense = _clause_tense(text, m.start())
         if tense is None:
@@ -759,21 +834,21 @@ def resolve_inline_temporal_expressions(
         is_future = bool(_FUTURE_CUE_RE.search(ctx_before)) or tense == "nonpast"
         if is_future:
             days_fwd = (target_wd - anchor_date.weekday()) % 7
-            d = anchor_date + timedelta(days=days_fwd)
+            d = _relative_date(anchor_date, days_fwd)
             _add(m.group(0), d, f"upcoming {wd_name} from {_format_date_with_wd(anchor_date)}", m.span())
         else:
             days_back = (anchor_date.weekday() - target_wd) % 7
             if days_back > 0:
-                d = anchor_date - timedelta(days=days_back)
+                d = _relative_date(anchor_date, -days_back)
                 _add(m.group(0), d, f"preceding {wd_name} in week of {_format_date_with_wd(anchor_date)}", m.span())
 
-    month_first = list(_MONTH_NAME_DATE_RE.finditer(text))
+    month_first = list(matches(_MONTH_NAME_DATE_RE, "named"))
     # "5 October 12 people": a day-first match sharing its month with a month-first one keeps the old reading.
     day_first = [
-        d for d in _DAY_MONTH_DATE_RE.finditer(text)
+        d for d in matches(_DAY_MONTH_DATE_RE, "named")
         if not any(d.start() < m.end() and m.start() < d.end() for m in month_first)
     ]
-    for m in (*month_first, *day_first, *_CJK_MONTH_DAY_RE.finditer(text)):
+    for m in (*month_first, *day_first, *matches(_CJK_MONTH_DAY_RE, "east")):
         if m.re is _CJK_MONTH_DAY_RE:
             mon_name = next(name for name, num in _MONTH_MAP.items() if num == int(m.group("cj_m")))
             day_num = int(m.group("cj_d"))
@@ -816,7 +891,7 @@ def resolve_inline_temporal_expressions(
             continue
         _add(m.group(0).strip(), d, "explicit calendar date", m.span())
 
-    for m in _ISO_OR_SLASH_DATE_RE.finditer(text):
+    for m in matches(_ISO_OR_SLASH_DATE_RE, "numeric"):
         ambiguous = False
         if m.group("iso_y"):
             yr, mon, day_num = int(m.group("iso_y")), int(m.group("iso_m")), int(m.group("iso_d"))
@@ -834,7 +909,7 @@ def resolve_inline_temporal_expressions(
         note = "ambiguous numeric date; month/day candidate, not established" if ambiguous else "explicit date"
         _add(expr, d, note, m.span(), ambiguous=ambiguous)
 
-    for m in _NUMERIC_DATE_FORMS_RE.finditer(text):
+    for m in _NUMERIC_DATE_FORMS_RE.finditer(text) if cues & {"numeric", "east"} else ():
         parsed = _numeric_date(m)
         # "on 11/20/2026" may already be anchored by the slash branch above.
         if parsed is None or any(a.source_start <= m.start() and m.end() <= a.source_end for a in found):
@@ -871,12 +946,7 @@ def resolve_inline_temporal_expressions(
         if len(dates) != 1:
             continue
         base = next(iter(dates))
-        if unit.startswith("day"):
-            d = base + timedelta(days=amount)
-        elif unit.startswith("week"):
-            d = base + timedelta(days=7 * amount)
-        else:
-            d = _shift_months(base, amount * (12 if unit.startswith("year") else 1))
+        d = _relative_date(base, amount, unit)
         _add(m.group(0), d, f"event-relative to {_format_date_with_wd(base)}", m.span())
 
     return sorted(found, key=lambda a: (a.source_start, a.source_end))
@@ -906,11 +976,6 @@ _IN_MONTH_RE = re.compile(
     r"\b(?:[Ii]n|[Dd]uring)\s+(?P<mon>January|February|March|April|May|June|July|August|September|"
     r"October|November|December)\b(?:,?\s+(?:of\s+)?(?P<year>(?:19|20)\d{2})\b)?(?!\s*\d)"
 )
-_INTERVAL_PRECHECK_RE = re.compile(
-    r"week|month|year|ago|quarter|q[1-4]|january|february|march|april|may|june|july|august|"
-    r"september|october|november|december",
-    re.IGNORECASE,
-)
 
 
 def _month_end(year: int, month: int) -> date:
@@ -918,7 +983,7 @@ def _month_end(year: int, month: int) -> date:
 
 
 def resolve_inline_temporal_intervals(
-    text: str, *, anchor_date: date, speaker: str
+    text: str, *, anchor_date: date, speaker: str, _cues: set[str] | None = None
 ) -> list[tuple[date, date, str, tuple[int, int]]]:
     """Resolve period expressions to inclusive ``(start, end, precision, span)`` day ranges.
 
@@ -926,52 +991,58 @@ def resolve_inline_temporal_intervals(
     """
     if not text:
         return []
-    if len(text) > 12000:
-        text = text[:12000]
+    text = text[:12000]
+    cues = _temporal_cues(text) if _cues is None else _cues
+    if _INTERVAL_CUES.isdisjoint(cues):
+        return []
+
+    def matches(pattern: re.Pattern, cue: str):
+        return pattern.finditer(text) if cue in cues else ()
+
     found: list[tuple[date, date, str, tuple[int, int]]] = []
 
-    def _add(start: date, end: date, precision: str, span: tuple[int, int]) -> None:
-        if not _in_negated_clause(text, span):
+    def _add(start: date | None, end: date | None, precision: str, span: tuple[int, int]) -> None:
+        if start is not None and end is not None and not _in_negated_clause(text, span):
             found.append((start, end, precision, span))
 
     week_start = anchor_date - timedelta(days=anchor_date.weekday())
-    for m in _PERIOD_INTERVAL_RE.finditer(text):
+    for m in matches(_PERIOD_INTERVAL_RE, "period"):
         if m.group("earlier"):
             _add(week_start, anchor_date, "week", m.span())
             continue
         mod = " ".join(m.group("mod").lower().split())
         step = -1 if mod in {"last", "this past"} else 1 if mod == "next" else 0
         unit = m.group("unit").lower()
-        if unit == "week":
-            start = week_start + timedelta(days=7 * step)
-            _add(start, start + timedelta(days=6), "week", m.span())
-        elif unit == "weekend":
-            if step == 0 and _clause_tense(text, m.start()) == "past":
-                step = -1 if anchor_date.weekday() < 5 else 0  # "I went hiking this weekend" said midweek
-            start = week_start + timedelta(days=7 * step + 5)
-            _add(start, start + timedelta(days=1), "weekend", m.span())
+        if unit in {"week", "weekend"}:
+            if unit == "weekend" and step == 0 and anchor_date.weekday() < 5 and _clause_tense(text, m.start()) == "past":
+                step = -1  # "I went hiking this weekend" said midweek
+            offset = 7 * step
+            start = offset + (5 if unit == "weekend" else 0)
+            _add(_relative_date(week_start, start), _relative_date(week_start, offset + 6), unit, m.span())
         elif unit == "month":
-            first = _shift_months(anchor_date.replace(day=1), step)
-            _add(first, _month_end(first.year, first.month), "month", m.span())
+            first = _relative_date(anchor_date.replace(day=1), step, "month")
+            if first is not None:
+                _add(first, _month_end(first.year, first.month), "month", m.span())
         else:
             year = anchor_date.year + step
-            _add(date(year, 1, 1), date(year, 12, 31), "year", m.span())
+            if 1 <= year <= 9999:
+                _add(date(year, 1, 1), date(year, 12, 31), "year", m.span())
 
-    for m in _FEW_AGO_RE.finditer(text):
+    for m in matches(_FEW_AGO_RE, "approx"):
         days = 7 if m.group("unit").lower().startswith("week") else 1
-        _add(anchor_date - timedelta(days=6 * days), anchor_date - timedelta(days=2 * days), "approx", m.span())
+        _add(_relative_date(anchor_date, -6 * days), _relative_date(anchor_date, -2 * days), "approx", m.span())
 
-    for m in _END_OF_MONTH_RE.finditer(text):
+    for m in matches(_END_OF_MONTH_RE, "end"):
         end = _month_end(anchor_date.year, anchor_date.month)
         _add(end - timedelta(days=6), end, "approx", m.span())
 
-    for m in _QUARTER_RE.finditer(text):
-        q = int(m.group("q")) if m.group("q") else ("first", "second", "third", "fourth").index(m.group("qw").lower()) + 1
+    for m in matches(_QUARTER_RE, "quarter"):
+        q = int(m.group("q")) if m.group("q") else ("first", "second", "third", "fourth").index(m.group("qw").translate(_DATE_FOLD).lower()) + 1
         year = int(m.group("year"))
         _add(date(year, 3 * q - 2, 1), _month_end(year, 3 * q), "quarter", m.span())
 
     if speaker == "user":
-        for m in _IN_MONTH_RE.finditer(text):
+        for m in matches(_IN_MONTH_RE, "in_month"):
             mon = _MONTH_MAP[m.group("mon").lower()]
             if m.group("year"):
                 year = int(m.group("year"))
@@ -984,7 +1055,8 @@ def resolve_inline_temporal_intervals(
                     year = anchor_date.year + (mon < anchor_date.month)
                 else:
                     year = anchor_date.year - (mon > anchor_date.month)
-            _add(date(year, mon, 1), _month_end(year, mon), "month", m.span())
+            if 1 <= year <= 9999:
+                _add(date(year, mon, 1), _month_end(year, mon), "month", m.span())
 
     out: list[tuple[date, date, str, tuple[int, int]]] = []
     seen: set[tuple[date, date, str]] = set()
@@ -1138,32 +1210,7 @@ def extract_write_time_temporal_anchors(
     applies to an unspecified ``query_timezone``; hosted and multi-user writers
     must therefore send ``source_timezone``.
     """
-    if not content or not isinstance(content, str):
-        return []
-    if not _TEMPORAL_FAST_PRECHECK_RE.search(content):
-        return []
-    anchor_d = coerce_local_date(created_at, tz)
-    if anchor_d is None:
-        return []
-    speaker = (actor or "user").strip().lower() or "user"
-    resolved = resolve_inline_temporal_expressions(
-        content,
-        session_index=0,
-        turn_index=0,
-        speaker=speaker,
-        anchor_date=anchor_d,
-        query_date=anchor_d,
-    )
-    out: list[str] = []
-    seen: set[str] = set()
-    for anchor in resolved:
-        if anchor.is_ambiguous:
-            continue
-        iso = anchor.resolved_date.isoformat()
-        if iso not in seen:
-            seen.add(iso)
-            out.append(iso)
-    return out
+    return extract_write_time_dates(content, created_at=created_at, actor=actor, tz=tz, periods=False)[0]
 
 
 _INTERVAL_PRECISIONS = frozenset({"week", "weekend", "month", "quarter", "year", "approx"})
@@ -1175,7 +1222,7 @@ def normalize_temporal_intervals(raw: Any) -> list[dict[str, str]]:
         return []
     out: list[dict[str, str]] = []
     for item in raw:
-        if not isinstance(item, dict) or item.get("precision") not in _INTERVAL_PRECISIONS:
+        if not isinstance(item, dict) or not isinstance(item.get("precision"), str) or item["precision"] not in _INTERVAL_PRECISIONS:
             continue
         bounds = normalize_temporal_anchors([item.get("start")]) + normalize_temporal_anchors([item.get("end")])
         if len(bounds) != 2 or bounds[0] > bounds[1]:
@@ -1194,23 +1241,46 @@ def extract_write_time_temporal_intervals(
     tz: str | tzinfo | None = None,
 ) -> list[dict[str, str]]:
     """Period expressions ("last month", "Q2 2025") as typed day ranges, on the anchors' calendar day."""
+    return extract_write_time_dates(content, created_at=created_at, actor=actor, tz=tz, days=False)[1]
+
+
+def extract_write_time_dates(
+    content: str,
+    *,
+    created_at: datetime | date | str | None,
+    actor: str = "user",
+    tz: str | tzinfo | None = None,
+    days: bool = True,
+    periods: bool = True,
+) -> tuple[list[str], list[dict[str, str]]]:
+    """Share one cue scan and one writer-local reference day across both indexes."""
     if not content or not isinstance(content, str):
-        return []
-    if not _INTERVAL_PRECHECK_RE.search(content):
-        return []
-    anchor_d = coerce_local_date(created_at, tz)
-    if anchor_d is None:
-        return []
+        return [], []
+    content = content[:12000]
+    cues = _temporal_cues(content)
+    days = days and bool(cues - _INTERVAL_CUES)
+    periods = periods and not _INTERVAL_CUES.isdisjoint(cues)
+    if not days and not periods:
+        return [], []
+    reference = coerce_local_date(created_at, tz)
+    if reference is None:
+        return [], []
     speaker = (actor or "user").strip().lower() or "user"
-    try:
-        resolved = resolve_inline_temporal_intervals(content, anchor_date=anchor_d, speaker=speaker)
-    except (ValueError, OverflowError):
-        # A period past date.min/date.max ("next year" in 9999) must not fail the write or the backfill.
-        return []
-    return [
-        {"start": start.isoformat(), "end": end.isoformat(), "precision": precision}
-        for start, end, precision, _span in resolved
-    ]
+    anchors, intervals = [], []
+    if days:
+        resolved = resolve_inline_temporal_expressions(
+            content, session_index=0, turn_index=0, speaker=speaker,
+            anchor_date=reference, query_date=reference, _cues=cues,
+        )
+        anchors = list(dict.fromkeys(a.resolved_date.isoformat() for a in resolved if not a.is_ambiguous))
+    if periods:
+        intervals = [
+            {"start": start.isoformat(), "end": end.isoformat(), "precision": precision}
+            for start, end, precision, _ in resolve_inline_temporal_intervals(
+                content, anchor_date=reference, speaker=speaker, _cues=cues
+            )
+        ]
+    return anchors, intervals
 
 
 def format_temporal_anchor_index_text(anchors: Sequence[str]) -> str:

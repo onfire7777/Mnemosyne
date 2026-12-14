@@ -18,6 +18,7 @@ import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from contextlib import nullcontext
+from itertools import batched
 import math
 import os
 from pathlib import Path
@@ -552,129 +553,42 @@ def _list_branches(engine: Any, tenant_id: str) -> list[str]:
 def _collect_reembed_targets(
     engine: Any, tenant_id: str, branch: str | None = "main"
 ) -> dict[str, list[dict[str, Any]]]:
-    """Collect all active, non-erased, embeddable rows across all 5 tables."""
-    from mnemosyne.access_policy import may_embed_item
-    from mnemosyne.knowledge_maintenance import SCHEMA as automatic_page_schema, automatic_page_embedding_text
-    from mnemosyne.retrieval_maintenance import _target_text
+    """Use the live projection rules before handing a record to an offline provider."""
+    from mnemosyne._engine_custody import _EMBEDDING_KINDS, direct_citations
+    from mnemosyne.knowledge_maintenance import SCHEMA, automatic_page_embedding_text
+    from mnemosyne.models import OPERATIONAL_SOURCE_TYPES
+    from mnemosyne.retrieval_maintenance import _projection_partition, _source_partition, _target_text
 
-    all_branches = branch is None or branch == "ALL"
-    targets: dict[str, list[dict[str, Any]]] = {
-        "evidence": [],
-        "assertions": [],
-        "observations": [],
-        "preferences": [],
-        "knowledge_pages": [],
-    }
-
-    if hasattr(engine, "_connect"):
-        conn = engine._connect(tenant_id)
-        lock = getattr(engine, "_lock", None)
-
-        def _fetch(sql: str, params: tuple[Any, ...]) -> list[Any]:
-            if lock is not None:
-                with lock:
-                    return conn.execute(sql, params).fetchall()
-            return conn.execute(sql, params).fetchall()
-
-        ev_sql = (
-            "SELECT cid, branch, content, sensitivity, access_policy, erased "
-            "FROM evidence WHERE tenant_id = ? "
-            + ("" if all_branches else "AND branch = ? ")
-            + "AND erased = 0 AND retired_at IS NULL AND modality = 'text' "
-            "AND source_type != 'learning_tool_result' AND content != ''"
-        )
-        ev_params = (tenant_id,) if all_branches else (tenant_id, branch)
-        for row in _fetch(ev_sql, ev_params):
-            policy = json.loads(row[4]) if isinstance(row[4], str) and row[4] else {}
-            if not may_embed_item(sensitivity=int(row[3]), access_policy=policy, erased=bool(row[5])):
-                continue
-            targets["evidence"].append({"id": row[0], "branch": row[1], "text": row[2]})
-
-        as_sql = (
-            "SELECT id, branch, subject, predicate, object, sensitivity, access_policy "
-            "FROM assertions WHERE tenant_id = ? "
-            + ("" if all_branches else "AND branch = ? ")
-            + "AND status IN ('active', 'contested')"
-        )
-        as_params = (tenant_id,) if all_branches else (tenant_id, branch)
-        for row in _fetch(as_sql, as_params):
-            policy = json.loads(row[6]) if isinstance(row[6], str) and row[6] else {}
-            if not may_embed_item(sensitivity=int(row[5]), access_policy=policy, erased=False):
-                continue
-            text = f"{row[2]} {row[3]} {row[4]}".strip()
-            if text:
-                targets["assertions"].append({"id": row[0], "branch": row[1], "text": text})
-
-        obs_sql = (
-            "SELECT observation_id, branch, content, sensitivity, access_policy "
-            "FROM observations WHERE tenant_id = ? "
-            + ("" if all_branches else "AND branch = ? ")
-            + "AND status = 'active'"
-        )
-        obs_params = (tenant_id,) if all_branches else (tenant_id, branch)
-        for row in _fetch(obs_sql, obs_params):
-            policy = json.loads(row[4]) if isinstance(row[4], str) and row[4] else {}
-            if not may_embed_item(sensitivity=int(row[3]), access_policy=policy, erased=False):
-                continue
-            # Live maintenance embeds the observation statement itself.
-            text = _target_text("observations", {"content": row[2]})
-            if text:
-                targets["observations"].append({"id": row[0], "branch": row[1], "text": text})
-
-        pref_branch = "main" if all_branches else str(branch)
-        for row in _fetch(
-            "SELECT id, record FROM preferences WHERE tenant_id = ?",
-            (tenant_id,),
-        ):
-            rec = json.loads(row[1]) if isinstance(row[1], str) and row[1] else {}
-            if rec.get("status", "active") != "active":
-                continue
-            policy = rec.get("access_policy") if isinstance(rec.get("access_policy"), dict) else {}
-            if not may_embed_item(sensitivity=0, access_policy=policy, erased=False):
-                continue
-            cat = str(rec.get("category") or "").strip()
-            stmt = str(rec.get("statement") or "").strip()
-            text = f"{cat}: {stmt}".strip() if cat else stmt
-            if text:
-                targets["preferences"].append({"id": row[0], "branch": pref_branch, "text": text})
-
-        kp_sql = (
-            "SELECT page_id, branch, title, content_markdown, sensitivity, access_policy, maintenance, source_evidence_cids "
-            "FROM knowledge_pages WHERE tenant_id = ? "
-            + ("" if all_branches else "AND branch = ? ")
-            + "AND status = 'active'"
-        )
-        kp_params = (tenant_id,) if all_branches else (tenant_id, branch)
-        for row in _fetch(kp_sql, kp_params):
-            policy = json.loads(row[5]) if isinstance(row[5], str) and row[5] else {}
-            if not may_embed_item(sensitivity=int(row[4]), access_policy=policy, erased=False):
-                continue
-            cids = json.loads(row[7] or "[]")
-            if not engine._sources_allow_embedding_sql(conn, tenant_id, row[1], cids):
-                continue
-            maintenance = json.loads(row[6] or "{}")
-            if maintenance.get("schema") == automatic_page_schema:
-                text = automatic_page_embedding_text(row[2], maintenance.get("claims") or [])
-            else:
-                text = f"{row[2]}\n{row[3]}".strip() if row[2] else str(row[3]).strip()
-            if text:
-                targets["knowledge_pages"].append({"id": row[0], "branch": row[1], "text": text})
+    branch = None if branch == "ALL" else branch
+    targets = {group: [] for group in _EMBEDDING_KINDS if group != "evidence_segments"}
+    if hasattr(engine, "_embedding_rows"):
+        rows = engine._embedding_rows(tenant_id, branch)
     else:
-        exported = engine.export_tenant(tenant_id)
-        for row in exported.get("evidence", []):
-            if (not all_branches and row.get("branch", "main") != branch) or row.get("erased") or row.get("retired_at"):
+        rows = (("evidence", row) for row in engine.export_tenant(tenant_id).get("evidence", [])
+                if branch is None or row.get("branch", "main") == branch)
+    for group, row in rows:
+        owner = row.get("user_id")
+        scope = row.get("branch") or "main"
+        filt = {"tenant_id": tenant_id, "user_id": owner, "principal": owner, "branch": scope, "role": "reader"}
+        if group == "evidence":
+            if row.get("source_type") in OPERATIONAL_SOURCE_TYPES or row.get("modality", "text") != "text":
                 continue
-            if row.get("source_type") == "learning_tool_result" or not row.get("content"):
-                continue
-            if not may_embed_item(
-                sensitivity=int(row.get("sensitivity", 0)),
-                access_policy=row.get("access_policy") or {},
-                erased=False,
-            ):
-                continue
-            targets["evidence"].append(
-                {"id": row["cid"], "branch": row.get("branch", "main"), "text": row["content"]}
-            )
+            partition = _source_partition(engine, row, filt)
+            text = row.get("content")
+        else:
+            partition = _projection_partition(engine, filt, row, direct_citations(row))
+            text = _target_text(group, row)
+            if group == "preferences":
+                category = str(row.get("category") or "").strip()
+                if category:
+                    text = f"{category}: {text}".strip()
+            elif group == "knowledge_pages":
+                maintenance = row.get("maintenance") or {}
+                if maintenance.get("schema") == SCHEMA:
+                    text = automatic_page_embedding_text(row.get("title"), maintenance.get("claims") or [])
+        if partition != "none" and text:
+            key = row.get("cid") or row.get("id") or row.get("observation_id") or row["page_id"]
+            targets[group].append({"id": key, "branch": scope, "text": text, "partition": partition})
     return targets
 
 
@@ -811,10 +725,19 @@ def reembed_store(
         for row in targets["evidence"]
     }
     step = max(1, int(batch_size))
+    local = isinstance(provider, (DeterministicTestBackend, SentenceTransformerLocalBackend, OnnxCoreMLLocalBackend))
+    sensitive = getattr(provider, "embed_sensitive", None)
+    if not local and not callable(sensitive) and any(
+        row["partition"] != "public" for rows in targets.values() for row in rows
+    ):
+        raise ValueError("This migration requires a provider with sensitive embedding support")
     for table, rows in targets.items():
         paired: list[tuple[dict[str, Any], list[float]]] = []
-        for start in range(0, len(rows), step):
-            chunk = rows[start : start + step]
+        if not local:
+            paired.extend((row, _fit_and_normalize(sensitive(row["text"]), target_space.dims))
+                          for row in rows if row["partition"] != "public")
+        public = (row for row in rows if local or row["partition"] == "public")
+        for chunk in batched(public, step):
             texts = [row["text"] for row in chunk]
             if hasattr(provider, "embed_many"):
                 vectors = provider.embed_many(texts)
@@ -835,49 +758,18 @@ def reembed_store(
             raise RuntimeError("Embeddable records changed during vector computation; retry the migration")
         # Phase 2: persist all vectors and clear stale SQLite embedding_cache.
         embedded_counts = {table: 0 for table in targets}
-        for row, vec in computed["evidence"]:
-            ok = engine.set_evidence_embedding(
-                tenant_id, row["id"], vec, row["branch"], source=target_space.model, only_if_missing=False
-            )
-            if not ok:
-                raise RuntimeError("An evidence record became unavailable during re-embedding")
-            embedded_counts["evidence"] += 1
+        from mnemosyne._engine_custody import _EMBEDDING_KINDS
 
-        if hasattr(engine, "set_assertion_embedding"):
-            for row, vec in computed["assertions"]:
-                if engine.set_assertion_embedding(
-                    tenant_id, row["id"], vec, row["branch"], source=target_space.model, only_if_missing=False
+        for table, pairs in computed.items():
+            kind = _EMBEDDING_KINDS[table]
+            setter = getattr(engine, f"set_{kind}_embedding", None)
+            for row, vec in pairs:
+                kwargs = {} if table == "preferences" else {"branch": row["branch"]}
+                if setter is None or not setter(
+                    tenant_id, row["id"], vec, source=target_space.model, only_if_missing=False, **kwargs,
                 ):
-                    embedded_counts["assertions"] += 1
-                else:
-                    raise RuntimeError("A assertions record became unavailable during re-embedding")
-
-        if hasattr(engine, "set_observation_embedding"):
-            for row, vec in computed["observations"]:
-                if engine.set_observation_embedding(
-                    tenant_id, row["id"], vec, row["branch"], source=target_space.model, only_if_missing=False
-                ):
-                    embedded_counts["observations"] += 1
-                else:
-                    raise RuntimeError("A observations record became unavailable during re-embedding")
-
-        if hasattr(engine, "set_preference_embedding"):
-            for row, vec in computed["preferences"]:
-                if engine.set_preference_embedding(
-                    tenant_id, row["id"], vec, source=target_space.model, only_if_missing=False
-                ):
-                    embedded_counts["preferences"] += 1
-                else:
-                    raise RuntimeError("A preferences record became unavailable during re-embedding")
-
-        if hasattr(engine, "set_knowledge_page_embedding"):
-            for row, vec in computed["knowledge_pages"]:
-                if engine.set_knowledge_page_embedding(
-                    tenant_id, row["id"], vec, row["branch"], source=target_space.model, only_if_missing=False
-                ):
-                    embedded_counts["knowledge_pages"] += 1
-                else:
-                    raise RuntimeError("A knowledge_pages record became unavailable during re-embedding")
+                    raise RuntimeError(f"A record in {table} became unavailable during re-embedding")
+                embedded_counts[table] += 1
 
         if batch_conn is not None:
             batch_conn.execute("DELETE FROM embedding_cache WHERE tenant_id = ?", (tenant_id,))

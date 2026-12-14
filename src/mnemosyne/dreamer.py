@@ -11,10 +11,10 @@ from __future__ import annotations
 import hashlib
 import math
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
-from .models import Evidence
+from .models import Evidence, record_dict
 from .text import tokenize
 
 
@@ -41,9 +41,7 @@ class DreamCandidate:
         return self.content
 
     def to_dict(self) -> dict[str, Any]:
-        data = asdict(self)
-        data["source_evidence_cids"] = list(self.source_evidence_cids)
-        return data
+        return record_dict(self, source_evidence_cids=list(self.source_evidence_cids))
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,9 +67,7 @@ class DreamReport:
         return self.candidates[index]
 
     def to_dict(self) -> dict[str, Any]:
-        data = asdict(self)
-        data["candidates"] = [candidate.to_dict() for candidate in self.candidates]
-        return data
+        return record_dict(self, candidates=[candidate.to_dict() for candidate in self.candidates])
 
 
 _NEGATION_TOKENS = frozenset(

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
 
 from mnemosyne.belief import AGM_OPERATIONS, BeliefRevisionCore, agm_operation
 from mnemosyne.engine import LocalMemoryEngine
@@ -189,3 +192,94 @@ def test_contraction_retains_unrelated_belief_consistency() -> None:
     }
     assert statuses[keep.assertion_id] == "active"
     assert statuses[drop.assertion_id] == "retracted"
+
+
+def test_derivation_reports_and_audits_its_actual_dependencies():
+    engine = LocalMemoryEngine()
+    core = BeliefRevisionCore(engine)
+    root = core.revise(_assertion("party", "venue", "lighthouse")).assertion_id
+    core.contract(TENANT, root)
+    child = core.add_derived_belief(_assertion("party", "access", "stairs"), [root])
+    label = core.atms_label(TENANT, child.assertion_id)
+    assert child.atms_by_assertion_id[child.assertion_id] == label == "out"
+    receipt, = (row for row in engine.audit_log if row["target_id"] == child.justification_id)
+    assert receipt["diff"]["dependencies"] == [root]
+
+
+def test_one_revision_publishes_one_complete_snapshot(tmp_path, monkeypatch):
+    store = tmp_path / "beliefs.json"
+    published = []
+    replace = Path.replace
+
+    def publish(path, target):
+        if target == store:
+            published.append(path.read_bytes())
+        return replace(path, target)
+
+    monkeypatch.setattr(Path, "replace", publish)
+    with LocalMemoryEngine(store_path=store) as engine:
+        core = BeliefRevisionCore(engine)
+        root = core.revise(_assertion("party", "venue", "lighthouse"))
+        published.clear()
+        child = core.add_derived_belief(_assertion("party", "access", "stairs"), [root.assertion_id])
+        assert published == [store.read_bytes()]
+    with LocalMemoryEngine(store_path=store) as reader:
+        key = reader._branch_key(TENANT, "main", child.assertion_id)
+        assert reader.assertions[key].justification_id == child.justification_id
+        assert reader.justifications[child.justification_id].dependency_ids == [root.assertion_id]
+
+
+@pytest.mark.parametrize("fault", ["support", "publish", "contract"])
+def test_interrupted_revision_is_invisible_and_retryable(tmp_path, monkeypatch, fault):
+    store = tmp_path / "beliefs.json"
+    with LocalMemoryEngine(store_path=store) as engine:
+        core = BeliefRevisionCore(engine)
+        root = core.revise(_assertion("party", "venue", "lighthouse"))
+        original, disk = engine.export_tenant(TENANT), store.read_bytes()
+        corrected = _assertion("party", "venue", "hotel", valid_from=datetime(2026, 3, 1, tzinfo=UTC))
+
+        def apply():
+            if fault == "contract":
+                return core.contract(TENANT, root.assertion_id)
+            return core.revise(corrected)
+
+        def fail(*args, **kwargs):
+            raise OSError("interrupted write")
+
+        with monkeypatch.context() as patch:
+            if fault == "support":
+                patch.setattr(engine, "add_justification", fail)
+            else:
+                patch.setattr(Path, "replace", fail)
+            with pytest.raises(OSError, match="interrupted write"):
+                apply()
+        assert store.read_bytes() == disk
+        assert engine.export_tenant(TENANT) == original
+        assert apply().operation == ("CONTRACTION" if fault == "contract" else "SUPERSEDE")
+        assert core.atms_label(TENANT, root.assertion_id) == "out"
+    with LocalMemoryEngine(store_path=store) as reader:
+        assert BeliefRevisionCore(reader).atms_label(TENANT, root.assertion_id) == "out"
+
+
+def test_chain_retraction_visits_each_reachable_assertion_once(monkeypatch):
+    from mnemosyne.branch_index import BranchIndexedStore
+
+    engine = LocalMemoryEngine()
+    core = BeliefRevisionCore(engine)
+    chain = [core.revise(_assertion("source", "says", "day")).assertion_id]
+    for i in range(72):
+        step = core.add_derived_belief(_assertion(str(i), "says", "day"), chain[-1:])
+        chain.append(step.assertion_id)
+    visited = 0
+    items = BranchIndexedStore.items
+
+    def count_rows(store):
+        nonlocal visited
+        for row in items(store):
+            if store is engine.assertions:
+                visited += 1
+            yield row
+
+    monkeypatch.setattr(BranchIndexedStore, "items", count_rows)
+    assert core.cascade_invalidate(TENANT, chain[0], branch="main") == chain
+    assert visited <= 2 * len(chain)

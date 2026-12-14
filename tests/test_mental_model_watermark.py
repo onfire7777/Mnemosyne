@@ -227,3 +227,38 @@ def test_clear_watermark_cache_invalidates_snapshot_cache(engine, monkeypatch):
     # Next read must re-export
     service.get(CTX, mid)
     assert export_counts["count"] == 1, "Clearing watermark cache must force a fresh snapshot export"
+
+
+def test_source_correction_without_a_tracking_trigger_cannot_reuse_a_cached_answer(tmp_path):
+    with SqliteEngine(tmp_path) as engine:
+        service, mid, _ = setup_ready_model(engine)
+        assert service.get(CTX, mid)["answer"] == "Friday"
+        conn = engine._connect("t")
+        conn.execute("DROP TRIGGER memory_source_evidence_insert")
+        add_evidence(engine, "Correction: Project Zephyr launches Tuesday.")
+        result = service.get(CTX, mid)
+        assert result["stale"] and not result["answer"] and not result["claims"]
+
+
+def test_public_watermark_never_counts_the_full_memory_store(tmp_path):
+    from tests.records import trace_sql
+    with SqliteEngine(tmp_path) as engine:
+        service, mid, _ = setup_ready_model(engine)
+        with trace_sql(engine, "t") as statements:
+            before = service.mutation_watermark(CTX)
+        assert before == service.mutation_watermark(CTX)
+        service.update(CTX, mid, name="Revised")
+        assert before != service.mutation_watermark(CTX)
+        assert "count(*)" not in " ".join(statements).lower()
+
+
+def test_repairing_source_tracking_cannot_justify_an_answer_across_an_unobserved_change(tmp_path):
+    with SqliteEngine(tmp_path) as engine:
+        service, mid, _ = setup_ready_model(engine)
+        conn = engine._connect("t")
+        conn.execute("DROP TRIGGER memory_source_evidence_insert")
+        add_evidence(engine, "Correction: Project Zephyr launches Tuesday.")
+    with SqliteEngine(tmp_path) as reopened:
+        add_evidence(reopened, "Zebras roam the savannah.")
+        current = MentalModelService(reopened).get(CTX, mid)
+        assert current["stale"] and not current["answer"]

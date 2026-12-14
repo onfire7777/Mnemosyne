@@ -93,6 +93,48 @@ def test_a_question_inside_a_task_prompt_is_ranked_on_its_own(tools):
     assert _question_focus_queries("The beagle Miso is a rescue dog. Why?") == []
 
 
+@pytest.mark.parametrize("prompt, distractor, answer", [
+    ("You suggested the Northwind build. What was the release date?",
+     "The release date for Atlas was June 1.", "The release date for the Northwind build was July 2."),
+    ("I remember you told me to dilute the blue ink with water before painting. "
+     "Can you remind me what the recommended ratio is?",
+     "The recommended ratio for compost to leaves is two to one.",
+     "I recommended a ratio of one part blue ink to two parts water for painting."),
+], ids=["release", "ratio"])
+def test_followup_cannot_borrow_an_answer_from_an_unrelated_topic(engine, prompt, distractor, answer):
+    from uuid import uuid4
+
+    from tests.records import seed_evidence
+
+    tenant = "recap-" + uuid4().hex
+    seed_evidence(engine, tenant, "u", distractor)
+    unsupported = engine.retrieve(prompt, tenant, record_access=False)
+    assert unsupported.abstained and unsupported.confidence < 0.1
+    confirmed = seed_evidence(engine, tenant, "u", answer)
+    grounded = engine.retrieve(prompt, tenant, record_access=False)
+    assert not grounded.abstained and grounded.hits[0].id == confirmed
+
+
+def test_followup_topic_and_attribute_must_be_related():
+    engine = LocalMemoryEngine()
+    _append(engine, "I installed the Northwind build yesterday.")
+    _append(engine, "The release date for Atlas was June 1.")
+    result = engine.retrieve("You suggested the Northwind build. What was the release date?", "t")
+    assert result.abstained and result.confidence < 0.1
+
+
+def test_one_result_limit_keeps_the_evidence_supporting_the_answer():
+    from tests.records import seed_evidence
+
+    engine = LocalMemoryEngine(policy=OperatingPolicy(top_k=1))
+    question = "What is my favorite colour?"
+    seed_evidence(engine, "t", "u", question)
+    manager = seed_evidence(engine, "t", "u", "My manager is Priya.")
+    result = engine.retrieve(f"{question} Who is my manager?", "t", record_access=False)
+    assert not result.abstained and [h.id for h in result.hits] == [manager]
+    assert result.explain["read_marks"] == {"assertions": 0, "evidence": 0}
+
+
 def test_a_record_naming_another_date_still_counts_for_the_day_it_was_made():
     engine = LocalMemoryEngine()
     day = datetime(2026, 11, 24, 15, tzinfo=UTC)

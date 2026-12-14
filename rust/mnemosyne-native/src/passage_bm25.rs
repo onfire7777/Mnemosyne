@@ -710,8 +710,7 @@ fn read_bytes<'a>(cur: &mut Cursor<&'a [u8]>, n: usize) -> PyResult<&'a [u8]> {
 }
 
 fn read_u32(cur: &mut Cursor<&[u8]>) -> PyResult<u32> {
-    let b = read_bytes(cur, 4)?;
-    Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    Ok(word(read_bytes(cur, 4)?))
 }
 
 fn read_u64(cur: &mut Cursor<&[u8]>) -> PyResult<u64> {
@@ -729,44 +728,93 @@ fn read_str(cur: &mut Cursor<&[u8]>) -> PyResult<String> {
         .map_err(|_| PyValueError::new_err("invalid utf-8 in passage sidecar"))
 }
 
-fn read_postings2(cur: &mut Cursor<&[u8]>) -> PyResult<HashMap<String, Vec<(u32, u32)>>> {
-    let count = read_u32(cur)? as usize;
+// Check that even the smallest possible records fit before reserving space.
+fn read_count(cur: &mut Cursor<&[u8]>, width: usize) -> PyResult<usize> {
+    let n = read_u32(cur)? as usize;
+    if n > (cur.get_ref().len() - cur.position() as usize) / width {
+        return Err(PyValueError::new_err("truncated passage sidecar"));
+    }
+    Ok(n)
+}
+
+fn read_many<T>(n: usize, mut read: impl FnMut() -> PyResult<T>) -> PyResult<Vec<T>> {
+    let mut items = Vec::with_capacity(n);
+    for _ in 0..n {
+        items.push(read()?);
+    }
+    Ok(items)
+}
+
+// A list has a fixed stride. Check the byte span once, then decode its records.
+fn read_postings<T>(
+    cur: &mut Cursor<&[u8]>,
+    width: usize,
+    read: impl Fn(&[u8]) -> PyResult<T>,
+) -> PyResult<HashMap<String, Vec<T>>> {
+    let count = read_count(cur, 8)?;
     let mut map = HashMap::with_capacity(count);
     for _ in 0..count {
         let term = read_str(cur)?;
-        let n = read_u32(cur)? as usize;
+        let n = read_count(cur, width)?;
+        let bytes = read_bytes(cur, n * width)?;
         let mut list = Vec::with_capacity(n);
-        for _ in 0..n {
-            let a = read_u32(cur)?;
-            let b = read_u32(cur)?;
-            list.push((a, b));
+        for record in bytes.chunks_exact(width) {
+            list.push(read(record)?);
         }
-        map.insert(term, list);
+        if map.insert(term, list).is_some() {
+            return Err(PyValueError::new_err("duplicate passage term"));
+        }
     }
     Ok(map)
 }
 
-fn read_postings3(cur: &mut Cursor<&[u8]>) -> PyResult<HashMap<String, Vec<(u32, u32, u32)>>> {
-    let count = read_u32(cur)? as usize;
-    let mut map = HashMap::with_capacity(count);
-    for _ in 0..count {
-        let term = read_str(cur)?;
-        let n = read_u32(cur)? as usize;
-        let mut list = Vec::with_capacity(n);
-        for _ in 0..n {
-            let a = read_u32(cur)?;
-            let b = read_u32(cur)?;
-            let c = read_u32(cur)?;
-            list.push((a, b, c));
-        }
-        map.insert(term, list);
+fn word(b: &[u8]) -> u32 {
+    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+
+fn read_index(b: &[u8], len: usize) -> PyResult<u32> {
+    let i = word(b);
+    if i as usize >= len {
+        return Err(PyValueError::new_err("invalid passage index"));
     }
-    Ok(map)
+    Ok(i)
 }
 
 // ---------------------------------------------------------------------------
 // PyClass: NativePassageIndex
 // ---------------------------------------------------------------------------
+
+fn idf(n: usize, df: usize) -> f64 {
+    (1.0 + (n as f64 - df as f64 + 0.5) / (df as f64 + 0.5)).ln()
+}
+
+fn bm25(factor: f64, count: u32, length: u32, avg: f64) -> f64 {
+    let c = count as f64;
+    let norm = 1.2 * (0.25 + 0.75 * length as f64 / avg);
+    factor * c * 2.2 / (c + norm)
+}
+
+#[derive(Default)]
+struct Scores {
+    session: f64,
+    best: [Option<(u32, f64)>; 2],
+}
+
+// A common term touches enough documents to pay for direct indexing. A rare
+// term should not allocate or scan a corpus-sized array for two matches.
+enum Matches {
+    Dense(Vec<Option<Scores>>),
+    Sparse(HashMap<usize, Scores>),
+}
+
+impl Matches {
+    fn get(&mut self, i: usize) -> &mut Scores {
+        match self {
+            Self::Dense(rows) => rows[i].get_or_insert_default(),
+            Self::Sparse(rows) => rows.entry(i).or_default(),
+        }
+    }
+}
 
 #[pyclass]
 pub struct NativePassageIndex {
@@ -794,6 +842,20 @@ pub struct NativePassageIndex {
 }
 
 impl NativePassageIndex {
+    fn matches_texts(&self, texts: &[String]) -> bool {
+        if texts.len() < 32 {
+            texts
+                .iter()
+                .zip(&self.doc_digests)
+                .all(|(t, d)| digest_text(t) == *d)
+        } else {
+            texts
+                .par_iter()
+                .zip(&self.doc_digests)
+                .all(|(t, d)| digest_text(t) == *d)
+        }
+    }
+
     fn append_doc_indexed(&mut self, doc_idx: u32, session_id: String, doc: DocIndexed) {
         self.session_ids.push(session_id);
         self.doc_digests.push(doc.digest);
@@ -812,7 +874,10 @@ impl NativePassageIndex {
             self.postings.entry(term).or_default().push((doc_idx, cnt));
         }
         for (st, cnt) in doc.stems {
-            self.stem_postings.entry(st).or_default().push((doc_idx, cnt));
+            self.stem_postings
+                .entry(st)
+                .or_default()
+                .push((doc_idx, cnt));
         }
         for (st, cnt) in doc.user_stems {
             self.user_stem_postings
@@ -850,80 +915,81 @@ impl NativePassageIndex {
     fn average_length(&self) -> f64 {
         let n = self.lengths.len().max(1) as f64;
         let avg = (self.total_length as f64) / n;
-        if avg == 0.0 { 1.0 } else { avg }
+        if avg == 0.0 {
+            1.0
+        } else {
+            avg
+        }
     }
 
     #[inline]
     fn average_user_length(&self) -> f64 {
         let n = self.lengths.len().max(1) as f64;
         let avg = (self.total_user_length as f64) / n;
-        if avg == 0.0 { 1.0 } else { avg }
+        if avg == 0.0 {
+            1.0
+        } else {
+            avg
+        }
     }
 
     #[inline]
     fn average_round_length(&self) -> f64 {
         let n = self.total_rounds.max(1) as f64;
         let avg = (self.total_round_length as f64) / n;
-        if avg == 0.0 { 60.0 } else { avg }
+        if avg == 0.0 {
+            60.0
+        } else {
+            avg
+        }
     }
 
     #[inline]
     fn average_turn_length(&self) -> f64 {
         let n = self.total_turns.max(1) as f64;
         let avg = (self.total_turn_length as f64) / n;
-        if avg == 0.0 { 25.0 } else { avg }
+        if avg == 0.0 {
+            25.0
+        } else {
+            avg
+        }
     }
 
-    fn compute_session_scores(
+    fn score_sessions(
         &self,
-        expanded_counts: &[(String, f64)],
-        stem_expanded: &[(String, f64)],
-    ) -> HashMap<usize, f64> {
-        let n_texts = self.lengths.len();
-        if n_texts == 0 {
-            return HashMap::new();
-        }
-        let n_f = n_texts as f64;
-        let avg_len = self.average_length();
-        let avg_u_len = self.average_user_length();
-        let mut scores: HashMap<usize, f64> = HashMap::new();
-
-        for (term, query_count) in expanded_counts {
-            if let Some(postings) = self.postings.get(term) {
-                let df = postings.len() as f64;
-                let idf = (1.0 + (n_f - df + 0.5) / (df + 0.5)).ln();
-                for &(idx, count) in postings {
-                    let c = count as f64;
-                    let norm = 1.2 * (0.25 + 0.75 * (self.lengths[idx as usize] as f64) / avg_len);
-                    *scores.entry(idx as usize).or_insert(0.0) +=
-                        0.30 * query_count * idf * c * 2.2 / (c + norm);
+        terms: &[(String, f64)],
+        stems: &[(String, f64)],
+        mut record: impl FnMut(usize, f64),
+    ) {
+        let mut add =
+            |entries: Option<&Vec<(u32, u32)>>, weight: f64, lengths: &[u32], avg: f64| {
+                if let Some(entries) = entries {
+                    let factor = weight * idf(lengths.len(), entries.len());
+                    for &(doc, count) in entries {
+                        let i = doc as usize;
+                        record(i, bm25(factor, count, lengths[i], avg));
+                    }
                 }
-            }
+            };
+        let avg = self.average_length();
+        let user_avg = self.average_user_length();
+        for (term, count) in terms {
+            add(self.postings.get(term), 0.30 * count, &self.lengths, avg);
         }
-        for (st, query_count) in stem_expanded {
-            if let Some(postings) = self.stem_postings.get(st) {
-                let df = postings.len() as f64;
-                let idf = (1.0 + (n_f - df + 0.5) / (df + 0.5)).ln();
-                for &(idx, count) in postings {
-                    let c = count as f64;
-                    let norm = 1.2 * (0.25 + 0.75 * (self.lengths[idx as usize] as f64) / avg_len);
-                    *scores.entry(idx as usize).or_insert(0.0) +=
-                        0.20 * query_count * idf * c * 2.2 / (c + norm);
-                }
-            }
-            if let Some(u_postings) = self.user_stem_postings.get(st) {
-                let df = u_postings.len() as f64;
-                let u_idf = (1.0 + (n_f - df + 0.5) / (df + 0.5)).ln();
-                for &(idx, count) in u_postings {
-                    let c = count as f64;
-                    let u_norm =
-                        1.2 * (0.25 + 0.75 * (self.user_lengths[idx as usize] as f64) / avg_u_len);
-                    *scores.entry(idx as usize).or_insert(0.0) +=
-                        0.75 * query_count * u_idf * c * 2.2 / (c + u_norm);
-                }
-            }
+        for (stem, count) in stems {
+            add(
+                self.stem_postings.get(stem),
+                0.20 * count,
+                &self.lengths,
+                avg,
+            );
+            add(
+                self.user_stem_postings.get(stem),
+                0.75 * count,
+                &self.user_lengths,
+                user_avg,
+            );
         }
-        scores
     }
 }
 
@@ -996,7 +1062,7 @@ impl NativePassageIndex {
                 docs.iter_mut().for_each(|d| d.apply_stems(stem_map));
             }
         });
-        for (i, (sid, doc)) in session_ids.into_iter().zip(docs.into_iter()).enumerate() {
+        for (i, (sid, doc)) in session_ids.into_iter().zip(docs).enumerate() {
             index.append_doc_indexed(i as u32, sid, doc);
         }
         Ok(index)
@@ -1096,20 +1162,7 @@ impl NativePassageIndex {
         if session_ids != self.session_ids {
             return false;
         }
-        let n = texts.len();
-        py.detach(|| {
-            if n >= 32 {
-                texts
-                    .par_iter()
-                    .zip(self.doc_digests.par_iter())
-                    .all(|(t, d)| digest_text(t) == *d)
-            } else {
-                texts
-                    .iter()
-                    .zip(self.doc_digests.iter())
-                    .all(|(t, d)| digest_text(t) == *d)
-            }
-        })
+        py.detach(|| self.matches_texts(&texts))
     }
 
     /// Parallel check that `self` is an exact prefix of `(session_ids, texts)` for incremental append.
@@ -1126,19 +1179,7 @@ impl NativePassageIndex {
         if session_ids[..n] != self.session_ids[..] {
             return false;
         }
-        py.detach(|| {
-            if n >= 32 {
-                texts[..n]
-                    .par_iter()
-                    .zip(self.doc_digests.par_iter())
-                    .all(|(t, d)| digest_text(t) == *d)
-            } else {
-                texts[..n]
-                    .iter()
-                    .zip(self.doc_digests.iter())
-                    .all(|(t, d)| digest_text(t) == *d)
-            }
-        })
+        py.detach(|| self.matches_texts(&texts[..n]))
     }
 
     pub fn score_docs(
@@ -1147,7 +1188,13 @@ impl NativePassageIndex {
         expanded_counts: Vec<(String, f64)>,
         stem_expanded: Vec<(String, f64)>,
     ) -> HashMap<usize, f64> {
-        py.detach(|| self.compute_session_scores(&expanded_counts, &stem_expanded))
+        py.detach(|| {
+            let mut scores = HashMap::new();
+            self.score_sessions(&expanded_counts, &stem_expanded, |i, score| {
+                *scores.entry(i).or_default() += score;
+            });
+            scores
+        })
     }
 
     /// Return `(doc_idx, fused_score, session_score, max_round_score, best_round_idx, max_turn_score, best_turn_idx)`
@@ -1161,134 +1208,89 @@ impl NativePassageIndex {
         beta: f64,
     ) -> Vec<(usize, f64, f64, f64, usize, f64, usize)> {
         py.detach(|| {
-            let n_texts = self.lengths.len();
-            if n_texts == 0 {
-                return Vec::new();
-            }
-            let n_f = n_texts as f64;
-            let session_scores = self.compute_session_scores(&expanded_counts, &stem_expanded);
+            let n = self.lengths.len();
+            let capacity = stem_expanded
+                .iter()
+                .filter_map(|(stem, _)| self.stem_postings.get(stem).map(Vec::len))
+                .max()
+                .unwrap_or(0);
+            let mut docs = if capacity > n / 3 {
+                Matches::Dense((0..n).map(|_| None).collect())
+            } else {
+                Matches::Sparse(HashMap::with_capacity(capacity))
+            };
+            self.score_sessions(&expanded_counts, &stem_expanded, |i, score| {
+                docs.get(i).session += score;
+            });
 
-            let avg_round_len = self.average_round_length();
-            let avg_turn_len = self.average_turn_length();
-
-            let mut round_scores: HashMap<usize, HashMap<usize, f64>> = HashMap::new();
-            let mut turn_scores: HashMap<usize, HashMap<usize, f64>> = HashMap::new();
-
-            for (term, query_count) in &expanded_counts {
-                let doc_df = self.postings.get(term).map_or(0, |v| v.len()) as f64;
-                let idf = (1.0 + (n_f - doc_df + 0.5) / (doc_df + 0.5)).ln();
-                if let Some(postings) = self.round_postings.get(term) {
-                    for &(sess_idx, r_idx, count) in postings {
-                        let si = sess_idx as usize;
-                        let ri = r_idx as usize;
-                        let r_len = self
-                            .round_lengths
-                            .get(si)
-                            .and_then(|v| v.get(ri))
-                            .map_or(avg_round_len, |&l| l as f64);
-                        let norm = 1.2 * (0.25 + 0.75 * r_len / avg_round_len);
-                        let c = count as f64;
-                        *round_scores.entry(si).or_default().entry(ri).or_insert(0.0) +=
-                            0.35 * query_count * idf * c * 2.2 / (c + norm);
-                    }
-                }
-                if let Some(postings) = self.turn_postings.get(term) {
-                    for &(sess_idx, t_idx, count) in postings {
-                        let si = sess_idx as usize;
-                        let ti = t_idx as usize;
-                        let tn_len = self
-                            .turn_lengths
-                            .get(si)
-                            .and_then(|v| v.get(ti))
-                            .map_or(avg_turn_len, |&l| l as f64);
-                        let norm = 1.2 * (0.25 + 0.75 * tn_len / avg_turn_len);
-                        let c = count as f64;
-                        *turn_scores.entry(si).or_default().entry(ti).or_insert(0.0) +=
-                            0.35 * query_count * idf * c * 2.2 / (c + norm);
-                    }
-                }
-            }
-
-            for (st, query_count) in &stem_expanded {
-                let doc_df = self.stem_postings.get(st).map_or(0, |v| v.len()) as f64;
-                let idf = (1.0 + (n_f - doc_df + 0.5) / (doc_df + 0.5)).ln();
-                if let Some(s_postings) = self.round_stem_postings.get(st) {
-                    for &(sess_idx, r_idx, count) in s_postings {
-                        let si = sess_idx as usize;
-                        let ri = r_idx as usize;
-                        let r_len = self
-                            .round_lengths
-                            .get(si)
-                            .and_then(|v| v.get(ri))
-                            .map_or(avg_round_len, |&l| l as f64);
-                        let norm = 1.2 * (0.25 + 0.75 * r_len / avg_round_len);
-                        let c = count as f64;
-                        *round_scores.entry(si).or_default().entry(ri).or_insert(0.0) +=
-                            0.65 * query_count * idf * c * 2.2 / (c + norm);
-                    }
-                }
-                if let Some(s_postings) = self.turn_stem_postings.get(st) {
-                    for &(sess_idx, t_idx, count) in s_postings {
-                        let si = sess_idx as usize;
-                        let ti = t_idx as usize;
-                        let tn_len = self
-                            .turn_lengths
-                            .get(si)
-                            .and_then(|v| v.get(ti))
-                            .map_or(avg_turn_len, |&l| l as f64);
-                        let norm = 1.2 * (0.25 + 0.75 * tn_len / avg_turn_len);
-                        let c = count as f64;
-                        *turn_scores.entry(si).or_default().entry(ti).or_insert(0.0) +=
-                            0.65 * query_count * idf * c * 2.2 / (c + norm);
-                    }
-                }
-            }
-
-            // Collect union of touched doc indices deterministically.
-            let mut active: Vec<usize> = session_scores
-                .keys()
-                .chain(round_scores.keys())
-                .chain(turn_scores.keys())
-                .copied()
-                .collect();
-            active.sort_unstable();
-            active.dedup();
-
-            let mut out = Vec::with_capacity(active.len());
-            for si in active {
-                let sess_sc = session_scores.get(&si).copied().unwrap_or(0.0);
-                let (max_r_sc, best_r_idx) = match round_scores.get(&si) {
-                    Some(rmap) if !rmap.is_empty() => {
-                        let mut best_i = 0usize;
-                        let mut best_v = f64::NEG_INFINITY;
-                        for (&ri, &v) in rmap {
-                            if v > best_v || (v == best_v && ri < best_i) {
-                                best_v = v;
-                                best_i = ri;
+            // Keep the first matching part inline. Only additional matches in the same
+            // session need a separate accumulator, shared across the entire batch.
+            let mut extra: HashMap<(u32, u32), f64> = HashMap::new();
+            for (grain, exact, stemmed, lengths, avg) in [
+                (
+                    0,
+                    &self.round_postings,
+                    &self.round_stem_postings,
+                    &self.round_lengths,
+                    self.average_round_length(),
+                ),
+                (
+                    1,
+                    &self.turn_postings,
+                    &self.turn_stem_postings,
+                    &self.turn_lengths,
+                    self.average_turn_length(),
+                ),
+            ] {
+                for (weight, query, corpus, parts) in [
+                    (0.35, &expanded_counts, &self.postings, exact),
+                    (0.65, &stem_expanded, &self.stem_postings, stemmed),
+                ] {
+                    for (term, count) in query {
+                        let Some(entries) = parts.get(term) else {
+                            continue;
+                        };
+                        let factor = weight * count * idf(n, corpus.get(term).map_or(0, Vec::len));
+                        for &(doc, pos, count) in entries {
+                            let i = doc as usize;
+                            let value = bm25(factor, count, lengths[i][pos as usize], avg);
+                            let slot = &mut docs.get(i).best[grain];
+                            let (first, score) = slot.get_or_insert((pos, 0.0));
+                            if pos == *first {
+                                *score += value;
+                            } else {
+                                *extra.entry((doc, pos)).or_default() += value;
                             }
                         }
-                        (best_v, best_i)
                     }
-                    _ => (0.0, 0),
-                };
-                let (max_t_sc, best_t_idx) = match turn_scores.get(&si) {
-                    Some(tmap) if !tmap.is_empty() => {
-                        let mut best_i = 0usize;
-                        let mut best_v = f64::NEG_INFINITY;
-                        for (&ti, &v) in tmap {
-                            if v > best_v || (v == best_v && ti < best_i) {
-                                best_v = v;
-                                best_i = ti;
-                            }
+                }
+                for ((doc, pos), score) in extra.drain() {
+                    let best = &mut docs.get(doc as usize).best[grain];
+                    if let Some((i, value)) = *best {
+                        if score > value || (score == value && pos < i) {
+                            *best = Some((pos, score));
                         }
-                        (best_v, best_i)
                     }
-                    _ => (0.0, 0),
-                };
-                let fused = sess_sc + alpha * max_r_sc + beta * max_t_sc;
-                out.push((si, fused, sess_sc, max_r_sc, best_r_idx, max_t_sc, best_t_idx));
+                }
             }
-            out
+            let row = |(i, Scores { session, best })| {
+                let (ri, r) = best[0].unwrap_or_default();
+                let (ti, t) = best[1].unwrap_or_default();
+                let fused = session + alpha * r + beta * t;
+                (i, fused, session, r, ri as usize, t, ti as usize)
+            };
+            match docs {
+                Matches::Dense(rows) => rows
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| s.map(|v| row((i, v))))
+                    .collect(),
+                Matches::Sparse(rows) => {
+                    let mut out: Vec<_> = rows.into_iter().map(row).collect();
+                    out.sort_unstable_by_key(|r| r.0);
+                    out
+                }
+            }
         })
     }
 
@@ -1382,7 +1384,7 @@ impl NativePassageIndex {
                     "unsupported passage sidecar version: {version}"
                 )));
             }
-            let n = read_u32(&mut cur)? as usize;
+            let n = read_count(&mut cur, 36)?;
             let total_length = read_u64(&mut cur)?;
             let total_user_length = read_u64(&mut cur)?;
             let total_round_length = read_u64(&mut cur)?;
@@ -1390,50 +1392,41 @@ impl NativePassageIndex {
             let total_turn_length = read_u64(&mut cur)?;
             let total_turns = read_u64(&mut cur)?;
 
-            let mut session_ids = Vec::with_capacity(n);
-            for _ in 0..n {
-                session_ids.push(read_str(&mut cur)?);
-            }
-            let mut doc_digests = Vec::with_capacity(n);
-            for _ in 0..n {
-                let b = read_bytes(&mut cur, 16)?;
+            let session_ids = read_many(n, || read_str(&mut cur))?;
+            let doc_digests = read_many(n, || {
                 let mut d = [0u8; 16];
-                d.copy_from_slice(b);
-                doc_digests.push(d);
-            }
-            let mut lengths = Vec::with_capacity(n);
-            for _ in 0..n {
-                lengths.push(read_u32(&mut cur)?);
-            }
-            let mut user_lengths = Vec::with_capacity(n);
-            for _ in 0..n {
-                user_lengths.push(read_u32(&mut cur)?);
-            }
-            let mut round_lengths = Vec::with_capacity(n);
-            for _ in 0..n {
-                let m = read_u32(&mut cur)? as usize;
-                let mut v = Vec::with_capacity(m);
-                for _ in 0..m {
-                    v.push(read_u32(&mut cur)?);
-                }
-                round_lengths.push(v);
-            }
-            let mut turn_lengths = Vec::with_capacity(n);
-            for _ in 0..n {
-                let m = read_u32(&mut cur)? as usize;
-                let mut v = Vec::with_capacity(m);
-                for _ in 0..m {
-                    v.push(read_u32(&mut cur)?);
-                }
-                turn_lengths.push(v);
-            }
-            let postings = read_postings2(&mut cur)?;
-            let stem_postings = read_postings2(&mut cur)?;
-            let user_stem_postings = read_postings2(&mut cur)?;
-            let round_postings = read_postings3(&mut cur)?;
-            let round_stem_postings = read_postings3(&mut cur)?;
-            let turn_postings = read_postings3(&mut cur)?;
-            let turn_stem_postings = read_postings3(&mut cur)?;
+                d.copy_from_slice(read_bytes(&mut cur, 16)?);
+                Ok(d)
+            })?;
+            let lengths = read_many(n, || read_u32(&mut cur))?;
+            let user_lengths = read_many(n, || read_u32(&mut cur))?;
+            let mut part_lengths = || {
+                read_many(n, || {
+                    read_many(read_count(&mut cur, 4)?, || read_u32(&mut cur))
+                })
+            };
+            let round_lengths = part_lengths()?;
+            let turn_lengths = part_lengths()?;
+
+            let mut docs =
+                || read_postings(&mut cur, 8, |c| Ok((read_index(c, n)?, word(&c[4..]))));
+            let postings = docs()?;
+            let stem_postings = docs()?;
+            let user_stem_postings = docs()?;
+            let mut parts = |lens: &[Vec<u32>]| {
+                read_postings(&mut cur, 12, |c| {
+                    let doc = read_index(c, n)?;
+                    Ok((
+                        doc,
+                        read_index(&c[4..], lens[doc as usize].len())?,
+                        word(&c[8..]),
+                    ))
+                })
+            };
+            let round_postings = parts(&round_lengths)?;
+            let round_stem_postings = parts(&round_lengths)?;
+            let turn_postings = parts(&turn_lengths)?;
+            let turn_stem_postings = parts(&turn_lengths)?;
 
             if (cur.position() as usize) != payload.len() {
                 return Err(PyValueError::new_err("trailing bytes in passage sidecar"));
@@ -1471,8 +1464,14 @@ mod tests {
 
     #[test]
     fn speaker_prefix_matches_dialogue() {
-        assert_eq!(match_speaker_prefix("User: Hello world"), Some((true, "Hello world")));
-        assert_eq!(match_speaker_prefix("**Assistant**: Reply"), Some((false, "Reply")));
+        assert_eq!(
+            match_speaker_prefix("User: Hello world"),
+            Some((true, "Hello world"))
+        );
+        assert_eq!(
+            match_speaker_prefix("**Assistant**: Reply"),
+            Some((false, "Reply"))
+        );
         assert_eq!(match_speaker_prefix("[Human]: Hi"), Some((true, "Hi")));
         assert_eq!(match_speaker_prefix("Plain prose line"), None);
     }
@@ -1480,14 +1479,24 @@ mod tests {
     #[test]
     fn line_blocks_pack_unpunctuated_logs() {
         let log: String = (0..120)
-            .map(|i| format!("  worker[{i}] GET /api/items/{i} status=200 latency={}ms", i * 3))
+            .map(|i| {
+                format!(
+                    "  worker[{i}] GET /api/items/{i} status=200 latency={}ms",
+                    i * 3
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n");
         let blocks = split_line_blocks(&log);
         assert!(blocks.len() > 1);
-        assert!(blocks.iter().all(|b| b.chars().count() <= LINE_BLOCK_MAX_CHARS));
+        assert!(blocks
+            .iter()
+            .all(|b| b.chars().count() <= LINE_BLOCK_MAX_CHARS));
         let lines: Vec<&str> = log.lines().map(str::trim).collect();
-        let rejoined: Vec<&str> = blocks.iter().flat_map(|b| b.lines().map(str::trim)).collect();
+        let rejoined: Vec<&str> = blocks
+            .iter()
+            .flat_map(|b| b.lines().map(str::trim))
+            .collect();
         assert_eq!(rejoined, lines);
         assert_eq!(extract_rounds_and_turns(&log).rounds.len(), blocks.len());
         assert_eq!(split_line_blocks("short\nlog"), vec!["short\nlog"]);

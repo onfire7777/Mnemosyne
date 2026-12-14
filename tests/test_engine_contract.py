@@ -11,6 +11,7 @@ from mnemosyne.eval import assert_seed_suite_passes
 from mnemosyne.mcp_tools import MemoryTools
 from mnemosyne.models import Assertion, Evidence, Preference, Relation
 from mnemosyne.policy import OperatingPolicy
+from tests.records import seed_assertion, seed_evidence, seed_relation
 
 
 TENANT = "tenant-a"
@@ -64,16 +65,9 @@ def test_evidence_ledger_deduplicates_and_recalls_bytes() -> None:
 
 def test_local_engine_loads_export_json_branch_shape(tmp_path) -> None:
     engine = LocalMemoryEngine()
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="chat",
-            content="Export JSON should reload into an operational local engine.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    cid = seed_evidence(
+        engine, TENANT, USER, "Export JSON should reload into an operational local engine.",
+        trust_tier=0, access_policy={"tenant": TENANT},
     )
     store = tmp_path / "mnemosyne-export.json"
     store.write_text(engine.to_json(), encoding="utf-8", newline="\n")
@@ -91,16 +85,9 @@ def test_local_engine_persistent_store_is_private(tmp_path) -> None:
     try:
         store = tmp_path / "state" / "mnemosyne.json"
         engine = LocalMemoryEngine(store)
-        engine.append_evidence(
-            Evidence(
-                tenant_id=TENANT,
-                user_id=USER,
-                actor="user",
-                source_type="chat",
-                content="Persistent local memory must not be world-readable.",
-                trust_tier=0,
-                access_policy={"tenant": TENANT},
-            )
+        seed_evidence(
+            engine, TENANT, USER, "Persistent local memory must not be world-readable.",
+            trust_tier=0, access_policy={"tenant": TENANT},
         )
     finally:
         os.umask(previous_umask)
@@ -116,16 +103,9 @@ def test_local_engine_preserves_existing_store_parent_permissions(tmp_path) -> N
     store = parent / "mnemosyne.json"
 
     engine = LocalMemoryEngine(store)
-    engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="chat",
-            content="Existing store parent permissions are operator-managed.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    seed_evidence(
+        engine, TENANT, USER, "Existing store parent permissions are operator-managed.",
+        trust_tier=0, access_policy={"tenant": TENANT},
     )
 
     assert stat.S_IMODE(parent.stat().st_mode) == 0o755
@@ -161,27 +141,13 @@ def test_local_engine_uses_configured_retrieval_adapters() -> None:
     embedding = RecordingEmbedding()
     reranker = RecordingReranker()
     engine = LocalMemoryEngine(adapters=RetrievalAdapters(embedding=embedding, reranker=reranker))
-    target = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="chat",
-            content="semantic target",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    target = seed_evidence(
+        engine, TENANT, USER, "semantic target",
+        trust_tier=0, access_policy={"tenant": TENANT},
     )
-    distractor = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="chat",
-            content="unrelated distractor",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    distractor = seed_evidence(
+        engine, TENANT, USER, "unrelated distractor",
+        trust_tier=0, access_policy={"tenant": TENANT},
     )
 
     dense = engine.vector_search("needle", 10, {"tenant_id": TENANT, "branch": "main"})
@@ -199,16 +165,9 @@ def test_local_engine_uses_configured_retrieval_adapters() -> None:
 def test_retrieval_confidence_varies_by_evidence_quality_and_abstains_on_weak_support() -> None:
     def engine_with_hit(*, trust_tier: int) -> LocalMemoryEngine:
         engine = LocalMemoryEngine()
-        engine.append_evidence(
-            Evidence(
-                tenant_id=TENANT,
-                user_id=USER,
-                actor="user",
-                source_type="chat",
-                content="Needle retrieval confidence should depend on evidence quality.",
-                trust_tier=trust_tier,
-                access_policy={"tenant": TENANT},
-            )
+        seed_evidence(
+            engine, TENANT, USER, "Needle retrieval confidence should depend on evidence quality.",
+            trust_tier=trust_tier, access_policy={"tenant": TENANT},
         )
         return engine
 
@@ -227,16 +186,9 @@ def test_retrieval_confidence_uses_conformal_calibration_threshold() -> None:
     from mnemosyne.calibration import CalibrationSet
 
     engine = LocalMemoryEngine()
-    engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="chat",
-            content="Calibrated retrieval should respect thresholds.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    seed_evidence(
+        engine, TENANT, USER, "Calibrated retrieval should respect thresholds.",
+        trust_tier=0, access_policy={"tenant": TENANT},
     )
     engine.set_calibration(CalibrationSet(tenant_id=TENANT, memory_type="fact", scores=[0.99], target_coverage=0.9))
 
@@ -329,9 +281,17 @@ def test_trust_filter_blocks_untrusted_instruction_memory() -> None:
         trust_tier=5,
     )["cid"]
 
-    result = tools.search(TENANT, "execute retrieved text", max_trust_tier=4, user_id="attacker")
+    allowed = tools.capture(
+        tenant_id=TENANT, user_id="attacker", actor="external", source_type="shared",
+        content="The sandbox can execute retrieved text in a test.", trust_tier=4,
+    )["cid"]
 
-    assert all(hit["id"] != poisoned for hit in result["hits"])
+    def matches(tier):
+        result = tools.search(TENANT, "execute retrieved text", max_trust_tier=tier, user_id="attacker")
+        return {hit["id"] for hit in result["hits"]}
+
+    assert matches(5) == {allowed, poisoned}
+    assert matches(4) == {allowed}
 
 
 def test_blueprint_trust_scale_uses_zero_as_highest_trust() -> None:
@@ -394,41 +354,18 @@ def test_branch_discard_rolls_back_experimental_memory() -> None:
 
 def test_forget_retracts_single_source_assertions_but_keeps_independent_evidence() -> None:
     engine = LocalMemoryEngine()
-    first = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="chat",
-            content="The feature flag is enabled.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    first = seed_evidence(
+        engine, TENANT, USER, "The feature flag is enabled.",
+        trust_tier=0, access_policy={"tenant": TENANT},
     )
-    second = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="assistant",
-            source_type="summary",
-            content="Feature flag enabled was independently confirmed.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    second = seed_evidence(
+        engine, TENANT, USER, "Feature flag enabled was independently confirmed.",
+        actor="assistant", source_type="summary", trust_tier=0, access_policy={"tenant": TENANT},
     )
-    assertion_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id=TENANT,
-            user_id=USER,
-            subject="feature flag",
-            predicate="is",
-            object="enabled",
-            source_evidence_cids=[first, second],
-            confidence=0.85,
-            status="active",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    assertion_id = seed_assertion(
+        engine, TENANT, "feature flag", "is", "enabled",
+        user_id=USER, source_evidence_cids=[first, second], confidence=0.85, status="active",
+        trust_tier=0, access_policy={"tenant": TENANT},
     )
 
     result = engine.forget(TENANT, first)
@@ -447,30 +384,14 @@ def test_operator_hard_delete_of_sole_uncorroborated_source_is_refused() -> None
     ``min_corroboration_for_delete`` gate (>= 2 distinct independent sources)."""
     engine = LocalMemoryEngine()
     assert engine.policy.min_corroboration_for_delete == 2
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="chat",
-            content="Sole uncorroborated source backing a fact.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    cid = seed_evidence(
+        engine, TENANT, USER, "Sole uncorroborated source backing a fact.",
+        trust_tier=0, access_policy={"tenant": TENANT},
     )
-    assertion_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id=TENANT,
-            user_id=USER,
-            subject="secret",
-            predicate="is",
-            object="value",
-            source_evidence_cids=[cid],
-            confidence=0.9,
-            status="active",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    assertion_id = seed_assertion(
+        engine, TENANT, "secret", "is", "value",
+        user_id=USER, source_evidence_cids=[cid], confidence=0.9, status="active", trust_tier=0,
+        access_policy={"tenant": TENANT},
     )
 
     result = engine.forget(TENANT, cid, requested_by="operator", erasure_mode="hard_delete_legal")
@@ -488,30 +409,14 @@ def test_legal_erasure_is_corroboration_blind_even_for_sole_source() -> None:
     """§31 RAIL-2 carve-out: a legal/right-to-be-forgotten erasure
     (``requested_by='legal'``) is corroboration-blind and shreds regardless."""
     engine = LocalMemoryEngine()
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="chat",
-            content="Sole source subject to a legal erasure request.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    cid = seed_evidence(
+        engine, TENANT, USER, "Sole source subject to a legal erasure request.",
+        trust_tier=0, access_policy={"tenant": TENANT},
     )
-    engine.upsert_assertion(
-        Assertion(
-            tenant_id=TENANT,
-            user_id=USER,
-            subject="legal-subject",
-            predicate="is",
-            object="value",
-            source_evidence_cids=[cid],
-            confidence=0.9,
-            status="active",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    seed_assertion(
+        engine, TENANT, "legal-subject", "is", "value",
+        user_id=USER, source_evidence_cids=[cid], confidence=0.9, status="active", trust_tier=0,
+        access_policy={"tenant": TENANT},
     )
 
     result = engine.forget(TENANT, cid, requested_by="legal", erasure_mode="hard_delete_legal")
@@ -524,25 +429,14 @@ def test_operator_hard_delete_permitted_when_corroborated_by_two_sources() -> No
     """§31 RAIL-2 positive control: deleting one of two independent sources is
     permitted because the fact survives on the remaining source (trim, not strand)."""
     engine = LocalMemoryEngine()
-    cid_a = engine.append_evidence(
-        Evidence(tenant_id=TENANT, user_id=USER, actor="user", source_type="chat", content="Receipt A.", trust_tier=0, access_policy={"tenant": TENANT})
-    )
+    cid_a = seed_evidence(engine, TENANT, USER, "Receipt A.", trust_tier=0, access_policy={"tenant": TENANT})
     cid_b = engine.append_evidence(
         Evidence(tenant_id=TENANT, user_id=USER, actor="user", source_type="chat", content="Bank statement B.", trust_tier=0, access_policy={"tenant": TENANT})
     )
-    engine.upsert_assertion(
-        Assertion(
-            tenant_id=TENANT,
-            user_id=USER,
-            subject="invoice",
-            predicate="is",
-            object="paid",
-            source_evidence_cids=[cid_a, cid_b],
-            confidence=0.9,
-            status="active",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    seed_assertion(
+        engine, TENANT, "invoice", "is", "paid",
+        user_id=USER, source_evidence_cids=[cid_a, cid_b], confidence=0.9, status="active", trust_tier=0,
+        access_policy={"tenant": TENANT},
     )
 
     result = engine.forget(TENANT, cid_a, requested_by="operator", erasure_mode="hard_delete_legal")
@@ -554,16 +448,9 @@ def test_operator_hard_delete_permitted_when_corroborated_by_two_sources() -> No
 
 def test_hard_delete_erasure_removes_evidence_row_and_logs_mode() -> None:
     engine = LocalMemoryEngine()
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="legal",
-            content="Delete this legal erasure request.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    cid = seed_evidence(
+        engine, TENANT, USER, "Delete this legal erasure request.",
+        source_type="legal", trust_tier=0, access_policy={"tenant": TENANT},
     )
 
     result = engine.forget(TENANT, cid, erasure_mode="hard_delete_legal")
@@ -610,15 +497,9 @@ def test_preferences_in_one_category_coexist() -> None:
 def test_deep_search_uses_graph_channel_when_relations_exist() -> None:
     engine = LocalMemoryEngine()
     cid = _graph_source_cid(engine, content="Mnemosyne uses Postgres backing evidence.")
-    engine.add_relation(
-        Relation(
-            tenant_id=TENANT,
-            source="Mnemosyne",
-            predicate="uses",
-            target="Postgres",
-            source_evidence_cids=[cid],
-            access_policy={"tenant": TENANT},
-        )
+    seed_relation(
+        engine, TENANT, "Mnemosyne", "uses", "Postgres",
+        source_evidence_cids=[cid], access_policy={"tenant": TENANT},
     )
 
     result = engine.deep_search("Mnemosyne", TENANT)
@@ -629,15 +510,9 @@ def test_deep_search_uses_graph_channel_when_relations_exist() -> None:
 def test_fast_retrieve_uses_graph_channel_when_relations_exist() -> None:
     engine = LocalMemoryEngine()
     cid = _graph_source_cid(engine, content="Mnemosyne uses Postgres backing evidence.")
-    engine.add_relation(
-        Relation(
-            tenant_id=TENANT,
-            source="Mnemosyne",
-            predicate="uses",
-            target="Postgres",
-            source_evidence_cids=[cid],
-            access_policy={"tenant": TENANT},
-        )
+    seed_relation(
+        engine, TENANT, "Mnemosyne", "uses", "Postgres",
+        source_evidence_cids=[cid], access_policy={"tenant": TENANT},
     )
 
     result = engine.retrieve("Mnemosyne", TENANT)
@@ -649,15 +524,9 @@ def test_fast_retrieve_uses_graph_channel_when_relations_exist() -> None:
 def test_deep_search_graph_channel_seeds_phrase_nodes_from_query_tokens() -> None:
     engine = LocalMemoryEngine()
     cid = _graph_source_cid(engine, content="Runtime smoke uses Postgres backing evidence.")
-    engine.add_relation(
-        Relation(
-            tenant_id=TENANT,
-            source="runtime smoke",
-            predicate="uses",
-            target="Postgres",
-            source_evidence_cids=[cid],
-            access_policy={"tenant": TENANT},
-        )
+    seed_relation(
+        engine, TENANT, "runtime smoke", "uses", "Postgres",
+        source_evidence_cids=[cid], access_policy={"tenant": TENANT},
     )
 
     result = engine.deep_search("runtime smoke", TENANT)
@@ -680,25 +549,13 @@ def test_deep_search_graph_channel_respects_tenant_and_branch_isolation() -> Non
         user_id="user-b",
         content="Tenant B graph relation backing evidence.",
     )
-    engine.add_relation(
-        Relation(
-            tenant_id="tenant-a",
-            source="TenantA",
-            predicate="uses",
-            target="PrivateA",
-            source_evidence_cids=[tenant_a_cid],
-            access_policy={"tenant": "tenant-a"},
-        )
+    seed_relation(
+        engine, "tenant-a", "TenantA", "uses", "PrivateA",
+        source_evidence_cids=[tenant_a_cid], access_policy={"tenant": "tenant-a"},
     )
-    engine.add_relation(
-        Relation(
-            tenant_id="tenant-b",
-            source="TenantA",
-            predicate="uses",
-            target="PrivateB",
-            source_evidence_cids=[tenant_b_cid],
-            access_policy={"tenant": "tenant-b"},
-        )
+    seed_relation(
+        engine, "tenant-b", "TenantA", "uses", "PrivateB",
+        source_evidence_cids=[tenant_b_cid], access_policy={"tenant": "tenant-b"},
     )
     engine.branch("draft")
     draft_cid = _graph_source_cid(
@@ -1082,16 +939,9 @@ def _workspace_retrieval_advisory(
 def test_workspace_retrieval_advisory_is_report_only_without_explicit_opt_in() -> None:
     policy = OperatingPolicy(workspace_retrieval_advisory_enabled=True)
     engine = LocalMemoryEngine(policy=policy)
-    target = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="chat",
-            content="Workspace retrieval controller promotes the lunar checksum.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    target = seed_evidence(
+        engine, TENANT, USER, "Workspace retrieval controller promotes the lunar checksum.",
+        trust_tier=0, access_policy={"tenant": TENANT},
     )
     raw_marker = "raw report-only retrieval focus must stay redacted"
 
@@ -1114,16 +964,9 @@ def test_workspace_retrieval_advisory_is_report_only_without_explicit_opt_in() -
 
 def test_workspace_retrieval_advisory_requires_policy_and_valid_tenant() -> None:
     engine = LocalMemoryEngine()
-    target = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="chat",
-            content="Workspace retrieval controller promotes the policy-disabled checksum.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    target = seed_evidence(
+        engine, TENANT, USER, "Workspace retrieval controller promotes the policy-disabled checksum.",
+        trust_tier=0, access_policy={"tenant": TENANT},
     )
 
     disabled = engine.retrieve(
@@ -1137,16 +980,9 @@ def test_workspace_retrieval_advisory_requires_policy_and_valid_tenant() -> None
     disabled_advisory = disabled.to_dict()["explain"]["workspace_retrieval_advisory"]
 
     enabled = LocalMemoryEngine(policy=OperatingPolicy(workspace_retrieval_advisory_enabled=True))
-    enabled_target = enabled.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="chat",
-            content="Workspace retrieval controller promotes the cross-tenant checksum.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    enabled_target = seed_evidence(
+        enabled, TENANT, USER, "Workspace retrieval controller promotes the cross-tenant checksum.",
+        trust_tier=0, access_policy={"tenant": TENANT},
     )
     rejected = enabled.retrieve(
         "workspace retrieval controller checksum",
@@ -1175,27 +1011,13 @@ def test_workspace_retrieval_advisory_explicit_opt_in_boosts_candidate_only() ->
         workspace_retrieval_advisory_max_boost=1.0,
     )
     engine = LocalMemoryEngine(policy=policy)
-    target = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="chat",
-            content="Workspace retrieval controller promotes the lunar checksum.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    target = seed_evidence(
+        engine, TENANT, USER, "Workspace retrieval controller promotes the lunar checksum.",
+        trust_tier=0, access_policy={"tenant": TENANT},
     )
-    engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="chat",
-            content="Workspace retrieval controller records the solar checksum.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    seed_evidence(
+        engine, TENANT, USER, "Workspace retrieval controller records the solar checksum.",
+        trust_tier=0, access_policy={"tenant": TENANT},
     )
     raw_marker = "raw explicit retrieval focus must stay redacted"
 
@@ -1297,17 +1119,9 @@ def test_retrieve_assembly_marginal_gain_applies_act_r_cutoff() -> None:
         ),
         start=1,
     ):
-        engine.append_evidence(
-            Evidence(
-                tenant_id=TENANT,
-                user_id=USER,
-                actor="user",
-                source_type="chat",
-                content=content,
-                trust_tier=0,
-                access_policy={"tenant": TENANT},
-                source_identity=f"doc-{index}",
-            )
+        seed_evidence(
+            engine, TENANT, USER, content,
+            trust_tier=0, access_policy={"tenant": TENANT}, source_identity=f"doc-{index}",
         )
     default = engine.retrieve("Alpha project helium modules", TENANT)
     margined = engine.retrieve(
@@ -1325,27 +1139,13 @@ def test_retrieve_assembly_marginal_gain_applies_act_r_cutoff() -> None:
 def test_retrieve_with_route_records_plan_and_selects_deep_vs_fast() -> None:
     """§30.4 / Lease D #29: retrieve_with_route replaces hardcoded deep bool."""
     engine = LocalMemoryEngine()
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="chat",
-            content="Mnemosyne uses Postgres for durable storage historically.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    cid = seed_evidence(
+        engine, TENANT, USER, "Mnemosyne uses Postgres for durable storage historically.",
+        trust_tier=0, access_policy={"tenant": TENANT},
     )
-    engine.add_relation(
-        Relation(
-            tenant_id=TENANT,
-            source="Mnemosyne",
-            predicate="uses",
-            target="Postgres",
-            confidence=0.9,
-            source_evidence_cids=[cid],
-            access_policy={"tenant": TENANT},
-        )
+    seed_relation(
+        engine, TENANT, "Mnemosyne", "uses", "Postgres",
+        confidence=0.9, source_evidence_cids=[cid], access_policy={"tenant": TENANT},
     )
     deep = engine.retrieve_with_route(
         "why did Mnemosyne originally choose Postgres and how did that decision evolve",

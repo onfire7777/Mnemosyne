@@ -32,33 +32,38 @@ from __future__ import annotations
 
 import atexit
 import copy
-import inspect
 import json
 import math
 import os
 import re
 import threading
-from collections import Counter, OrderedDict
+from collections import Counter, OrderedDict, deque
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone, tzinfo
-from typing import Any, Callable, Mapping, Protocol, Sequence
+from typing import Any, Protocol
 
+from mnemosyne._callables import accepts_keywords
+from mnemosyne._measurements import as_float
 from mnemosyne._temporal_anchors import anchor_reference_time, normalize_temporal_anchors, normalize_temporal_intervals
-from mnemosyne.algorithms import normalized_mmr_context
+from mnemosyne.algorithms import fit_budget, hit_identity, interleave_hits, normalized_mmr_context
 from mnemosyne.assertion_semantics import assertion_is_additive
 from mnemosyne.calibration import (
     CalibrationSet,
-    calibrate_neural_margin_confidence,
-    conformal_threshold,
+    abstain_at_threshold,
+    apply_neural_margin,
     neural_rerank_margin_signal,
     resolve_neural_rerank_logit,
-    should_abstain,
+    valid_conformal_threshold,
 )
-from mnemosyne.cid_lists import shared_or_copy
 from mnemosyne.context_composer import _history_request, _words, is_conversational_request
+from mnemosyne.access_policy import allowed_owner_ids, effective_max_sensitivity
 from mnemosyne.local_paths import normalize_workspace, same_workspace
-from mnemosyne.models import OPERATIONAL_SOURCE_TYPES, Hit, RetrievalResult, is_passage, parse_dt, utc_now
+from mnemosyne.models import (
+    OPERATIONAL_SOURCE_TYPES, Hit, RetrievalResult, is_passage, optional_dt, parse_dt, record_dict,
+    snapshot_value, utc_now, visible_tie_break,
+)
 from mnemosyne.policy import OperatingPolicy
 from mnemosyne.premise_verifier import PremiseConsistencyVerifier
 from mnemosyne.retrieval import (
@@ -102,7 +107,7 @@ from mnemosyne.retrieval import (
     working_memory_route_hits,
 )
 from mnemosyne.security import TrustTier
-from mnemosyne.text import approx_tokens, tokenize
+from mnemosyne.text import BUDGET_MARKER, approx_tokens, tokenize
 
 #: Capability-tier default to overlap the dense/lexical/graph channel calls on
 #: a 3-worker thread pool (registered in CONFIG-DRIFT-CHECKS.md). Operators can
@@ -121,12 +126,12 @@ _PARALLEL_CHANNELS_DEFAULT_CACHE: tuple[str | None, bool] | None = None
 _RESULT_CACHE_SIZE_ENV = "MNEMOSYNE_RETRIEVAL_RESULT_CACHE_SIZE"
 _RESULT_CACHE: OrderedDict[tuple[Any, ...], RetrievalResult] = OrderedDict()
 _RESULT_CACHE_LOCK = threading.Lock()
+_RESULT_CACHE_EPOCH = 0
 _RESULT_CACHE_EXPLAIN_KEY = "retrieval_result_cache"
 
 _CHANNEL_EXECUTOR: ThreadPoolExecutor | None = None
 _CHANNEL_EXECUTOR_LOCK = threading.Lock()
 _IN_CHANNEL_EXECUTOR = threading.local()
-_KWARG_SUPPORT_CACHE: dict[tuple[Any, str], bool] = {}
 
 _INTENT_TEMPORAL_RE = re.compile(
     r"\b(?:when|yesterday|today|tonight|last\s+(?:night|week|month|year)|this\s+(?:week|month|year)|"
@@ -169,26 +174,6 @@ def _submit_in_channel_pool(
             _IN_CHANNEL_EXECUTOR.active = prev
 
     return pool.submit(_runner)
-
-
-def _accepts_kwarg(fn: Callable[..., Any], kwarg: str) -> bool:
-    """Check once per underlying callable whether it accepts ``kwarg`` (or ``**kwargs``)."""
-    func = getattr(fn, "__func__", fn)
-    key = (func, kwarg)
-    cached = _KWARG_SUPPORT_CACHE.get(key)
-    if cached is not None:
-        return cached
-    try:
-        sig = inspect.signature(fn)
-        supported = kwarg in sig.parameters or any(
-            param.kind == inspect.Parameter.VAR_KEYWORD
-            for param in sig.parameters.values()
-        )
-    except (TypeError, ValueError):
-        supported = False
-    if len(_KWARG_SUPPORT_CACHE) < 1024:
-        _KWARG_SUPPORT_CACHE[key] = supported
-    return supported
 
 
 def _query_intent_route_weights(
@@ -280,19 +265,7 @@ def _cache_fingerprint(value: Any) -> str:
 
 
 def _clone_hit(hit: Hit) -> Hit:
-    return Hit(
-        id=hit.id,
-        kind=hit.kind,
-        tenant_id=hit.tenant_id,
-        branch=hit.branch,
-        text=hit.text,
-        score=hit.score,
-        channel=hit.channel,
-        provenance=shared_or_copy(hit.provenance),
-        trust_tier=hit.trust_tier,
-        sensitivity=hit.sensitivity,
-        metadata=copy.deepcopy(hit.metadata),
-    )
+    return hit.with_metadata(copy.deepcopy(hit.metadata))
 
 
 def _clone_result(result: RetrievalResult) -> RetrievalResult:
@@ -400,15 +373,26 @@ def _result_cache_get(key: tuple[Any, ...]) -> RetrievalResult | None:
         return _clone_result(cached)
 
 
-def _result_cache_put(key: tuple[Any, ...], result: RetrievalResult) -> None:
-    size = retrieval_result_cache_size()
-    if size <= 0:
-        return
+def purge_retrieval_results(tenant_id: str) -> None:
+    """Drop retained text, including the query. A pre-commit read cannot republish it."""
+    global _RESULT_CACHE_EPOCH
     with _RESULT_CACHE_LOCK:
+        _RESULT_CACHE_EPOCH += 1
+        for key in list(_RESULT_CACHE):
+            if key[3] == tenant_id:
+                del _RESULT_CACHE[key]
+
+
+def _result_cache_put(key: tuple[Any, ...], result: RetrievalResult, epoch: int) -> bool:
+    size = retrieval_result_cache_size()
+    with _RESULT_CACHE_LOCK:
+        if not size or epoch != _RESULT_CACHE_EPOCH:
+            return False
         _RESULT_CACHE[key] = _clone_result(result)
         _RESULT_CACHE.move_to_end(key)
         while len(_RESULT_CACHE) > size:
             _RESULT_CACHE.popitem(last=False)
+        return True
 
 
 def _result_cache_explain(*, hit: bool, stored: bool) -> dict[str, Any]:
@@ -565,7 +549,7 @@ def _working_memory_route(
 TOKEN_BUDGET_FILTER_KEY = "token_budget"
 
 #: Per-hit diagnostics a lean answer leaves out (:func:`lean_retrieval_payload`).
-LEAN_HIT_DIAGNOSTIC_KEYS = (
+LEAN_HIT_DIAGNOSTIC_KEYS = frozenset((
     "standing",
     "standing_observability",
     "reality_monitoring",
@@ -594,7 +578,7 @@ LEAN_HIT_DIAGNOSTIC_KEYS = (
     "last_accessed",
     "graph_lifted_from_relation",
     "source_evidence_security",
-)
+))
 
 _LEADING_STAMP_RE = re.compile(
     r"^\s*(?:\[\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\]\s*)+"
@@ -789,25 +773,26 @@ _ENUMERATION_CUE_RE = re.compile(
 )
 
 
-def _enumeration_rows(query: str, shown: list[Hit], candidates: list[Hit], floor: float,
+def _enumeration_rows(coverage: _FacetCoverage, shown: list[Hit], candidates: list[Hit], floor: float,
                       budget_tokens: int, cap: int = 48) -> dict[str, Any] | None:
     """Compact cited rows for further candidates that match the question; ranking is untouched."""
-    stems = {_norm_stem(normalise_query_term(t)) for t in tokenize(query)
-             if len(t) > 2 and t not in QUERY_SUPPORT_STOPWORDS}
     shown_keys = {(hit.kind, hit.id) for hit in shown}
     rows: list[dict[str, Any]] = []
     matched = 0
     for hit in candidates:
         if (hit.kind, hit.id) in shown_keys or float(hit.score or 0.0) < floor:
             continue
-        if not stems & {_norm_stem(normalise_query_term(t)) for t in tokenize(hit.text) if len(t) > 2}:
+        if not coverage.mentions_query(hit.text):
             continue
         shown_keys.add((hit.kind, hit.id))
         matched += 1
-        snippet = " ".join(hit.text.split())[:160]
-        if len(rows) >= cap or approx_tokens(snippet) > budget_tokens:
+        if len(rows) >= cap:
             continue
-        budget_tokens -= approx_tokens(snippet)
+        snippet = " ".join(hit.text.split())[:160]
+        cost = approx_tokens(snippet)
+        if cost > budget_tokens:
+            continue
+        budget_tokens -= cost
         interval = _event_time_interval(hit)
         rows.append({
             "id": hit.id, "kind": hit.kind, "branch": hit.branch,
@@ -896,6 +881,31 @@ def _question_focus_queries(query: str) -> list[str]:
     return questions[:3]
 
 
+def _recap_question(query: str, questions: list[str]) -> str | None:
+    """A definite reference to a prior discussion needs the topic in the preceding sentence."""
+    if len(questions) == 1 and re.search(r"\b(?:the|its?|that|this|those|them|these|there)\b", questions[0], re.I):
+        lead, sep, _ = query.rpartition(questions[0])
+        if sep and (_asked_speaker(lead) or re.search(r"\b(?:we discussed|you mentioned|you recommended)\b", lead, re.I)):
+            return questions[0]
+    return None
+
+
+def _ground_recap(query: str, question: str, hits: list[Hit], report: dict) -> None:
+    """The named topic and the requested attribute must have a common witness."""
+    anchors = report.get("anchor_grounding")
+    if not anchors or not anchors.get("satisfied"):
+        return
+    for hit in hits[:5]:
+        if (query_support(question, [hit])["score"] >= QUERY_SUPPORT_THRESHOLD
+                and query_support(query, [hit])["anchor_grounding"]["satisfied"]):
+            report["recap_source"] = hit.id
+            report["score"] = max(report["score"], QUERY_SUPPORT_THRESHOLD)
+            return
+    anchors["satisfied"] = False
+    anchors["missing_arguments"].append("followup_topic")
+    report["score"] = min(report["score"], 0.35)
+
+
 _SEQUENCE_ORDER_RE = re.compile(
     r"\b(order of (?:the|all)|from earliest to latest|from latest to earliest|earliest to latest|latest to earliest|earliest first|latest first|which .{1,25} first|which .{1,25} second)\b",
     re.IGNORECASE,
@@ -910,30 +920,26 @@ _ORDER_CUE_RE = re.compile(
 )
 
 
-def _best_round_word_span(hit: Hit) -> tuple[int, int] | None:
-    """First and last word number in ``hit.text`` of its ``multi_granularity`` best round, or None."""
+def _best_round_span(hit: Hit) -> tuple[int, int] | None:
+    """Find the ranker's best round in the unmodified source, ignoring speaker labels."""
     receipt = hit.metadata.get("multi_granularity")
-    if not isinstance(receipt, Mapping) or not float(receipt.get("max_round_score") or 0.0) > 0.0:
+    if not isinstance(receipt, Mapping) or (as_float(receipt.get("max_round_score")) or 0) <= 0:
         return None
-    round_text = receipt.get("best_round_text")
-    if not isinstance(round_text, str):
+    text = receipt.get("best_round_text")
+    if not isinstance(text, str):
         return None
-    hay = " " + " ".join(hit.text.split()) + " "
-    span: tuple[int, int] | None = None
-    pos = 0
-    for line in round_text.splitlines():
-        # The ranker writes each turn's speaker as "User:"/"Assistant:"; the text may write it otherwise.
+    first, end = None, 0
+    for line in text.splitlines():
         words = re.sub(r"^\s*(?:User|Assistant):", "", line).split()
-        if not words:
-            continue
-        needle = " " + " ".join(words) + " "
-        at = hay.find(needle, pos)
-        if at < 0:
-            return None
-        first = hay.count(" ", 0, at + 1) - 1
-        span = (span[0] if span else first, first + len(words) - 1)
-        pos = at + len(needle) - 1
-    return span
+        if words:
+            pattern = r"(?<!\S)" + r"\s+".join(map(re.escape, words)) + r"(?!\S)"
+            match = re.compile(pattern).search(hit.text, end)
+            if not match:
+                return None
+            if first is None:
+                first = match.start()
+            end = match.end()
+    return (first, end) if first is not None else None
 
 
 #: Score multiplier for hits captured in the asking workspace (boost only, never a penalty).
@@ -1017,209 +1023,115 @@ def _score_cliff(hits: list[Hit], ratio: float | None, skip: str | None) -> tupl
 
 
 def _trim_hit_window(hit: Hit, query: str = "", max_tokens: int = 600) -> Hit:
-    """Trim an oversized multi-turn session text to its highest-scoring passage window (~600 tokens),
-    preserving hit ID, kind, score, metadata, provenance, and channel."""
-    cost = approx_tokens(hit.text)
-    if cost <= max_tokens:
+    """Select one contiguous source excerpt. Score and serve exactly the same characters."""
+    text = hit.text
+    if approx_tokens(text) <= max_tokens:
         return hit
+    from mnemosyne.passages import window_spans
 
-    # Split by \n\n, then by \n, then by sentence boundaries if paragraphs are oversized
-    raw_paragraphs = [p for p in hit.text.split("\n\n") if p.strip()]
-    if len(raw_paragraphs) <= 1:
-        raw_paragraphs = [p for p in hit.text.split("\n") if p.strip()]
-
-    # Subdivide any paragraph exceeding max_tokens // 2 into sentences/word chunks
-    paragraphs: list[str] = []
-    chunk_limit = max(80, max_tokens // 2)
-    for p in raw_paragraphs:
-        if approx_tokens(p) > chunk_limit:
-            sentences = re.split(r"(?<=[.!?])\s+", p)
-            for s in sentences:
-                s = s.strip()
-                if not s:
-                    continue
-                if approx_tokens(s) > chunk_limit:
-                    words = s.split()
-                    words_per_chunk = max(40, int(chunk_limit * 0.75))
-                    for w_idx in range(0, len(words), words_per_chunk):
-                        paragraphs.append(" ".join(words[w_idx : w_idx + words_per_chunk]))
-                else:
-                    if paragraphs and approx_tokens(paragraphs[-1] + " " + s) <= chunk_limit:
-                        paragraphs[-1] = paragraphs[-1] + " " + s
-                    else:
-                        paragraphs.append(s)
-        else:
-            paragraphs.append(p)
-
-    if not paragraphs:
-        paragraphs = [hit.text]
-
-    q_terms = set(tokenize(query)) - QUERY_SUPPORT_STOPWORDS
-    q_norms = {normalise_query_term(t) for t in q_terms}
-    para_norms = [{normalise_query_term(t) for t in tokenize(p)} & q_norms for p in paragraphs]
-    best_start = best_end = 0
-    best_score: tuple[float, ...] = (-1.0, -1.0, -1.0, -math.inf, -1.0)
-    target_tokens = max(80, max_tokens - 20)
-
-    # A window scores the distinct query terms it covers, each weighted by its rarity across this
-    # hit's paragraphs (BM25 IDF), then raw overlap: a window repeating one common term must not
-    # beat the answer, and the rare word locates it.
-    n_par = len(paragraphs)
-    term_weight = {
-        term: math.log((n_par - df + 0.5) / (df + 0.5) + 1.0)
-        for term in q_norms
-        for df in [sum(term in norms for norms in para_norms)]
-    }
-    # The passage ranker's best round for this hit, as a word range of the text: windows holding
-    # all of it come first, then the term weights, then the one centred on it (the most context
-    # on its thinner side).
-    anchor = _best_round_word_span(hit)
-    # Sliding window over prefix sums (linear: the cap can be budget // 4, so windows are long).
-    # Same lengths as the incremental `(window + "\n\n" + p).strip()` build: a window of 2+
-    # paragraphs loses the first one's leading and every later one's trailing whitespace.
-    len_sum, trail_sum, overlap_sum, anchor_sum = [0], [0], [0], [0]
-    word_at = 0
-    for p in paragraphs:
-        len_sum.append(len_sum[-1] + len(p))
-        trail_sum.append(trail_sum[-1] + len(p) - len(p.rstrip()))
-        overlap_sum.append(overlap_sum[-1] + sum(1 for t in tokenize(p) if t in q_terms))
-        n_words = len(p.split())
-        anchor_sum.append(anchor_sum[-1] + bool(anchor and word_at <= anchor[1] and anchor[0] < word_at + n_words))
-        word_at += n_words
-    anchored = [idx for idx in range(n_par) if anchor_sum[idx + 1] > anchor_sum[idx]]
-
-    # A dense segment hit (metadata["dense_segment"], a char span of this text) breaks ties
-    # between windows covering the same query terms: the one holding it wins.
-    word_spans = [m.span() for m in re.finditer(r"\S+", hit.text)]
-    first_words = [0]
-    for p in paragraphs:
-        first_words.append(first_words[-1] + len(p.split()))
+    # Leave space for both markers. At very small budgets spend it on the evidence instead.
+    marker = BUDGET_MARKER if max_tokens >= 32 else ""
+    room = max(1, 4 * max_tokens - (80 if marker else 0))
+    spans = window_spans(text, max(1, (room - 2) // 3)) or [(0, min(room, len(text)))]
+    terms = set(tokenize(query)) - QUERY_SUPPORT_STOPWORDS
+    wanted = set(map(normalise_query_term, terms))
+    overlap = [0]
+    matches = []
+    frequency: Counter[str] = Counter()
+    anchor = _best_round_span(hit)
+    anchored = []
+    for i, (start, end) in enumerate(spans):
+        tokens = tokenize(text[start:end]) if terms else ()
+        overlap.append(overlap[-1] + sum(t in terms for t in tokens))
+        found = wanted.intersection(map(normalise_query_term, tokens))
+        matches.append(found or ())
+        if found:
+            frequency.update(found)
+        if anchor and start < anchor[1] and end > anchor[0]:
+            anchored.append(i)
+    # Distinct query terms count once, weighted by their rarity in this document.
+    weights = {t: math.log((len(spans) - df + .5) / (df + .5) + 1.) for t, df in frequency.items()}
     segment = hit.metadata.get("dense_segment")
-    seg_span = (
-        (segment.get("char_start"), segment.get("char_end")) if isinstance(segment, dict) else (None, None)
-    )
-    if not all(type(v) is int for v in seg_span) or not 0 <= seg_span[0] < seg_span[1] <= len(hit.text):
-        seg_span = None
+    if isinstance(segment, dict):
+        a, b = segment.get("char_start"), segment.get("char_end")
+        if type(a) is not int or type(b) is not int or not 0 <= a < b <= len(text):
+            segment = None
+    else:
+        segment = None
 
-    def _holds_segment(i: int, e: int) -> float:
-        if seg_span is None or not 0 <= first_words[i] < first_words[e] <= len(word_spans):
-            return 0.0
-        start, end = word_spans[first_words[i]][0], word_spans[first_words[e] - 1][1]
-        return float(start < seg_span[1] and seg_span[0] < end)
-
-    def _fits(i: int, e: int) -> bool:  # paragraphs[i:e], e - i >= 2
-        chars = len_sum[e] - len_sum[i] + 2 * (e - i - 1)
-        chars -= len(paragraphs[i]) - len(paragraphs[i].lstrip()) + trail_sum[e] - trail_sum[i + 1]
-        return math.ceil(chars / 4) <= target_tokens
-
+    # Both window edges advance monotonically, even for very large budgets.
     covered: Counter[str] = Counter()
-    lo = hi = 0  # covered counts the norms of paragraphs[lo:hi]
-    end = 0
-    for i in range(n_par):
-        end = max(end, i + 1)
-        while end > i + 1 and not _fits(i, end):
-            end -= 1
-        while end < n_par and _fits(i, end + 1):
-            end += 1
-        while hi < end:
-            covered.update(para_norms[hi])
+    relevant: deque[int] = deque()
+    hi = 0
+    best = ()
+    for lo, (start, _) in enumerate(spans):
+        while hi < len(spans) and spans[hi][1] - start <= room:
+            if matches[hi]:
+                covered.update(matches[hi])
+                relevant.append(hi)
             hi += 1
-        while hi > end:
-            hi -= 1
-            covered.subtract(para_norms[hi])
-        while lo < i:
-            covered.subtract(para_norms[lo])
-            lo += 1
-        inside = anchor_sum[end] - anchor_sum[i]
-        current_score = (
-            # All of the round, or (a round longer than any window) only the round.
-            float(bool(anchored) and inside == min(len(anchored), end - i)),
-            sum(term_weight[t] for t, n in covered.items() if n > 0),
-            _holds_segment(i, end),
-            float(min(anchored[0] - i, end - 1 - anchored[-1])) if anchored and inside == len(anchored) else 0.0,
-            float(overlap_sum[end] - overlap_sum[i]),
+        end = spans[hi - 1][1]
+        contains = bool(anchored and lo <= anchored[0] and hi > anchored[-1])
+        # When two excerpts cover the same terms, keep their surrounding context.
+        before = spans[relevant[0]][0] - start if relevant else 0
+        after = end - spans[relevant[-1]][1] if relevant else 0
+        score = (
+            contains or bool(anchored and lo >= anchored[0] and hi - 1 <= anchored[-1]),
+            sum(weights[t] for t, count in covered.items() if count),
+            bool(segment and start < b and end > a),
+            min(anchored[0] - lo, hi - 1 - anchored[-1]) if contains else 0,
+            overlap[hi] - overlap[lo],
+            min(before, after), after > 0,
         )
-        j = end
-        if current_score > best_score:
-            best_score = current_score
-            best_start = i
-            best_end = j
-
-    # Return exactly the scored window, so the terms that won it stay in the text.
-    trimmed_parts = paragraphs[best_start:best_end]
-
-    prefix = "[... truncated for budget ...]\n\n" if best_start > 0 else ""
-    suffix = "\n\n[... truncated for budget ...]" if (best_start + len(trimmed_parts)) < len(paragraphs) else ""
-    trimmed_text = prefix + "\n\n".join(trimmed_parts) + suffix
-
-    if approx_tokens(trimmed_text) > max_tokens:
-        words = trimmed_text.split()
-        target_words = max(40, int((max_tokens - 30) * 0.75))
-        trimmed_text = " ".join(words[:target_words]) + "\n\n[... truncated for budget ...]"
-
-    # Where the window sits in the full text (get/explain still return all of it). Pieces split
-    # only at whitespace, so the window's words are the same-numbered words of the text: this
-    # stays exact for repeated paragraphs and re-joined word chunks.
-    first_word = sum(len(p.split()) for p in paragraphs[:best_start])
-    last_word = first_word + sum(len(p.split()) for p in trimmed_parts) - 1
-    in_range = 0 <= first_word <= last_word < len(word_spans)
-    text_window = {
-        "char_start": word_spans[first_word][0] if in_range else None,
-        "char_end": word_spans[last_word][1] if in_range else None,
-        "trimmed": True,
-    }
-    return replace(hit, text=trimmed_text, metadata={**hit.metadata, "text_window": text_window})
+        if score > best:
+            best, left, right = score, start, end
+        if matches[lo]:
+            relevant.popleft()
+            covered.subtract(matches[lo])
+    # Do not truncate a short conclusion when it fits in the marker's space.
+    marker_size = len(marker) + 2 if marker else 0
+    available = left + 4 * max_tokens - (marker_size if left else 0)
+    if len(text) <= available:
+        right = len(text)
+    elif right < len(text) and text[right] in " \t" and text[right - 1] not in ".!?。！？":
+        # Finish a sentence cut by a long identifier instead of dropping its last word.
+        end_mark = re.compile(r"[.!?。！？](?![.\d])").search(text, right, available - marker_size)
+        if end_mark:
+            right = end_mark.end()
+    prefix = marker + "\n\n" if marker and left > spans[0][0] else ""
+    suffix = "\n\n" + marker if marker and right < spans[-1][1] else ""
+    window = {"char_start": left, "char_end": right, "trimmed": True}
+    return replace(hit, text=prefix + text[left:right] + suffix, metadata={**hit.metadata, "text_window": window})
 
 
 def _fit_budget(hits: Sequence[Hit], budget: int, min_distinct_hits: int = 5, query: str = "") -> list[Hit]:
     """Fit hits into token budget, dynamically trimming oversized sessions to top-scoring passage
     windows (~600 tokens) so at least min(len(hits), min_distinct_hits) distinct hits fit."""
-    from mnemosyne.algorithms import fit_budget
-    raw_hits = list(hits)
-    kept, _ = fit_budget(raw_hits, budget)
-    target_distinct = min(len(raw_hits), min_distinct_hits)
-    if len(kept) >= target_distinct:
-        return kept
-
-    needed = max(target_distinct, 1)
-    per_hit_budget = max(200, min(600, budget // needed))
-    packed: list[Hit] = []
-    for hit in raw_hits:
-        if approx_tokens(hit.text) > per_hit_budget:
-            packed.append(_trim_hit_window(hit, query, max_tokens=per_hit_budget))
-        else:
-            packed.append(hit)
-    trimmed_kept, _ = fit_budget(packed, budget)
-    return trimmed_kept
+    return _fit_budget_packed(None, list(hits), budget, query, min_distinct_hits)[0]
 
 
 def _fit_budget_packed(
-    ops: RetrievalPipelineOps,
+    ops: RetrievalPipelineOps | None,
     hits: list[Hit],
     budget: int,
     query: str = "",
     min_distinct_hits: int = 5,
     cap_oversized: bool = False,
 ) -> tuple[list[Hit], int]:
+    originals = hits
     if cap_oversized:
         # One long item must not spend most of the budget: keep its best window. The cap scales
         # with the budget, so a large-budget caller sees whole items as before.
         cap = max(600, budget // 4)
         hits = [_trim_hit_window(hit, query, max_tokens=cap) for hit in hits]
-    kept, used = ops._fit_budget(hits, budget)
-    target_distinct = min(len(hits), min_distinct_hits)
-    if len(kept) >= target_distinct:
+    fit = ops._fit_budget if ops is not None else fit_budget
+    kept, used = fit(hits, budget)
+    target = min(len(hits), min_distinct_hits)
+    if len(kept) >= target:
         return kept, used
-
-    needed = max(target_distinct, 1)
-    per_hit_budget = max(200, min(600, budget // needed))
-    packed: list[Hit] = []
-    for hit in hits:
-        if approx_tokens(hit.text) > per_hit_budget:
-            packed.append(_trim_hit_window(hit, query, max_tokens=per_hit_budget))
-        else:
-            packed.append(hit)
-    return ops._fit_budget(packed, budget)
+    cap = max(200, min(600, budget // target))
+    # A second pass must start from the original source, not the first pass's markers.
+    return fit([_trim_hit_window(hit, query, max_tokens=cap) for hit in originals], budget)
 
 
 #: Token cap for the partner turn attached to a conversation-turn hit.
@@ -1353,87 +1265,96 @@ def _norm_stem(w: str) -> str:
     w = w.lower().strip()
     if len(w) >= 4 and w.endswith("ies"):
         return w[:-3] + "y"
-    if len(w) >= 4 and w.endswith("es") and not w.endswith("ies"):
+    if len(w) >= 4 and w.endswith("es"):
         return w[:-2]
     if len(w) >= 3 and w.endswith("s") and not w.endswith("ss"):
         return w[:-1]
     return w
 
 
+class _FacetCoverage:
+    """Share matches across expansion, diversification and calendar spread for this query only."""
+
+    def __init__(self, facets, *, count_query=""):
+        self.count_terms = {_norm_stem(normalise_query_term(t)) for t in tokenize(count_query)
+                            if len(t) > 2 and t not in QUERY_SUPPORT_STOPWORDS} if count_query else set()
+        self.counted: set[str] = set()
+        self.terms = [None if f == {"user_self"} else {_norm_stem(t) for t in f} for f in facets]
+        self.matches: dict[str, tuple[set[int], set[int]]] = {}
+
+    def mentions_query(self, text: str) -> bool:
+        if text in self.matches:
+            return text in self.counted
+        return any(_norm_stem(normalise_query_term(t)) in self.count_terms for t in tokenize(text) if len(t) > 2)
+
+    def match(self, text: str) -> tuple[set[int], set[int]]:
+        if (cached := self.matches.get(text)) is not None:
+            return cached
+        stems = {_norm_stem(normalise_query_term(t)) for t in set(tokenize(text)) if len(t) > 2}
+        if self.count_terms and not stems.isdisjoint(self.count_terms):
+            self.counted.add(text)
+        partial, full = set(), set()
+        for i, terms in enumerate(self.terms):
+            if terms is None:
+                if re.search(r"\b(i|my|me|myself)\b", text, re.I):
+                    partial.add(i)
+                    full.add(i)
+            elif not terms.isdisjoint(stems):
+                partial.add(i)
+                if terms <= stems:
+                    full.add(i)
+        self.matches[text] = partial, full
+        return partial, full
+
+    def diversify(self, hits: list[Hit], k: int) -> list[Hit]:
+        if not self.terms or len(hits) < 2 or k <= 0:
+            return hits
+        matches = [self.match(h.text) for h in hits]
+        # Prefer whole phrases whenever this candidate pool contains one.
+        strict = set().union(*(full for _, full in matches))
+        pool = [(h, full | (partial - strict)) for h, (partial, full) in zip(hits, matches, strict=True)]
+        missing = set(range(len(self.terms)))
+        selected = []
+        while missing and pool and len(selected) < k:
+            index = next((i for i, (_, covered) in enumerate(pool[:40]) if not covered.isdisjoint(missing)), 0)
+            hit, covered = pool.pop(index)
+            selected.append(hit)
+            missing.difference_update(covered)
+        return selected + [h for h, _ in pool]
+
+
 def _diversify_facets(query: str, hits: list[Hit], k: int) -> list[Hit]:
-    facets = _extract_query_facets(query)
-    if not facets or len(hits) <= 1:
-        return hits
-
-    stemmed_facets: list[set[str]] = [
-        {"user_self"} if f == {"user_self"} else {_norm_stem(t) for t in f if t != "user_self"}
-        for f in facets
-    ]
-    hit_stemmed_terms: list[set[str]] = [
-        {_norm_stem(normalise_query_term(t)) for t in tokenize(hit.text) if len(t) > 2}
-        for hit in hits
-    ]
-
-    # Prefer strict all-term phrase coverage for multi-word facets when at least one hit supports it;
-    # fall back to partial term overlap otherwise.
-    facet_has_strict = [
-        (sf != {"user_self"} and len(sf) >= 2 and any(sf <= h_terms for h_terms in hit_stemmed_terms))
-        for sf in stemmed_facets
-    ]
-
-    hit_facets: list[set[int]] = []
-    for hit, stemmed_text_terms in zip(hits, hit_stemmed_terms, strict=True):
-        covered: set[int] = set()
-        for f_idx, content_terms in enumerate(stemmed_facets):
-            if content_terms == {"user_self"}:
-                if re.search(r"\b(i|my|me|myself)\b", hit.text, re.I):
-                    covered.add(f_idx)
-            elif facet_has_strict[f_idx]:
-                if content_terms <= stemmed_text_terms:
-                    covered.add(f_idx)
-            else:
-                if any(t in stemmed_text_terms for t in content_terms):
-                    covered.add(f_idx)
-        hit_facets.append(covered)
-
-    selected: list[Hit] = []
-    selected_indices: set[int] = set()
-    covered_facets: set[int] = set()
-
-    candidate_indices = list(range(len(hits)))
-    while candidate_indices and len(selected) < k:
-        uncovered = set(range(len(facets))) - covered_facets
-        best_idx: int | None = None
-
-        if uncovered:
-            for idx in candidate_indices[:40]:
-                if hit_facets[idx] & uncovered:
-                    best_idx = idx
-                    break
-
-        if best_idx is None:
-            best_idx = candidate_indices[0]
-
-        selected.append(hits[best_idx])
-        selected_indices.add(best_idx)
-        covered_facets.update(hit_facets[best_idx])
-        candidate_indices.remove(best_idx)
-
-    remaining_hits = [hits[i] for i in range(len(hits)) if i not in selected_indices]
-    return selected + remaining_hits
+    return _FacetCoverage(_extract_query_facets(query)).diversify(hits, k)
 
 
-def _parse_utc_dt(value: Any) -> datetime | None:
-    if isinstance(value, datetime):
-        return value.astimezone(timezone.utc) if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
-    if isinstance(value, str) and value.strip():
-        try:
-            parsed = parse_dt(value)
-        except (ValueError, TypeError, OverflowError):
-            return None
-        if parsed is not None:
-            return parsed.astimezone(timezone.utc) if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
-    return None
+def _spread_sessions(hits: list[Hit], coverage: _FacetCoverage | None, k: int):
+    """Pin the leading match for each facet (otherwise the best pair), then alternate dates."""
+    count = max(k, 8)
+    report = {"applied": True}
+    if coverage:
+        # First matching facet wins. The last bucket holds unmatched candidates.
+        groups = [[] for _ in coverage.terms]
+        groups.append([])
+        for h in hits:
+            groups[min(coverage.match(h.text)[0], default=-1)].append(h)
+        pinned = [group.pop(0) for group in groups[:-1] if group]
+        count = max(2, math.ceil(count / len(coverage.terms)))
+        report["per_facet"] = True
+    else:
+        pinned, groups = hits[:2], [hits[2:]]
+    seen = {hit_identity(h) for h in pinned}
+    tails = (spread_temporal_buckets([h for h in group if hit_identity(h) not in seen], count,
+                                     min_score_ratio=0.55) for group in groups if group)
+    spread = interleave_hits(tails, len(hits))
+    report["spread_count"] = len(spread)
+    seen.update(map(hit_identity, spread))
+    return pinned + spread + [h for h in hits if hit_identity(h) not in seen], report
+
+
+def _source_time(hit: Hit) -> datetime | None:
+    metadata = hit.metadata
+    return (optional_dt(metadata.get("mentioned_at")) or optional_dt(metadata.get("_candidate_created_at"))
+            or optional_dt(metadata.get("created_at")))
 
 
 def _resolve_candidate_times(
@@ -1450,12 +1371,11 @@ def _resolve_candidate_times(
     missing_ev: list[str] = []
     missing_prov: dict[str, list[str]] = {}
     for hit in hits:
-        dt = (_parse_utc_dt(hit.metadata.get("mentioned_at")) or _parse_utc_dt(hit.metadata.get("_candidate_created_at"))
-              or _parse_utc_dt(hit.metadata.get("created_at")))
+        dt = _source_time(hit)
         if dt is None and hit.kind == "working":
             wm = hit.metadata.get("working_memory")
             if isinstance(wm, Mapping):
-                dt = _parse_utc_dt(wm.get("created_at"))
+                dt = optional_dt(wm.get("created_at"))
         if dt is not None:
             times[hit.id] = dt
         elif hit.kind == "evidence":
@@ -1475,7 +1395,7 @@ def _resolve_candidate_times(
             fetched_utc = {
                 str(cid): dt
                 for cid, val in fetched.items()
-                if (dt := _parse_utc_dt(val)) is not None
+                if (dt := optional_dt(val)) is not None
             }
             for cid in missing_ev:
                 if cid in fetched_utc:
@@ -1692,6 +1612,88 @@ def _filter_aux_hits_for_window(
     return scoped
 
 
+_DATED_SETTING = re.compile(
+    r"(?:as of|effective(?: from)?|since) (\d{4}-\d\d-\d\d)[,:]?\s+(?:the )?"
+    r"([\w '/-]{1,100}?)\s+(?:(?:is|was|has been) )?(?:set|changed|updated|switched) to [^.!?;\n]+[.]?",
+    re.IGNORECASE,
+)
+_POLICY_REQUIREMENT = r"(?:the )?([\w '/-]{1,100}?)\s+(?:now )?requires?\s+[^.!?;\n]+?"
+_EFFECTIVE_POLICY = re.compile(
+    r"(?:(?:new|updated|revised|current) )?policy (?:effective(?: from)?|as of|starting) "
+    r"(\d{4}-\d\d-\d\d)[,:]?\s+" + _POLICY_REQUIREMENT + r"[.]?", re.I,
+)
+_EARLIER_POLICY = re.compile(
+    r"(?:previous|earlier|old|former) policy:\s+" + _POLICY_REQUIREMENT
+    + r"\s+\((?:noted|dated|effective) (\d{4}-\d\d-\d\d)\)[.]?", re.I,
+)
+
+
+def _dated_setting(
+    ops: RetrievalPipelineOps, owner: str, query: str, hits: Sequence[Hit], instant: datetime,
+) -> tuple[list[Hit], list[Hit]]:
+    """Resolve explicit effective dates in one owner's readable settings, independent of import order."""
+    question = " " + " ".join(tokenize(query)) + " "
+    versions: dict[date, Hit] = {}
+    historical = set()
+    subject = owners = None
+    for hit in hits:
+        if (hit.kind != "evidence" or hit.metadata.get("actor") != "user"
+                or hit.metadata.get("superseded_by") or hit.metadata.get("contested")):
+            continue
+        text = hit.text.strip()
+        earlier = False
+        if match := _DATED_SETTING.fullmatch(text):
+            stamp, label = match.groups()
+        elif " policy " in question and (match := _EFFECTIVE_POLICY.fullmatch(text)):
+            stamp, label = match.groups()
+        elif " policy " in question and (match := _EARLIER_POLICY.fullmatch(text)):
+            label, stamp = match.groups()
+            earlier = True
+        else:
+            continue
+        if not earlier and hit.trust_tier > 1:
+            continue
+        topic = " ".join(tokenize(label))
+        key = ("setting" if match.re is _DATED_SETTING else "policy", topic)
+        if not topic or f" {topic} " not in question:
+            continue
+        try:
+            day = date.fromisoformat(stamp)
+        except ValueError:
+            continue
+        # A public note from someone else is readable, but cannot revise this owner's setting.
+        if owners is None:
+            owners = allowed_owner_ids(owner)
+        row = ops.get_evidence(hit.tenant_id, hit.id, hit.branch)
+        if row is None or row.user_id not in owners or row.retired_at is not None:
+            continue
+        if (subject is not None and subject != key) or day in versions:
+            return [], []  # Multiple subjects or a same-day conflict need the normal grounding checks.
+        subject = key
+        versions[day] = hit
+        if earlier:
+            historical.add(day)
+    # An archived note can corroborate an older version. It cannot establish a
+    # current rule, fill a missing effective date or override a trusted update.
+    active = max((day for day in versions if day <= instant.date() and day not in historical), default=None)
+    if active is None or any(day >= active for day in historical):
+        return [], []
+    if any(v.trust_tier < versions[active].trust_tier for v in versions.values()):
+        return [], []
+    holding, siblings = [], []
+    end = None
+    for day in sorted(versions, reverse=True):
+        hit = versions[day]
+        start = datetime.combine(day, datetime.min.time(), tzinfo=instant.tzinfo).isoformat()
+        stamped = replace(hit, metadata={
+            **hit.metadata, "temporal_fallback": day != active,
+            "temporal_match": {"axis": "state", "basis": "effective", "start": start, "end": end},
+        })
+        (holding if day == active else siblings).append(stamped)
+        end = start
+    return holding, siblings
+
+
 def _state_in_force_hits(
     ops: RetrievalPipelineOps,
     window: TimeWindow,
@@ -1717,7 +1719,7 @@ def _state_in_force_hits(
     for item in lookup(tenant_id, sorted(top_ids), branch):
         if assertion_is_additive(item.predicate, item.subject, getattr(item, "calibration", None)):
             continue
-        valid_from, valid_to = _parse_utc_dt(item.valid_from), _parse_utc_dt(item.valid_to)
+        valid_from, valid_to = optional_dt(item.valid_from), optional_dt(item.valid_to)
         if valid_from is None:
             continue
         holds = valid_from < end and (valid_to is None or valid_to > start)
@@ -1729,13 +1731,13 @@ def _state_in_force_hits(
     keys = {(str(a.subject).casefold(), str(a.predicate).casefold()) for a in in_force.values()}
 
     def stamp(hit: Hit, item: Any, fallback: bool, factor: float) -> Hit:
-        valid_to = _parse_utc_dt(item.valid_to)
+        valid_to = optional_dt(item.valid_to)
         return replace(hit, score=float(hit.score or 0.0) * factor, metadata={
             **hit.metadata,
             "temporal_fallback": fallback,
             "temporal_match": {
                 "axis": "state",
-                "start": _parse_utc_dt(item.valid_from).isoformat(),
+                "start": optional_dt(item.valid_from).isoformat(),
                 "end": valid_to.isoformat() if valid_to is not None else None,
             },
         })
@@ -1890,15 +1892,10 @@ def _time_window_route(
         if ranked_sub is None:
             ranked_sub = rank_passages(ops, question, subset, len(subset))
         seen_sub = {h.id for h in ranked_sub}
-        return list(ranked_sub) + [
-            replace(h, metadata=dict(h.metadata)) for h in subset if h.id not in seen_sub
-        ]
+        rest = sorted((h for h in subset if h.id not in seen_sub), key=visible_tie_break)
+        return [*ranked_sub, *rest]
 
-    if date_only:
-        ranked_inside_hits = [replace(h, metadata=dict(h.metadata)) for h in in_window_candidates]
-    else:
-        ranked_inside_hits = _rank_subset(in_window_candidates)
-
+    ranked_inside_hits = in_window_candidates if date_only else _rank_subset(in_window_candidates)
     inside: list[tuple[datetime, Hit]] = []
     for hit in ranked_inside_hits:
         moment, until = in_window_bounds[hit.id]
@@ -1913,24 +1910,16 @@ def _time_window_route(
         inside.append((moment, hit))
     if date_only:
         # A memory's own event date outranks a record that only happened to be written in the span.
-        inside.sort(key=lambda item: item[1].id in recorded_only)
+        inside.sort(key=lambda item: (item[1].id in recorded_only, item[0], visible_tie_break(item[1])))
 
-    if re.search(r"\b(first|earliest)\b", question):
-        if not date_only and inside:
-            ranked_inside = sorted(inside, key=lambda it: it[1].score, reverse=True)
-            top_inside = sorted(ranked_inside[:5], key=lambda it: it[0])
-            inside = top_inside + ranked_inside[5:]
+    earliest = re.search(r"\b(first|earliest)\b", question)
+    if earliest or re.search(r"\b(last|latest|most recent|recently)\b", question):
+        if date_only:
+            inside.sort(key=lambda item: item[0], reverse=not earliest)
         else:
-            inside.sort(key=lambda item: item[0])
-        explain["order"] = "earliest_first"
-    elif re.search(r"\b(last|latest|most recent|recently)\b", question):
-        if not date_only and inside:
-            ranked_inside = sorted(inside, key=lambda it: it[1].score, reverse=True)
-            top_inside = sorted(ranked_inside[:5], key=lambda it: it[0], reverse=True)
-            inside = top_inside + ranked_inside[5:]
-        else:
-            inside.sort(key=lambda item: item[0], reverse=True)
-        explain["order"] = "latest_first"
+            inside.sort(key=lambda item: item[1].score, reverse=True)
+            inside[:5] = sorted(inside[:5], key=lambda item: item[0], reverse=not earliest)
+        explain["order"] = "earliest_first" if earliest else "latest_first"
     allow_soft_fallback = (window.axis != "source") or (effective_filter.get("query_mode") == "passages")
     # "since three days ago" is an open range, not a point to rank by proximity.
     is_relative_ago = "ago" in window.label.lower() and window.label.split(" ", 1)[0] not in {
@@ -1952,15 +1941,20 @@ def _time_window_route(
         holding, state_siblings = _state_in_force_hits(
             ops, window, ranked_all, tenant_id=tenant_id, branch=branch, k=k
         )
+        if not holding and window.axis == "state" and effective_filter.get("user_id"):
+            holding, state_siblings = _dated_setting(
+                ops, effective_filter["user_id"], question, ranked_all, window.start,
+            )
         # A same-fact statement from another time ("I live in Boston") shows the question asks
         # about this fact even when the value in force is worded apart ("I moved to Seattle").
         if holding and query_support(
             window_support_query(window), [*holding, *state_siblings]
         )["score"] >= QUERY_SUPPORT_THRESHOLD:
-            holding_ids = {hit.id for hit in holding}
+            # Import time can put stale or future versions inside the requested day.
+            state_ids = {hit.id for hit in (*holding, *state_siblings)}
             inside = [
-                *((_parse_utc_dt(hit.metadata["temporal_match"]["start"]), hit) for hit in holding),
-                *((m, hit) for m, hit in inside if hit.id not in holding_ids),
+                *((optional_dt(hit.metadata["temporal_match"]["start"]), hit) for hit in holding),
+                *((m, hit) for m, hit in inside if hit.id not in state_ids),
             ]
             answered = True
             explain["state_in_force"] = len(holding)
@@ -1983,7 +1977,7 @@ def _time_window_route(
             explain["relative_backfill"] = True
         ranked = ranked_all if ranked_all is not None else _rank_subset(candidates)
         inside_ids = {hit.id for _m, hit in inside}
-        fallback_scored: list[tuple[float, Hit]] = []
+        hits: list[Hit] = []
         for hit in ranked:
             if window.axis != "source":
                 bounds = _hit_window_bounds(hit, window, times, bare_happen=bare_happen)
@@ -1991,9 +1985,7 @@ def _time_window_route(
             else:
                 cand_time = times.get(hit.id)
             if cand_time is None and (window.axis == "source" or not bare_happen):
-                cand_time = (_parse_utc_dt(hit.metadata.get("mentioned_at"))
-                             or _parse_utc_dt(hit.metadata.get("_candidate_created_at"))
-                             or _parse_utc_dt(hit.metadata.get("created_at")))
+                cand_time = _source_time(hit)
             if cand_time is not None:
                 if cand_time.tzinfo is None:
                     cand_time = cand_time.replace(tzinfo=timezone.utc)
@@ -2023,17 +2015,15 @@ def _time_window_route(
                     "end": (cand_time or end).isoformat(),
                 },
             })
-            fallback_scored.append((boosted_score, fb_hit))
-
-        fallback_scored.sort(key=lambda item: -item[0])
-        hits = [hit for _s, hit in fallback_scored]
+            hits.append(fb_hit)
+        hits.sort(key=lambda hit: hit.score, reverse=True)
     else:
         hits = [hit for _moment, hit in inside]
         returned_ids = {hit.id for hit in hits}
         hits += [hit for hit in state_siblings if hit.id not in returned_ids]
     if speaker is not None:
         said = [hit for hit in hits if hit.metadata.get("actor") == speaker]
-        hits = said + [hit for hit in hits if hit not in said]
+        hits = said + [hit for hit in hits if hit.metadata.get("actor") != speaker]
         explain["speaker"] = speaker
     if window.axis != "source":
         explain["unknown_event_time"] = unknown
@@ -2156,7 +2146,7 @@ def drop_session_digests_with_sources(hits: Sequence[Hit]) -> list[Hit]:
 
 
 def _distinct_learning_turns(
-    hits: list[Hit], source_scope: Callable[[Hit], tuple[Any, ...]],
+    hits: list[Hit], source_scope: Callable[[list[Hit]], list[tuple[Any, ...]]],
 ) -> list[Hit]:
     """Keep one readable representative of identical captured conversation text.
 
@@ -2166,27 +2156,28 @@ def _distinct_learning_turns(
     repetition is not corroboration. Other evidence and temporal routes retain
     their individual occurrences.
     """
-    first: dict[tuple[Any, ...], Hit] = {}
-    scopes: dict[tuple[Any, ...], set[tuple[Any, ...]]] = {}
-    distinct = []
-    for hit in hits:
-        if hit.kind == "evidence" and hit.metadata.get("source_type") == "learning_turn":
+    groups = {}
+    for i, hit in enumerate(hits):
+        meta = hit.metadata
+        if hit.kind == "evidence" and meta.get("source_type") == "learning_turn":
             key = (
-                hit.tenant_id, hit.branch, hit.metadata.get("actor"), hit.text,
-                hit.trust_tier, hit.sensitivity, hit.metadata.get("reality_class"),
-                json.dumps(hit.metadata.get("privacy"), sort_keys=True),
+                hit.tenant_id, hit.branch, meta.get("actor"), hit.text, hit.trust_tier,
+                hit.sensitivity, meta.get("reality_class"), json.dumps(meta.get("privacy"), sort_keys=True),
             )
-            if key in first:
-                if key not in scopes:
-                    scopes[key] = {source_scope(first[key])}
-                scope = source_scope(hit)
-                if scope in scopes[key]:
-                    continue
-                scopes[key].add(scope)
-            else:
-                first[key] = hit
-        distinct.append(hit)
-    return distinct
+            groups.setdefault(key, []).append(i)
+    collisions = {}
+    for key, indices in groups.items():
+        if len(indices) > 1:
+            collisions.setdefault(key[:2], []).extend((key, i) for i in indices)
+    dropped = set()
+    for page in collisions.values():
+        scopes = source_scope([hits[i] for _, i in page])
+        seen = set()
+        for (key, i), scope in zip(page, scopes, strict=True):
+            if (key, scope) in seen:
+                dropped.add(i)
+            seen.add((key, scope))
+    return [hit for i, hit in enumerate(hits) if i not in dropped] if dropped else hits
 
 
 def _diverse_learning_search(
@@ -2194,7 +2185,7 @@ def _diverse_learning_search(
     query: str,
     k: int,
     filt: dict[str, Any],
-    source_scope: Callable[[Hit], tuple[Any, ...]],
+    source_scope: Callable[[list[Hit]], list[tuple[Any, ...]]],
     include_operational: bool = False,
 ) -> list[Hit]:
     """Refill slots consumed by repeated turns, with bounded backend work.
@@ -2500,15 +2491,8 @@ def _collapse_session_duplicates(hits: list[Hit]) -> tuple[list[Hit], int]:
 
 
 def _iso_utc(value: Any) -> str | None:
-    if isinstance(value, str) and value.strip():
-        try:
-            value = parse_dt(value)
-        except ValueError:
-            return None
-    if not isinstance(value, datetime):
-        return None
-    moment = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
-    return moment.astimezone(timezone.utc).isoformat()
+    moment = optional_dt(value)
+    return moment.isoformat() if moment is not None else None
 
 
 def _dating_candidates(hits: list[Hit], branch: str) -> dict[str, list[str]]:
@@ -2647,9 +2631,14 @@ def lean_retrieval_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
     lean = {key: value for key, value in payload.items() if key != "explain"}
     enumeration = (payload.get("explain") or {}).get("enumeration")
     if enumeration:
-        lean["enumeration"] = enumeration
+        lean["enumeration"] = snapshot_value(enumeration)
     hits: list[Any] = []
     for hit in payload.get("hits") or []:
+        if type(hit) is Hit:
+            # Leave diagnostics in place until we know which metadata to copy.
+            hit = record_dict(hit, metadata=hit.metadata)
+        elif isinstance(hit, Hit):
+            hit = hit.to_dict()
         if not isinstance(hit, Mapping):
             hits.append(hit)
             continue
@@ -2660,7 +2649,7 @@ def lean_retrieval_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
         metadata = hit.get("metadata")
         if isinstance(metadata, Mapping):
             trimmed["metadata"] = {
-                key: value
+                key: snapshot_value(value)
                 for key, value in metadata.items()
                 if key not in LEAN_HIT_DIAGNOSTIC_KEYS
                 and not (key == "source_evidence_cids" and value == hit.get("provenance"))
@@ -2684,14 +2673,7 @@ def _supporting_time(hit: Hit) -> datetime | None:
     interval = _event_time_interval(hit)
     if interval is not None:
         return interval[1]
-    for key in ("valid_from", "created_at"):
-        try:
-            value = parse_dt(hit.metadata.get(key))
-        except (TypeError, ValueError, OverflowError):
-            value = None
-        if value is not None:
-            return value
-    return None
+    return optional_dt(hit.metadata.get("valid_from")) or optional_dt(hit.metadata.get("created_at"))
 
 
 def currency_staleness_note(
@@ -2837,6 +2819,80 @@ class RetrievalPipelineOps(Protocol):
     ) -> dict[str, Any]: ...
 
 
+def _retrieval_decision(
+    ops: RetrievalPipelineOps, tenant_id: str, hits: list[Hit], policy: OperatingPolicy,
+    confidence: float, support_report: dict[str, Any], *, insufficient_support: bool,
+    nonfinite_rerank: bool = False, global_projection: bool = False, coverage_reason: str | None = None,
+) -> tuple[float, str | None, str | None, dict[str, Any]]:
+    """Apply shared grounding gates to the hits weighed before any display-only cut."""
+    calibration = ops._calibration_for(tenant_id, "fact")
+    cutoff = valid_conformal_threshold(calibration) if calibration else policy.abstention_threshold
+    threshold = 1.0 if cutoff is None else cutoff
+    size = ops._prediction_set_size(hits, threshold)
+    gist = gist_support_report(hits)
+    reality = ops._reality_monitoring_report(hits)
+    standing = reality["standing"]
+    ungrounded = bool(standing["abstention_gate"]["active"])
+    if ungrounded != bool(reality["ungrounded_only"]):
+        raise AssertionError("Standing P1 mirror diverged from reality-monitoring abstention gate")
+    floor = answer_grounding_floor_report(hits, policy)
+    reason = note = None
+    if nonfinite_rerank:
+        reason = "nonfinite_rerank"
+        note = "Reranker returned a non-finite score; abstaining fail-closed."
+        confidence = 0.0
+    elif not global_projection and gist["applied"]:
+        # RAPTOR summaries are the intended evidence for global sensemaking.
+        reason = "gist_only"
+        note = "Only gist-tier memory support was retrieved; inspect source evidence before answering."
+    elif ungrounded:
+        reason = "ungrounded_reality_only"
+        note = (
+            "Retrieved support has low groundedness or insufficient independent "
+            "external support; abstaining until grounded evidence is available."
+        )
+    elif floor["active"]:
+        reason = "answer_grounding_floor"
+        note = (
+            "Retrieved support is dominated by low-grounded self-generated content; "
+            "flagging as hypothesis and abstaining until grounded support is available."
+        )
+    elif insufficient_support:
+        reason = "insufficient_query_support"
+        note = "Retrieved evidence did not cover enough query terms; abstaining until stronger support is available."
+    if reason:
+        confidence = min(confidence, threshold * 0.95)
+    elif (abstain_at_threshold(confidence, cutoff, size) if calibration else confidence < threshold or size == 0):
+        reason = "calibrated_uncertainty"
+        note = "Evidence is too thin, low-trust, or conflicting for a confident answer."
+    reason = coverage_reason or reason
+    return confidence, reason, note, {
+        "gist_support": gist,
+        "reality_monitoring": reality,
+        "standing": standing,
+        "answer_grounding_floor": floor,
+        "semantic_entropy": semantic_entropy([hit.text for hit in hits]),
+        "calibration": ops._calibration_explain(calibration, threshold),
+        "confidence": {
+            "score": confidence,
+            "answer_score": confidence,
+            "decision_score": 1.0 - confidence if reason is not None else confidence,
+            "prediction_set_size": size,
+            "threshold": threshold,
+            "source": "conformal" if calibration else "evidence_quality",
+            "query_support": support_report,
+        },
+        "adapters": {
+            "embedding": ops.adapters.embedding.name,
+            "embedding_dims": ops.adapters.embedding.dims,
+            "reranker": ops.adapters.reranker.name if ops.adapters.reranker is not None else None,
+            "lexical_backend": ops.adapters.lexical_backend,
+            "graph_backend": ops.adapters.graph_backend,
+        },
+        "rails": policy.immutable_rails,
+    }
+
+
 def _run_global_sensemaking(
     ops: RetrievalPipelineOps,
     *,
@@ -2951,67 +3007,13 @@ def _run_global_sensemaking(
         if not record_access
         else ops._record_retrieval_access(budgeted)
     )
-    calibration = ops._calibration_for(tenant_id, "fact")
-    threshold = conformal_threshold(calibration) if calibration else policy.abstention_threshold
     support_report = query_support(query, budgeted)
     insufficient_support = support_report["score"] < QUERY_SUPPORT_THRESHOLD
     confidence = ops._confidence(query, budgeted, support_score=support_report["score"]) if budgeted else 0.0
-    prediction_set_size = ops._prediction_set_size(budgeted, threshold)
-    entropy = semantic_entropy([hit.text for hit in budgeted])
-    gist_support = gist_support_report(budgeted)
-    reality_monitoring = ops._reality_monitoring_report(budgeted)
-    standing_report = reality_monitoring["standing"]
-    ungrounded_reality_only = bool(standing_report["abstention_gate"]["active"])
-    if ungrounded_reality_only != bool(reality_monitoring["ungrounded_only"]):
-        raise AssertionError("Standing P1 mirror diverged from reality-monitoring abstention gate")
-    answer_grounding_floor = answer_grounding_floor_report(budgeted, policy)
-    answer_grounding_floor_active = bool(answer_grounding_floor["active"])
-    # RAPTOR consolidation-summary hits are the intended evidence for this
-    # projection. Record gist_support for provenance, but do not treat them as
-    # gist-only hard-abstain or crush confidence for that reason alone.
-    if ungrounded_reality_only:
-        confidence = min(confidence, threshold * 0.95)
-    if answer_grounding_floor_active:
-        confidence = min(confidence, threshold * 0.95)
-    if insufficient_support:
-        confidence = min(confidence, threshold * 0.95)
-    if calibration:
-        gated = (
-            should_abstain(confidence, calibration, prediction_set_size=prediction_set_size)
-            or insufficient_support
-            or ungrounded_reality_only
-            or answer_grounding_floor_active
-        )
-    else:
-        gated = (
-            confidence < threshold
-            or prediction_set_size == 0
-            or insufficient_support
-            or ungrounded_reality_only
-            or answer_grounding_floor_active
-        )
-    gate_reason: str | None = None
-    gate_note: str | None = None
-    if ungrounded_reality_only:
-        gate_reason = "ungrounded_reality_only"
-        gate_note = (
-            "Retrieved support has low groundedness or insufficient independent "
-            "external support; abstaining until grounded evidence is available."
-        )
-    elif answer_grounding_floor_active:
-        gate_reason = "answer_grounding_floor"
-        gate_note = (
-            "Retrieved support is dominated by low-grounded self-generated content; "
-            "flagging as hypothesis and abstaining until grounded support is available."
-        )
-    elif insufficient_support:
-        gate_reason = "insufficient_query_support"
-        gate_note = "Retrieved evidence did not cover enough query terms; abstaining until stronger support is available."
-    elif gated:
-        gate_reason = "calibrated_uncertainty"
-        gate_note = "Evidence is too thin, low-trust, or conflicting for a confident answer."
-    abstention_reason = coverage_reason or gate_reason
-    note = coverage_note or gate_note
+    confidence, abstention_reason, gate_note, decision = _retrieval_decision(
+        ops, tenant_id, budgeted, policy, confidence, support_report,
+        insufficient_support=insufficient_support, global_projection=True, coverage_reason=coverage_reason,
+    )
     report["abstention_reason"] = abstention_reason
     explain = {
         "query_mode": GLOBAL_SENSEMAKING_MODE,
@@ -3024,37 +3026,15 @@ def _run_global_sensemaking(
         "exclusions": list(report["exclusions"]),
         "budget": dict(report["budget"]),
         "abstention_reason": abstention_reason,
-        "gist_support": gist_support,
-        "reality_monitoring": reality_monitoring,
-        "standing": standing_report,
-        "answer_grounding_floor": answer_grounding_floor,
-        "semantic_entropy": entropy,
-        "calibration": ops._calibration_explain(calibration, threshold),
-        "confidence": {
-            "score": confidence,
-            "answer_score": confidence,
-            "decision_score": 1.0 - confidence if abstention_reason is not None else confidence,
-            "prediction_set_size": prediction_set_size,
-            "threshold": threshold,
-            "source": "conformal" if calibration else "evidence_quality",
-            "query_support": support_report,
-        },
+        **decision,
         "read_marks": read_marks,
-        "adapters": {
-            "embedding": ops.adapters.embedding.name,
-            "embedding_dims": ops.adapters.embedding.dims,
-            "reranker": ops.adapters.reranker.name if ops.adapters.reranker is not None else None,
-            "lexical_backend": ops.adapters.lexical_backend,
-            "graph_backend": ops.adapters.graph_backend,
-        },
-        "rails": policy.immutable_rails,
     }
     return RetrievalResult(
         query=query,
         hits=budgeted,
         confidence=confidence,
         abstained=abstention_reason is not None,
-        uncertainty_note=note,
+        uncertainty_note=coverage_note or gate_note,
         token_budget=token_budget,
         used_tokens=used,
         explain=explain,
@@ -3431,7 +3411,7 @@ def run_retrieval_pipeline(
             else historical_time.replace(tzinfo=timezone.utc)
         )
     query_mode = require_supported_query_mode(query_mode_from_filter(effective_filter))
-    resolve_query_timezone(effective_filter.get("query_timezone"))
+    query_zone = resolve_query_timezone(effective_filter.get("query_timezone"))
     passage_mode = query_mode == "passages"
     retrieval_instant = read_instant(effective_filter)
     prospective_requested = isinstance(effective_filter.get("prospective_owner"), dict)
@@ -3439,7 +3419,6 @@ def run_retrieval_pipeline(
     k = policy.deep_top_k if deep else policy.top_k
     graph_k = max(k, policy.rerank_width)
     token_budget = requested_token_budget(effective_filter, policy)
-    from mnemosyne.access_policy import effective_max_sensitivity
 
     include_quarantined = bool(effective_filter.get("include_quarantined", False))
     include_operational = bool(effective_filter.get("include_operational", False))
@@ -3452,7 +3431,8 @@ def run_retrieval_pipeline(
         if "_focus_query" in effective_filter or query_mode in {"passages", GLOBAL_SENSEMAKING_MODE}
         else _question_focus_queries(query)
     )
-    if focus_questions:
+    recap = _recap_question(query, focus_questions)
+    if focus_questions and not recap:
         runs = [
             run_retrieval_pipeline(
                 ops, query=sub_query, tenant_id=tenant_id, branch=branch, deep=deep,
@@ -3460,16 +3440,15 @@ def run_retrieval_pipeline(
             )
             for sub_query, focus in [*((q, "question") for q in focus_questions), (query, "whole")]
         ]
-        merged: list[Hit] = []
-        seen_focus: set[tuple[str, str]] = set()
-        for rank in range(max(len(run.hits) for run in runs)):
-            for run in runs:
-                if rank < len(run.hits) and (run.hits[rank].kind, run.hits[rank].id) not in seen_focus:
-                    seen_focus.add((run.hits[rank].kind, run.hits[rank].id))
-                    merged.append(run.hits[rank])
-        merged, used = ops._fit_budget(merged[: max(len(run.hits) for run in runs)], token_budget)
-        # Abstain only when every question does; the whole-prompt run does not vote.
+        # Keep support for a real answer ahead of an unanswered question or
+        # the task wrapper, even if the result limit allows just one source.
         best = max(runs[:-1], key=lambda run: (not run.abstained, run.confidence))
+        groups = sorted(runs[:-1], key=lambda run: run.abstained) + runs[-1:]
+        limit = max(len(run.hits) for run in runs)
+        merged = interleave_hits((run.hits for run in groups), limit)
+        merged, used = ops._fit_budget(merged, token_budget)
+        if not best.abstained and not any(h is best.hits[0] for h in merged):
+            merged, used = best.hits, best.used_tokens
         return replace(
             best, query=query, hits=merged, used_tokens=used,
             explain={
@@ -3480,23 +3459,16 @@ def run_retrieval_pipeline(
                 ),
             },
         )
-    cache_key = (
-        None
-        if query_mode == GLOBAL_SENSEMAKING_MODE
-        else _result_cache_key(
-            ops,
-            query=query,
-            tenant_id=tenant_id,
-            branch=branch,
-            deep=deep,
-            effective_filter=effective_filter,
-            workspace_broadcast=workspace_broadcast,
-            k=k,
-            graph_k=graph_k,
-            policy=policy,
-            workspace_scope=workspace_scope,
+
+    def result_key():
+        return _result_cache_key(
+            ops, query=query, tenant_id=tenant_id, branch=branch, deep=deep,
+            effective_filter=effective_filter, workspace_broadcast=workspace_broadcast,
+            k=k, graph_k=graph_k, policy=policy, workspace_scope=workspace_scope,
         )
-    )
+
+    cache_epoch = _RESULT_CACHE_EPOCH
+    cache_key = None if query_mode == GLOBAL_SENSEMAKING_MODE else result_key()
     if cache_key is not None:
         cached = _result_cache_get(cache_key)
         if cached is not None:
@@ -3508,7 +3480,7 @@ def run_retrieval_pipeline(
             cached.explain[_RESULT_CACHE_EXPLAIN_KEY] = _result_cache_explain(hit=True, stored=False)
             return cached
     if query_mode == GLOBAL_SENSEMAKING_MODE:
-        result = _run_global_sensemaking(
+        return _run_global_sensemaking(
             ops,
             query=query,
             tenant_id=tenant_id,
@@ -3519,25 +3491,6 @@ def run_retrieval_pipeline(
             record_access=record_access,
             token_budget=token_budget,
         )
-        if cache_key is not None:
-            current_cache_key = _result_cache_key(
-                ops,
-                query=query,
-                tenant_id=tenant_id,
-                branch=branch,
-                deep=deep,
-                effective_filter=effective_filter,
-                workspace_broadcast=workspace_broadcast,
-                k=k,
-                graph_k=graph_k,
-                policy=policy,
-                workspace_scope=workspace_scope,
-            )
-            stored = current_cache_key == cache_key
-            result.explain[_RESULT_CACHE_EXPLAIN_KEY] = _result_cache_explain(hit=False, stored=stored)
-            if stored:
-                _result_cache_put(cache_key, result)
-        return result
     passage_graph_explain: dict[str, Any] | None = None
     passage_graph = getattr(ops.adapters, "passage_graph", None)
     # With a passage graph configured, ordinary search ranks source passages with it too;
@@ -3573,35 +3526,33 @@ def run_retrieval_pipeline(
     )
     source_scopes = {}
 
-    def source_scope(hit):
-        key = (hit.tenant_id, hit.branch, hit.id)
-        if key not in source_scopes:
-            if (
-                hit.kind != "evidence"
-                or hit.metadata.get("source_type") != "learning_turn"
-                or hit.metadata.get("modality") != "text"
-            ):
-                source_scopes[key] = ("item", *key)
+    def source_scope(group):
+        # Each collision group shares a tenant and branch. Never copy private
+        # owner IDs onto hits. Keep the cache local to this retrieval.
+        tenant, branch = group[0].tenant_id, group[0].branch
+        cache = source_scopes.setdefault((tenant, branch), {})
+        missing = list(dict.fromkeys(h.id for h in group if h.id not in cache))
+        if missing:
+            bulk = getattr(ops, "evidence_turn_scopes", None)
+            if callable(bulk):
+                rows = bulk(tenant, missing, branch)
             else:
-                turn_scope = getattr(ops, "evidence_turn_scope", None)
-                if callable(turn_scope):
-                    row = turn_scope(hit.tenant_id, hit.id, hit.branch)
-                    source_scopes[key] = (
-                        ("owner", row[0], row[1], row[2])
-                        if row is not None and row[0] and row[3] == "learning_turn" and row[4] == "text"
-                        else ("item", *key)
-                    )
-                else:
-                    source = ops.get_evidence(hit.tenant_id, hit.id, branch=hit.branch)
-                    # Owner identity stays private and is read only after a collision.
-                    # Missing or non-text sources retain their individual hit identity.
-                    source_scopes[key] = (
-                        ("owner", source.user_id, source.actor, source.content_pointer)
-                        if source is not None and source.user_id
-                        and source.source_type == "learning_turn" and source.modality == "text"
-                        else ("item", *key)
-                    )
-        return source_scopes[key]
+                rows = {}
+                single = getattr(ops, "evidence_turn_scope", None)
+                for cid in missing:
+                    if callable(single):
+                        rows[cid] = single(tenant, cid, branch)
+                    elif (ev := ops.get_evidence(tenant, cid, branch=branch)) is not None:
+                        rows[cid] = (ev.user_id, ev.actor, ev.content_pointer, ev.source_type, ev.modality)
+            for cid in missing:
+                row = rows.get(cid)
+                cache[cid] = (
+                    ("owner", *row[:3]) if row and row[0] and row[3:] == ("learning_turn", "text")
+                    else ("item", cid)
+                )
+        # Some search projections omit modality. The source row must still confirm text.
+        return [cache[h.id] if h.metadata.get("modality", "text") == "text"
+                else ("item", h.id) for h in group]
 
     # The local channels score term overlap without IDF: function words would outvote the one
     # rare word. A real embedding model or cross-encoder still gets the full question.
@@ -4134,7 +4085,7 @@ def run_retrieval_pipeline(
     def fuse(ranked_lists, k):
         weights = effective_filter.get("_learning_route_weights")
         explicit_weights = weights is not None
-        if weights is None and _accepts_kwarg(ops._rrf, "channel_weights"):
+        if weights is None and accepts_keywords(ops._rrf, "channel_weights"):
             weights = _query_intent_route_weights(query, has_window=window is not None)
         if weights is None:
             return ops._rrf(ranked_lists, k=k)
@@ -4409,9 +4360,11 @@ def run_retrieval_pipeline(
     # Bounded iterative facet & residual coverage expansion when multi-facet / aggregation queries
     # miss an explicit facet or distinct session in the initial single-shot ranking.
     # Task clauses of a whole prompt whose questions ran on their own are not facets to cover.
-    whole_prompt_run = effective_filter.get("_focus_query") == "whole"
+    whole_prompt_run = recap is not None or effective_filter.get("_focus_query") == "whole"
     query_facets = [] if whole_prompt_run else _extract_query_facets(query)
-    if query_facets and len(reranked) >= 1:
+    counting = window is None and not semantic and not passage_mode and _ENUMERATION_CUE_RE.search(query)
+    coverage = _FacetCoverage(query_facets, count_query=query if counting else "") if query_facets else None
+    if coverage and reranked:
         existing_ids = {(h.kind, h.id) for h in reranked}
         raw_query_tokens = [tok for tok in tokenize(query) if len(tok) > 2]
         facet_base_filt = (
@@ -4424,21 +4377,10 @@ def run_retrieval_pipeline(
             and not passage_mode
             and window is None
         )
-        # Lazily memoised per hit: hits appended for one facet are checked by the next.
-        hit_stems: dict[tuple[str, str], set[str]] = {}
-
-        def _stems_of(h: Hit) -> set[str]:
-            key = (h.kind, h.id)
-            if key not in hit_stems:
-                hit_stems[key] = {_norm_stem(normalise_query_term(tok)) for tok in tokenize(h.text) if len(tok) > 2}
-            return hit_stems[key]
-
-        for f_terms in query_facets:
+        for i, f_terms in enumerate(query_facets):
             if f_terms == {"user_self"}:
                 continue
-            f_stems = {_norm_stem(t) for t in f_terms}
-            has_facet = any(f_stems <= _stems_of(h) for h in reranked[: max(k, 10)])
-            if not has_facet:
+            if not any(i in coverage.match(h.text)[1] for h in reranked[:max(k, 10)]):
                 raw_facet_tokens = [
                     tok for tok in raw_query_tokens
                     if normalise_query_term(tok) in f_terms
@@ -4466,8 +4408,8 @@ def run_retrieval_pipeline(
                         reranked.append(eh)
                         existing_ids.add((eh.kind, eh.id))
                         break
-    if not whole_prompt_run:
-        reranked = _diversify_facets(query, reranked, k=max(k, 5))
+    if coverage:
+        reranked = coverage.diversify(reranked, k=max(k, 5))
     # Spread multi-session aggregation & broad temporal sequence candidates across calendar buckets
     # while pinning the top-2 relevance hits (or top-1 per covered facet) so precision is preserved.
     temporal_spread_explain: dict[str, Any] | None = None
@@ -4488,80 +4430,7 @@ def run_retrieval_pipeline(
             else h
             for h in reranked
         ]
-        if not query_facets:
-            pinned_top = enriched_for_spread[:2]
-            pinned_ids = {(h.kind, h.id) for h in pinned_top}
-            spread_tail = spread_temporal_buckets(
-                [h for h in enriched_for_spread[2:] if (h.kind, h.id) not in pinned_ids],
-                k=max(k, 8),
-                min_score_ratio=0.55,
-            )
-            seen_sp = pinned_ids | {(h.kind, h.id) for h in spread_tail}
-            reranked = pinned_top + spread_tail + [h for h in enriched_for_spread if (h.kind, h.id) not in seen_sp]
-            temporal_spread_explain = {"applied": True, "spread_count": len(spread_tail)}
-        else:
-            # Per-facet temporal bucket spread: pin top-1 hit per covered facet, then spread
-            # each facet's remaining hits across calendar buckets and interleave cleanly.
-            stemmed_facets_sp = [
-                {"user_self"} if f == {"user_self"} else {_norm_stem(t) for t in f if t != "user_self"}
-                for f in query_facets
-            ]
-            facet_buckets: list[list[Hit]] = [[] for _ in stemmed_facets_sp]
-            unassigned: list[Hit] = []
-            for h in enriched_for_spread:
-                h_stems = {_norm_stem(normalise_query_term(tok)) for tok in tokenize(h.text) if len(tok) > 2}
-                matched_idx = None
-                for f_idx, sf in enumerate(stemmed_facets_sp):
-                    if sf == {"user_self"}:
-                        if re.search(r"\b(i|my|me|myself)\b", h.text, re.I):
-                            matched_idx = f_idx
-                            break
-                    elif any(t in h_stems for t in sf):
-                        matched_idx = f_idx
-                        break
-                if matched_idx is not None:
-                    facet_buckets[matched_idx].append(h)
-                else:
-                    unassigned.append(h)
-            pinned_top = []
-            pinned_ids = set()
-            per_facet_spread: list[list[Hit]] = []
-            per_facet_k = max(2, (max(k, 8) + len(facet_buckets) - 1) // max(1, len(facet_buckets)))
-            for bucket in facet_buckets:
-                if not bucket:
-                    continue
-                first_hit = bucket[0]
-                if (first_hit.kind, first_hit.id) not in pinned_ids:
-                    pinned_top.append(first_hit)
-                    pinned_ids.add((first_hit.kind, first_hit.id))
-                tail_b = [h for h in bucket[1:] if (h.kind, h.id) not in pinned_ids]
-                if tail_b:
-                    per_facet_spread.append(
-                        spread_temporal_buckets(tail_b, k=per_facet_k, min_score_ratio=0.55)
-                    )
-            if unassigned:
-                tail_u = [h for h in unassigned if (h.kind, h.id) not in pinned_ids]
-                if tail_u:
-                    per_facet_spread.append(
-                        spread_temporal_buckets(tail_u, k=per_facet_k, min_score_ratio=0.55)
-                    )
-            spread_tail = []
-            seen_sp = set(pinned_ids)
-            max_len = max((len(lst) for lst in per_facet_spread), default=0)
-            for idx_round in range(max_len):
-                for lst in per_facet_spread:
-                    if idx_round < len(lst):
-                        cand = lst[idx_round]
-                        key_c = (cand.kind, cand.id)
-                        if key_c not in seen_sp:
-                            spread_tail.append(cand)
-                            seen_sp.add(key_c)
-            reranked = pinned_top + spread_tail + [h for h in enriched_for_spread if (h.kind, h.id) not in seen_sp]
-            temporal_spread_explain = {
-                "applied": True,
-                "per_facet": True,
-                "spread_count": len(spread_tail),
-            }
+        reranked, temporal_spread_explain = _spread_sessions(enriched_for_spread, coverage, k)
     if chronological_window:
         # "First/last said" is an ordering constraint on source timestamps,
         # not a relevance hint that a learned or schema reranker may replace.
@@ -4596,7 +4465,7 @@ def run_retrieval_pipeline(
         def _window_start_ts(hit: Hit) -> float:
             tm = hit.metadata.get("temporal_match")
             if isinstance(tm, Mapping) and tm.get("start"):
-                parsed = _parse_utc_dt(tm["start"])
+                parsed = optional_dt(tm["start"])
                 if parsed is not None:
                     return parsed.timestamp()
             return fallback_start_ts
@@ -4627,14 +4496,13 @@ def run_retrieval_pipeline(
             )
         )
         with normalized_mmr_context(is_provider_backed):
-            if _accepts_kwarg(ops._mmr, "filt"):
+            if accepts_keywords(ops._mmr, "filt"):
                 diversified = ops._mmr(hash_query, reranked, k=max(k, 1), filt=effective_filter)
             else:
                 diversified = ops._mmr(hash_query, reranked, k=max(k, 1))
-        if query_facets and len(reranked) > len(diversified):
+        if coverage and len(reranked) > len(diversified):
             div_ids = {(h.kind, h.id) for h in diversified}
-            diversified = _diversify_facets(
-                query,
+            diversified = coverage.diversify(
                 diversified + [h for h in reranked if (h.kind, h.id) not in div_ids],
                 k=max(k, 1),
             )[:k]
@@ -4666,32 +4534,6 @@ def run_retrieval_pipeline(
             workspace_retrieval_advisory["used_for_ranking"] = False
             workspace_retrieval_advisory["ranking_preserved"] = "explicit_temporal_order"
     elif chronological_order:
-        times_map = ops.evidence_created_at_many(tenant_id, [hit.id for hit in ordered], branch)
-        order_axis = window.axis if window is not None else "event"
-
-        def _get_hit_time(h: Hit) -> datetime:
-            val = None
-            if order_axis != "source":
-                interval = _event_time_interval(h)
-                if interval is not None:
-                    val = interval[0]
-                elif anchor_dates := _hit_temporal_anchor_dates(h):
-                    val = datetime(anchor_dates[0].year, anchor_dates[0].month, anchor_dates[0].day, tzinfo=timezone.utc)
-            if val is None:
-                val = (h.metadata.get("mentioned_at") or times_map.get(h.id)
-                       or h.metadata.get("_candidate_created_at") or h.metadata.get("created_at"))
-            if isinstance(val, datetime):
-                return val.astimezone(timezone.utc) if val.tzinfo is not None else val.replace(tzinfo=timezone.utc)
-            if isinstance(val, str):
-                try:
-                    dt = parse_dt(val)
-                    if dt is not None:
-                        return dt.astimezone(timezone.utc) if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
-                except Exception:
-                    pass
-            return datetime.min.replace(tzinfo=timezone.utc)
-
-        reverse = (chronological_order == "latest_first")
         # Only reorder genuinely relevant candidates; if explicit facets were extracted, keep at least
         # enough depth to cover all facet matches without pulling low-score distractors ahead of hits.
         top_rel_score = max((float(h.score or 0.0) for h in ordered), default=0.0)
@@ -4702,10 +4544,21 @@ def run_retrieval_pipeline(
             else:
                 break
         top_k_count = max(5, high_rel_prefix) if query_facets else min(5, max(2, high_rel_prefix)) if top_rel_score > 0 else 5
-        top_slice = list(ordered[:top_k_count])
-        remainder = list(ordered[top_k_count:])
-        top_slice.sort(key=lambda hit: (_get_hit_time(hit), hit.id), reverse=reverse)
-        ordered = top_slice + remainder
+        top_slice = ordered[:top_k_count]
+        # Assertions and working items have their own ids. Date those by the evidence they cite.
+        times = _resolve_candidate_times(ops, top_slice, tenant_id, branch)
+        undated = datetime.min.replace(tzinfo=timezone.utc)
+
+        def _get_hit_time(hit: Hit) -> datetime:
+            if window is None or window.axis != "source":
+                if interval := _event_time_interval(hit):
+                    return interval[0]
+                if anchors := _hit_temporal_anchor_dates(hit):
+                    return datetime.combine(anchors[0], datetime.min.time(), tzinfo=timezone.utc)
+            return times.get(hit.id, undated)
+
+        # Stable sorting keeps the more relevant hit first at equal times.
+        ordered[:top_k_count] = sorted(top_slice, key=_get_hit_time, reverse=chronological_order == "latest_first")
         if workspace_retrieval_advisory.get("status") == "applied":
             workspace_retrieval_advisory["used_for_ranking"] = False
             workspace_retrieval_advisory["ranking_preserved"] = "explicit_temporal_order"
@@ -4713,6 +4566,19 @@ def run_retrieval_pipeline(
     if window is None and not chronological_order and historical_time is None:
         ordered = _lift_current_over_superseded(ops, ordered, effective_filter, k)
         ordered = _order_restated_statements(ops, ordered, effective_filter, query)
+        if effective_filter.get("user_id") and _CURRENCY_QUESTION_RE.search(query) and not _HISTORY_INTENT.search(query):
+            holding, siblings = _dated_setting(
+                ops, effective_filter["user_id"], query, ordered, retrieval_instant.astimezone(query_zone),
+            )
+            if holding and siblings and holding[0].trust_tier <= ordered[0].trust_tier:
+                # A later import need not be a later effective date. Keep history and unrelated hits.
+                current = holding[0]
+                older = {h.id: h for h in siblings}
+                ordered = [
+                    replace(current, score=max(current.score, ordered[0].score)),
+                    *(older.get(h.id, h) if h.kind == "evidence" else h
+                      for h in ordered if (h.kind, h.id) != (current.kind, current.id)),
+                ]
     priority_sub_budget = 0
     priority_tokens_used = 0
     priority_items_retained = 0
@@ -4788,9 +4654,11 @@ def run_retrieval_pipeline(
     )
     cliff_keys = {(hit.kind, hit.id) for hit in cliff_kept}
     enumeration = None
-    if window is None and not semantic and not passage_mode and diversified and _ENUMERATION_CUE_RE.search(query):
-        enumeration = _enumeration_rows(query, budgeted, reranked, 0.55 * float(diversified[-1].score or 0.0),
-                                        max(0, token_budget - used))
+    if counting and diversified:
+        enumeration = _enumeration_rows(
+            coverage or _FacetCoverage([], count_query=query), budgeted, reranked,
+            0.55 * float(diversified[-1].score or 0.0), max(0, token_budget - used),
+        )
     if (query.lower().startswith("how ") and _is_default_local_adapters(ops.adapters)
             and not chronological_order and not (window_explain or {}).get("order")
             and workspace_retrieval_advisory.get("status") != "applied"):
@@ -4817,8 +4685,6 @@ def run_retrieval_pipeline(
             [hit for hit in budgeted if (hit.kind, hit.id) in cliff_keys] if score_cliff["applied"] else budgeted
         )
     )
-    calibration = ops._calibration_for(tenant_id, "fact")
-    threshold = conformal_threshold(calibration) if calibration else policy.abstention_threshold
     # A graph-ranked answer is supported by the facts that linked it to the question as well
     # as by its own words, and a time-span question by the span itself.
     graph_explain = passage_graph_explain or {}
@@ -4829,22 +4695,30 @@ def run_retrieval_pipeline(
     use_stripped_window_query = (
         window is not None and (window_explain or {}).get("fallback") != "soft_temporal_proximity"
     )
-    support_hits = [replace(h, text=pretrim_text.get((h.kind, h.id), h.text)) for h in budgeted]
-    support_truncated = any(s.text != h.text for s, h in zip(support_hits, budgeted))
-    # A stored copy of this same question is returned, but cannot support its own answer.
-    query_words = _words(query)
-    echo_keys = set() if _history_request(query.lower()) else {
-        (h.kind, h.id) for h in support_hits
-        if h.kind == "evidence" and is_conversational_request(h.text, h.metadata)
-        # Only a stored turn can echo the question; a skill or document worded as an
-        # instruction ("Inspect the deployment logs") is content, not a copy of the ask.
-        and (h.metadata.get("memory_role") == "conversational_request"
-             or h.metadata.get("source_type") in _TURN_SOURCE_TYPES)
-        and (hit_words := _words(h.text))
-        and len(hit_words & query_words) / len(hit_words | query_words) >= 0.75
-    }
-    support_hits = [h for h in support_hits if (h.kind, h.id) not in echo_keys]
-    unechoed = [h for h in budgeted if (h.kind, h.id) not in echo_keys]
+    support_hits = [
+        h if (original := pretrim_text.get((h.kind, h.id), h.text)) == h.text else replace(h, text=original)
+        for h in budgeted
+    ]
+    support_truncated = any(s is not h for s, h in zip(support_hits, budgeted))
+    # A stored copy of this question can be returned but cannot support its own answer.
+    echo_keys = set()
+    if not _history_request(query.lower()):
+        query_words = None
+        for h in support_hits:
+            # An instruction in a skill or document is content, not a copy of the ask.
+            if (h.kind != "evidence" or (h.metadata.get("memory_role") != "conversational_request"
+                    and h.metadata.get("source_type") not in _TURN_SOURCE_TYPES)
+                    or not is_conversational_request(h.text, h.metadata)):
+                continue
+            if query_words is None:
+                query_words = _words(query)
+            words = _words(h.text)
+            if words and len(words & query_words) / len(words | query_words) >= 0.75:
+                echo_keys.add((h.kind, h.id))
+    unechoed = budgeted
+    if echo_keys:
+        support_hits = [h for h in support_hits if (h.kind, h.id) not in echo_keys]
+        unechoed = [h for h in budgeted if (h.kind, h.id) not in echo_keys]
     support_report = query_support(
         window_support_query(window) if use_stripped_window_query else query, support_hits, linked_facts
     )
@@ -4864,6 +4738,8 @@ def run_retrieval_pipeline(
                     query_support(window.label, fallback_only_hits),
                     key=lambda report: report["score"],
                 )
+    if recap and window is None:
+        _ground_recap(query, recap, support_hits, support_report)
     support_report["evaluated_on"] = "untrimmed_hit_text"
     support_report["truncated"] = support_truncated
     support_score = support_report["score"]
@@ -5021,71 +4897,17 @@ def run_retrieval_pipeline(
         ) if boosted_ids else unechoed,
         support_score=support_score,
     )
-    isotonic_cal = ops._isotonic_for(tenant_id, "fact") if hasattr(ops, "_isotonic_for") else None
-    confidence, neural_cal_info = calibrate_neural_margin_confidence(
-        unechoed,
-        base_confidence=confidence,
-        isotonic_calibrator=isotonic_cal,
+    # Removing an echo can bring a different neural score into the five-hit margin.
+    answer_signal = neural_rerank_margin_signal(unechoed) if echo_keys else neural_signal
+    isotonic = None
+    if answer_signal["has_neural"] and hasattr(ops, "_isotonic_for"):
+        isotonic = ops._isotonic_for(tenant_id, "fact")
+    confidence, neural_cal_info = apply_neural_margin(answer_signal, confidence, isotonic)
+    confidence, reason, note, decision = _retrieval_decision(
+        ops, tenant_id, budgeted, policy, confidence, support_report,
+        insufficient_support=insufficient_support, nonfinite_rerank=nonfinite_rerank or answer_signal["has_nonfinite"],
     )
-    if nonfinite_rerank:
-        confidence = 0.0
-    prediction_set_size = ops._prediction_set_size(budgeted, threshold)
-    entropy = semantic_entropy([hit.text for hit in budgeted])
-    gist_support = gist_support_report(budgeted)
-    gist_only = bool(gist_support["applied"])
-    reality_monitoring = ops._reality_monitoring_report(budgeted)
-    standing_report = reality_monitoring["standing"]
-    ungrounded_reality_only = bool(standing_report["abstention_gate"]["active"])
-    if ungrounded_reality_only != bool(reality_monitoring["ungrounded_only"]):
-        raise AssertionError("Standing P1 mirror diverged from reality-monitoring abstention gate")
-    answer_grounding_floor = answer_grounding_floor_report(budgeted, policy)
-    answer_grounding_floor_active = bool(answer_grounding_floor["active"])
-    if gist_only:
-        confidence = min(confidence, threshold * 0.95)
-    if ungrounded_reality_only:
-        confidence = min(confidence, threshold * 0.95)
-    if answer_grounding_floor_active:
-        confidence = min(confidence, threshold * 0.95)
-    if insufficient_support:
-        confidence = min(confidence, threshold * 0.95)
-    if calibration:
-        abstained = (
-            should_abstain(confidence, calibration, prediction_set_size=prediction_set_size)
-            or insufficient_support
-            or gist_only
-            or ungrounded_reality_only
-            or answer_grounding_floor_active
-            or nonfinite_rerank
-        )
-    else:
-        abstained = (
-            confidence < threshold
-            or prediction_set_size == 0
-            or insufficient_support
-            or gist_only
-            or ungrounded_reality_only
-            or answer_grounding_floor_active
-            or nonfinite_rerank
-        )
-    note = None
-    if nonfinite_rerank:
-        note = "Reranker returned a non-finite score; abstaining fail-closed."
-    elif gist_only:
-        note = "Only gist-tier memory support was retrieved; inspect source evidence before answering."
-    elif ungrounded_reality_only:
-        note = (
-            "Retrieved support has low groundedness or insufficient independent "
-            "external support; abstaining until grounded evidence is available."
-        )
-    elif answer_grounding_floor_active:
-        note = (
-            "Retrieved support is dominated by low-grounded self-generated content; "
-            "flagging as hypothesis and abstaining until grounded support is available."
-        )
-    elif insufficient_support:
-        note = "Retrieved evidence did not cover enough query terms; abstaining until stronger support is available."
-    elif abstained:
-        note = "Evidence is too thin, low-trust, or conflicting for a confident answer."
+    abstained = reason is not None
     if score_cliff["applied"] and abstained:
         score_cliff.update(applied=False, skipped="abstained")  # an abstention shows every hit it weighed
     elif score_cliff["applied"]:
@@ -5104,16 +4926,8 @@ def run_retrieval_pipeline(
         channels[PROSPECTIVE_MEMORY_CHANNEL] = len(prospective)
     if working_requested:
         channels[WORKING_MEMORY_CHANNEL] = len(working)
-    confidence_explain = {
-        "score": confidence,
-        "answer_score": confidence,
-        "decision_score": 1.0 - confidence if abstained else confidence,
-        "prediction_set_size": prediction_set_size,
-        "threshold": threshold,
-        "source": "conformal" if calibration else "evidence_quality",
-        "query_support": support_report,
-        "query_echo_excluded": len(echo_keys),
-    }
+    confidence_explain = decision["confidence"]
+    confidence_explain["query_echo_excluded"] = len(echo_keys)
     if neural_signal["has_neural"]:
         confidence_explain["neural_margin"] = neural_cal_info
     explain = {
@@ -5121,25 +4935,11 @@ def run_retrieval_pipeline(
         "rrf_k": policy.rrf_k,
         "mmr_lambda": policy.mmr_lambda,
         "activation": activation_explain(budgeted, policy),
-        "calibration": ops._calibration_explain(calibration, threshold),
-        "confidence": confidence_explain,
-        "semantic_entropy": entropy,
-        "gist_support": gist_support,
-        "reality_monitoring": reality_monitoring,
-        "standing": standing_report,
-        "answer_grounding_floor": answer_grounding_floor,
+        **decision,
         "schema_fast_path": schema_fast_path,
         "workspace_broadcast": workspace_broadcast,
         "workspace_retrieval_advisory": workspace_retrieval_advisory,
         "read_marks": read_marks,
-        "adapters": {
-            "embedding": ops.adapters.embedding.name,
-            "embedding_dims": ops.adapters.embedding.dims,
-            "reranker": ops.adapters.reranker.name if ops.adapters.reranker is not None else None,
-            "lexical_backend": ops.adapters.lexical_backend,
-            "graph_backend": ops.adapters.graph_backend,
-        },
-        "rails": policy.immutable_rails,
     }
     if prospective_requested or working_requested:
         explain["routes"] = [
@@ -5206,21 +5006,7 @@ def run_retrieval_pipeline(
         explain=explain,
     )
     if cache_key is not None:
-        current_cache_key = _result_cache_key(
-            ops,
-            query=query,
-            tenant_id=tenant_id,
-            branch=branch,
-            deep=deep,
-            effective_filter=effective_filter,
-            workspace_broadcast=workspace_broadcast,
-            k=k,
-            graph_k=graph_k,
-            policy=policy,
-            workspace_scope=workspace_scope,
-        )
-        stored = current_cache_key == cache_key and rerank_skipped is None
+        stored = (rerank_skipped is None and result_key() == cache_key
+                  and _result_cache_put(cache_key, result, cache_epoch))
         result.explain[_RESULT_CACHE_EXPLAIN_KEY] = _result_cache_explain(hit=False, stored=stored)
-        if stored:
-            _result_cache_put(cache_key, result)
     return result

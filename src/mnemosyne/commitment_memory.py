@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from mnemosyne._temporal_anchors import anchor_reference_time
 from mnemosyne.models import Assertion, parse_dt
-from mnemosyne.semantic_memory import semantic_metadata, source_spans
+from mnemosyne.semantic_memory import SourceSpan, semantic_metadata, source_spans
 
 _WEEKDAYS = "monday tuesday wednesday thursday friday saturday sunday".split()
 _NUMBER_WORDS = {word: index for index, word in enumerate("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split())}
@@ -202,12 +202,9 @@ def _action_verb(word: str) -> str:
     word = _PAST_VERBS.get(word, word)
     if word.endswith("ied"):
         return word[:-3] + "y"
-    if word.endswith("ing") and len(word) > 5:
-        word = word[:-3]
-        if len(word) > 2 and word[-1] == word[-2] and word[-1] not in "lsz":
-            word = word[:-1]
-    elif word.endswith("ed") and len(word) > 4:
-        word = word[:-2]
+    suffix = 3 if word.endswith("ing") else 2 if word.endswith("ed") else 0
+    if suffix and len(word) > suffix + 2:
+        word = word[:-suffix]
         if len(word) > 2 and word[-1] == word[-2] and word[-1] not in "lsz":
             word = word[:-1]
     # The base and its -ed/-ing variants share a stem even for silent-e verbs.
@@ -225,16 +222,23 @@ def _action_key(action: str) -> str:
     return " ".join(words)
 
 
-def commitment_changes(source, clauses: list[str], timezone: str | None = None) -> list[dict]:
+_ACTION_START = re.compile(r"(?:I|We|meet|call|visit|pay|submit|finish|launch)\b", re.I)
+_REMINDER = re.compile("remind me", re.I)
+_COMPLETION = re.compile(r"(?:I|We)\s+(?:(?:have|had)\s+)?(?:already\s+|just\s+)?(" + "|".join(_PAST_VERBS) + r"|(?!(?:need|feed|proceed|exceed|succeed)\b)[a-z]+ed)\s+(.+)", re.I)
+_REMIND_DATE = re.compile(r"Remind me\s+(" + _TEMPORAL.pattern + r")\s*,?\s+to\s+(.+)", re.I)
+_DATE_REMIND = re.compile(r"(" + _TEMPORAL.pattern + r")\s*,?\s*remind me to\s+(.+)", re.I)
+
+
+def commitment_changes(source, clauses: list[str] | dict[str, SourceSpan], timezone: str | None = None) -> list[dict]:
     changes = []
     said_at = anchor_reference_time(source.created_at, source.metadata)
     for span in source_spans(source, clauses):
         text = span.quote.strip().rstrip(".! ")
+        if not (_ACTION_START.match(text) or _REMINDER.search(text)):
+            continue
         text = re.sub(r"\b(I|We)['’](m|ll|ve|re)\b", lambda m: m[1] + " " + _CONTRACTIONS[m[2].lower()], text, flags=re.I)
         # "I promised Maria I would X" is a promise to X, not a hedge on "would".
         text = re.sub(r"^(I|We) promised [A-Z][\w-]*(?: that)? (?:(?:I|we) (?:would|will)|(?:I|we)['’]d) ", r"\1 promised to ", text)
-        if _UNCERTAIN.search(_TEMPORAL.sub("", text)):  # the month "May" is not the modal "may"
-            continue
         kind, action = "pending", None
         if m := _OBLIGATION.fullmatch(text):
             if not _TEMPORAL.search(m[1]):
@@ -244,7 +248,7 @@ def commitment_changes(source, clauses: list[str], timezone: str | None = None) 
             kind, action = "cancelled", m[1]
         elif m := re.fullmatch(r"(?:I|We)\s+(?:(?:have|had)\s+)?(?:already\s+|just\s+)?(?:completed|finished)\s+(.+)", text, re.I):
             kind, action = "completed", m[1]
-        elif m := re.fullmatch(r"(?:I|We)\s+(?:(?:have|had)\s+)?(?:already\s+|just\s+)?(" + "|".join(_PAST_VERBS) + r"|(?!(?:need|feed|proceed|exceed|succeed)\b)[a-z]+ed)\s+(.+)", text, re.I):
+        elif m := _COMPLETION.fullmatch(text):
             # Rescheduling/cancellation is handled as a transition below.
             if (m[1].lower() in {"rescheduled", "postponed", "moved", "cancelled", "canceled", "decided", "promised", "committed"}
                     or m[1].lower() in {"read", "set", "put"} and not re.search(r"\b(?:have|had|already|just|yesterday)\b", text, re.I)
@@ -266,8 +270,7 @@ def commitment_changes(source, clauses: list[str], timezone: str | None = None) 
             action = m[1]
         elif m := re.fullmatch(r"(?:Remind me to)\s+(.+)", text, re.I):
             action = m[1]
-        elif m := (re.fullmatch(r"Remind me\s+(" + _TEMPORAL.pattern + r")\s*,?\s+to\s+(.+)", text, re.I)
-                   or re.fullmatch(r"(" + _TEMPORAL.pattern + r")\s*,?\s*remind me to\s+(.+)", text, re.I)):
+        elif m := _REMIND_DATE.fullmatch(text) or _DATE_REMIND.fullmatch(text):
             action = m[2] + " " + m[1]  # the date is resolved and stripped from the action below
         elif m := re.fullmatch(r"(?:(?:I|We)\s+)?((?:meet|call|visit|pay|submit|finish|launch)\s+.+)", text, re.I):
             if _TEMPORAL.search(m[1]):
@@ -279,7 +282,8 @@ def commitment_changes(source, clauses: list[str], timezone: str | None = None) 
         elif m := re.fullmatch(r"(?:I|We)\s+(?:am|are)\s+((?!(?:feeling|being|having|getting)\b)[a-z]+ing\s+.+)", text, re.I):
             if _TEMPORAL.search(m[1]):  # "I'm meeting Sam on <date>" is a plan
                 action = m[1]
-        if action is None:
+        # Only check uncertainty for a possible action. A date can include the month "May".
+        if action is None or _UNCERTAIN.search(_TEMPORAL.sub("", text)):
             continue
         temporal_matches = list(_TEMPORAL.finditer(action))
         temporal_text = action
@@ -336,20 +340,6 @@ def _commitment_readable(engine, source, row) -> bool:
     )
 
 
-def _scoped_main_assertions(engine, tenant_id: str) -> list[dict]:
-    """Read main-branch assertions via keyset scan without exporting raw evidence."""
-    batch_fn = getattr(engine, "knowledge_source_batch", None)
-    if callable(batch_fn):
-        rows, after = [], ""
-        while True:
-            chunk = batch_fn(tenant_id, "main", collection="assertions", after=after, limit=4096)
-            rows.extend(chunk)
-            if len(chunk) < 4096:
-                return rows
-            after = chunk[-1]["id"]
-    return [row for row in engine.export_tenant(tenant_id).get("assertions", []) if row.get("branch", "main") == "main"]
-
-
 def project_commitment_memory(engine, source, policy: dict, clauses: list[str], *, timezone=None, agent_id="codex", session_id=None) -> dict:
     """Project state through ordinary assertion/intention writers, idempotently.
 
@@ -357,14 +347,19 @@ def project_commitment_memory(engine, source, policy: dict, clauses: list[str], 
     predecessor. This preserves custody without mutating an old intention's
     source set or treating a reminder's fired status as real task completion.
     """
+    timezone = source.metadata.get("timezone") or source.metadata.get("time_zone") or timezone
+    changes = commitment_changes(source, clauses, timezone) if source.branch == "main" else []
+    return _apply_commitment_changes(engine, source, policy, changes, agent_id, session_id)
+
+
+def _apply_commitment_changes(engine, source, policy, changes, agent_id, session_id) -> dict:
+    from mnemosyne._engine_prospective import find_intention
     from mnemosyne.engine import Intention, intention_revision
     report = {"assertion_ids": [], "intention_ids": [], "created_count": 0, "unresolved": []}
-    if source.branch != "main":
+    if source.branch != "main" or not changes:
         # Prospective storage currently has no branch column. Do not leak
         # speculative branch commitments into the live main schedule.
         return report
-    timezone = source.metadata.get("timezone") or source.metadata.get("time_zone") or timezone
-    changes = commitment_changes(source, clauses, timezone)
     # An imported older statement can neither change nor date a commitment made after it was said.
     said_at = anchor_reference_time(source.created_at, source.metadata)
 
@@ -372,7 +367,7 @@ def project_commitment_memory(engine, source, policy: dict, clauses: list[str], 
         if previous is None:
             return
         old_id = previous.get("calibration", {}).get("intention_id")
-        old = next((item for item in engine.list_intentions(source.tenant_id) if item.intention_id == old_id), None)
+        old = find_intention(engine, source.tenant_id, old_id)
         if old is not None and old.status == "scheduled":
             engine.cancel_intention(source.tenant_id, old.intention_id, cancelled_by=source.user_id,
                                     session_id=old.session_id or session_id or "memory-projection",
@@ -380,10 +375,15 @@ def project_commitment_memory(engine, source, policy: dict, clauses: list[str], 
                                     idempotency_key="commitment:" + identifier)
 
     # One scan per capture; each write refreshes only the rows it can touch (same commitment scope).
-    by_id = {row["id"]: row for row in _scoped_main_assertions(engine, source.tenant_id)} if changes else {}
+    from mnemosyne.memory_formation import _scoped_rows
+    by_id = {r["id"]: r for r in _scoped_rows(engine, source.tenant_id, "main", user_id=source.user_id,
+                                             _predicate="commitment_state")
+             if r.get("user_id") == source.user_id and r["predicate"] == "commitment_state"}
     for change in changes:
         span = change["span"]
-        identifier = str(uuid5(NAMESPACE_URL, json.dumps(["commitment-state-v1", source.tenant_id, source.user_id, source.cid, span.start, change["state"]])))
+        original = change.get("identity_span", span)
+        key = ["commitment-state-v1", source.tenant_id, source.user_id, source.cid, original.start, change["state"]]
+        identifier = str(uuid5(NAMESPACE_URL, json.dumps(key)))
         prior = by_id.get(identifier)
         if prior is not None:
             previous = by_id.get(prior.get("calibration", {}).get("previous_assertion_id"))
@@ -418,20 +418,23 @@ def project_commitment_memory(engine, source, policy: dict, clauses: list[str], 
             intention_id = str(uuid5(NAMESPACE_URL, "commitment-intention-v1:" + identifier))
             start = parse_dt(temporal["start"])
             trigger = {"at": temporal["start"]} if temporal["precision"] == "instant" else {"start": temporal["start"], "end": temporal["end"]}
-            existing = {item.intention_id: item for item in engine.list_intentions(source.tenant_id)}
+            existing = find_intention(engine, source.tenant_id, intention_id)
+            # Replay an interrupted legacy write with its exact creation digest. A new assertion
+            # still cites the eligible occurrence, even if a previous writer cited a quotation.
+            citation = original if existing and existing.action.get("source_spans") == [original.to_dict()] else span
             intention = Intention(
                 intention_id=intention_id, tenant_id=source.tenant_id, user_id=source.user_id,
                 # A re-projection keeps the first writer's agent, so the idempotent retry digest still matches.
-                agent_id=existing[intention_id].agent_id if intention_id in existing else agent_id, session_id=None,
+                agent_id=existing.agent_id if existing else agent_id, session_id=None,
                 trigger_type="exact_time" if temporal["precision"] == "instant" else "time_window",
                 trigger_expression=trigger, due_at=start, evidence_ids=[source.cid],
                 action={"type": "memory_commitment", "text": change["action"], "commitment_id": commitment_id,
                         "commitment_state": "pending", "action_key": change["action_key"],
-                        "event_time": temporal, "source_spans": [span.to_dict()],
+                        "event_time": temporal, "source_spans": [citation.to_dict()],
                         "derivation_version": "semantic-memory-v1", "notifications": False},
             )
             engine.schedule_intention(intention, idempotent=True)
-            report["created_count"] += int(intention_id not in existing)
+            report["created_count"] += int(existing is None)
             report["intention_ids"].append(intention_id)
         elif state == "pending":
             report["unresolved"].append({"source_span": span.to_dict(), "reason": temporal.get("reason", "date_unspecified"), "action": change["action"]})
@@ -447,11 +450,9 @@ def project_commitment_memory(engine, source, policy: dict, clauses: list[str], 
                          valid_from=said_at, source_evidence_cids=[source.cid],
                          status="active", trust_tier=source.trust_tier, access_policy=dict(policy), id=identifier)
         engine.upsert_assertion(fact)
-        batch_fn = getattr(engine, "knowledge_source_batch", None)
         touched = [identifier] + [rid for rid, row in by_id.items() if row.get("scope", {}).get("commitment_id") == commitment_id]
-        by_id.update((row["id"], row) for row in (
-            batch_fn(source.tenant_id, "main", collection="assertions", ids=touched, limit=4096) if callable(batch_fn)
-            else _scoped_main_assertions(engine, source.tenant_id)))
+        by_id.update((r["id"], r) for r in _scoped_rows(engine, source.tenant_id, "main", ids=touched)
+                     if r["id"] in touched and r.get("user_id") == source.user_id and r["predicate"] == "commitment_state")
         report["created_count"] += 1
         report["assertion_ids"].append(identifier)
         cancel_predecessor(previous, identifier)

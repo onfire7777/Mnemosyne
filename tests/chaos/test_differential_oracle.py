@@ -33,7 +33,6 @@ below: hard-delete's HMAC deletion-record id is non-recomputable BY DESIGN
 """
 from __future__ import annotations
 
-import os
 import sys
 from pathlib import Path
 
@@ -174,8 +173,3 @@ def test_workload_is_deterministic_by_seed() -> None:
     c = H.build_workload(8, tenant="t")
     assert a == b
     assert a != c
-
-
-def test_gate_env_marker_present() -> None:
-    """Sanity: this file only runs under the MNEMOSYNE_CHAOS gate."""
-    assert os.environ.get("MNEMOSYNE_CHAOS") == "1"

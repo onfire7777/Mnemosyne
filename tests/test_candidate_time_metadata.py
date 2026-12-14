@@ -1,36 +1,30 @@
 """Candidate timestamps stay JSON-safe and obey the source's read redactions."""
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
-from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
-from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.models import Evidence
 from mnemosyne.postgres_engine import PostgresEngine
 from mnemosyne.retrieval import hit_recency_for_unit
-from mnemosyne.sqlite_engine import SqliteEngine
 
 
-@pytest.fixture(params=["local", "sqlite", "postgres-projection"])
-def candidates(request, tmp_path):
-    engine = SqliteEngine(tmp_path / "memory.sqlite") if request.param == "sqlite" else LocalMemoryEngine()
-
+@pytest.fixture
+def candidates(engine):
     def read(evidence, *, role="reader", full=False):
-        engine.append_evidence(evidence)
-        filt = {"tenant_id": "t", "role": role}
-        if request.param == "postgres-projection":
-            # Exercise the PG projection over a real evidence batch; no DB
-            # or provider is needed for this mapping/privacy regression.
-            ops = SimpleNamespace(policy=engine.policy, knowledge_source_batch=engine.knowledge_source_batch)
-            return PostgresEngine.passage_candidates(ops, filt)
+        tenant = f"candidate-time-{uuid4()}"
+        engine.append_evidence(replace(evidence, tenant_id=tenant))
+        filt = {"tenant_id": tenant, "role": role}
+        if isinstance(engine, PostgresEngine):
+            filt["query_mode"] = "passages"
         if full:
-            return engine.retrieve("launch", "t", filt=filt, record_access=False).hits
+            return engine.retrieve("launch", tenant, filt=filt, record_access=False).hits
         return engine.lexical_search("launch", 5, filt)
 
-    yield read
-    engine.close()
+    return read
 
 
 def source(metadata, *, redacted=False):
@@ -47,6 +41,19 @@ def test_redacted_source_cannot_leak_arbitrary_text_via_event_metadata(candidate
     assert hits and hits[0].text == "launch code: [REDACTED:code]"
     assert "Secret123" not in json.dumps(hits[0].to_dict())
     assert not {"event_start", "event_end", "occurred_start", "occurred_end"}.intersection(hits[0].metadata)
+
+
+@pytest.mark.parametrize("method", ["lexical_search", "vector_search", "passage_candidates"])
+def test_redacted_hits_do_not_repeat_private_values_in_annotations(engine, method):
+    tenant = f"redaction-{uuid4()}"
+    evidence = replace(source({"agent_id": "Secret123", "document_id": "Secret123"}, redacted=True),
+                       tenant_id=tenant, content_pointer="uri://Secret123")
+    cid = engine.append_evidence(evidence)
+    search = getattr(engine, method)
+    args = () if method == "passage_candidates" else ("launch", 5)
+    [hit] = search(*args, {"tenant_id": tenant, "role": "reader"})
+    assert hit.id == cid and hit.text == "launch code: [REDACTED:code]"
+    assert "Secret123" not in json.dumps(hit.to_dict())
 
 
 def test_redacted_source_withholds_even_valid_event_dates(candidates):

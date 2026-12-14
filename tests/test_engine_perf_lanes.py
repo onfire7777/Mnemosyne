@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import copy
 import shutil
+from contextlib import closing
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -30,8 +31,9 @@ import pytest
 from mnemosyne import pipeline as pipeline_mod
 from mnemosyne.algorithms import rrf_fuse
 from mnemosyne.engine import LocalMemoryEngine
-from mnemosyne.models import Assertion, Evidence, Hit, Preference, Relation
+from mnemosyne.models import Evidence, Hit, Preference, Relation
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.records import sample_hit, seed_assertion, seed_evidence, seed_relation
 
 TENANT = "tenant-perf-b2"
 USER = "user-perf-b2"
@@ -56,16 +58,9 @@ def _freeze_time(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _seed(engine: LocalMemoryEngine | SqliteEngine) -> dict[str, object]:
     cids = [
-        engine.append_evidence(
-            Evidence(
-                tenant_id=TENANT,
-                user_id=USER,
-                actor="user",
-                source_type="seed",
-                content=content,
-                trust_tier=0,
-                access_policy={"tenant": TENANT},
-            )
+        seed_evidence(
+            engine, TENANT, USER, content,
+            source_type="seed", trust_tier=0, access_policy={"tenant": TENANT},
         )
         for content in (
             "Project Helios has a delivery deadline of Q3 2026.",
@@ -73,18 +68,10 @@ def _seed(engine: LocalMemoryEngine | SqliteEngine) -> dict[str, object]:
             "Project Aurora is budgeted at 90k for the year.",
         )
     ]
-    assertion_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id=TENANT,
-            user_id=USER,
-            subject="project helios",
-            predicate="has deadline",
-            object="Q3 2026",
-            source_evidence_cids=[cids[0]],
-            confidence=0.9,
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    assertion_id = seed_assertion(
+        engine, TENANT, "project helios", "has deadline", "Q3 2026",
+        user_id=USER, source_evidence_cids=[cids[0]], confidence=0.9, trust_tier=0,
+        access_policy={"tenant": TENANT},
     )
     preference_id = engine.add_preference(
         Preference(
@@ -97,15 +84,9 @@ def _seed(engine: LocalMemoryEngine | SqliteEngine) -> dict[str, object]:
             access_policy={"tenant": TENANT},
         )
     )
-    relation_id = engine.add_relation(
-        Relation(
-            tenant_id=TENANT,
-            source="helios",
-            predicate="has_deadline",
-            target="q3 2026",
-            source_evidence_cids=[cids[0]],
-            access_policy={"tenant": TENANT},
-        )
+    relation_id = seed_relation(
+        engine, TENANT, "helios", "has_deadline", "q3 2026",
+        source_evidence_cids=[cids[0]], access_policy={"tenant": TENANT},
     )
     return {
         "cids": cids,
@@ -129,16 +110,19 @@ def _retrieve_sequence(engine: LocalMemoryEngine | SqliteEngine) -> list[dict]:
 # Task 1 — LocalMemoryEngine candidate-scan memo
 # --------------------------------------------------------------------------- #
 
+@pytest.mark.parametrize("read_only", [True, False])
 def test_local_candidate_memo_byte_identical_and_single_scan_per_retrieve(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read_only: bool
 ) -> None:
     _freeze_time(monkeypatch)
     store = tmp_path / "store.json"
-    _seed(LocalMemoryEngine(store_path=store))
+    with closing(LocalMemoryEngine(store_path=store)) as seed:
+        _seed(seed)
 
-    # Both read-only engines load the identical persisted snapshot before any retrieve.
-    plain = LocalMemoryEngine(store_path=store, read_only=True)
-    memo = LocalMemoryEngine(store_path=store, read_only=True)
+    # Both engines start with exactly the same source rows. Writable reads update
+    # lifecycle counters that the next read must see, without rescanning the ledger.
+    plain = LocalMemoryEngine(store_path=store, read_only=read_only)
+    memo = LocalMemoryEngine(store_path=shutil.copyfile(store, tmp_path / "memo.json"), read_only=read_only)
 
     scans = 0
     real_scan = LocalMemoryEngine._candidate_hits_uncached
@@ -150,21 +134,77 @@ def test_local_candidate_memo_byte_identical_and_single_scan_per_retrieve(
 
     monkeypatch.setattr(LocalMemoryEngine, "_candidate_hits_uncached", counting_scan)
 
-    monkeypatch.setenv("MNEMOSYNE_CANDIDATE_MEMO", "0")
-    plain_results = _retrieve_sequence(plain)
+    with closing(plain), closing(memo):
+        monkeypatch.setenv("MNEMOSYNE_CANDIDATE_MEMO", "0")
+        plain_results = _retrieve_sequence(plain)
 
-    monkeypatch.setenv("MNEMOSYNE_CANDIDATE_MEMO", "1")
-    scans = 0
-    first = memo.retrieve(QUERY, TENANT)
-    # The core claim: vector + lexical shared ONE candidate scan.
-    assert scans == 1
-    memo_results = [
-        first.to_dict(),
-        memo.retrieve(QUERY, TENANT).to_dict(),
-        memo.retrieve(QUERY, TENANT, deep=True).to_dict(),
-    ]
+        monkeypatch.setenv("MNEMOSYNE_CANDIDATE_MEMO", "1")
+        scans = 0
+        first = memo.retrieve(QUERY, TENANT)
+        # The core claim: vector + lexical shared ONE candidate scan.
+        assert scans == 1
+        memo_results = [
+            first.to_dict(),
+            memo.retrieve(QUERY, TENANT).to_dict(),
+            memo.retrieve(QUERY, TENANT, deep=True).to_dict(),
+        ]
 
     assert memo_results == plain_results
+    assert scans == 1
+    if not read_only:
+        assert any(h["metadata"].get("lifecycle", {}).get("access_count", 0) > 0 for h in memo_results[1]["hits"])
+
+
+@pytest.mark.parametrize("channel", ["lexical_search", "vector_search"])
+def test_local_top_k_clones_only_winners_and_preserves_ties(channel, monkeypatch):
+    import mnemosyne.engine as local
+
+    with closing(LocalMemoryEngine()) as engine:
+        ordered = [engine.append_evidence(Evidence(
+            TENANT, USER, "user", "document", QUERY, document_segment_id=f"part-{i}"
+        )) for i in range(60)]
+        search = getattr(engine, channel)
+        filt = {"tenant_id": TENANT, "user_id": USER}
+        full = search(QUERY, 60, filt)
+        assert [hit.id for hit in full] == ordered
+        cloned = []
+        original = local._clone_candidate_hit
+        monkeypatch.setattr(local, "_clone_candidate_hit", lambda hit: cloned.append(hit.id) or original(hit))
+        assert search(QUERY, 0, filt) == []
+        assert search(QUERY, 3, filt) == full[:3]
+        assert cloned == ordered[:3]
+
+
+@pytest.mark.parametrize("annotated", [False, True])
+def test_local_read_and_write_detach_mutable_evidence_fields(annotated):
+    class Score(float):
+        pass
+
+    vector = [0.5] * 128
+    if annotated:
+        vector[-1] = Score(0.5)
+        vector[-1].labels = ["initial"]
+    engine = LocalMemoryEngine()
+    original = Evidence(
+        TENANT, USER, "user", "chat", "Solstice delivery", created_at=FROZEN_NOW,
+        metadata={"history": [{"versions": [1]}], "vector": vector}, access_policy={"allow_principals": [USER]},
+        capability_tags=["manual"], signed_provenance={"chain": ["initial"]}, embedding=vector,
+    )
+    cid = engine.append_evidence(original)
+    baseline = engine.get_evidence(TENANT, cid)
+    assert baseline is not None and baseline.embedding == [0.5] * 128
+    assert baseline.embedding is baseline.metadata["vector"]
+    expected = copy.deepcopy(baseline)
+    for row in (original, baseline):
+        row.metadata["history"][0]["versions"].append(2)
+        row.access_policy["allow_principals"].clear()
+        row.signed_provenance["chain"].clear()
+        row.capability_tags.clear()
+        if annotated:
+            row.embedding[-1].labels.clear()
+            assert engine.get_evidence(TENANT, cid).embedding[-1].labels == ["initial"]
+        row.embedding.clear()
+        assert engine.get_evidence(TENANT, cid) == expected
 
 
 def test_local_candidate_memo_clones_are_independent(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -199,20 +239,24 @@ def test_local_candidate_memo_invalidates_on_write(monkeypatch: pytest.MonkeyPat
 
     monkeypatch.setenv("MNEMOSYNE_CANDIDATE_MEMO", "1")
     before = engine._candidate_hits(filt)
-    new_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="seed",
-            content="A freshly appended deadline note about project Helios.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    scanned = []
+    project = engine._candidate_hits_uncached
+
+    def measure(filt, **kwargs):
+        batch = kwargs.get("evidence_items")
+        scanned.append(None if batch is None else [ev.cid for ev in batch])
+        return project(filt, **kwargs)
+
+    monkeypatch.setattr(engine, "_candidate_hits_uncached", measure)
+    seed_evidence(engine, "other", "elsewhere", "Classified launch date")
+    new_cid = seed_evidence(
+        engine, TENANT, USER, "A freshly appended deadline note about project Helios.",
+        source_type="seed", trust_tier=0, access_policy={"tenant": TENANT},
     )
     after = engine._candidate_hits(filt)
     assert len(after) == len(before) + 1
     assert new_cid in {hit.id for hit in after}
+    assert scanned == [[new_cid]]
 
     monkeypatch.setenv("MNEMOSYNE_CANDIDATE_MEMO", "0")
     uncached = [hit.to_dict() for hit in engine._candidate_hits(filt)]
@@ -220,6 +264,28 @@ def test_local_candidate_memo_invalidates_on_write(monkeypatch: pytest.MonkeyPat
 
 
 # --------------------------------------------------------------------------- #
+def test_incremental_reads_reevaluate_unresolved_sources_and_expiry(monkeypatch):
+    from datetime import timedelta
+
+    _freeze_time(monkeypatch)
+    engine = LocalMemoryEngine()
+    filt = {"tenant_id": TENANT}
+    source = Evidence(TENANT, USER, "user", "chat", "Helios schedule", metadata={
+        "expires_at": (FROZEN_NOW + timedelta(minutes=1)).isoformat(),
+    })
+    fact = seed_assertion(engine, TENANT, "Helios", "starts", "Tuesday",
+                          source_evidence_cids=[source.computed_cid()], trust_tier=0)
+    assert not engine._candidate_hits(filt)
+    cid = engine.append_evidence(source)
+    assert [h.id for h in engine._candidate_hits(filt)] == [cid, fact]
+    normal = seed_evidence(engine, TENANT, USER, "Open launch checklist")
+    assert [h.id for h in engine._candidate_hits(filt)] == [cid, normal, fact]
+    for target in ("mnemosyne.engine.utc_now", "mnemosyne.retrieval.utc_now"):
+        monkeypatch.setattr(target, lambda: FROZEN_NOW + timedelta(minutes=2))
+    later = seed_evidence(engine, TENANT, USER, "Later checklist")
+    assert [h.id for h in engine._candidate_hits(filt)] == [normal, later]
+
+
 # Task 1 (SQLite) — scan-oracle memo
 # --------------------------------------------------------------------------- #
 
@@ -279,16 +345,9 @@ def test_sqlite_scan_memo_invalidates_on_write(tmp_path: Path, monkeypatch: pyte
         monkeypatch.setenv("MNEMOSYNE_CANDIDATE_MEMO", "1")
         filt = {"tenant_id": TENANT, "branch": "main"}
         oracle_before = engine._scan_oracle(filt)
-        new_cid = engine.append_evidence(
-            Evidence(
-                tenant_id=TENANT,
-                user_id=USER,
-                actor="user",
-                source_type="seed",
-                content="A freshly appended deadline note about project Helios.",
-                trust_tier=0,
-                access_policy={"tenant": TENANT},
-            )
+        new_cid = seed_evidence(
+            engine, TENANT, USER, "A freshly appended deadline note about project Helios.",
+            source_type="seed", trust_tier=0, access_policy={"tenant": TENANT},
         )
         oracle_after = engine._scan_oracle(filt)
         assert oracle_after is not oracle_before
@@ -304,28 +363,15 @@ def test_sqlite_scan_memo_invalidates_on_write(tmp_path: Path, monkeypatch: pyte
 
 def test_graph_ppr_pair_index_prefers_edge_to_seed() -> None:
     engine = LocalMemoryEngine()
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="seed",
-            content="Graph seed evidence grounding the alpha beta gamma relations.",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    cid = seed_evidence(
+        engine, TENANT, USER, "Graph seed evidence grounding the alpha beta gamma relations.",
+        source_type="seed", trust_tier=0, access_policy={"tenant": TENANT},
     )
 
     def relation(source: str, target: str) -> str:
-        return engine.add_relation(
-            Relation(
-                tenant_id=TENANT,
-                source=source,
-                predicate="linked_to",
-                target=target,
-                source_evidence_cids=[cid],
-                access_policy={"tenant": TENANT},
-            )
+        return seed_relation(
+            engine, TENANT, source, "linked_to", target,
+            source_evidence_cids=[cid], access_policy={"tenant": TENANT},
         )
 
     r1 = relation("alpha", "beta")
@@ -500,17 +546,9 @@ class _ResultCacheProbeEngine(LocalMemoryEngine):
     def vector_search(self, query: str, k: int, filt: dict[str, object]) -> list[Hit]:
         self.channel_calls += 1
         return [
-            Hit(
-                id="cache-hit",
-                kind="evidence",
-                tenant_id=TENANT,
-                branch="main",
-                text="Project Helios cache probe text.",
-                score=1.0,
-                channel="dense_hash",
-                trust_tier=1,
-                sensitivity=2,
-                metadata={"trust_tier": 0},
+            sample_hit(
+                "cache-hit", "Project Helios cache probe text.", 1.0, tenant_id=TENANT,
+                channel="dense_hash", trust_tier=1, sensitivity=2, metadata={"trust_tier": 0},
             )
         ]
 
@@ -652,16 +690,9 @@ def test_sqlite_retrieval_result_cache_token_changes_on_write(tmp_path: Path) ->
             "main",
             {"tenant_id": TENANT, "branch": "main", "_retrieval_deep": False},
         )
-        engine.append_evidence(
-            Evidence(
-                tenant_id=TENANT,
-                user_id=USER,
-                actor="user",
-                source_type="seed",
-                content="Project Helios has a cache token write.",
-                trust_tier=0,
-                access_policy={"tenant": TENANT},
-            )
+        seed_evidence(
+            engine, TENANT, USER, "Project Helios has a cache token write.",
+            source_type="seed", trust_tier=0, access_policy={"tenant": TENANT},
         )
         after = engine._retrieval_result_cache_token(  # noqa: SLF001 - cache-token contract test.
             TENANT,
@@ -689,16 +720,9 @@ def test_sqlite_retrieval_result_cache_token_changes_across_fresh_engine_lifetim
 
     writer = SqliteEngine(tmp_path)
     try:
-        writer.append_evidence(
-            Evidence(
-                tenant_id=TENANT,
-                user_id=USER,
-                actor="user",
-                source_type="seed",
-                content="Project Helios has an external cache token write.",
-                trust_tier=0,
-                access_policy={"tenant": TENANT},
-            )
+        seed_evidence(
+            writer, TENANT, USER, "Project Helios has an external cache token write.",
+            source_type="seed", trust_tier=0, access_policy={"tenant": TENANT},
         )
     finally:
         writer.close()
@@ -729,16 +753,9 @@ def test_sqlite_retrieval_result_cache_token_changes_after_same_engine_close(
         engine.close()
         writer = SqliteEngine(tmp_path)
         try:
-            writer.append_evidence(
-                Evidence(
-                    tenant_id=TENANT,
-                    user_id=USER,
-                    actor="user",
-                    source_type="seed",
-                    content="Project Helios has a same-engine reconnect write.",
-                    trust_tier=0,
-                    access_policy={"tenant": TENANT},
-                )
+            seed_evidence(
+                writer, TENANT, USER, "Project Helios has a same-engine reconnect write.",
+                source_type="seed", trust_tier=0, access_policy={"tenant": TENANT},
             )
         finally:
             writer.close()
@@ -765,16 +782,9 @@ def test_sqlite_retrieval_cache_rehydrates_after_same_engine_reconnect(
         engine.close()
         writer = SqliteEngine(tmp_path)
         try:
-            writer.append_evidence(
-                Evidence(
-                    tenant_id=TENANT,
-                    user_id=USER,
-                    actor="user",
-                    source_type="seed",
-                    content=f"Project Helios has a {query}.",
-                    trust_tier=0,
-                    access_policy={"tenant": TENANT},
-                )
+            seed_evidence(
+                writer, TENANT, USER, f"Project Helios has a {query}.",
+                source_type="seed", trust_tier=0, access_policy={"tenant": TENANT},
             )
         finally:
             writer.close()
@@ -856,3 +866,104 @@ def test_sqlite_change_log_caches_match_uncached_through_writes(
         finally:
             engine.close()
     assert results["memo"] == results["plain"]
+
+
+def test_source_paging_seeks_after_cursor_and_tracks_branch_mutations():
+    comparisons = 0
+
+    class Key(str):
+        def __lt__(self, other):
+            nonlocal comparisons
+            comparisons += 1
+            return super().__lt__(other)
+
+        def __gt__(self, other):
+            nonlocal comparisons
+            comparisons += 1
+            return super().__gt__(other)
+
+    engine = LocalMemoryEngine()
+
+    def put(i, content):
+        cid = Key(f"{i:064x}")
+        engine.evidence[engine._evidence_key(TENANT, "main", cid)] = Evidence(
+            TENANT, USER, "user", "chat", content, cid=cid,
+        )
+
+    for i in reversed(range(2, 1025, 2)):
+        put(i, str(i))
+
+    def page(after=""):
+        return engine.knowledge_source_batch(TENANT, collection="evidence", after=after, limit=3)
+
+    first = page()
+    assert [r["content"] for r in first] == ["2", "4", "6"]
+    cursor = first[-1]["cid"]
+    comparisons = 0
+    second = page(cursor)
+    assert [r["content"] for r in second] == ["8", "10", "12"]
+    assert comparisons < 64, "continuing a scan revisited the entire branch"
+    put(9, "new")
+    put(10, "updated")
+    del engine.evidence[engine._evidence_key(TENANT, "main", second[0]["cid"])]
+    assert [r["content"] for r in page(cursor)] == ["new", "updated", "12"]
+    engine.evidence.clear()
+    assert page() == []
+
+
+def test_record_export_converts_clocks_before_copy_and_detaches_vectors():
+    from dataclasses import dataclass
+    from datetime import timedelta, timezone
+    from mnemosyne.models import Assertion
+    from mnemosyne.queue import QueueJob
+
+    class Clock(datetime):
+        def __deepcopy__(self, memo):
+            raise AssertionError("the timestamp is serialized, no copied clock is needed")
+
+    @dataclass
+    class Labels:
+        values: list[str]
+
+    clock = Clock(2026, 12, 11, 8, 30, tzinfo=timezone(timedelta(hours=-5)))
+    labels = Labels(["owned"])
+    row = Evidence(TENANT, USER, "user", "chat", "Atlas", created_at=clock, metadata={"labels": labels},
+                   embedding=[0.125] * 1024, retired_at=clock)
+    public = row.to_dict()
+    assert public["created_at"] == public["retired_at"] == "2026-12-11T13:30:00Z"
+    assert public["metadata"]["labels"] == {"values": ["owned"]}
+    public["metadata"]["labels"]["values"].clear()
+    public["embedding"][3] = -1
+    assert row.embedding[3] == 0.125 and labels.values == ["owned"]
+    fact = Assertion(TENANT, "Atlas", "is", "active", valid_from=clock, transaction_time=clock)
+    assert fact.to_dict()["transaction_time"] == public["created_at"]
+    job = QueueJob("work", {"labels": labels}, created_at=clock, updated_at=clock)
+    assert job.to_dict()["created_at"] == "2026-12-11T13:30:00+00:00"
+    assert job.to_dict()["payload"]["labels"] == {"values": ["owned"]}
+
+    from mnemosyne.lifecycle import FidelityTier, LifecycleState
+
+    state = LifecycleState("id", FidelityTier.VERBATIM, 1.0, 0.5, 1, clock, last_outcome_at=clock)
+    data = state.to_dict()
+    assert "demoted_at" not in data and data["tier"] == "verbatim"
+    assert data["last_accessed"] == "2026-12-11T13:30:00+00:00"
+    assert data["last_outcome_at"] == "2026-12-11T08:30:00-05:00"
+    state.demoted_at = clock
+    assert state.to_dict()["demoted_at"] == data["last_accessed"]
+
+
+def test_retrieval_export_detaches_explanations_and_mutable_numeric_subclasses():
+    from mnemosyne.models import RetrievalResult
+
+    class Score(float):
+        pass
+
+    score = Score(0.75)
+    score.annotation = ["clean"]
+    result = RetrievalResult("question", [sample_hit("cid", "answer", score)], 1.0, False, None, 256, 5,
+                             {"channels": {"lexical": 1}})
+    output = result.to_dict()
+    output["hits"][0]["score"].annotation.clear()
+    output["explain"]["channels"].clear()
+    assert score.annotation == ["clean"]
+    assert result.explain == {"channels": {"lexical": 1}}

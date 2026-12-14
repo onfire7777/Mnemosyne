@@ -11,15 +11,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 from pathlib import Path
 
 import pytest
 
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.journal import CIDJournal, journal_filename
-from mnemosyne.models import Assertion, Evidence, Hit, Preference, Relation
+from mnemosyne.models import Assertion, Evidence, Hit, Preference
 from mnemosyne.privacy import ErasureMode
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.records import seed_relation
 
 TOMBSTONE = ErasureMode.TOMBSTONE_RECOMPUTE
 HARD = ErasureMode.HARD_DELETE_LEGAL
@@ -55,10 +57,7 @@ def _build_cascade(engine, tenant: str) -> tuple[str, str]:
         Assertion(tenant_id=tenant, user_id="user-1", subject="garden", predicate="has",
                   object="orchid", confidence=0.9, status="active", source_evidence_cids=[c, c2])
     )
-    engine.add_relation(
-        Relation(tenant_id=tenant, source="orchid", predicate="in", target="garden",
-                 source_evidence_cids=[c])
-    )
+    seed_relation(engine, tenant, "orchid", "in", "garden", source_evidence_cids=[c])
     engine.add_preference(
         Preference(tenant_id=tenant, user_id="user-1", category="tone", statement="be terse",
                    source_evidence_cids=[c])
@@ -229,7 +228,9 @@ def test_class13_sha256_guess_finds_no_cid_in_deletion_log(tmp_path: Path):
         hashlib.sha256(content.encode()).hexdigest(),
         hashlib.sha256(cid.encode()).hexdigest(),
     }
-    assert all(entry["evidence_cid"] not in guesses for entry in deletion_log)
+    [entry] = deletion_log
+    assert (entry["erasure_mode"], entry["requested_by"]) == (HARD, "legal")
+    assert entry["evidence_cid"] not in guesses
 
 
 def test_class13_no_erased_cid_in_deletion_log_propagated_or_audit(tmp_path: Path):
@@ -442,9 +443,7 @@ def test_forget_leaves_no_source_text_in_store_files(tmp_path: Path, backend, mo
         Assertion(tenant_id="t", user_id="user-1", subject="user", predicate="residence", object=secret,
                   status="active", source_evidence_cids=[cid], calibration={"source_quote": f"I live in {secret}."})
     )
-    engine.add_relation(
-        Relation(tenant_id="t", source="user", predicate="lives_in", target=secret, source_evidence_cids=[cid])
-    )
+    seed_relation(engine, "t", "user", "lives_in", secret, source_evidence_cids=[cid])
     engine.add_preference(
         Preference(tenant_id="t", user_id="user-1", category="tone", statement=f"mention {secret}",
                    source_evidence_cids=[cid])
@@ -455,40 +454,44 @@ def test_forget_leaves_no_source_text_in_store_files(tmp_path: Path, backend, mo
     engine.close()
 
 
-def test_stale_write_back_cannot_undo_a_forget(tmp_path: Path, monkeypatch):
+def test_stale_write_back_cannot_undo_a_forget(tmp_path: Path):
     """A recall reads its rows under the write lock, and a writer that still holds a
     pre-forget snapshot cannot put the erased content back."""
     reader, other = _make(tmp_path), _make(tmp_path)  # two processes on one store
     cid = reader.append_evidence(_ev("t", "my SSN is 123-45-6789"))
     hit = Hit(id=cid, kind="evidence", tenant_id="t", branch="main", text="x", score=1.0, channel="lexical")
-    local_body = LocalMemoryEngine._record_retrieval_access
-    locked = []
+    # Observe actual statements on the writing connection. Reading the entire vector
+    # and content to increment a counter scales poorly for large documents.
+    conn = reader._connect("t")
+    trace = []
+    conn.set_trace_callback(lambda sql: trace.append((sql.lower(), conn.in_transaction)))
+    try:
+        assert reader._record_retrieval_access([hit]) == {"assertions": 0, "evidence": 1}
+    finally:
+        conn.set_trace_callback(None)
+    reads = [sql for sql, locked in trace if locked and "from evidence " in sql and sql.startswith("select")]
+    assert reads and all("*" not in sql and "embedding" not in sql and "content" not in sql for sql in reads)
 
-    def body(oracle, hits):
-        locked.append(reader._connect("t").in_transaction)
-        return local_body(oracle, hits)
+    # Ask SQLite whether a competing write can begin at the instant the metadata
+    # is read. A second connection with no wait makes the lock check deterministic.
+    other._connect("t").execute("PRAGMA busy_timeout = 0")
+    conflicts = []
 
-    monkeypatch.setattr(LocalMemoryEngine, "_record_retrieval_access", body)
-    assert reader._record_retrieval_access([hit]) == {"assertions": 0, "evidence": 1}
-    assert locked == [True]
+    def try_forget(sql):
+        if not conflicts and sql.lstrip().upper().startswith("SELECT") and "FROM EVIDENCE " in sql.upper():
+            try:
+                other.forget("t", cid)
+            except sqlite3.OperationalError as exc:
+                conflicts.append(exc.sqlite_errorcode)
 
-    fetch = reader._fetch_evidence
-    forgetting = []
-
-    def fetch_then_forget(*args, **kwargs):
-        import threading
-
-        snapshot = fetch(*args, **kwargs)
-        monkeypatch.setattr(reader, "_fetch_evidence", fetch)
-        forgetting.append(threading.Thread(target=other.forget, args=("t", cid)))
-        forgetting[0].start()
-        forgetting[0].join(0.5)
-        assert forgetting[0].is_alive()  # the metadata read holds the write lock
-        return snapshot
-
-    monkeypatch.setattr(reader, "_fetch_evidence", fetch_then_forget)
-    reader.update_evidence_metadata("t", cid, {"topic": "x"})
-    forgetting[0].join()
+    conn.set_trace_callback(try_forget)
+    try:
+        assert reader.update_evidence_metadata("t", cid, {"topic": "x"})
+    finally:
+        conn.set_trace_callback(None)
+    assert conflicts == [sqlite3.SQLITE_BUSY]
+    assert other.forget("t", cid)["erased"]
+    assert not reader.update_evidence_metadata("t", cid, {"topic": "stale"})
     row = reader._connect("t").execute("SELECT erased, content FROM evidence WHERE cid = ?", (cid,)).fetchone()
     assert tuple(row) == (1, "")
     reader.close()
@@ -526,30 +529,28 @@ def test_residue_cleanup_counts_then_removes_what_older_versions_left(tmp_path: 
 
 def test_concurrent_preference_replay_keeps_one_row(tmp_path: Path, monkeypatch):
     """add_preference reads under the write lock: a second engine's replay waits, then dedups."""
-    import threading
-
-    first, second = _make(tmp_path), _make(tmp_path)
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
 
     def pref(pid):
         return Preference(id=pid, tenant_id="t", user_id="u", category="format", statement="terse",
                           source_evidence_cids=["c1"], access_policy={"tenant": "t"})
 
-    oracle = first._preference_oracle
-    racing = []
+    with _make(tmp_path) as first, _make(tmp_path) as second, ThreadPoolExecutor(1) as pool:
+        started, racing = Event(), []
+        second._connect("t").set_trace_callback(lambda sql: started.set() if sql.startswith("BEGIN") else None)
+        oracle = first._preference_oracle
 
-    def oracle_then_race(*args):
-        result = oracle(*args)
-        racing.append(threading.Thread(target=second.add_preference, args=(pref("p-2"),)))
-        racing[0].start()
-        racing[0].join(0.5)
-        return result
+        def oracle_then_race(*args):
+            result = oracle(*args)
+            racing.append(pool.submit(second.add_preference, pref("p-2")))
+            assert started.wait(5)
+            return result
 
-    monkeypatch.setattr(first, "_preference_oracle", oracle_then_race)
-    first.add_preference(pref("p-1"))
-    racing[0].join()
-    assert len(first.export_tenant("t")["preferences"]) == 1
-    first.close()
-    second.close()
+        monkeypatch.setattr(first, "_preference_oracle", oracle_then_race)
+        assert first.add_preference(pref("p-1")) == "p-1"
+        assert racing[0].result(timeout=5) == "p-1"
+        assert [p["id"] for p in first.export_tenant("t")["preferences"]] == ["p-1"]
 
 
 @pytest.mark.parametrize("backend", ["local", "sqlite"])

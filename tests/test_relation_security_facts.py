@@ -7,6 +7,7 @@ import random
 import pytest
 
 from mnemosyne.engine import LocalMemoryEngine
+from tests.records import reference_relation_security
 from mnemosyne.models import Evidence, Relation
 
 KINDS = ["note", "web", "summary", "simulation", "consolidation-summary", "trace"]
@@ -54,8 +55,16 @@ def test_fact_based_relation_security_equals_the_legacy_computation(seed: int) -
         for max_trust, max_sensitivity in ((5, 3), (2, 1), (4, 0)):
             inputs = dict(branch="main", include_quarantined=include_quarantined, max_trust=max_trust,
                           max_sensitivity=max_sensitivity, access_context={"tenant_id": "t", "branch": "main"})
-            legacy = engine._relation_hit_security_compute(relation, **inputs)[0]
+            legacy = reference_relation_security(engine, relation, **inputs)
             assert engine._relation_hit_security(relation, **inputs) == legacy
             assert engine._relation_hit_security(relation, **inputs) == legacy  # memoised
             verdict = engine._relation_security_verdict(relation, **inputs)
             assert verdict == (None if legacy is None else (legacy["trust_tier"], legacy["sensitivity"]))
+
+
+def test_empty_reference_cannot_be_silently_removed_from_visible_evidence():
+    engine = LocalMemoryEngine()
+    cid = engine.append_evidence(Evidence("t", "u", "user", "chat", "Cedar uses a chart."))
+    relation = Relation("t", "Cedar", "uses", "chart", source_evidence_cids=[cid, ""])
+    engine.add_relation(relation)
+    assert engine.graph_ppr(["cedar"], 1, tenant_id="t") == []

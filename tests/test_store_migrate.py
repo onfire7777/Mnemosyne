@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 import sys
+from functools import partial
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -19,7 +20,7 @@ import _chaos_harness as H  # noqa: E402
 from mnemosyne.audit_chain import build_audit_chain, local_hmac_provider, verify_audit_chain  # noqa: E402
 from mnemosyne.engine import Intention, LocalMemoryEngine  # noqa: E402
 from mnemosyne.knowledge_pages import KnowledgePage  # noqa: E402
-from mnemosyne.models import Evidence, Preference  # noqa: E402
+from mnemosyne.models import Evidence, Preference, Relation, dt_to_json, parse_dt  # noqa: E402
 from mnemosyne.observations import Observation  # noqa: E402
 from mnemosyne.privacy import ErasureMode  # noqa: E402
 from mnemosyne._engine_prospective import ProspectiveOperatingPoint, TriggerEvaluationContext  # noqa: E402
@@ -85,6 +86,63 @@ def local_store(tmp_path: Path) -> Path:
     return store
 
 
+@pytest.mark.parametrize("legacy", [False, True], ids=["scoped", "shared-registry"])
+def test_same_named_forks_keep_separate_parents_and_merge_receipts_after_migration(tmp_path, legacy):
+    from mnemosyne.models import Assertion
+
+    path, sqlite, back = tmp_path / "memory.json", tmp_path / "sql", tmp_path / "back.json"
+    reports = {}
+
+    def check(engine):
+        branches = {(row["tenant_id"], row["name"]): row for row in engine.export_all()["branches"]}
+        for tenant in reports:
+            parent = f"{tenant}-private"
+            assert set(engine.list_branches(tenant)) == {"main", parent, "draft"}
+            branch = branches[tenant, "draft"]
+            assert (branch["from_branch"], branch["kind"]) == (parent, tenant + "-kind")
+            assert engine.export_tenant(tenant)["merge_log"] == [reports[tenant]]
+
+    with LocalMemoryEngine(path) as engine:
+        for tenant in ("blue", "green"):
+            parent = f"{tenant}-private"
+            engine.branch(parent, tenant_id=tenant)
+            engine.branch("draft", frm=parent, kind=tenant + "-kind", tenant_id=tenant)
+            engine.upsert_assertion(Assertion(tenant, "studio", "location", tenant), "draft")
+            reports[tenant] = engine.merge("draft", tenant_id=tenant).to_dict()
+        check(engine)
+        if legacy:
+            # Pre-scope stores kept the first tenant's parent and kind for everyone.
+            engine.branches["draft"].pop("scopes")
+            for row in engine.merge_log:
+                row.pop("tenant_id")
+            engine._persist()
+    with LocalMemoryEngine(path, read_only=True) as source:
+        check(source)
+    migrate_store(f"local:{path}", f"sqlite:{sqlite}", apply=True)
+    with SqliteEngine(sqlite) as sql:
+        check(sql)
+    migrate_store(f"sqlite:{sqlite}", f"local:{back}", apply=True)
+    with LocalMemoryEngine(back) as restored:
+        check(restored)
+        restored.discard("draft", tenant_id="green")
+        assert "draft" not in restored.list_branches("green")
+        assert "draft" in restored.list_branches("blue")
+
+
+@pytest.mark.parametrize("apply", [False, True], ids=["preview", "apply"])
+def test_cross_tenant_migration_refuses_to_guess_the_owner_of_an_old_report(tmp_path, apply):
+    path, target = tmp_path / "memory.json", tmp_path / "new"
+    with LocalMemoryEngine(path) as engine:
+        for tenant in ("first", "second"):
+            engine.branch("draft", tenant_id=tenant)
+        engine.merge_log.append({"from_branch": "draft", "assertion_id_map": {"sensitive": "old"}})
+        engine._persist()
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="no unique tenant"):
+        migrate_store(f"local:{path}", f"sqlite:{target}", apply=apply)
+    assert not target.exists() and path.read_bytes() == before
+
+
 def _strict(export: dict) -> dict:
     """Exports as the engines give them; only the documented branch timestamp format may differ."""
     out = copy.deepcopy(export)
@@ -143,6 +201,38 @@ def test_local_to_sqlite_and_back_keeps_every_row(local_store: Path, tmp_path: P
     migrate_store(f"sqlite:{sqlite_dir}", f"local:{back}", apply=True)
     _assert_same_memory(source, LocalMemoryEngine(store_path=back, read_only=True))
     assert _raw(LocalMemoryEngine(store_path=back, read_only=True)) == _raw(source)
+
+
+@pytest.mark.parametrize("via_postgres", [False, True], ids=["files", "postgres"])
+def test_withdrawn_and_expired_relationships_keep_their_history_across_migrations(tmp_path, request, via_postgres):
+    start = datetime(2025, 3, 1, tzinfo=UTC)
+    end = start + timedelta(days=1)
+    linked = str(uuid4())
+    source, local, dest = tmp_path / "source", tmp_path / "local.json", tmp_path / "dest"
+    with SqliteEngine(source) as engine:
+        cid = engine.append_evidence(Evidence("t", "owner", "user", "chat", "Travel plans.", created_at=start))
+        for target in ("Paris", "Tokyo"):
+            engine.add_relation(Relation("t", "Amal", "visits", target, valid_from=start, source_evidence_cids=[cid]))
+        with engine._connect("t") as db:
+            db.execute("UPDATE relations SET status='retracted' WHERE target='Paris'")
+            db.execute("UPDATE relations SET expired_at=?, recorded_at=?, justification_id=?, weight=0.5 "
+                       "WHERE target='Tokyo'", (end.isoformat(), start.isoformat(), linked))
+    origin = f"sqlite:{source}"
+    if via_postgres:
+        dsn = request.getfixturevalue("pg_dsn")()
+        migrate_store(origin, dsn, apply=True)
+        origin = dsn
+    migrate_store(origin, f"local:{local}", apply=True)
+    migrate_store(f"local:{local}", f"sqlite:{dest}", apply=True)
+    for engine in (LocalMemoryEngine(store_path=local), SqliteEngine(dest)):
+        with engine:
+            for at, expected in ((end, []), (start, ["Amal visits Tokyo"]), (end, [])):
+                hits = engine.graph_ppr(["Amal"], 5, tenant_id="t", as_of=at, use_cache=True)
+                assert [h.text for h in hits if h.kind == "relation"] == expected
+    with SqliteEngine(dest) as sql:
+        stored = sql._connect("t").execute("SELECT * FROM relations WHERE target='Tokyo'").fetchone()
+        assert (stored["weight"], stored["justification_id"]) == (0.5, linked)
+        assert (parse_dt(stored["recorded_at"]), parse_dt(stored["expired_at"])) == (start, end)
 
 
 def test_erased_content_never_resurrects(local_store: Path, tmp_path: Path) -> None:
@@ -250,12 +340,14 @@ def pg_local_store(tmp_path: Path) -> Path:
     return store
 
 
-def _pg_user_ids(export: dict) -> dict:
-    """What Postgres can give back: it keys users by UUID and finds the external id on cited evidence."""
+def _pg_migration_view(export: dict, *, imported_at) -> dict:
+    """Account for UUID users and the mandatory transaction time on imported relations."""
     from mnemosyne.ids import stable_uuid
 
     out = copy.deepcopy(export)
     for part in (out, *out.get("tenants", [])):
+        for row in part.get("relations", []):
+            row.setdefault("recorded_at", imported_at)
         for key in ("assertions", "preferences"):
             for row in part.get(key, []):
                 if row.get("user_id") and not row.get("source_evidence_cids"):
@@ -292,7 +384,7 @@ def pg_dsn():
             admin.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
 
 
-def _pg_count(dsn: str, sql: str) -> int:
+def _pg_scalar(dsn: str, sql: str):
     import psycopg
 
     with psycopg.connect(dsn) as conn:
@@ -308,7 +400,7 @@ def test_local_to_postgres_to_sqlite_keeps_every_row(pg_local_store: Path, pg_ds
     lost = plan["not_carried"]["user_ids_resolved_from_evidence"]
     assert lost == sum(1 for row in LocalMemoryEngine(store_path=pg_local_store, read_only=True).export_all()["assertions"]
                        if not row["source_evidence_cids"])
-    assert _pg_count(dsn, "SELECT count(*) FROM tenants") == 0
+    assert _pg_scalar(dsn, "SELECT count(*) FROM tenants") == 0
     assert plan["side_files"] == []  # a database holds no side files
 
     report = migrate_store(f"local:{pg_local_store}", dsn, apply=True)
@@ -325,22 +417,26 @@ def test_local_to_postgres_to_sqlite_keeps_every_row(pg_local_store: Path, pg_ds
                                       provider_name="local-hmac", hmac_provider=provider)
             verify_audit_chain(chain, pg.export_tenant(tenant)["audit_log"], tenant_id=tenant, hmac_provider=provider)
         # A firing receipt still blocks the fired intention on the new backend.
-        assert _pg_count(dsn, "SELECT count(*) FROM intention_firing_receipts_v2") == len(TENANTS)
+        assert _pg_scalar(dsn, "SELECT count(*) FROM intention_firing_receipts_v2") == len(TENANTS)
     finally:
         pg.close()
 
+    # Tenants and relations entered the database in the same transaction. Derive
+    # the expected timestamp independently of the relation rows under test.
+    imported_at = dt_to_json(_pg_scalar(dsn, "SELECT min(created_at) FROM tenants"))
+    expected = partial(_pg_migration_view, imported_at=imported_at)
     sqlite_dir = tmp_path / "out" / "memory"
     assert migrate_store(dsn, f"sqlite:{sqlite_dir}", apply=True)["rows"] == plan["rows"]
     target = SqliteEngine(sqlite_dir)
     try:
-        _assert_same_memory(source, target, _pg_user_ids)
+        _assert_same_memory(source, target, expected)
         assert _raw(target) == _raw(source)
     finally:
         target.close()
 
     back = tmp_path / "back" / "memory.json"
     migrate_store(dsn, f"local:{back}", apply=True)
-    _assert_same_memory(source, LocalMemoryEngine(store_path=back, read_only=True), _pg_user_ids)
+    _assert_same_memory(source, LocalMemoryEngine(store_path=back, read_only=True), expected)
 
 
 def test_postgres_target_refuses_ids_it_cannot_hold_and_keeps_erasures(local_store: Path, pg_local_store: Path,
@@ -348,15 +444,15 @@ def test_postgres_target_refuses_ids_it_cannot_hold_and_keeps_erasures(local_sto
     dsn = pg_dsn()
     with pytest.raises(ValueError, match="UUID"):  # the chaos ids ("as-3-2") and branch clones of one id
         migrate_store(f"local:{local_store}", dsn)
-    assert _pg_count(dsn, "SELECT count(*) FROM tenants") == 0
+    assert _pg_scalar(dsn, "SELECT count(*) FROM tenants") == 0
 
     data = json.loads(pg_local_store.read_text())
     tomb = next(row for row in data["evidence"] if row["erased"] and row["tenant_id"] == TENANTS[1])  # no branches
     tomb.update(erased=False, content=SECRET)
     pg_local_store.write_text(json.dumps(data))
     assert migrate_store(str(pg_local_store), dsn, apply=True)["erased_evidence_skipped"] == 1
-    assert _pg_count(dsn, f"SELECT count(*) FROM evidence WHERE content LIKE '%{SECRET}%'") == 0
-    assert _pg_count(dsn, f"SELECT count(*) FROM audit_log WHERE diff::text LIKE '%{SECRET}%'") == 0
+    assert _pg_scalar(dsn, f"SELECT count(*) FROM evidence WHERE content LIKE '%{SECRET}%'") == 0
+    assert _pg_scalar(dsn, f"SELECT count(*) FROM audit_log WHERE diff::text LIKE '%{SECRET}%'") == 0
 
 
 def test_postgres_migrated_audit_records_cannot_be_forged(pg_local_store: Path, pg_dsn) -> None:
@@ -536,10 +632,10 @@ def test_runtime_state_round_trips_through_postgres(pg_local_store: Path, pg_dsn
     # are the system scope's alone, never copied into a tenant.
     assert _view([PostgresRuntimeState(dsn, tenant_id=t, require_safe_role=False) for t in (*TENANTS, "system")]) \
         == _expected_view([[], [], ["g1"]])
-    assert _pg_count(dsn, f"SELECT count(*) FROM runtime_state WHERE payload::text LIKE '%{SECRET}%'") == 0
-    assert _pg_count(dsn, "SELECT count(*) FROM user_latent WHERE embedding IS NOT NULL") == len(TENANTS)
-    assert _pg_count(dsn, "SELECT count(*) FROM eval_cases WHERE origin = 'runtime_state'") == 1
-    assert _pg_count(dsn, "SELECT count(*) FROM runtime_state r JOIN tenants t ON t.id = r.tenant_id "
+    assert _pg_scalar(dsn, f"SELECT count(*) FROM runtime_state WHERE payload::text LIKE '%{SECRET}%'") == 0
+    assert _pg_scalar(dsn, "SELECT count(*) FROM user_latent WHERE embedding IS NOT NULL") == len(TENANTS)
+    assert _pg_scalar(dsn, "SELECT count(*) FROM eval_cases WHERE origin = 'runtime_state'") == 1
+    assert _pg_scalar(dsn, "SELECT count(*) FROM runtime_state r JOIN tenants t ON t.id = r.tenant_id "
                           "WHERE r.key IN ('gate_cases', 'metrics') AND t.name <> 'system'") == 0
 
     for target in (f"sqlite:{tmp_path / 'out' / 'memory'}", f"local:{tmp_path / 'back' / 'memory.json'}"):

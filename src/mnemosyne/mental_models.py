@@ -13,12 +13,16 @@ import json
 import re
 import threading
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import UTC, datetime
 from typing import Any, Callable, Mapping, Sequence
 from uuid import uuid4
 
+from mnemosyne import access_policy
+from mnemosyne._callables import accepts_keywords
+from mnemosyne.text import CJK_RUN_RE, tokenize
 from mnemosyne.access_policy import evidence_expiry_deadline
+from mnemosyne.mental_model_storage import discard_answer
 from mnemosyne.answering import (
     AnswerLimits,
     AnswerReadContext,
@@ -28,17 +32,16 @@ from mnemosyne.answering import (
     public_grounded_answer,
 )
 from mnemosyne.retrieval import classify_scoped_evidence, derived_source_cids, query_time_window
-from mnemosyne.mental_model_sources import SourceSnapshot, register_source_cache_engine
+from mnemosyne.mental_model_sources import COLLECTIONS, SourceSnapshot, _stable, register_source_cache_engine
 from mnemosyne.mental_model_refresh import (
     cancel_lease,
+    check_delta_options,
     new_schedule,
     public_schedule,
     require_lease,
     trigger_on_consolidation,
 )
 
-_TELEMETRY = frozenset({"access_count", "last_accessed", "last_accessed_at", "salience"})
-_COLLECTIONS = ("evidence", "assertions", "relations", "preferences")
 _MAX_HISTORY = 32
 _STATES = {"pending", "ready", "stale", "error", "abstained"}
 
@@ -104,47 +107,43 @@ def _normalize_dep_token(raw: str) -> str:
     return token.lower()
 
 
+_IDENTIFIER = re.compile(r"[A-Za-z0-9]+(?:[-_./][A-Za-z0-9]+)*")
+_IDENTIFIER_PART = re.compile(r"[-_./]+")
+_PHRASE = re.compile(r"[-_./ ]")
+
+
 def _extract_tokens_from_text(text: str) -> tuple[list[str], list[str]]:
-    """Return (entities, predicates) extracted from text."""
-    if not isinstance(text, str) or not text.strip():
+    """Return unique entities and predicates in first-mention order."""
+    if not isinstance(text, str):
         return [], []
-    entities: list[str] = []
-    predicates: list[str] = []
-    seen_ent: set[str] = set()
-    seen_pred: set[str] = set()
-
-    # Match hyphenated/underscored/dotted identifiers and words
-    raw_Matches = re.findall(r"[A-Za-z0-9]+(?:[-_./][A-Za-z0-9]+)*", text)
-    for idx, raw in enumerate(raw_Matches):
-        norm = _normalize_dep_token(raw)
-        if not norm or len(norm) < 2 or norm in _DEP_STOPWORDS:
+    entities, predicates = {}, {}
+    for idx, raw in enumerate(_IDENTIFIER.findall(text)):
+        word = raw.lower()
+        if len(word) < 2 or word in _DEP_STOPWORDS:
             continue
-        is_compound_id = any(sep in norm for sep in ("-", "_", ".", "/")) or any(ch.isdigit() for ch in norm)
-        is_capitalized_mid_sentence = idx > 0 and raw[0].isupper()
-        if norm in _PREDICATE_TERMS and not is_compound_id and not is_capitalized_mid_sentence:
-            if norm not in seen_pred:
-                seen_pred.add(norm)
-                predicates.append(norm)
-        elif len(norm) >= 3 or is_compound_id or is_capitalized_mid_sentence:
-            if norm not in seen_ent:
-                seen_ent.add(norm)
-                entities.append(norm)
-            # Compound identifiers also contribute their sub-parts if specific
-            if is_compound_id:
-                for part in re.split(r"[-_./]+", norm):
+        compound = not word.isalpha()
+        capitalized = idx > 0 and raw[0].isupper()
+        if word in _PREDICATE_TERMS and not compound and not capitalized:
+            predicates[word] = None
+        elif len(word) >= 3 or compound or capitalized:
+            entities[word] = None
+            if compound:
+                for part in _IDENTIFIER_PART.split(word):
                     if len(part) >= 3 and part not in _DEP_STOPWORDS and part not in _PREDICATE_TERMS:
-                        if part not in seen_ent:
-                            seen_ent.add(part)
-                            entities.append(part)
-    return entities, predicates
+                        entities[part] = None
+    return list(entities), list(predicates)
 
 
-def extract_model_dependencies(
-    question: str,
-    answer_text: str | Mapping[str, Any] | None = "",
-    source_cids: Sequence[str] = (),
-) -> dict[str, Any]:
-    """Extract dependent entities, predicates, and source CIDs from a mental model."""
+def _language_terms(text: str) -> list[str]:
+    """Fold accents as in retrieval. For CJK, match pairs instead of isolated particles."""
+    if not isinstance(text, str) or text.isascii():
+        return []
+    terms = [w for w in tokenize(text) if len(w) >= 3 and w not in _DEP_STOPWORDS and w not in _PREDICATE_TERMS]
+    terms.extend(run[i:i + 2] for run in CJK_RUN_RE.findall(text) for i in range(len(run) - 1))
+    return terms
+
+
+def _dependency_parts(question, answer_text, source_cids):
     q_text = question if isinstance(question, str) else ""
     a_text = ""
     extra_cids: list[str] = []
@@ -175,11 +174,22 @@ def extract_model_dependencies(
     if not entities and predicates:
         entities = list(predicates)
 
-    cids: list[str] = []
-    for cid in [*source_cids, *extra_cids]:
-        if isinstance(cid, str) and cid.strip() and cid.strip() not in cids:
-            cids.append(cid.strip())
+    cids = list(dict.fromkeys(cid.strip() for cid in (*source_cids, *extra_cids)
+                              if isinstance(cid, str) and cid.strip()))
 
+    return q_entities, entities, predicates, cids, _language_terms(q_text), _language_terms(a_text)
+
+
+def extract_model_dependencies(
+    question: str,
+    answer_text: str | Mapping[str, Any] | None = "",
+    source_cids: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Extract dependent entities, predicates, and source CIDs from a mental model."""
+    q_entities, entities, predicates, cids, q_terms, a_terms = _dependency_parts(question, answer_text, source_cids)
+    if q_terms or a_terms:
+        q_entities = list(dict.fromkeys(q_entities + q_terms))
+        entities = list(dict.fromkeys(entities + q_terms + a_terms))
     return {
         "dependent_entities": entities,
         "dependent_predicates": predicates,
@@ -191,86 +201,57 @@ def extract_model_dependencies(
     }
 
 
+class _EvidenceTerms:
+    """Tokenize each new source just once, even for a batch of saved questions."""
+
+    def __init__(self, *texts: str):
+        self.words = set()
+        for text in texts:
+            entities, predicates = _extract_tokens_from_text(text)
+            self.words.update(entities, predicates)
+            if isinstance(text, str) and not text.isascii():
+                self.words.update(_language_terms(text))
+        self.stems = {w[:5] for w in self.words if len(w) >= 5}
+        self.texts = texts
+
+
+class _Dependencies:
+    def __init__(self, model: Any):
+        get = model.get if isinstance(model, Mapping) else lambda k: getattr(model, k, None)
+        sources = [*(get("source_evidence_cids") or ()), *(get("dependent_cids") or ())]
+        question, entities, predicates, cids, q_terms, a_terms = _dependency_parts(
+            get("question"), get("answer"), sources)
+        self.cids = set(cids)
+        anchors = {*question, *self._tokens(get("dependent_entities"))}
+        if not anchors:
+            anchors = set(entities) or {*predicates, *self._tokens(get("dependent_predicates"))}
+            anchors.update(a_terms)
+        # Expand after choosing the fallback. A newly recognized name must not
+        # displace matches previously grounded in the answer or predicate.
+        anchors.update(q_terms)
+        self.words = anchors
+        self.phrases = {w for w in anchors if _PHRASE.search(w)}
+        self.stems = {w[:5] for w in anchors - self.phrases if len(w) >= 5}
+
+    @staticmethod
+    def _tokens(values: Any) -> set[str]:
+        return {_normalize_dep_token(str(v)) for v in values or () if str(v).strip()}
+
+    def matches(self, terms: _EvidenceTerms) -> bool:
+        return (not self.words.isdisjoint(terms.words) or not self.stems.isdisjoint(terms.stems)
+                or any(phrase in text.lower() for phrase in self.phrases
+                       for text in terms.texts if isinstance(text, str)))
+
+
 def is_affected_by_evidence(
     model: MentalModelRecord | Mapping[str, Any] | Any,
     new_evidence_content: str,
     new_evidence_cid: str | None = None,
 ) -> bool:
     """Return True when new evidence intersects a mental model's dependencies."""
-    if isinstance(model, Mapping):
-        question = str(model.get("question") or "")
-        answer_val = model.get("answer")
-        source_cids = list(model.get("source_evidence_cids") or [])
-        explicit_entities = [
-            _normalize_dep_token(str(e))
-            for e in (model.get("dependent_entities") or [])
-            if str(e).strip()
-        ]
-        explicit_predicates = [
-            _normalize_dep_token(str(p))
-            for p in (model.get("dependent_predicates") or [])
-            if str(p).strip()
-        ]
-        explicit_cids = [
-            str(c).strip()
-            for c in (model.get("dependent_cids") or [])
-            if str(c).strip()
-        ]
-    else:
-        question = str(getattr(model, "question", "") or "")
-        answer_val = getattr(model, "answer", None)
-        source_cids = list(getattr(model, "source_evidence_cids", []) or [])
-        explicit_entities = [
-            _normalize_dep_token(str(e))
-            for e in (getattr(model, "dependent_entities", []) or [])
-            if str(e).strip()
-        ]
-        explicit_predicates = [
-            _normalize_dep_token(str(p))
-            for p in (getattr(model, "dependent_predicates", []) or [])
-            if str(p).strip()
-        ]
-        explicit_cids = [
-            str(c).strip()
-            for c in (getattr(model, "dependent_cids", []) or [])
-            if str(c).strip()
-        ]
-
-    deps = extract_model_dependencies(question, answer_val, [*source_cids, *explicit_cids])
-    all_cids = set(deps["dependent_cids"]) | set(explicit_cids) | set(source_cids)
-    if isinstance(new_evidence_cid, str) and new_evidence_cid.strip() and new_evidence_cid.strip() in all_cids:
-        return True
-
-    if not isinstance(new_evidence_content, str) or not new_evidence_content.strip():
-        return False
-
-    ev_entities, ev_predicates = _extract_tokens_from_text(new_evidence_content)
-    ev_tokens = set(ev_entities) | set(ev_predicates)
-    ev_lower = new_evidence_content.lower()
-
-    def _matches_token(target: str) -> bool:
-        if not target:
-            return False
-        if target in ev_tokens:
-            return True
-        if any(sep in target for sep in ("-", "_", ".", "/", " ")):
-            return target in ev_lower
-        if len(target) >= 5:
-            stem = target[:5]
-            if any(tok.startswith(stem) or stem.startswith(tok[:5]) for tok in ev_tokens if len(tok) >= 5):
-                return True
-        return False
-
-    # Subject entities from the question (or explicit dependent_entities) are the primary anchor.
-    anchor_entities = list(dict.fromkeys([*explicit_entities, *deps["question_entities"]]))
-    if not anchor_entities:
-        anchor_entities = list(deps["dependent_entities"])
-
-    if anchor_entities:
-        return any(_matches_token(ent) for ent in anchor_entities)
-
-    predicates = list(dict.fromkeys([*explicit_predicates, *deps["dependent_predicates"]]))
-    return any(_matches_token(pred) for pred in predicates)
+    deps = _Dependencies(model)
+    return (isinstance(new_evidence_cid, str) and new_evidence_cid.strip() in deps.cids
+            or deps.matches(_EvidenceTerms(new_evidence_content)))
 
 
 def _question_clock(question: str, context: AnswerReadContext) -> str | None:
@@ -315,14 +296,6 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(_canonical(value).encode("utf-8")).hexdigest()
 
 
-def _stable(value: Any) -> Any:
-    if isinstance(value, Mapping):
-        return {key: _stable(item) for key, item in value.items() if key not in _TELEMETRY}
-    if isinstance(value, (list, tuple)):
-        return [_stable(item) for item in value]
-    return value
-
-
 def _text(value: Any, field: str, limit: int) -> str:
     if not isinstance(value, str) or not value.strip() or len(value) > limit:
         raise ValueError(f"{field} must be non-empty text of at most {limit} characters")
@@ -342,6 +315,15 @@ def _scope(context: AnswerReadContext) -> dict[str, Any]:
         if key in value:
             value[key] = sorted(set(value[key]))
     return value
+
+
+@dataclass(slots=True)
+class _ModelRead:
+    """Share source change checks within a single, authorized batch only."""
+
+    fingerprint: str
+    evidence: dict[str, dict[str, Any]]
+    changes: dict[int, Any] = field(default_factory=dict)
 
 
 class MentalModelService:
@@ -386,124 +368,13 @@ class MentalModelService:
             getattr(self.engine, "_mental_model_source_cache", {}).pop(k, None)
 
     def mutation_watermark(self, context: AnswerReadContext) -> str:
-        """Return the current lightweight branch/tenant mutation watermark digest.
-
-        Tracks mutation sequence numbers, revision counters, collection sizes, deletion logs,
-        merges, and security policy. Advances immediately on any write, erasure, rollback,
-        privacy change, or branch merge.
-        """
-        return self._mutation_watermark(context)
-
-    def _mutation_watermark(self, context: AnswerReadContext) -> str:
-        engine = self.engine
-        tenant_id = context.tenant_id
-        branch = context.branch
-        parts: list[Any] = [tenant_id, branch]
-
-        source_revision = getattr(engine, "mental_model_source_revision", None)
-        if (callable(source_revision) and not callable(getattr(engine, "_connect", None))
-                and not hasattr(engine, "_store_version")):
-            # An unavailable change stream must never become a reusable error
-            # digest. Callers fail closed and can retry after storage recovers.
-            revision = source_revision(tenant_id)
-            return (str(uuid4()) if revision is None else
-                    _digest([tenant_id, branch, revision, engine.policy.to_dict()]))
-
-        if callable(getattr(engine, "mutation_watermark", None)):
-            try:
-                return str(engine.mutation_watermark(tenant_id, branch))
-            except Exception:
-                pass
-
-        if hasattr(engine, "policy") and hasattr(engine.policy, "to_dict"):
-            try:
-                parts.append(engine.policy.to_dict())
-            except Exception:
-                pass
-
-        if hasattr(engine, "_store_version"):
-            parts.append(getattr(engine, "_store_version"))
-            from mnemosyne.cid_lists import evidence_epoch
-            parts.append(evidence_epoch())
-
-        if hasattr(engine, "audit_log") and isinstance(engine.audit_log, list):
-            parts.append(len(engine.audit_log))
-            if engine.audit_log:
-                parts.append(engine.audit_log[-1].get("id"))
-                parts.append(engine.audit_log[-1].get("op"))
-            parts.append(len(getattr(engine, "deletion_log", [])))
-            if getattr(engine, "deletion_log", None):
-                parts.append(engine.deletion_log[-1].get("id"))
-            parts.append(len(getattr(engine, "merge_log", [])))
-            if getattr(engine, "merge_log", None):
-                parts.append(engine.merge_log[-1])
-            parts.append((
-                len(getattr(engine, "evidence", {})),
-                len(getattr(engine, "assertions", {})),
-                len(getattr(engine, "relations", {})),
-                len(getattr(engine, "preferences", {})),
-            ))
-            if hasattr(engine, "branches") and isinstance(engine.branches, dict):
-                parts.append(engine.branches.get(branch))
-
-        elif hasattr(engine, "_connect") and callable(engine._connect):
-            try:
-                conn = engine._connect(tenant_id)
-                with getattr(engine, "_lock", nullcontext()):
-                    row = conn.execute(
-                        """
-                        SELECT
-                            (SELECT MAX(seq) FROM audit_log WHERE tenant_id = ? OR tenant_id = '*'),
-                            (SELECT COUNT(*) FROM audit_log WHERE tenant_id = ? OR tenant_id = '*'),
-                            (SELECT MAX(seq) FROM deletion_log WHERE tenant_id = ? OR tenant_id = '*'),
-                            (SELECT COUNT(*) FROM deletion_log WHERE tenant_id = ? OR tenant_id = '*'),
-                            (SELECT MAX(seq) FROM merge_log WHERE tenant_id = ? OR tenant_id = '*'),
-                            (SELECT COUNT(*) FROM evidence WHERE tenant_id = ? AND branch = ? AND erased = 0),
-                            (SELECT COUNT(*) FROM assertions WHERE tenant_id = ? AND branch = ?),
-                            (SELECT COUNT(*) FROM relations WHERE tenant_id = ? AND branch = ?),
-                            (SELECT COUNT(*) FROM preferences WHERE tenant_id = ?)
-                        """,
-                        (tenant_id, tenant_id, tenant_id, tenant_id, tenant_id,
-                         tenant_id, branch, tenant_id, branch, tenant_id, branch, tenant_id),
-                    ).fetchone()
-                    parts.append(list(row) if row else None)
-                    parts.append(getattr(conn, "total_changes", 0))
-                    try:
-                        dv = conn.execute("PRAGMA data_version").fetchone()
-                        if dv:
-                            parts.append(dv[0])
-                    except Exception:
-                        pass
-            except Exception as exc:
-                parts.append(f"sqlite_err:{exc}")
-
-        elif hasattr(engine, "connect") and callable(engine.connect):
-            try:
-                with engine.connect() as conn:
-                    with conn.cursor() as cur:
-                        cur.execute(
-                            """
-                            SELECT
-                                (SELECT count(*) FROM audit_log WHERE tenant_id = %s),
-                                (SELECT max(at) FROM audit_log WHERE tenant_id = %s),
-                                (SELECT count(*) FROM deletion_log WHERE tenant_id = %s),
-                                (SELECT count(*) FROM merge_log WHERE tenant_id = %s),
-                                (SELECT count(*) FROM evidence WHERE tenant_id = %s AND branch = %s AND erased = false),
-                                (SELECT count(*) FROM assertions WHERE tenant_id = %s AND branch = %s),
-                                (SELECT count(*) FROM relations WHERE tenant_id = %s AND branch = %s),
-                                (SELECT count(*) FROM preferences WHERE tenant_id = %s)
-                            """,
-                            (tenant_id, tenant_id, tenant_id, tenant_id,
-                             tenant_id, branch, tenant_id, branch, tenant_id, branch, tenant_id),
-                        )
-                        parts.append(list(cur.fetchone() or []))
-            except Exception as exc:
-                parts.append(f"postgres_err:{exc}")
-
-        else:
-            parts.append(id(engine))
-
-        return _digest(parts)
+        """Track source, policy and model changes without exporting the corpus."""
+        with self._lock():
+            marker = getattr(self.engine, "_mental_model_marker", None)
+            source = self._source_watermark(context)
+            if marker is None:
+                return source
+            return _digest([source, marker(context.tenant_id, context.branch)])
 
     def _lock(self) -> Any:
         return (getattr(self.engine, "_lock", None)
@@ -517,19 +388,8 @@ class MentalModelService:
                 return str(uuid4())
             return _digest([context.tenant_id, context.branch,
                             value, self.engine.policy.to_dict()])
-        return self._mutation_watermark(context)
-
-    def _fingerprint_matches(self, context: AnswerReadContext, fingerprint: str, saved: Any) -> bool:
-        if fingerprint == saved:
-            return True
-        # Existing records used the canonical whole-corpus digest. A cold
-        # baseline verifies that digest once, then tracks its equivalent v2
-        # digest without rewriting records or retaining obsolete authority.
-        key = (context.tenant_id, context.branch, _canonical(_scope(context)),
-               context.as_of.isoformat() if context.as_of is not None else None)
-        state = getattr(self.engine, "_mental_model_source_cache", {}).get(key)
-        return (state is not None and saved == state.legacy_fingerprint
-                and fingerprint == state.baseline_fingerprint)
+        fallback = getattr(self.engine, "mutation_watermark", None)
+        return str(fallback(context.tenant_id, context.branch)) if callable(fallback) else str(uuid4())
 
     def _publication_guard(self, context: AnswerReadContext) -> Any:
         guard = getattr(self.engine, "mental_model_guard", None)
@@ -558,15 +418,15 @@ class MentalModelService:
     def _snapshot_locked(self, context: AnswerReadContext) -> tuple[str, dict[str, dict[str, Any]]]:
         scope = _scope(context)
         source_revision = getattr(self.engine, "mental_model_source_revision", None)
-        if callable(source_revision) and source_revision(context.tenant_id) is not None:
-            return self._incremental_snapshot(context, scope)
+        if callable(source_revision) and (revision := source_revision(context.tenant_id)) is not None:
+            return self._incremental_snapshot(context, scope, revision)
         filt = context.to_filter()
         exported = self.engine.export_tenant_filtered(context.tenant_id, filt)
         corpus: dict[str, Any] = {"scope": scope, "policy": self.engine.policy.to_dict()}
         evidence: dict[str, dict[str, Any]] = {}
         earliest_expiry: datetime | None = None
 
-        for collection in _COLLECTIONS:
+        for collection in COLLECTIONS:
             rows = exported.get(collection, [])
             if not isinstance(rows, list):
                 raise ValueError("invalid authorized corpus")
@@ -607,7 +467,8 @@ class MentalModelService:
         cache[cache_key] = (watermark, earliest_expiry, (result_snapshot[0], copy.deepcopy(evidence)))
         return result_snapshot
 
-    def _incremental_snapshot(self, context: AnswerReadContext, scope: dict[str, Any]) -> tuple[str, dict[str, dict[str, Any]]]:
+    def _incremental_snapshot(self, context: AnswerReadContext, scope: dict[str, Any],
+                              revision: int) -> tuple[str, dict[str, dict[str, Any]]]:
         engine = self.engine
         if not hasattr(engine, "_mental_model_source_cache"):
             engine._mental_model_source_cache = {}
@@ -616,7 +477,6 @@ class MentalModelService:
         # Native/SQLite writers take their engine lock before cache locks.
         # Keep that order even for direct internal snapshot callers.
         with self._lock(), engine._mental_model_source_lock:
-            revision = engine.mental_model_source_revision(context.tenant_id)
             state = engine._mental_model_source_cache.get(key)
             try:
                 if state is None or revision < state.revision:
@@ -632,8 +492,7 @@ class MentalModelService:
                         state.revision = revision
                 if state.policy != _canonical(engine.policy.to_dict()):
                     state.refresh(set(state.raw))
-                import mnemosyne.access_policy as access_policy_mod
-                now = getattr(access_policy_mod, "datetime", datetime).now(UTC)
+                now = access_policy.datetime.now(UTC)
                 expired = state.expired(now)
                 if expired:
                     state.refresh(expired)
@@ -652,140 +511,89 @@ class MentalModelService:
                 self._get_cache().pop(key, None)
                 raise
 
-    def _record_change_is_affected(
-        self,
-        record: dict[str, Any],
-        context: AnswerReadContext,
-        snapshot_state: Any,
-        evidence: dict[str, dict[str, Any]],
-        changes: Sequence[tuple[str, str, str]],
-    ) -> bool:
-        """Return True unless every source change since publication is proven unrelated."""
-        if not changes:
-            return True
-        cited_cids = set(record.get("source_evidence_cids") or []) | set(record.get("dependent_cids") or [])
-        allowed_collections = {"evidence", "assertions", "relations", "preferences", "observations"}
-        for change in changes:
-            if not isinstance(change, (tuple, list)) or len(change) != 3:
-                return True
-            collection, ch_branch, item_id = str(change[0]), str(change[1]), str(change[2])
-            if collection == "*" or collection not in allowed_collections:
-                return True
-            if ch_branch not in {context.branch, "*"}:
+    def _changed_sources(self, context: AnswerReadContext, state: SourceSnapshot,
+                         evidence: dict, saved: int) -> tuple[set[str], _EvidenceTerms | list[str]] | None:
+        """Return changed citations and texts, or None if replay is incomplete."""
+        changes = self.engine.mental_model_source_changes(context.tenant_id, context.branch, saved)
+        if not changes or self.engine.mental_model_source_revision(context.tenant_id) != state.revision:
+            return None
+        fields = {
+            "assertions": ("subject", "predicate", "object"),
+            "relations": ("source", "predicate", "target"),
+            "preferences": ("statement",),
+            "observations": ("subject", "topic", "content"),
+        }
+        cids, texts = set(), []
+        for collection, branch, item_id in changes:
+            if collection != "evidence" and collection not in fields:
+                return None
+            if branch not in {context.branch, "*"}:
                 continue
-            if item_id in cited_cids:
-                return True
+            cids.add(item_id)
             if collection == "evidence":
-                ev_row = evidence.get(item_id)
-                if ev_row is not None:
-                    if is_affected_by_evidence(record, str(ev_row.get("content") or ""), new_evidence_cid=item_id):
-                        return True
+                if item_id in evidence:
+                    texts.append(evidence[item_id].get("content") or "")
                 continue
-            row = None
-            key = (collection, ch_branch, item_id)
-            if snapshot_state is not None:
-                row = snapshot_state.filtered.get(key) or snapshot_state.raw.get(key)
-            if row is None and callable(getattr(self.engine, "mental_model_source_rows", None)):
-                try:
-                    fetched = self.engine.mental_model_source_rows(context.tenant_id, [key])
-                    if fetched and isinstance(fetched[0], Mapping):
-                        row = fetched[0].get("record")
-                except Exception:
-                    return True
+            key = (collection, branch, item_id)
+            row = state.filtered.get(key) or state.raw.get(key)
+            if row is None:
+                fetched = self.engine.mental_model_source_rows(context.tenant_id, [key])
+                if fetched and isinstance(fetched[0], Mapping):
+                    row = fetched[0].get("record")
             if not isinstance(row, Mapping):
                 if collection == "relations":
                     continue
-                return True
-            row_cids = {str(cid) for cid in (row.get("source_evidence_cids") or []) if cid}
-            if row_cids & cited_cids:
-                return True
-            if collection == "assertions":
-                text_repr = f"{row.get('subject', '')} {row.get('predicate', '')} {row.get('object', '')}".strip()
-            elif collection == "relations":
-                text_repr = f"{row.get('source', '')} {row.get('predicate', '')} {row.get('target', '')}".strip()
-            elif collection == "preferences":
-                text_repr = str(row.get("statement") or "").strip()
-            else:
-                text_repr = f"{row.get('subject', '')} {row.get('topic', '')} {row.get('content', '')}".strip()
-            if text_repr and is_affected_by_evidence(record, text_repr):
-                return True
-        return False
-
-    def _dependency_fresh(
-        self,
-        record: dict[str, Any],
-        context: AnswerReadContext,
-        fingerprint: str,
-        evidence: dict[str, dict[str, Any]],
-    ) -> bool:
-        """True when corpus fingerprint matches or every change since saved revision is unrelated."""
-        if self._fingerprint_matches(context, fingerprint, record.get("corpus_fingerprint")):
-            return True
-        saved_rev = record.get("source_revision")
-        if type(saved_rev) is not int:
-            return False
-        rev_fn = getattr(self.engine, "mental_model_source_revision", None)
-        changes_fn = getattr(self.engine, "mental_model_source_changes", None)
-        if not (callable(rev_fn) and callable(changes_fn)):
-            return False
-        if record.get("policy_sha256") != _digest(self.engine.policy.to_dict()):
-            return False
-        current_rev = rev_fn(context.tenant_id)
-        if type(current_rev) is not int or current_rev <= saved_rev:
-            return False
-        changes = changes_fn(context.tenant_id, context.branch, saved_rev)
-        key = (
-            context.tenant_id,
-            context.branch,
-            _canonical(_scope(context)),
-            context.as_of.isoformat() if context.as_of is not None else None,
-        )
-        snapshot_state = getattr(self.engine, "_mental_model_source_cache", {}).get(key)
-        return not self._record_change_is_affected(record, context, snapshot_state, evidence, changes)
-
-    def _get_ready_snapshot(
-        self, context: AnswerReadContext, record: dict[str, Any]
-    ) -> tuple[str, dict[str, dict[str, Any]]] | None:
-        if record.get("status") not in {"ready", "abstained"}:
-            return None
-
-        clock = _question_clock(record["question"], context)
-        if record.get("time_fingerprint") != clock:
-            return None
-
-        scope = _scope(context)
-        as_of_key = context.as_of.isoformat() if context.as_of is not None else None
-        cache_key = (context.tenant_id, context.branch, _canonical(scope), as_of_key)
-
-        cache = self._get_cache()
-        entry = cache.get(cache_key)
-        if entry is None:
-            return None
-
-        cached_watermark, earliest_expiry, (fingerprint, evidence) = entry
-
-        watermark = self._source_watermark(context)
-        if cached_watermark != watermark:
-            cache.pop(cache_key, None)
-            return None
-
-        if not self._dependency_fresh(record, context, fingerprint, evidence):
-            return None
-
-        import mnemosyne.access_policy as access_policy_mod
-        now = getattr(access_policy_mod, "datetime", datetime).now(UTC)
-        if earliest_expiry is not None and now >= earliest_expiry:
-            cache.pop(cache_key, None)
-            return None
-
-        if record.get("status") == "ready":
-            if not self._answer_valid(record, evidence):
-                cache.pop(cache_key, None)
                 return None
+            cids.update(row.get("source_evidence_cids") or ())
+            texts.append(" ".join(str(row.get(k, "")) for k in fields[collection]))
+        # Bound temporary vocabulary for long histories. Keep each source
+        # separate so a phrase cannot match across two unrelated records.
+        return cids, _EvidenceTerms(*texts) if sum(map(len, texts)) <= 16_384 else texts
 
-        # This private snapshot is shared by list() across independently cited
-        # models. Public views copy their own claims and never expose these rows.
-        return fingerprint, evidence
+    def _dependency_fresh(self, record: dict, context: AnswerReadContext, read: _ModelRead) -> bool:
+        saved = record.get("corpus_fingerprint")
+        if read.fingerprint == saved:
+            return True
+        key = (context.tenant_id, context.branch, _canonical(_scope(context)),
+               context.as_of.isoformat() if context.as_of is not None else None)
+        state = getattr(self.engine, "_mental_model_source_cache", {}).get(key)
+        if state is None:
+            return False
+        # Older saved answers used the canonical whole-corpus digest.
+        if saved == state.legacy_fingerprint and read.fingerprint == state.baseline_fingerprint:
+            return True
+        revision = record.get("source_revision")
+        if (type(revision) is not int or revision >= state.revision
+                or record.get("policy_sha256") != _digest(self.engine.policy.to_dict())):
+            return False
+        if revision not in read.changes:
+            if len(read.changes) == 8:
+                del read.changes[next(iter(read.changes))]
+            read.changes[revision] = self._changed_sources(context, state, read.evidence, revision)
+        changes = read.changes[revision]
+        if changes is None:
+            return False
+        cids, terms = changes
+        deps = _Dependencies(record)
+        if not deps.cids.isdisjoint(cids):
+            return False
+        if isinstance(terms, _EvidenceTerms):
+            return not deps.matches(terms)
+        return not any(deps.matches(_EvidenceTerms(text)) for text in terms)
+
+    def _read_snapshot(self, context: AnswerReadContext) -> _ModelRead:
+        """Reuse only source rows. Each view independently checks its saved answer."""
+        key = (context.tenant_id, context.branch, _canonical(_scope(context)),
+               context.as_of.isoformat() if context.as_of is not None else None)
+        cache = self._get_cache()
+        entry = cache.get(key)
+        if entry is not None:
+            watermark, expiry, snapshot = entry
+            if (watermark == self._source_watermark(context)
+                    and (expiry is None or access_policy.datetime.now(UTC) < expiry)):
+                return _ModelRead(*snapshot)
+            cache.pop(key, None)
+        return _ModelRead(*self._snapshot(context))
 
     @staticmethod
     def _answer_valid(record: dict[str, Any], evidence: dict[str, dict[str, Any]]) -> bool:
@@ -847,28 +655,27 @@ class MentalModelService:
         except (KeyError, TypeError, ValueError, IndexError):
             return False
 
+    def _status(self, record: dict, context: AnswerReadContext, snapshot) -> str:
+        status = record["status"]
+        if status in {"pending", "error"}:
+            return status
+        try:
+            read = snapshot or self._read_snapshot(context)
+            if isinstance(read, tuple):
+                read = _ModelRead(*read)
+            if (record.get("time_fingerprint") == _question_clock(record["question"], context)
+                    and self._dependency_fresh(record, context, read)
+                    and (status == "abstained" or status == "ready" and self._answer_valid(record, read.evidence))):
+                return status
+        except Exception:
+            # A source failure must withhold prose and citations.
+            pass
+        return "stale"
+
     def _view(self, record: dict[str, Any], context: AnswerReadContext,
-              snapshot: tuple[str, dict[str, dict[str, Any]]] | None = None) -> dict[str, Any]:
-        if record.get("status") in {"pending", "error"}:
-            # These states never return saved prose or source IDs. A corpus scan cannot
-            # make them readable; an explicit refresh must still check current sources.
-            ready, stale = False, False
-        else:
-            try:
-                if snapshot is not None:
-                    fingerprint, evidence = snapshot
-                else:
-                    cached = self._get_ready_snapshot(context, record)
-                    if cached is not None:
-                        fingerprint, evidence = cached
-                    else:
-                        fingerprint, evidence = self._snapshot(context)
-                clock = _question_clock(record["question"], context)
-                fresh = self._dependency_fresh(record, context, fingerprint, evidence) and record.get("time_fingerprint") == clock
-                ready = fresh and record.get("status") == "ready" and self._answer_valid(record, evidence)
-                stale = not (ready or (fresh and record.get("status") == "abstained"))
-            except Exception:
-                ready, stale = False, True
+              snapshot: _ModelRead | tuple[str, dict] | None = None) -> dict[str, Any]:
+        status = self._status(record, context, snapshot)
+        ready = status == "ready"
         payload = record.get("answer") if ready else {}
         refresh_error = record.get("refresh_error")
         revisions = record.get("revisions")
@@ -878,7 +685,7 @@ class MentalModelService:
         return {
             "model_id": record["model_id"], "name": record["name"], "question": record["question"],
             "version": record["version"], "created_at": record["created_at"], "updated_at": record["updated_at"],
-            "status": "stale" if stale else record["status"], "stale": stale,
+            "status": status, "stale": status == "stale",
             "answer": payload.get("answer", ""), "claims": copy.deepcopy(payload.get("claims", [])),
             "source_evidence_cids": list(record.get("source_evidence_cids", [])) if ready else [],
             "reader": _reader_disclosure(payload.get("reader", {})),
@@ -915,20 +722,32 @@ class MentalModelService:
             return self.refresh(context, model_id)
         return view
 
-    def list(self, context: AnswerReadContext) -> list[dict[str, Any]]:
+    def _records(self, tenant: str, branch: str, owner: str | None):
+        load = self.engine.list_mental_model_records
+        if owner is None:
+            return load(tenant, branch)
+        options = {"owner_id": owner} if accepts_keywords(load, "owner_id", explicit=True) else {}
+        return [r for r in load(tenant, branch, **options) if r.get("owner_id") == owner]
+
+    def list(self, context: AnswerReadContext, *, include_restricted: bool = False) -> list[dict[str, Any]]:
         scope = _scope(context)
         with self._lock():
-            records = [record for record in self.engine.list_mental_model_records(context.tenant_id, context.branch)
-                       if record.get("owner_id") == context.user_id and record.get("scope") == scope]
-            snapshot = None
-            active_records = [r for r in records if r.get("status") not in {"pending", "error"}]
-            if active_records:
-                cached_candidates = [self._get_ready_snapshot(context, r) for r in active_records]
-                if cached_candidates and all(c is not None for c in cached_candidates):
-                    snapshot = cached_candidates[0]
-                else:
-                    snapshot = self._snapshot(context)
-            return [self._view(record, context, snapshot) for record in records]
+            rows = self._records(context.tenant_id, context.branch, context.user_id)
+            contexts = [(context, scope)]
+            # Older tools applied writer provenance to the saved read ceiling.
+            # Discover these without widening anything else or reloading the tenant.
+            if include_restricted and context.max_trust_tier is None:
+                limits = {r["scope"].get("max_trust_tier") for r in rows}
+                for limit in sorted(n for n in limits if type(n) is int and 0 <= n <= self.engine.policy.max_trust_tier):
+                    narrowed = context.narrow(max_trust_tier=limit)
+                    contexts.append((narrowed, _scope(narrowed)))
+            views = []
+            for own, saved_scope in contexts:
+                records = [r for r in rows if r.get("scope") == saved_scope]
+                active = any(r.get("status") not in {"pending", "error"} for r in records)
+                snapshot = self._read_snapshot(own) if active else None
+                views.extend(self._view(r, own, snapshot) for r in records)
+            return views
 
     def deliverable(self, context: AnswerReadContext) -> list[dict[str, Any]]:
         """Ready, fresh models of the caller's owner, for read-only delivery.
@@ -939,18 +758,20 @@ class MentalModelService:
         source under its own context before showing a model.
         """
         caller_as_of = _scope(context).get("as_of")
-        result = []
+        result, snapshots = [], {}
         with self._lock():
-            for record in self.engine.list_mental_model_records(context.tenant_id, context.branch):
+            for record in self._records(context.tenant_id, context.branch, context.user_id):
                 scope = record.get("scope")
-                if (record.get("owner_id") != context.user_id or record.get("status") != "ready"
+                if (record.get("status") != "ready"
                         or not isinstance(scope, dict) or scope.get("as_of") != caller_as_of):
                     continue
                 try:
                     own = self._context_from_record(record)
                     if _scope(own) != scope:
                         continue  # remapped legacy scope
-                    view = self._view(record, own)
+                    if own not in snapshots:
+                        snapshots[own] = self._read_snapshot(own)
+                    view = self._view(record, own, snapshots[own])
                 except Exception:
                     continue
                 if view["status"] == "ready" and not view["stale"]:
@@ -1004,7 +825,8 @@ class MentalModelService:
             if question is not None:
                 record["question"] = _text(question, "question", AnswerLimits().max_query_characters)
                 _question_clock(record["question"], context)
-                record.update(answer=None, corpus_fingerprint=None, source_evidence_cids=[], status="pending", refresh_error=None)
+                record = discard_answer(record)
+                record.update(status="pending", refresh_error=None)
             cancel_lease(record, due_now=question is not None)
             record["updated_at"] = datetime.now(UTC).isoformat()
             self._revision(record, "update")
@@ -1040,45 +862,25 @@ class MentalModelService:
     def refresh(self, context: AnswerReadContext, model_id: str, force: bool = False) -> dict[str, Any]:
         return self._refresh(context, model_id, force=force)
 
-    def _find_record_by_id(
-        self,
-        model_id: str,
-        *,
-        tenant_id: str | None = None,
-        branch: str = "main",
-    ) -> dict[str, Any] | None:
+    def _find_record_by_id(self, model_id: str, tenant_id: str | None, branch: str) -> dict[str, Any]:
         if tenant_id is not None:
-            rec = self.engine.get_mental_model_record(tenant_id, model_id, branch)
-            if rec is not None:
-                return rec
-        mm_store = getattr(self.engine, "mental_models", None)
-        if isinstance(mm_store, Mapping):
-            for rec in mm_store.values():
-                if isinstance(rec, dict) and rec.get("model_id") == model_id:
-                    return rec
-        return None
+            record = self.engine.get_mental_model_record(tenant_id, model_id, branch)
+            if record is not None:
+                return record
+        else:
+            # A local unqualified ID is usable only if it uniquely identifies a model.
+            matches = [r for r in getattr(self.engine, "mental_models", {}).values()
+                       if r.get("model_id") == model_id and r.get("branch") == branch]
+            if len(matches) == 1:
+                return matches[0]
+        raise LookupError("mental model not found")
 
-    def _context_from_record(self, record: Mapping[str, Any]) -> AnswerReadContext:
+    @staticmethod
+    def _context_from_record(record: Mapping[str, Any]) -> AnswerReadContext:
         scope = record.get("scope") or {}
-        role = str(scope.get("role") or "agent")
-        if role == "reader":
-            role = "agent"
-        return AnswerReadContext(
-            tenant_id=str(record.get("tenant_id") or scope.get("tenant_id") or ""),
-            branch=str(record.get("branch") or scope.get("branch") or "main"),
-            user_id=str(record.get("owner_id") or scope.get("user_id") or ""),
-            role=role,
-            source_identity=scope.get("source_identity"),
-            max_trust_tier=scope.get("max_trust_tier"),
-            max_sensitivity=scope.get("max_sensitivity"),
-            capability_tags=tuple(scope.get("capability_tags", ())),
-            purpose=tuple(scope.get("purpose", ())),
-            residency=scope.get("residency"),
-            region=scope.get("region"),
-            lawful_basis=tuple(scope.get("lawful_basis", ())),
-            break_glass=bool(scope.get("break_glass", False)),
-            as_of=scope.get("as_of"),
-        )
+        values = {f.name: scope[f.name] for f in fields(AnswerReadContext) if f.name in scope}
+        values.update(tenant_id=record["tenant_id"], branch=record["branch"], user_id=record["owner_id"])
+        return AnswerReadContext(**values)
 
     def delta_refresh(
         self,
@@ -1102,290 +904,91 @@ class MentalModelService:
         - `delta_refresh(context, new_evidence=...)` (batch across scope)
         - `delta_refresh(tenant_id=..., user_id=..., new_evidence=...)` (batch across scope)
         """
-        extra_items: list[Any] = []
-        if new_evidence is not None:
-            extra_items.extend(new_evidence)
-        if new_evidence_cids is not None:
-            extra_items.extend(new_evidence_cids)
-
-        # Batch mode if no model_id was supplied
-        if (
-            context_or_model_id is None
-            or (isinstance(context_or_model_id, AnswerReadContext) and not isinstance(model_id_or_cids, str))
-        ):
-            batch_ctx = context_or_model_id if isinstance(context_or_model_id, AnswerReadContext) else context
-            if batch_ctx is None and tenant_id and user_id:
-                batch_ctx = AnswerReadContext(tenant_id=tenant_id, branch=branch, user_id=user_id, role="agent")
-            if not isinstance(model_id_or_cids, str):
-                extra_items.extend(model_id_or_cids or ())
-            return trigger_on_consolidation(
-                self,
-                batch_ctx,
-                extra_items,
-                tenant_id=tenant_id,
-                user_id=user_id,
-                branch=branch,
-                refresh_now=refresh_now,
-                force=force,
-            )
-
+        check_delta_options(refresh_now, force)
+        items = [*(new_evidence or ()), *(new_evidence_cids or ())]
         if isinstance(context_or_model_id, AnswerReadContext):
-            resolved_context = context_or_model_id
-            resolved_model_id = str(model_id_or_cids)
-            raw_items = extra_items
-        elif isinstance(context_or_model_id, str):
-            resolved_model_id = context_or_model_id
+            if context is not None and context != context_or_model_id:
+                raise ValueError("conflicting delta refresh contexts")
+            context = context_or_model_id
             if isinstance(model_id_or_cids, str):
-                raw_items = [model_id_or_cids, *extra_items]
+                model_id = model_id_or_cids
             else:
-                raw_items = [*(model_id_or_cids or ()), *extra_items]
-            if context is not None:
-                resolved_context = context
-            else:
-                found = self._find_record_by_id(resolved_model_id, tenant_id=tenant_id, branch=branch)
-                if found is None:
-                    raise LookupError("mental model not found")
-                resolved_context = self._context_from_record(found)
+                items.extend(model_id_or_cids or ())
+                model_id = None
+        elif isinstance(context_or_model_id, str) or context_or_model_id is None:
+            model_id = context_or_model_id
+            items.extend([model_id_or_cids] if isinstance(model_id_or_cids, str) else model_id_or_cids or ())
         else:
             raise ValueError("invalid delta_refresh arguments")
 
-        self._write(resolved_context)
+        if model_id is None:
+            return trigger_on_consolidation(self, context, items, tenant_id=tenant_id, user_id=user_id,
+                                            branch=branch, refresh_now=refresh_now, force=force)
+
         with self._lock():
-            record = self._load(resolved_context, resolved_model_id)
-            deps = extract_model_dependencies(
-                record.get("question", ""),
-                record.get("answer"),
-                record.get("source_evidence_cids", []),
-            )
-            affected_cids: list[str] = []
-            for item in raw_items:
-                if isinstance(item, Mapping):
-                    cid_str = str(item.get("cid") or "").strip()
-                    ev_content = str(item.get("content") or item.get("text") or "")
-                    if not ev_content and cid_str:
-                        raw = self.engine.get_evidence(resolved_context.tenant_id, cid_str, resolved_context.branch)
-                        ev_content = getattr(raw, "content", "") if raw is not None else ""
-                else:
-                    cid_str = str(item or "").strip()
-                    if not cid_str:
-                        continue
-                    raw = self.engine.get_evidence(resolved_context.tenant_id, cid_str, resolved_context.branch)
-                    ev_content = getattr(raw, "content", "") if raw is not None else ""
-                if is_affected_by_evidence(record, ev_content, new_evidence_cid=cid_str or None):
-                    affected_cids.append(cid_str or "inline")
-
-            # Also check if any previously cited source CID was erased or missing
-            cite_invalidated = False
-            for src_cid in record.get("source_evidence_cids", []):
-                raw_src = self.engine.get_evidence(resolved_context.tenant_id, src_cid, resolved_context.branch)
-                if raw_src is None or getattr(raw_src, "erased", False):
-                    cite_invalidated = True
-                    break
-
-            is_pending = record.get("status") in {"pending", "error"}
-            affected = bool(affected_cids) or cite_invalidated or is_pending or force
-
-            if not affected:
-                # Model is unaffected by the delta evidence. Keep existing valid answer
-                # fresh against the current snapshot without calling the provider.
-                snapshot = self._snapshot(resolved_context)
-                clock = _question_clock(record["question"], resolved_context)
-                if (
-                    record.get("status") in {"ready", "abstained"}
-                    and record.get("time_fingerprint") == clock
-                    and (record.get("status") == "abstained" or self._answer_valid(record, snapshot[1]))
-                    and record.get("corpus_fingerprint") != snapshot[0]
-                ):
-                    rev_fn = getattr(self.engine, "mental_model_source_revision", None)
-                    current_rev = rev_fn(resolved_context.tenant_id) if callable(rev_fn) else None
-                    record["corpus_fingerprint"] = snapshot[0]
-                    record["source_revision"] = current_rev if type(current_rev) is int else None
-                    record["policy_sha256"] = _digest(self.engine.policy.to_dict())
-                    record["dependent_entities"] = deps["dependent_entities"]
-                    record["dependent_predicates"] = deps["dependent_predicates"]
-                    record["dependent_cids"] = deps["dependent_cids"]
-                    record = self.engine.save_mental_model_record(
-                        resolved_context.tenant_id,
-                        resolved_model_id,
-                        record,
-                        branch=resolved_context.branch,
-                        expected_version=record["version"],
-                    )
-                view = self._view(record, resolved_context, snapshot)
-                return {
-                    **view,
-                    "refreshed": False,
-                    "skipped": True,
-                    "affected": False,
-                    "affected_cids": [],
-                    "preserved_previous_answer": False,
-                    "dependencies": deps,
-                    "dependent_entities": deps["dependent_entities"],
-                    "dependent_predicates": deps["dependent_predicates"],
-                    "dependent_cids": deps["dependent_cids"],
-                }
-
-            if not refresh_now:
-                snapshot = self._snapshot(resolved_context)
-                view = self._view(record, resolved_context, snapshot)
-                return {
-                    **view,
-                    "refreshed": False,
-                    "skipped": False,
-                    "affected": True,
-                    "affected_cids": list(affected_cids),
-                    "preserved_previous_answer": record.get("status") == "ready",
-                    "dependencies": deps,
-                    "dependent_entities": deps["dependent_entities"],
-                    "dependent_predicates": deps["dependent_predicates"],
-                    "dependent_cids": deps["dependent_cids"],
-                }
-
-        # Model is affected: run targeted refresh while preserving previous valid answer on failure.
-        return self._delta_refresh_affected(
-            resolved_context,
-            resolved_model_id,
-            affected_cids=affected_cids,
-        )
-
-    def _delta_refresh_affected(
-        self,
-        context: AnswerReadContext,
-        model_id: str,
-        *,
-        affected_cids: list[str],
-    ) -> dict[str, Any]:
-        with self._lock():
+            if context is None:
+                context = self._context_from_record(self._find_record_by_id(model_id, tenant_id, branch))
+            self._check_delta_scope(context, tenant_id, user_id, branch)
             record = self._load(context, model_id)
-            if (record.get("refresh_schedule") or {}).get("lease") is not None:
-                cancel_lease(record)
-                record = self.engine.save_mental_model_record(
-                    context.tenant_id,
-                    model_id,
-                    record,
-                    branch=context.branch,
-                    expected_version=record["version"],
-                )
-            before = self._snapshot(context)
-            before_clock = _question_clock(record["question"], context)
+            preview, = self._delta_previews(context, [record], items, force, include_answer=True)
+        if refresh_now and preview["affected"]:
+            return self._refresh(context, model_id, force=True, delta_cids=preview["affected_cids"])
+        return self._delta_dependencies(preview)
 
-        try:
-            from mnemosyne.providers.grounded_reader import CommandGroundedProvider
+    def _check_delta_scope(self, context: AnswerReadContext, tenant_id: str | None,
+                           user_id: str | None, branch: str) -> None:
+        self._write(context)
+        if (tenant_id is not None and tenant_id != context.tenant_id
+                or user_id is not None and user_id != context.user_id
+                or branch != "main" and branch != context.branch):
+            raise LookupError("mental model not found")
 
-            provider = (self.provider_factory or CommandGroundedProvider.from_environment)()
-            result = GroundedAnswerOrchestrator(self.engine, provider).answer(
-                AnswerRequest(question=record["question"], context=context),
-                provider,
-            )
-            if result.failure_kind is not None:
-                raise ValueError("grounded refresh attempt failed")
-            disclosure = provider.disclosure
-            if not isinstance(disclosure, dict) or set(disclosure) not in (
-                {"query_decomposer"},
-                {"query_decomposer", "grounded_reader"},
-            ):
-                disclosure = {}
-            payload = public_grounded_answer(result, disclosure, include_derivation=True)
-            state = "abstained" if result.abstained else "ready"
-            sources = set(row.cid for row in result.evidence)
-            pending = list(sources)
-            while pending:
-                cid = pending.pop()
-                raw = self.engine.get_evidence(context.tenant_id, cid, context.branch)
-                if raw is None or len(sources) > 10000:
-                    raise ValueError("source unavailable")
-                ancestors, valid = derived_source_cids(raw)
-                if not valid:
-                    raise ValueError("source lineage invalid")
-                for ancestor in ancestors:
-                    if ancestor not in sources:
-                        sources.add(ancestor)
-                        pending.append(ancestor)
-            error = None
-        except Exception:
-            payload, state, sources, error = None, "error", set(), "provider_or_source_unavailable"
+    @staticmethod
+    def _delta_dependencies(view: dict[str, Any]) -> dict[str, Any]:
+        # Use the public, re-authorized projection. Hidden or stale answers must
+        # never escape indirectly through dependency keywords or citation IDs.
+        deps = extract_model_dependencies(view["question"], view, view["source_evidence_cids"])
+        return {**view, "dependencies": deps,
+                **{k: deps[k] for k in ("dependent_entities", "dependent_predicates", "dependent_cids")}}
 
-        preserved_previous = False
-        refreshed_ok = state == "ready"
-        with self._publication_guard(context):
-            current = self._load(context, model_id)
-            if current["version"] != record["version"]:
-                raise ValueError("mental model changed during refresh")
-            after = self._snapshot(context)
-            after_clock = _question_clock(record["question"], context)
-            event = "refresh"
-            if (
-                state in {"error", "abstained"}
-                and before[0] == after[0]
-                and before_clock == after_clock
-                and current.get("status") == "ready"
-                and self._answer_valid(current, after[1])
-            ):
-                payload = current["answer"]
-                sources = set(current.get("source_evidence_cids", []))
-                error = error or "refresh_abstained"
-                event = "refresh_failed" if state == "error" else "refresh_abstained"
-                state = "ready"
-                preserved_previous = True
-                refreshed_ok = False
-            if before[0] != after[0] or before_clock != after_clock:
-                payload, state, sources, error = None, "stale", set(), "source_changed_during_refresh"
-                refreshed_ok = False
-            rev_fn = getattr(self.engine, "mental_model_source_revision", None)
-            published_rev = rev_fn(context.tenant_id) if callable(rev_fn) else None
-            published_deps = extract_model_dependencies(record["question"], payload, sorted(sources))
-            record.update(
-                answer=payload,
-                status=state,
-                source_evidence_cids=sorted(sources),
-                corpus_fingerprint=after[0] if state in {"ready", "abstained"} else None,
-                source_revision=published_rev if (state in {"ready", "abstained"} and type(published_rev) is int) else None,
-                policy_sha256=_digest(self.engine.policy.to_dict()) if state in {"ready", "abstained"} else None,
-                dependent_entities=published_deps["dependent_entities"],
-                dependent_predicates=published_deps["dependent_predicates"],
-                dependent_cids=published_deps["dependent_cids"],
-                time_fingerprint=after_clock,
-                updated_at=datetime.now(UTC).isoformat(),
-                refresh_error=error,
-            )
-            if state == "ready" and not self._answer_valid(record, after[1]):
-                record.update(
-                    answer=None,
-                    status="stale",
-                    corpus_fingerprint=None,
-                    source_revision=None,
-                    policy_sha256=None,
-                    source_evidence_cids=[],
-                    refresh_error="source_changed_during_refresh",
-                )
-                refreshed_ok = False
-            self._revision(record, event)
-            record = self.engine.save_mental_model_record(
-                context.tenant_id,
-                model_id,
-                record,
-                branch=context.branch,
-                expected_version=current["version"],
-            )
-            final_snapshot = self._snapshot(context)
-            view = self._view(record, context, final_snapshot)
-            deps = extract_model_dependencies(
-                record.get("question", ""),
-                record.get("answer"),
-                record.get("source_evidence_cids", []),
-            )
-            return {
-                **view,
-                "refreshed": refreshed_ok,
-                "skipped": False,
-                "affected": True,
-                "affected_cids": list(affected_cids),
-                "preserved_previous_answer": preserved_previous,
-                "dependencies": deps,
-                "dependent_entities": deps["dependent_entities"],
-                "dependent_predicates": deps["dependent_predicates"],
-                "dependent_cids": deps["dependent_cids"],
-            }
+    def _delta_previews(self, context: AnswerReadContext, records: list[dict[str, Any]],
+                        items: Sequence[Any], force: bool, *, include_answer: bool = False) -> list[dict[str, Any]]:
+        """Hints may request a refresh. Only complete source history can establish freshness."""
+        snapshot = self._read_snapshot(context)
+        # Batch reports need status only. Avoid retaining a second copy of every
+        # answer, citation and schedule while deciding which models to refresh.
+        views, dependencies = [], []
+        for record in records:
+            view = (self._view(record, context, snapshot) if include_answer else
+                    {"model_id": record["model_id"], "status": self._status(record, context, snapshot)})
+            views.append(view)
+            safe = record if view["status"] == "ready" else {"question": record["question"]}
+            dependencies.append(_Dependencies(safe))
+        matched = [dict() for _ in records]
+        seen = set()
+        for item in items:
+            inline = isinstance(item, Mapping)
+            cid = str((item.get("cid") if inline else item) or "").strip()
+            if cid and cid in seen:
+                continue
+            if cid:
+                seen.add(cid)
+            row = snapshot.evidence.get(cid)
+            if row is not None:
+                text = row["content"]
+            elif inline:
+                text = item.get("content") or item.get("text")
+            else:
+                continue
+            terms = _EvidenceTerms(text)
+            for deps, cids in zip(dependencies, matched):
+                if cid in deps.cids or deps.matches(terms):
+                    cids[cid or "inline"] = None
+        for view, cids in zip(views, matched):
+            affected = force or bool(cids) or view["status"] not in {"ready", "abstained"}
+            view.update(affected=affected, affected_cids=list(cids), skipped=not affected, refreshed=False,
+                        preserved_previous_answer=affected and view["status"] == "ready")
+        return views
 
     def trigger_on_consolidation(
         self,
@@ -1406,7 +1009,8 @@ class MentalModelService:
 
     def _refresh(self, context: AnswerReadContext, model_id: str, force: bool = False, *,
                  lease_token: str | None = None, authorize: Callable[[], None] | None = None,
-                 validate_authority: Callable[[], None] | None = None) -> dict[str, Any]:
+                 validate_authority: Callable[[], None] | None = None,
+                 delta_cids: list[str] | None = None) -> dict[str, Any]:
         self._write(context)
         if type(force) is not bool:
             raise ValueError("force must be a boolean")
@@ -1422,9 +1026,10 @@ class MentalModelService:
                                                               branch=context.branch, expected_version=record["version"])
             before = self._snapshot(context)
             before_clock = _question_clock(record["question"], context)
-            view = self._view(record, context, before)
-            if not force and view["status"] in {"ready", "abstained"}:
-                return view
+            if not force:
+                view = self._view(record, context, before)
+                if view["status"] in {"ready", "abstained"}:
+                    return view
         # Corpus preparation can be slow. Recheck authority and lease immediately
         # before sending any source text to a provider, outside the error wrapper.
         if authorize is not None:
@@ -1493,22 +1098,21 @@ class MentalModelService:
             # boundary crossed during generation cannot publish the old answer.
             if before[0] != after[0] or before_clock != after_clock:
                 payload, state, sources, error = None, "stale", set(), "source_changed_during_refresh"
-            rev_fn = getattr(self.engine, "mental_model_source_revision", None)
-            published_rev = rev_fn(context.tenant_id) if callable(rev_fn) else None
-            published_deps = extract_model_dependencies(record["question"], payload, sorted(sources))
-            record.update(answer=payload, status=state, source_evidence_cids=sorted(sources),
-                          corpus_fingerprint=after[0] if state in {"ready", "abstained"} else None,
-                          source_revision=published_rev if (state in {"ready", "abstained"} and type(published_rev) is int) else None,
-                          policy_sha256=_digest(self.engine.policy.to_dict()) if state in {"ready", "abstained"} else None,
-                          dependent_entities=published_deps["dependent_entities"],
-                          dependent_predicates=published_deps["dependent_predicates"],
-                          dependent_cids=published_deps["dependent_cids"],
-                          time_fingerprint=after_clock,
+            if state in {"ready", "abstained"}:
+                rev_fn = getattr(self.engine, "mental_model_source_revision", None)
+                published_rev = rev_fn(context.tenant_id) if callable(rev_fn) else None
+                record.update(answer=payload, status=state, source_evidence_cids=sorted(sources),
+                              corpus_fingerprint=after[0], policy_sha256=_digest(self.engine.policy.to_dict()),
+                              source_revision=published_rev if type(published_rev) is int else None)
+                if state == "ready" and not self._answer_valid(record, after[1]):
+                    state, error = "stale", "source_changed_during_refresh"
+            if state in {"ready", "abstained"}:
+                deps = extract_model_dependencies(record["question"], payload, record["source_evidence_cids"])
+                record.update((k, v) for k, v in deps.items() if k.startswith("dependent_"))
+            else:
+                record = discard_answer(record)
+            record.update(status=state, time_fingerprint=after_clock,
                           updated_at=datetime.now(UTC).isoformat(), refresh_error=error)
-            if state == "ready" and not self._answer_valid(record, after[1]):
-                record.update(answer=None, status="stale", corpus_fingerprint=None,
-                              source_revision=None, policy_sha256=None,
-                              source_evidence_cids=[], refresh_error="source_changed_during_refresh")
             self._revision(record, event)
             if lease_token is not None:
                 require_lease(current, lease_token)
@@ -1519,7 +1123,13 @@ class MentalModelService:
             # Do not reuse a pre-save authorization snapshot for returned prose.
             # Local/SQLite guards make publication atomic against their writers;
             # other engines still receive this fresh post-save read gate.
-            return self._view(record, context, self._snapshot(context))
+            view = self._view(record, context, self._snapshot(context))
+            if delta_cids is None:
+                return view
+            ready = view["status"] == "ready"
+            view.update(affected=True, affected_cids=delta_cids, skipped=False, refreshed=ready and event == "refresh",
+                        preserved_previous_answer=ready and event != "refresh")
+            return self._delta_dependencies(view)
 
     def bootstrap_recurring_models(
         self,
@@ -1532,11 +1142,8 @@ class MentalModelService:
         """Auto-create and schedule scoped mental models for top recurring topics."""
         self._write(context)
         scope = _scope(context)
-        existing_records = [
-            rec
-            for rec in self.engine.list_mental_model_records(context.tenant_id, context.branch)
-            if rec.get("owner_id") == context.user_id and rec.get("scope") == scope
-        ]
+        existing_records = (r for r in self._records(context.tenant_id, context.branch, context.user_id)
+                            if r.get("scope") == scope)
         existing_tokens: set[str] = set()
         for rec in existing_records:
             name_norm = _normalize_dep_token(str(rec.get("name") or ""))

@@ -18,9 +18,9 @@ from mnemosyne.engine import (
     TriggerEvaluationContext,
 )
 from mnemosyne.mcp_tools import MemoryTools
-from mnemosyne.models import Evidence
 from mnemosyne.security import SessionIdentity
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.records import seed_evidence, seed_orphan_receipt, trace_sql
 
 
 @pytest.fixture(params=["local", "sqlite", "postgres"])
@@ -49,16 +49,9 @@ def setup(request, tmp_path):
         source_trust_tier=1,
         session_id="session",
     )
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id="owner",
-            actor="user",
-            source_type="episode",
-            content="Call the customer",
-            trust_tier=1,
-            access_policy={"tenant": tenant},
-        )
+    cid = seed_evidence(
+        engine, tenant, "owner", "Call the customer",
+        source_type="episode", trust_tier=1, access_policy={"tenant": tenant},
     )
     due = "2026-10-04T12:00:00+00:00"
     arguments = dict(
@@ -90,6 +83,29 @@ def _schedule(state, **changes):
     return MemoryTools(state["engine"]).schedule_intention(
         **{**state["arguments"], **changes}
     )
+
+
+def test_owner_can_manage_reminders_without_exposing_restricted_source_text(setup):
+    engine, tenant = setup["engine"], setup["tenant"]
+    tools = MemoryTools(engine)
+    identity = setup["arguments"]["session_identity"]
+    operator = replace(identity, role="operator")
+    hidden = seed_evidence(engine, tenant, "owner", "Call the private account",
+                           access_policy={"allow_roles": ["operator"]})
+    source = seed_evidence(engine, tenant, "owner", "Call", metadata={"source_evidence_cids": [hidden]})
+    item = _schedule(setup, evidence_ids=[source], session_identity=operator)
+    identifier = item["intention_id"]
+    [visible] = tools.list_intentions(tenant, operator)["intentions"]
+    assert visible["action"] == item["action"]
+    assert tools.list_intentions(tenant, identity, include_revision=True)["intentions"] == []
+
+    updated = tools.update_intention(tenant, identifier, "owner", "agent",
+                                     due_at="2026-10-06T14:00:00Z", session_identity=identity)
+    assert updated == {"intention_id": identifier, "status": "scheduled"}
+    cancelled = tools.cancel_intention(tenant, identifier, cancelled_by="owner", session_identity=identity)
+    assert cancelled == {"intention_id": identifier, "status": "cancelled"}
+    [after] = tools.list_intentions(tenant, operator)["intentions"]
+    assert after["status"] == "cancelled" and after["action"] == item["action"]
 
 
 def test_concurrent_retries_survive_reopening_without_duplicate_audit(setup):
@@ -567,31 +583,81 @@ def test_cancel_and_update_cannot_both_accept_the_same_prior_state(setup):
         assert state.action == update["action"]
 
 
+def _fire_due(engine, tenant):
+    return engine.evaluate_due_intentions(
+        tenant, evaluated_at=datetime(2026, 10, 4, 13, tzinfo=UTC),
+        trigger_context=TriggerEvaluationContext(
+            tenant_id=tenant, infrastructure_available=True, events=[], conditions={},
+        ),
+        operating_point=ProspectiveOperatingPoint(
+            operating_point_id="test", threshold=0.5, measured_precision=0.9,
+            measured_recall=0.9, measurement_cid="test-only",
+        ),
+    )
+
+
+def test_a_conflicting_audit_identity_cannot_produce_a_second_delivery(setup):
+    from mnemosyne.engine import intention_fire_receipt_id
+
+    engine, tenant = setup["engine"], setup["tenant"]
+    item = _schedule(setup)
+    seed_orphan_receipt(engine, tenant, intention_fire_receipt_id(tenant, item["intention_id"]))
+    with pytest.raises(RuntimeError, match="audit"):
+        _fire_due(engine, tenant)
+    current, = engine.list_intentions(tenant)
+    assert current.status == "scheduled" and current.recurrence_state["occurrence"] == 0
+    assert not [row for row in engine.export_tenant(tenant)["audit_log"] if row["op"] == "fire_intention"]
+    with pytest.raises(RuntimeError, match="audit"):
+        _fire_due(engine, tenant)
+
+
+def test_retired_reminder_cannot_block_an_unrelated_delivery(setup):
+    engine, tenant = setup["engine"], setup["tenant"]
+    stale = _schedule(setup)
+    live_cid = seed_evidence(engine, tenant, "owner", "Collect the package", trust_tier=1)
+    live = _schedule(setup, evidence_ids=[live_cid], idempotency_key="package")
+    assert engine.retire_evidence(tenant, stale["evidence_ids"][0])
+    assert [i.intention_id for i in _fire_due(engine, tenant)] == [live["intention_id"]]
+    assert _fire_due(engine, tenant) == []
+    receipts = [a for a in engine.export_tenant(tenant)["audit_log"] if a["op"] == "fire_intention"]
+    assert [r["target_id"] for r in receipts] == [live["intention_id"]]
+
+
+def test_due_batch_checks_shared_citations_once_without_reading_bodies(setup, monkeypatch):
+    engine, tenant = setup["engine"], setup["tenant"]
+    cids = [seed_evidence(engine, tenant, "owner", f"Delivery {n}", trust_tier=1) for n in range(8)]
+    expected = sorted(
+        _schedule(setup, idempotency_key=f"ship-{n}", evidence_ids=cids[n:])["intention_id"]
+        for n in range(6)
+    )
+    scans = []
+    if isinstance(engine, LocalMemoryEngine):
+        rows = engine.evidence
+        read = type(rows).in_branch
+
+        def observe(self, *args):
+            if self is rows:
+                scans.append(args)
+            return read(self, *args)
+
+        monkeypatch.setattr(type(rows), "in_branch", observe)
+    with trace_sql(engine, tenant) as statements:
+        assert [i.intention_id for i in _fire_due(engine, tenant)] == expected
+    reads = [" ".join(s.lower().split()) for s in statements]
+    reads = [s for s in reads if "from evidence " in s]
+    assert not scans
+    if not isinstance(engine, LocalMemoryEngine):
+        assert len(reads) == 1
+        assert "select *" not in reads[0] and "embedding" not in reads[0] and "content" not in reads[0]
+
+
 def test_cancel_and_fire_have_one_winning_transition(setup):
     cancel = _cancel_arguments(setup)
     engine, tenant = setup["engine"], setup["tenant"]
 
     def attempt(operation):
         if operation == "fire":
-            return len(
-                engine.evaluate_due_intentions(
-                    tenant,
-                    evaluated_at=datetime(2026, 10, 4, 13, tzinfo=UTC),
-                    trigger_context=TriggerEvaluationContext(
-                        tenant_id=tenant,
-                        infrastructure_available=True,
-                        events=[],
-                        conditions={},
-                    ),
-                    operating_point=ProspectiveOperatingPoint(
-                        operating_point_id="test",
-                        threshold=0.5,
-                        measured_precision=0.9,
-                        measured_recall=0.9,
-                        measurement_cid="test-only",
-                    ),
-                )
-            )
+            return len(_fire_due(engine, tenant))
         try:
             MemoryTools(engine).cancel_intention(**cancel)
             return True
@@ -624,3 +690,71 @@ def test_new_key_for_already_cancelled_state_is_an_audited_noop(setup):
     )
     assert tools.cancel_intention(**second_args) == first
     assert setup["engine"].export_tenant(setup["tenant"]) == before
+
+
+def test_shared_agent_name_is_not_an_owner_identity(setup):
+    item = _schedule(setup)
+    engine, tenant = setup["engine"], setup["tenant"]
+    other = replace(setup["arguments"]["session_identity"], user_id="agent", agent_id="unrelated")
+    before = engine.export_tenant(tenant)
+    with pytest.raises(PermissionError):
+        MemoryTools(engine).cancel_intention(
+            tenant, item["intention_id"], cancelled_by=other.user_id, session_identity=other,
+        )
+    assert engine.export_tenant(tenant) == before
+
+
+def test_cancel_result_comes_from_the_locked_transition(setup, monkeypatch):
+    arguments = _cancel_arguments(setup)
+    engine = setup["engine"]
+    read = engine.list_intentions
+    calls = []
+
+    def observe(*args, **kwargs):
+        calls.append(args)
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "list_intentions", observe)
+    tools = MemoryTools(engine)
+    result = tools.cancel_intention(**arguments)
+    assert result["status"] == "cancelled"
+    assert tools.cancel_intention(**arguments) == result
+    assert calls == []
+    assert read(setup["tenant"])[0].status == result["status"]
+
+
+def test_explicit_uuid_reminder_owner_is_not_a_legacy_alias(setup):
+    from mnemosyne.ids import stable_uuid
+
+    engine, tenant = setup["engine"], setup["tenant"]
+    identity = setup["arguments"]["session_identity"]
+    owner = stable_uuid("user", identity.user_id)
+    cid = seed_evidence(engine, tenant, owner, "Reminder for a different account", trust_tier=1)
+    item = _schedule(
+        setup, user_id=owner, session_identity=replace(identity, user_id=owner), evidence_ids=[cid],
+    )
+    before = engine.export_tenant(tenant)
+    with pytest.raises(PermissionError):
+        MemoryTools(engine).cancel_intention(
+            tenant, item["intention_id"], cancelled_by=identity.agent_id, session_identity=identity,
+        )
+    assert engine.export_tenant(tenant) == before
+
+
+@pytest.mark.parametrize("setup", ["sqlite"], indirect=True)
+def test_old_creation_and_cancellation_still_replay_after_compaction(setup):
+    from mnemosyne.cli import compact_local_store
+
+    engine, tenant = setup["engine"], setup["tenant"]
+    original = _schedule(setup)
+    tools = MemoryTools(engine)
+    cancel = _cancel_arguments(setup)
+    cancelled = tools.cancel_intention(**cancel)
+    with engine._connect(tenant) as conn:
+        conn.execute("""UPDATE audit_log SET record=json_set(record,'$.at','2000-01-01T00:00:00Z')
+                        WHERE json_extract(record,'$.op') LIKE '%intention%'""")
+    before = engine.export_tenant(tenant)
+    compact_local_store(engine._tenant_db_path(tenant), max_audit_record_bytes=80)
+    assert _schedule(setup) == original
+    assert tools.cancel_intention(**cancel) == cancelled
+    assert engine.export_tenant(tenant) == before

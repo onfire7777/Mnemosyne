@@ -1,8 +1,8 @@
 import pytest
 
 from mnemosyne.journal import safe_tenant_filename
-from mnemosyne.models import Evidence
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.records import seed_evidence
 
 
 def test_shared_journal_alias_rejected_before_either_root_ledger_commit(
@@ -83,15 +83,7 @@ def test_foreign_journal_rejected_before_ledger_mutation(tmp_path, operation):
         before = engine.export_tenant("tenant")
         with pytest.raises(ValueError, match="ownership"):
             if operation == "append":
-                engine.append_evidence(
-                    Evidence(
-                        tenant_id="tenant",
-                        user_id="u",
-                        actor="user",
-                        source_type="chat",
-                        content="second",
-                    )
-                )
+                seed_evidence(engine, "tenant", "u", "second")
             else:
                 engine.forget("tenant", cid)
         assert engine.export_tenant("tenant") == before
@@ -101,15 +93,7 @@ def test_foreign_journal_rejected_before_ledger_mutation(tmp_path, operation):
 
 
 def _append(engine, tenant):
-    return engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id="u",
-            actor="user",
-            source_type="chat",
-            content="private memory",
-        )
-    )
+    return seed_evidence(engine, tenant, "u", "private memory")
 
 
 @pytest.mark.parametrize("reopen", [False, True])

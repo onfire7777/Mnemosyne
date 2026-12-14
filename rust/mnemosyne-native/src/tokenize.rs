@@ -37,7 +37,7 @@ fn is_cont(b: u8) -> bool {
 ///   the trimmed span equals `lower(match).strip("./:+-")`.
 ///
 /// Proven by the tokenize parity tests (hypothesis over full unicode text +
-/// goldens), which run `tokenize_str` (built on this visitor) against the
+/// goldens), which run `tokenize` (built on this visitor) against the
 /// pure path.
 pub fn for_each_token(text: &str, mut f: impl FnMut(&str)) {
     let bytes = text.as_bytes();
@@ -100,8 +100,7 @@ pub(crate) fn for_each_sub_term(token: &str, mut f: impl FnMut(&str)) {
 }
 
 /// The full pure `_tokenize_pure` term stream: each token, then its sub-terms
-/// (`for_each_sub_term`). Scoring and hashing must use this; `tokenize`
-/// stays the raw stream because `mnemosyne.text.tokenize` adds the parts itself.
+/// (`for_each_sub_term`). Scoring, hashing, and text search use the same stream.
 pub fn for_each_term(text: &str, mut f: impl FnMut(&str)) {
     for_each_token(text, |token| {
         f(token);
@@ -109,13 +108,16 @@ pub fn for_each_term(text: &str, mut f: impl FnMut(&str)) {
     });
 }
 
-pub fn tokenize_str(text: &str) -> Vec<String> {
+#[pyfunction]
+pub fn tokenize(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     for_each_token(text, |token| tokens.push(token.to_owned()));
     tokens
 }
 
 #[pyfunction]
-pub fn tokenize(text: &str) -> Vec<String> {
-    tokenize_str(text)
+pub fn tokenize_terms(text: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    for_each_term(text, |term| terms.push(term.to_owned()));
+    terms
 }

@@ -11,6 +11,7 @@ from mnemosyne.retrieval import (
     query_support,
     similar_query_terms,
 )
+from tests.records import sample_hit
 
 
 def _make_hit(
@@ -21,15 +22,8 @@ def _make_hit(
     metadata: dict | None = None,
     trust_tier: int = 0,
 ) -> Hit:
-    return Hit(
-        id=id,
-        kind="evidence",
-        tenant_id="test-tenant",
-        branch="main",
-        text=text,
-        score=score,
-        channel=channel,
-        trust_tier=trust_tier,
+    return sample_hit(
+        id, text, score, tenant_id="test-tenant", channel=channel, trust_tier=trust_tier,
         metadata=metadata or {},
     )
 

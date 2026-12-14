@@ -40,6 +40,23 @@ def test_native_active_by_default_and_pure_forced():
     assert active[1:] == forced[1:]  # byte-identical outputs
 
 
+def test_latin_text_can_use_native_tokenization_after_folding(monkeypatch):
+    from mnemosyne import text
+
+    if not hasattr(text.NATIVE, "tokenize_terms"):
+        pytest.skip("requires native tokenization with sub-terms")
+    calls = []
+    tokenize_terms = text.NATIVE.tokenize_terms
+    monkeypatch.setattr(text.NATIVE, "tokenize_terms", lambda s: calls.append(s) or tokenize_terms(s))
+    latin = ["Résumé_API—cafe\u0301", "Fußball:Straße", "NAÏVE 💡 façade", "İzmir"]
+    for value in latin + ["Край", "café 東京", "ไทย"]:
+        calls.clear()
+        assert text.tokenize(value) == text._tokenize_pure(value)
+        assert len(calls) == int(value in latin)
+        if calls:
+            assert calls[0].isascii()
+
+
 MMR_CODE = (
     "from mnemosyne import text;"
     "from mnemosyne.algorithms import mmr_select;"
@@ -255,3 +272,116 @@ def test_mmr_native_path_calls_embed_hit_exactly_once_per_hit():
     selected = mmr_select(hits, 3, query_vec=query_vec, embed_hit=embed, mmr_lambda=0.7)
     assert len(selected) == 3
     assert calls == Counter({str(i): 1 for i in range(5)})
+
+
+@pytest.mark.skipif(not hasattr(native, "NativeHashingIndex"), reason="older native wheel")
+def test_local_hashing_keeps_text_out_of_the_global_sparse_cache():
+    from mnemosyne import text
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.models import Evidence
+
+    if text.NATIVE is None:
+        pytest.skip("native dispatch disabled")
+    engine = LocalMemoryEngine()
+    allowed = []
+    for i in range(130):
+        cid = engine.append_evidence(Evidence(
+            "t", "alice", "user", "chat", f"orchard garden notes {i}",
+            access_policy={"allow_principals": ["alice"], "embed_ok": bool(i % 2)},
+        ))
+        if i % 2:
+            allowed.append(cid)
+    filt = {"tenant_id": "t", "user_id": "alice", "principal": "alice"}
+    before = text._hashing_nonzero.cache_info()
+    hits = engine.vector_search("orchard garden notes", 200, filt)
+    assert {h.id for h in hits} == set(allowed)
+    assert engine.vector_search("orchard garden notes", 4, filt) == hits[:4]
+    assert text._hashing_nonzero.cache_info().misses == before.misses
+    assert not engine.vector_search("orchard garden notes", 4, {**filt, "principal": "bob", "user_id": "bob"})
+    engine.forget("t", hits[0].id)
+    assert engine.vector_search("orchard garden notes", 4, filt) == hits[1:5]
+    # A stored vector overrides the warm fallback index just as it does a fresh scan.
+    row = next(row for row in engine.evidence.values() if row.cid == hits[-1].id)
+    row.embedding = text.hashing_embedding("blueberry sundae", engine.adapters.embedding.dims)
+    top = engine.vector_search("blueberry sundae", 1, filt)[0]
+    assert top.id == row.cid and top.metadata["stored_embedding_used"]
+
+
+def test_native_bm25_build_stems_distinct_words_once_and_keeps_repeated_rows():
+    from mnemosyne import text
+
+    if not hasattr(getattr(native, "NativeBM25Index", None), "from_ascii"):
+        pytest.skip("requires native batch construction")
+    docs = ["running runs run", "", "running runs run", "api_port/x:1", "paid for boxes and went"]
+    queries = ["run runs", "running", "api port", "pay box go", "unseen"]
+    calls = Counter()
+
+    def stem(token):
+        calls[token] += 1
+        return text._bm25_stem(token)
+
+    index = native.NativeBM25Index.from_ascii(docs, stem)
+    lexicon = {t for doc in docs for t in text.tokenize(doc)}
+    assert calls == Counter(t for t in lexicon if t.isalpha())
+    assert all(text._bm25_stem(t) == t for t in lexicon if not t.isalpha())
+    view = index.project(list(range(len(docs))))
+    for query in queries:
+        scores = text.bm25_lexical_scan(query, docs)
+        expected = sorted(((i, s) for i, s in enumerate(scores) if s), key=lambda p: -p[1])
+        assert index.top_k(view, text.bm25_query_terms(query), len(docs)) == expected
+    with pytest.raises(ValueError):
+        native.NativeBM25Index.from_ascii(["東京"], stem)
+
+
+def test_lexical_index_matches_exact_scores_across_scopes_and_updates(monkeypatch):
+    from mnemosyne import text
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.models import Evidence
+
+    engine = LocalMemoryEngine()
+    filt = {"tenant_id": "t", "user_id": "a", "principal": "a"}
+    for i in range(180):
+        owner = "b" if i % 11 == 0 else "a"
+        words = ("read", "running runners", "東京 café", "wrote", "goes", "go", "a+b")[i % 7]
+        engine.append_evidence(Evidence(
+            "t", owner, "user", "note", f"{words} {i} " + "garden " * (i % 5),
+            access_policy={"allow_principals": [owner]},
+        ))
+    cases = ("garden", "go go read", "garden 東京", "    ", "writing café", "missing", "garden running a+b")
+    with monkeypatch.context() as pure:
+        pure.setattr(text, "NATIVE", None)
+        reference = [engine.lexical_search(q, 200, filt) for q in cases]
+    assert len(reference[0]) > 100
+    engine._candidate_memo.clear()
+    engine._bm25_stats_cache.counts.clear()
+    # Deterministically interleave a small scalar read with the first large projection.
+    # Both readers share one document. The pending scalar read must still see term counts.
+    if hasattr(text.NATIVE, "NativeBM25Index"):
+        with monkeypatch.context() as overlap:
+            scan = text.bm25_lexical_scan
+
+            def interleaved(*args, **kwargs):
+                engine.lexical_search("cold", 2, filt)
+                return scan(*args, **kwargs)
+
+            overlap.setattr(text, "bm25_lexical_scan", interleaved)
+            from mnemosyne.engine import _ScanRows
+
+            rows = _ScanRows(reference[0][:3])
+            assert len(rows.lexical_hits("garden", 2, engine._bm25_stats_cache)) == 2
+    engine.lexical_search("cold", 2, filt)
+    with monkeypatch.context() as warm:
+        if hasattr(text.NATIVE, "NativeBM25Index"):
+            indexed = engine._bm25_stats_cache.ids
+            assert len(indexed) == sum(i % 11 != 0 for i in range(180))
+            assert not engine._bm25_stats_cache.counts
+            warm.setattr(text, "bm25_lexical_scan", lambda *a, **kw: pytest.fail("rescanned corpus"))
+        for query, expected in zip(cases, reference, strict=True):
+            assert engine.lexical_search(query, 200, filt) == expected
+            assert engine.lexical_search(query, 5, filt) == expected[:5]
+    other = engine.lexical_search("garden", 200, {"tenant_id": "t", "user_id": "b", "principal": "b"})
+    assert other and not {h.id for h in other}.intersection(h.id for h in reference[0])
+    forgotten = reference[0][0].id
+    engine.forget("t", forgotten)
+    assert not engine._bm25_stats_cache
+    assert [h.id for h in engine.lexical_search("garden", 200, filt)] == [h.id for h in reference[0][1:]]

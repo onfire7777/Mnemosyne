@@ -286,6 +286,15 @@ def _assert_check_environment_value_error(
     return payload
 
 
+def _render(
+    *args: Path | str, env: dict[str, str], cwd: Path = REPO, check: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [*RENDERER_CMD, *map(str, args)],
+        cwd=cwd, env=env, capture_output=True, text=True, check=check,
+    )
+
+
 def _renderer_base_env() -> dict[str, str]:
     return {
         "PATH": os.environ.get("PATH", ""),
@@ -302,14 +311,7 @@ def _write_executable(path: Path) -> str:
 
 
 def _placeholders() -> list[str]:
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--list-placeholders"],
-        cwd=REPO,
-        env=_renderer_base_env(),
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    proc = _render("--list-placeholders", env=_renderer_base_env(), check=True)
     payload = json.loads(proc.stdout)
     return sorted(payload["placeholders"])
 
@@ -494,14 +496,7 @@ def test_operator_env_inventory_covers_render_provider_and_runtime_names() -> No
 
 
 def test_renderer_list_placeholders_includes_static_artifact_inventory() -> None:
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--list-placeholders"],
-        cwd=REPO,
-        env=_renderer_base_env(),
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    proc = _render("--list-placeholders", env=_renderer_base_env(), check=True)
     payload = json.loads(proc.stdout)
 
     assert payload["required_input_artifact_count"] == len(
@@ -560,14 +555,7 @@ def test_provider_manifest_template_matches_production_required_checks() -> None
 
 
 def test_renderer_requires_all_production_env_values(tmp_path: Path) -> None:
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--output", str(tmp_path / "manifest.json")],
-        cwd=REPO,
-        env=_renderer_base_env(),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _render("--output", tmp_path / "manifest.json", env=_renderer_base_env())
 
     assert proc.returncode == 78
     assert (
@@ -577,14 +565,7 @@ def test_renderer_requires_all_production_env_values(tmp_path: Path) -> None:
 
 
 def test_renderer_check_environment_reports_missing_without_output() -> None:
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--check-environment"],
-        cwd=REPO,
-        env=_renderer_base_env(),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _render("--check-environment", env=_renderer_base_env())
 
     payload = json.loads(proc.stdout)
 
@@ -648,14 +629,7 @@ def test_renderer_check_environment_scopes_missing_render_env_by_row(
     env = _renderer_base_env()
     env["MNEMOSYNE_PROD_EVIDENCE_DIR"] = str(tmp_path / "input-artifacts")
 
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--check-environment"],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _render("--check-environment", env=env)
 
     payload = json.loads(proc.stdout)
 
@@ -684,14 +658,7 @@ def test_renderer_check_environment_passes_without_writing_manifest(
     env = _filled_render_env(tmp_path)
     _populate_required_input_artifacts(env)
 
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--check-environment"],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    proc = _render("--check-environment", env=env, check=True)
 
     payload = json.loads(proc.stdout)
 
@@ -784,14 +751,7 @@ def test_renderer_env_file_populates_required_production_values(tmp_path: Path) 
         if not key.startswith("MNEMOSYNE_PROD_")
     }
 
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--env-file", str(env_file), "--check-environment"],
-        cwd=REPO,
-        env=process_env,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    proc = _render("--env-file", env_file, "--check-environment", env=process_env, check=True)
     payload = json.loads(proc.stdout)
 
     assert payload["ok"] is True
@@ -812,19 +772,13 @@ def test_renderer_runtime_env_file_populates_provider_refs_without_exporting(
     runtime_env_file = _write_runtime_env_file(tmp_path, env)
     process_env = _renderer_base_env()
 
-    proc = subprocess.run(
-        [
-            *RENDERER_CMD,
-            "--env-file",
-            str(render_env_file),
-            "--runtime-env-file",
-            str(runtime_env_file),
-            "--check-environment",
-        ],
-        cwd=REPO,
+    proc = _render(
+        "--env-file",
+        render_env_file,
+        "--runtime-env-file",
+        runtime_env_file,
+        "--check-environment",
         env=process_env,
-        capture_output=True,
-        text=True,
         check=True,
     )
     payload = json.loads(proc.stdout)
@@ -853,20 +807,13 @@ def test_renderer_runtime_env_file_rejects_unexpected_keys(tmp_path: Path) -> No
      newline="\n")
     runtime_env_file.chmod(0o600)
 
-    proc = subprocess.run(
-        [
-            *RENDERER_CMD,
-            "--env-file",
-            str(render_env_file),
-            "--runtime-env-file",
-            str(runtime_env_file),
-            "--check-environment",
-        ],
-        cwd=REPO,
+    proc = _render(
+        "--env-file",
+        render_env_file,
+        "--runtime-env-file",
+        runtime_env_file,
+        "--check-environment",
         env=_renderer_base_env(),
-        capture_output=True,
-        text=True,
-        check=False,
     )
 
     assert proc.returncode == 65
@@ -877,19 +824,11 @@ def test_renderer_runtime_env_file_rejects_unexpected_keys(tmp_path: Path) -> No
 
 def test_renderer_env_file_rejects_unsafe_dotenv_values(tmp_path: Path) -> None:
     env = _filled_render_env(tmp_path)
-    env["MNEMOSYNE_PROD_TENANT"] = "$(touch /tmp/mnemosyne-render-env-pwned)"
+    marker = tmp_path / "render-env-marker"
+    env["MNEMOSYNE_PROD_TENANT"] = f"$(touch {shlex.quote(str(marker))})"
     env_file = _write_render_env_file(tmp_path, env)
-    marker = Path("/tmp/mnemosyne-render-env-pwned")
-    marker.unlink(missing_ok=True)
 
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--env-file", str(env_file), "--check-environment"],
-        cwd=REPO,
-        env=_renderer_base_env(),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _render("--env-file", env_file, "--check-environment", env=_renderer_base_env())
 
     assert proc.returncode == 65
     assert "--env-file failed strict loading" in proc.stderr
@@ -907,14 +846,7 @@ def test_renderer_check_environment_rejects_missing_provider_manifest_env_ref(
     missing_ref = "MNEMOSYNE_RERANKER_URL"
     env.pop(missing_ref)
 
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--check-environment"],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _render("--check-environment", env=env)
 
     payload = json.loads(proc.stdout)
     expected_error = (
@@ -956,14 +888,7 @@ def test_renderer_check_environment_rejects_relative_provider_command(
     _populate_required_input_artifacts(env)
     env["MNEMOSYNE_CANDIDATE_EXTRACTOR_COMMAND"] = "candidate-extractor-prod --json"
 
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--check-environment"],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _render("--check-environment", env=env)
 
     payload = json.loads(proc.stdout)
     expected_error = (
@@ -998,14 +923,7 @@ def test_renderer_check_environment_rejects_symlinked_provider_command(
         pytest.skip(f"symlink setup unavailable: {exc}")
     env["MNEMOSYNE_CANDIDATE_EXTRACTOR_COMMAND"] = str(symlink_tool)
 
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--check-environment"],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _render("--check-environment", env=env)
 
     payload = json.loads(proc.stdout)
     expected_error = (
@@ -1030,14 +948,7 @@ def test_renderer_check_environment_rejects_provider_command_argument(
     real_tool = Path(env["MNEMOSYNE_CANDIDATE_EXTRACTOR_COMMAND"])
     env["MNEMOSYNE_CANDIDATE_EXTRACTOR_COMMAND"] = f"{real_tool} -m unretained_provider"
 
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--check-environment"],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _render("--check-environment", env=env)
 
     payload = json.loads(proc.stdout)
     expected_error = (
@@ -1061,14 +972,7 @@ def test_renderer_check_environment_fails_on_missing_input_artifacts(
 ) -> None:
     env = _filled_render_env(tmp_path)
 
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--check-environment"],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _render("--check-environment", env=env)
 
     payload = json.loads(proc.stdout)
 
@@ -1125,14 +1029,7 @@ def test_renderer_check_environment_rejects_absolute_artifact_outside_evidence_d
         encoding="utf-8",
      newline="\n")
 
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--check-environment", "--template", str(custom_template)],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _render("--check-environment", "--template", custom_template, env=env)
 
     payload = json.loads(proc.stdout)
 
@@ -1166,14 +1063,7 @@ def test_renderer_check_environment_rejects_symlinked_input_artifact(
     except OSError as exc:
         pytest.skip(f"symlink setup unavailable: {exc}")
 
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--check-environment"],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _render("--check-environment", env=env)
 
     payload = json.loads(proc.stdout)
     expected_error = "auth-ops --bundle must not be a symlinked input artifact"
@@ -1193,14 +1083,7 @@ def test_renderer_check_environment_rejects_symlinked_input_artifact(
         assert rows[lane]["input_artifacts_complete"] is True
 
     output = tmp_path / "secure" / "production-soak-manifest.json"
-    output_proc = subprocess.run(
-        [*RENDERER_CMD, "--output", str(output)],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    output_proc = _render("--output", output, env=env)
 
     assert output_proc.returncode == 78
     assert not output.exists()
@@ -1216,14 +1099,7 @@ def test_renderer_check_environment_row_readiness_scopes_single_missing_artifact
     _populate_required_input_artifacts(env)
     (Path(env["MNEMOSYNE_PROD_EVIDENCE_DIR"]) / "auth-ops-bundle.json").unlink()
 
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--check-environment"],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _render("--check-environment", env=env)
 
     payload = json.loads(proc.stdout)
 
@@ -1255,14 +1131,7 @@ def test_renderer_check_environment_row_readiness_scopes_shared_provider_artifac
     shared_artifact = "provider-manifest.production.json"
     (Path(env["MNEMOSYNE_PROD_EVIDENCE_DIR"]) / shared_artifact).unlink()
 
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--check-environment"],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _render("--check-environment", env=env)
 
     payload = json.loads(proc.stdout)
 
@@ -1298,14 +1167,7 @@ def test_renderer_check_environment_fails_on_missing_provenance_suite_asset(
         suite_payload=json.dumps({"cases": [{"asset_path": str(nested_asset)}]}) + "\n",
     )
 
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--check-environment"],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _render("--check-environment", env=env)
 
     payload = json.loads(proc.stdout)
 
@@ -1352,14 +1214,7 @@ def test_renderer_check_environment_fails_on_invalid_provenance_suite_asset_path
         + "\n",
     )
 
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--check-environment"],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _render("--check-environment", env=env)
 
     payload = json.loads(proc.stdout)
 
@@ -1409,14 +1264,7 @@ def test_renderer_check_environment_rejects_escaped_manifest_artifact_path(
         encoding="utf-8",
      newline="\n")
 
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--check-environment", "--template", str(template)],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _render("--check-environment", "--template", template, env=env)
 
     payload = json.loads(proc.stdout)
 
@@ -1450,14 +1298,7 @@ def test_renderer_check_environment_rejects_escaped_provenance_suite_asset_path(
         + "\n",
     )
 
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--check-environment"],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _render("--check-environment", env=env)
 
     payload = json.loads(proc.stdout)
 
@@ -1503,14 +1344,7 @@ def test_renderer_check_environment_accepts_provenance_suite_assets(
         + "\n",
     )
 
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--check-environment"],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    proc = _render("--check-environment", env=env, check=True)
 
     payload = json.loads(proc.stdout)
 
@@ -1560,14 +1394,7 @@ def test_renderer_check_environment_rejects_repo_local_input_dir(
     env = _filled_render_env(tmp_path)
     env["MNEMOSYNE_PROD_EVIDENCE_DIR"] = str(REPO / "production-input-artifacts")
 
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--check-environment"],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _render("--check-environment", env=env)
 
     _assert_check_environment_value_error(
         proc,
@@ -1582,14 +1409,7 @@ def test_renderer_check_environment_rejects_relative_input_dir(tmp_path: Path) -
     env = _filled_render_env(tmp_path)
     env["MNEMOSYNE_PROD_EVIDENCE_DIR"] = "production-input-artifacts"
 
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--check-environment"],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _render("--check-environment", env=env)
 
     _assert_check_environment_value_error(
         proc,
@@ -1605,14 +1425,7 @@ def test_renderer_check_environment_rejects_missing_input_dir(tmp_path: Path) ->
     missing_dir = tmp_path / "missing-production-input-artifacts"
     env["MNEMOSYNE_PROD_EVIDENCE_DIR"] = str(missing_dir)
 
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--check-environment"],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _render("--check-environment", env=env)
 
     _assert_check_environment_value_error(
         proc,
@@ -1630,14 +1443,7 @@ def test_renderer_check_environment_rejects_relative_c2pa_tool(tmp_path: Path) -
     env = _filled_render_env(tmp_path)
     env["MNEMOSYNE_PROD_C2PA_TOOL"] = "c2patool"
 
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--check-environment"],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _render("--check-environment", env=env)
 
     _assert_check_environment_value_error(
         proc,
@@ -1654,14 +1460,7 @@ def test_renderer_output_rejects_relative_c2pa_tool(tmp_path: Path) -> None:
     _populate_required_input_artifacts(env)
     env["MNEMOSYNE_PROD_C2PA_TOOL"] = "c2patool"
 
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--output", str(output)],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _render("--output", output, env=env)
 
     assert proc.returncode == 78
     assert not output.exists()
@@ -1682,14 +1481,7 @@ def test_renderer_check_environment_rejects_symlinked_c2pa_tool(tmp_path: Path) 
         pytest.skip(f"symlink setup unavailable: {exc}")
     env["MNEMOSYNE_PROD_C2PA_TOOL"] = str(linked_tool)
 
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--check-environment"],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _render("--check-environment", env=env)
 
     _assert_check_environment_value_error(
         proc,
@@ -1709,14 +1501,7 @@ def test_renderer_check_environment_rejects_non_executable_c2pa_tool(
     tool.chmod(0o600)
     env["MNEMOSYNE_PROD_C2PA_TOOL"] = str(tool)
 
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--check-environment"],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _render("--check-environment", env=env)
 
     _assert_check_environment_value_error(
         proc,
@@ -1736,14 +1521,7 @@ def test_renderer_output_rejects_non_executable_c2pa_tool(tmp_path: Path) -> Non
     tool.chmod(0o600)
     env["MNEMOSYNE_PROD_C2PA_TOOL"] = str(tool)
 
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--output", str(output)],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _render("--output", output, env=env)
 
     assert proc.returncode == 78
     assert not output.exists()
@@ -1757,14 +1535,7 @@ def test_renderer_check_environment_rejects_repo_local_c2pa_tool(
     env = _filled_render_env(tmp_path)
     env["MNEMOSYNE_PROD_C2PA_TOOL"] = str(RENDERER)
 
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--check-environment"],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _render("--check-environment", env=env)
 
     _assert_check_environment_value_error(
         proc,
@@ -1781,14 +1552,7 @@ def test_renderer_output_rejects_repo_local_c2pa_tool(tmp_path: Path) -> None:
     _populate_required_input_artifacts(env)
     env["MNEMOSYNE_PROD_C2PA_TOOL"] = str(RENDERER)
 
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--output", str(output)],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _render("--output", output, env=env)
 
     assert proc.returncode == 78
     assert not output.exists()
@@ -1799,14 +1563,7 @@ def test_renderer_output_rejects_repo_local_c2pa_tool(tmp_path: Path) -> None:
 
 
 def test_renderer_refuses_repo_local_output() -> None:
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--output", str(REPO / "production-soak-manifest.json")],
-        cwd=REPO,
-        env=_renderer_base_env(),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _render("--output", REPO / "production-soak-manifest.json", env=_renderer_base_env())
 
     assert proc.returncode == 73
     assert "refusing to write production manifest inside the repository" in proc.stderr
@@ -1816,14 +1573,7 @@ def test_renderer_refuses_relative_output(tmp_path: Path) -> None:
     env = _filled_render_env(tmp_path)
     _populate_required_input_artifacts(env)
 
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--output", "production-soak-manifest.json"],
-        cwd=tmp_path,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _render("--output", "production-soak-manifest.json", cwd=tmp_path, env=env)
 
     assert proc.returncode == 73
     assert "output must be an absolute external custody path" in proc.stderr
@@ -1842,14 +1592,7 @@ def test_renderer_rejects_secret_bearing_manifest_args(tmp_path: Path) -> None:
     payload["checks"][0]["global_args"] = ["--postgres-dsn", "postgresql://db/prod"]
     template.write_text(json.dumps(payload), encoding="utf-8", newline="\n")
 
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--output", str(output), "--template", str(template)],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _render("--output", output, "--template", template, env=env)
 
     assert proc.returncode == 78
     assert not output.exists()
@@ -1869,14 +1612,7 @@ def test_renderer_rejects_token_suffix_manifest_args(tmp_path: Path) -> None:
     payload["checks"][0]["args"] = ["--github-token", "from-env-instead"]
     template.write_text(json.dumps(payload), encoding="utf-8", newline="\n")
 
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--output", str(output), "--template", str(template)],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _render("--output", output, "--template", template, env=env)
 
     assert proc.returncode == 78
     assert not output.exists()
@@ -1887,14 +1623,7 @@ def test_renderer_refuses_repo_local_production_input_dir(tmp_path: Path) -> Non
     env = _filled_render_env(tmp_path)
     env["MNEMOSYNE_PROD_EVIDENCE_DIR"] = str(REPO / "production-input-artifacts")
 
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--output", str(tmp_path / "production-soak-manifest.json")],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _render("--output", tmp_path / "production-soak-manifest.json", env=env)
 
     assert proc.returncode == 78
     assert (
@@ -1907,14 +1636,7 @@ def test_renderer_refuses_relative_production_input_dir(tmp_path: Path) -> None:
     env = _filled_render_env(tmp_path)
     env["MNEMOSYNE_PROD_EVIDENCE_DIR"] = "production-input-artifacts"
 
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--output", str(tmp_path / "production-soak-manifest.json")],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _render("--output", tmp_path / "production-soak-manifest.json", env=env)
 
     assert proc.returncode == 78
     assert "MNEMOSYNE_PROD_EVIDENCE_DIR must be an absolute external" in proc.stderr
@@ -1924,14 +1646,7 @@ def test_renderer_output_fails_on_missing_input_artifacts(tmp_path: Path) -> Non
     output = tmp_path / "secure" / "production-soak-manifest.json"
     env = _filled_render_env(tmp_path)
 
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--output", str(output)],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _render("--output", output, env=env)
 
     assert proc.returncode == 78
     assert not output.exists()
@@ -1946,14 +1661,7 @@ def test_renderer_writes_private_valid_manifest_outside_repo(tmp_path: Path) -> 
     env = _filled_render_env(tmp_path)
     _populate_required_input_artifacts(env)
 
-    proc = subprocess.run(
-        [*RENDERER_CMD, "--output", str(output)],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    proc = _render("--output", output, env=env, check=True)
 
     stdout = json.loads(proc.stdout)
     manifest = json.loads(output.read_text(encoding="utf-8"))

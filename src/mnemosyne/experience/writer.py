@@ -13,7 +13,7 @@ from mnemosyne.ids import new_id
 
 from .guards import LearningGuardError, changed_records, validate
 from .receipts import digest
-from .store import LearningStore, _CowDict, _CowList, _to_plain, _wrap_state_cow
+from .store import LearningStore, _to_plain, _wrap_state_cow
 
 _MISSING = object()
 _IMMUTABLE_AUDIT_OPS = frozenset({"observe", "capture"})
@@ -148,12 +148,7 @@ class LearningWriter:
             self.read(tenant)
         error = None
         with self.store.transaction(tenant, nowait=nowait) as (state, handle):
-            is_cow = all(isinstance(col, _CowDict) for col in state.values())
-            before = (
-                {col: state[col]._origin for col in state}
-                if is_cow
-                else copy.deepcopy(state)
-            )
+            before = {key: rows._origin for key, rows in state.items()}
             revision = state["policy"].get("revision", 0)
             if expected_revision is not None and revision != expected_revision:
                 raise LearningRevisionConflict("learning revision conflict")
@@ -161,6 +156,7 @@ class LearningWriter:
             index = dict(zip(("episodes", "receipts", "bounds"), cached)) if cached else {}
             try:
                 result = mutation(state)
+                changed = changed_records(before, state)
                 validate(
                     before,
                     state,
@@ -168,14 +164,12 @@ class LearningWriter:
                     source_lookup=lambda cid: self.store.engine.get_evidence(
                         tenant, cid
                     ),
-                    changed=changed_records(before, state),
+                    changed=changed,
                     index=index,
                 )
             except LearningGuardError as caught:
                 attempted = copy.deepcopy(state)
-                state = (
-                    _wrap_state_cow(before) if is_cow else copy.deepcopy(before)
-                )
+                state = _wrap_state_cow(before)
                 state["policy"]["frozen"] = True
                 defect_id = new_id()
                 state["defects"][defect_id] = {
@@ -193,33 +187,16 @@ class LearningWriter:
                 }
                 error, result = caught, None
                 operation = "defect"
-            if state == before:
+                changed = changed_records(before, state)
+            if not any(changed.values()):
                 return copy.deepcopy(result)
             state["policy"]["revision"] = revision + 1
+            changed["policy"].add("revision")
             changes = []
-            for collection in state:
-                col_state = state[collection]
-                col_before = before[collection]
-                if (
-                    isinstance(col_state, _CowDict)
-                    and not col_state._dirty
-                    and col_state._origin is col_before
-                ):
-                    continue
-                for key in sorted(col_before.keys() | col_state.keys()):
-                    old = col_before.get(key)
-                    new = dict.get(col_state, key) if isinstance(col_state, _CowDict) else col_state.get(key)
-                    if (
-                        isinstance(new, (_CowDict, _CowList))
-                        and not new._dirty
-                        and new._origin is old
-                    ):
-                        continue
-                    if old is new or old == new:
-                        continue
-                    plain_new = _to_plain(new)
-                    audit_old = old
-                    audit_new = plain_new
+            for collection, records in changed.items():
+                for key in sorted(records):
+                    audit_old = before[collection].get(key)
+                    audit_new = _to_plain(dict.get(state[collection], key), audit_old)
                     if operation in _IMMUTABLE_AUDIT_OPS:
                         audit_old = _slim_immutable_audit_value(collection, audit_old)
                         audit_new = _slim_immutable_audit_value(collection, audit_new)

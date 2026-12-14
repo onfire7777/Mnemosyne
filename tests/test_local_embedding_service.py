@@ -26,6 +26,7 @@ from mnemosyne.knowledge_pages import KnowledgePage
 from mnemosyne.models import Assertion, Evidence, Preference
 from mnemosyne.observations import Observation
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.records import seed_assertion, seed_evidence
 
 SERVICE_PATH = Path(__file__).resolve().parents[1] / "integrations/codex/embedding_service.py"
 MEDIA_PATH = Path(__file__).resolve().parents[1] / "integrations/codex/media_embedding.py"
@@ -279,16 +280,54 @@ def test_from_env_validation(monkeypatch, tmp_path):
         UnixSocketEmbeddingProvider.from_env()
 
 
+def test_migration_withholds_derived_text_before_calling_a_provider(tmp_path):
+    from tests.test_retrieval_index_repairs import _indirect_targets
+
+    engine = SqliteEngine(tmp_path / "store")
+    try:
+        _indirect_targets(engine, "t")
+        good = seed_evidence(engine, "t", "u", "Open note")
+        targets = _load_embedding_service()._collect_reembed_targets(engine, "t")
+        assert [(group, row["id"]) for group, rows in targets.items() for row in rows] == [("evidence", good)]
+    finally:
+        engine.close()
+
+
+def test_migration_partitions_sensitive_sources_and_rejects_unsupported_provider(tmp_path):
+    emb = _load_embedding_service()
+    engine = SqliteEngine(tmp_path / "store")
+    public, private = [], []
+
+    class Provider:
+        def embed_many(self, texts):
+            public.extend(texts)
+            return [[1., 0.] for _ in texts]
+
+    try:
+        cid = seed_evidence(engine, "t", "u", "Private note", access_policy={"data_class": "health"})
+        seed_evidence(engine, "t", "u", "Public note")
+        engine.upsert_assertion(Assertion("t", "The appointment", "is", "tomorrow",
+                                          status="active", source_evidence_cids=[cid], user_id="u"))
+        provider = Provider()
+        options = dict(model="test", dims=2, confirm_reembed=True)
+        with pytest.raises(ValueError, match="sensitive"):
+            emb.reembed_store(engine, "t", provider, **options)
+        assert not public and not engine.get_evidence("t", cid).embedding
+        provider.embed_sensitive = lambda text: private.append(text) or [0., 1.]
+        emb.reembed_store(engine, "t", provider, **options)
+        assert public == ["Public note"]
+        assert private == ["Private note", "The appointment is tomorrow"]
+    finally:
+        engine.close()
+
+
 def test_managed_page_migration_uses_authorized_claims(tmp_path):
     from mnemosyne.knowledge_maintenance import SCHEMA
 
     emb = _load_embedding_service()
     engine = SqliteEngine(tmp_path / "store")
     try:
-        cid = engine.append_evidence(Evidence(
-            tenant_id="tenant", user_id="user", actor="user", source_type="chat",
-            content="Atlas runs on Linux.",
-        ))
+        cid = seed_evidence(engine, "tenant", "user", "Atlas runs on Linux.")
         for page_id, allowed in (("allowed", True), ("withheld", False)):
             engine.knowledge_page_create("tenant", KnowledgePage(
                 tenant_id="tenant", user_id="user", page_id=page_id,
@@ -311,26 +350,13 @@ def test_reembed_store_multibranch_wal_backup_and_phase1_rollback(tmp_path):
     try:
         old_vec = [1.0, 0.0, 0.0, 0.0]
         # Seed main branch across all 5 tables + excluded rows.
-        cid_main = engine.append_evidence(
-            Evidence(
-                tenant_id="t1",
-                user_id="u1",
-                actor="user",
-                source_type="chat",
-                content="Main branch memory text",
-                embedding=old_vec,
-                branch="main",
-            )
+        cid_main = seed_evidence(
+            engine, "t1", "u1", "Main branch memory text",
+            embedding=old_vec, branch="main",
         )
-        engine.append_evidence(
-            Evidence(
-                tenant_id="t1",
-                user_id="u1",
-                actor="tool",
-                source_type="learning_tool_result",
-                content="Excluded tool output",
-                branch="main",
-            )
+        seed_evidence(
+            engine, "t1", "u1", "Excluded tool output",
+            actor="tool", source_type="learning_tool_result", branch="main",
         )
         a_id = engine.upsert_assertion(
             Assertion(
@@ -596,9 +622,7 @@ def test_offline_reembedding_rolls_back_all_branches_and_cache_on_readback_failu
 def test_sqlite_branch_preserves_packed_assertion_vector(tmp_path):
     engine = SqliteEngine(tmp_path / "store")
     try:
-        aid = engine.upsert_assertion(Assertion(
-            tenant_id="t", user_id="u", subject="release", predicate="uses", object="local embedding"
-        ))
+        aid = seed_assertion(engine, "t", "release", "uses", "local embedding", user_id="u")
         assert engine.set_assertion_embedding("t", aid, [0.0, 1.0], "main")
         engine.branch("fork", tenant_id="t")
         rows = dict(engine._connect("t").execute(

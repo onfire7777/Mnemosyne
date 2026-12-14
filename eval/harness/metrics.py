@@ -18,10 +18,17 @@ intervals** — because "most deltas are within noise" (§33). We provide:
 from __future__ import annotations
 
 import math
+from bisect import bisect_left, bisect_right
 import random
 from dataclasses import dataclass
 from typing import Iterable, Mapping, Sequence
 
+from mnemosyne._ranking_metrics import (
+    dcg_at_k as dcg_at_k,
+    ndcg_at_k as ndcg_at_k,
+    precision_at_returned as precision_at_returned,
+    recall_at_k as recall_at_k,
+)
 from mnemosyne.calibration import wilson_bounds
 
 
@@ -65,56 +72,6 @@ def resolve_retrieved_doc_ids(
                 seen.add(doc_id)
                 retrieved.append(doc_id)
     return retrieved
-
-
-def recall_at_k(retrieved_ids: Sequence[str], relevant_ids: Iterable[str], k: int) -> float:
-    """Fraction of relevant items present in the top-k retrieved list.
-
-    Defined as |relevant ∩ top_k| / |relevant|. Returns 0.0 when there are no
-    relevant items (an unanswerable / abstain case contributes 0 recall mass and
-    is handled separately by abstention metrics).
-    """
-    relevant = set(relevant_ids)
-    if not relevant:
-        return 0.0
-    top = list(retrieved_ids)[:k]
-    hit = sum(1 for rid in relevant if rid in top)
-    return hit / len(relevant)
-
-
-def dcg_at_k(retrieved_ids: Sequence[str], relevant_ids: Iterable[str], k: int) -> float:
-    relevant = set(relevant_ids)
-    dcg = 0.0
-    for rank, rid in enumerate(list(retrieved_ids)[:k], start=1):
-        if rid in relevant:
-            dcg += 1.0 / math.log2(rank + 1)
-            relevant.remove(rid)
-    return dcg
-
-
-def ndcg_at_k(retrieved_ids: Sequence[str], relevant_ids: Iterable[str], k: int) -> float:
-    """Normalized DCG@k with binary relevance."""
-    relevant = set(relevant_ids)
-    if not relevant:
-        return 0.0
-    ideal = dcg_at_k(list(relevant), relevant, k)
-    if ideal == 0.0:
-        return 0.0
-    return dcg_at_k(retrieved_ids, relevant, k) / ideal
-
-
-def precision_at_returned(retrieved_ids: Sequence[str], relevant_ids: Iterable[str]) -> float:
-    """Share of what was actually returned that is relevant.
-
-    Same definition as ``mnemosyne.benchmarks`` context precision, but the
-    denominator is every returned item rather than a fixed k, so returning a
-    full page of noise is penalised. Nothing returned scores 0.0.
-    """
-    relevant = set(relevant_ids)
-    returned = list(retrieved_ids)
-    if not returned:
-        return 0.0
-    return sum(1 for rid in returned if rid in relevant) / len(returned)
 
 
 def irrelevant_token_ratio(texts: Sequence[str], relevant: Sequence[bool]) -> float:
@@ -190,21 +147,24 @@ def expected_calibration_error(
     ECE = Σ_b (n_b / N) · |acc(b) − conf(b)|, over ``n_bins`` equal-width bins of
     the [0,1] confidence axis. Blueprint §16 target: ECE ≤ 0.05.
     """
-    assert len(confidences) == len(correct), "confidence/correct length mismatch"
+    if type(n_bins) is not int or n_bins < 1:
+        raise ValueError("n_bins must be a positive integer")
+    if len(confidences) != len(correct):
+        raise ValueError("confidence/correct length mismatch")
     n = len(confidences)
-    if n == 0:
+    if not n:
         return ECEResult(float("nan"), [], 0)
+    # Preserve the report's [0, first] and (previous, next] boundaries exactly.
+    limits = [(i + 1) / n_bins for i in range(n_bins)]
+    members: list[list[int]] = [[] for _ in limits]
+    for i, confidence in enumerate(confidences):
+        if isinstance(confidence, bool) or not 0 <= confidence <= 1:
+            raise ValueError("confidence must be finite and in [0, 1]")
+        members[bisect_left(limits, confidence)].append(i)
     bins: list[dict] = []
     ece = 0.0
-    for b in range(n_bins):
-        lo = b / n_bins
-        hi = (b + 1) / n_bins
-        # Last bin is closed on the right so confidence==1.0 lands somewhere.
-        in_bin = [
-            i
-            for i, c in enumerate(confidences)
-            if (c > lo or (b == 0 and c >= lo)) and (c <= hi if b == n_bins - 1 else c <= hi)
-        ]
+    for b, in_bin in enumerate(members):
+        lo, hi = b / n_bins, limits[b]
         if not in_bin:
             bins.append({"lo": lo, "hi": hi, "count": 0, "accuracy": None, "confidence": None, "gap": None})
             continue
@@ -224,13 +184,19 @@ def discrimination_auroc(confidences: Sequence[float], labels: Sequence[bool]) -
     ECE alone is passed by any constant near the base rate; AUROC shows whether
     confidence separates positives from negatives at all (0.5 = no signal).
     """
-    assert len(confidences) == len(labels), "confidence/label length mismatch"
-    pos = [c for c, y in zip(confidences, labels) if y]
-    neg = [c for c, y in zip(confidences, labels) if not y]
-    if not pos or not neg:
+    return _rank_auc(zip(confidences, labels, strict=True))
+
+
+def _rank_auc(pairs: Iterable[tuple[float, bool]]) -> float:
+    positives, negatives = [], []
+    for score, label in pairs:
+        (positives if label else negatives).append(score)
+    if not positives or not negatives:
         return float("nan")
-    wins = sum(1.0 if p > q else 0.5 if p == q else 0.0 for p in pos for q in neg)
-    return wins / (len(pos) * len(neg))
+    negatives.sort()
+    # Strictly lower scores win twice, ties once. Avoid a quadratic pair scan.
+    twice_wins = sum(bisect_left(negatives, p) + bisect_right(negatives, p) for p in positives)
+    return twice_wins / (2 * len(positives) * len(negatives))
 
 
 def brier_skill_score(confidences: Sequence[float], labels: Sequence[bool]) -> float:
@@ -238,7 +204,8 @@ def brier_skill_score(confidences: Sequence[float], labels: Sequence[bool]) -> f
 
     NaN when the labels have a single class (the constant is then perfect).
     """
-    assert len(confidences) == len(labels), "confidence/label length mismatch"
+    if len(confidences) != len(labels):
+        raise ValueError("confidence/label length mismatch")
     n = len(labels)
     if n == 0:
         return float("nan")
@@ -259,16 +226,15 @@ def bootstrap_auroc_interval(
     seed: int = 1234,
 ) -> Interval:
     """Percentile-bootstrap CI for :func:`discrimination_auroc` (deterministic seed)."""
-    pairs = list(zip(confidences, labels))
-    point = discrimination_auroc(confidences, labels)
+    pairs = list(zip(confidences, labels, strict=True))
+    point = _rank_auc(pairs)
     if math.isnan(point):
         return Interval(point, point, point, "bootstrap")
     rng = random.Random(seed)
     n = len(pairs)
     stats: list[float] = []
     for _ in range(iterations):
-        sample = [pairs[rng.randrange(n)] for _ in range(n)]
-        value = discrimination_auroc([c for c, _ in sample], [y for _, y in sample])
+        value = _rank_auc(pairs[rng.randrange(n)] for _ in range(n))
         if not math.isnan(value):
             stats.append(value)
     if not stats:

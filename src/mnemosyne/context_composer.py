@@ -11,7 +11,7 @@ import math
 import re
 from collections.abc import Mapping
 
-from mnemosyne.retrieval import dense_floor, is_neural_rerank_metadata, normalise_query_term
+from mnemosyne.retrieval import _ASSIGNED_PROJECT_RE, dense_floor, is_neural_rerank_metadata, normalise_query_term
 # _CJK: same Han/kana/Hangul ranges the retrieval tokenizer splits per character
 from mnemosyne.text import _CJK, truncate_non_ascii_stem
 
@@ -616,10 +616,6 @@ def _iter_pp_end_candidates(
     return results
 
 
-def _iter_pp_end_indices(tokens: list[str], start_idx: int, depth: int = 0) -> list[int]:
-    return [idx for idx, _ in _iter_pp_end_candidates(tokens, start_idx, depth)]
-
-
 def _has_bare_plural_np_tail(tail: list[str]) -> bool:
     return (
         bool(tail)
@@ -803,10 +799,6 @@ def _ambiguous_3sg_base(verb_low: str) -> str:
     if verb_low.endswith("s") and len(verb_low) > 2 and verb_low[:-1] in _NOUN_AMBIGUOUS_PLURAL_VERBS:
         return verb_low[:-1]
     return ""
-
-
-def _is_ambiguous_det_pp_3sg_homograph(verb_low: str) -> bool:
-    return bool(_ambiguous_3sg_base(verb_low))
 
 
 def _is_finite_singular_verb(
@@ -1107,15 +1099,19 @@ def _salience(row, section, text):
     return base + 3 * (max(0.8, min(1.2, utility)) - 1)
 
 
+_COMPACT_FIELDS = {
+    "hits": ("id", "kind", "text", "provenance", "trust_tier"),
+    "observations": ("id", "observation_id", "subject", "topic", "content", "text", "standing", "salience", "version", "status", "source_evidence_cids", "source_cids", "independent_source_count"),
+    "mental_models": ("id", "model_id", "name", "question", "answer", "text", "content", "status", "version", "source_evidence_cids", "source_cids"),
+    "user_model": ("id", "kind", "statement", "confidence", "source_evidence_cids", "valid_from", "valid_to", "scope", "exceptions", "pattern", "suggestion", "supporting_event_ids"),
+    "knowledge_pages": ("id", "page_id", "version", "title", "path", "text", "content", "source_evidence_cids", "source_cids"),
+    "verification_requests": ("id", "kind", "hypothesis_id", "artifact_id", "content", "steps", "source_cids", "receipt_id", "query", "artifact_ids", "variant", "policy_fingerprint", "event_name", "reply_field", "contract_hash", "revision", "review_status", "experiment_result"),
+}
+_DEFAULT_FIELDS = ("id", "kind", "content", "steps", "source_cids", "revision", "confidence", "low_confidence", "needs", "goal", "framework")
+
+
 def _compact(row, section):
-    fields = {
-        "hits": ("id", "kind", "text", "provenance", "trust_tier"),
-        "observations": ("id", "observation_id", "subject", "topic", "content", "text", "standing", "salience", "version", "status", "source_evidence_cids", "source_cids", "independent_source_count"),
-        "mental_models": ("id", "model_id", "name", "question", "answer", "text", "content", "status", "version", "source_evidence_cids", "source_cids"),
-        "user_model": ("id", "kind", "statement", "confidence", "source_evidence_cids", "valid_from", "valid_to", "scope", "exceptions", "pattern", "suggestion", "supporting_event_ids"),
-        "knowledge_pages": ("id", "page_id", "version", "title", "path", "text", "content", "source_evidence_cids", "source_cids"),
-        "verification_requests": ("id", "kind", "hypothesis_id", "artifact_id", "content", "steps", "source_cids", "receipt_id", "query", "artifact_ids", "variant", "policy_fingerprint", "event_name", "reply_field", "contract_hash", "revision", "review_status", "experiment_result"),
-    }.get(section, ("id", "kind", "content", "steps", "source_cids", "revision", "confidence", "low_confidence", "needs", "goal", "framework"))
+    fields = _COMPACT_FIELDS.get(section, _DEFAULT_FIELDS)
     result = {key: row[key] for key in fields if row.get(key) is not None}
     if section == "user_model" and row.get("suggestion"):
         result["kind"] = "support_strategy"
@@ -1163,6 +1159,41 @@ def _section_text(compact, section):
     return primary
 
 
+def _alternate_evidence(query, hits):
+    """Omit superseded versions or a different project role only from a focused prompt.
+
+    Search keeps the full history. A comparison, an ambiguous match or a missing
+    link needs the alternatives. Never discard a required hit or a compound note.
+    """
+    if len(hits) < 2 or re.search(
+        r"\b(and|or|compare|versus|before|after|previous|earlier|prior|former|old|original|"
+        r"changes?|changed|versions?|history|timeline)\b", query, re.I,
+    ):
+        return set()
+    active = 0
+    versions, roles = set(), []
+    for row in hits:
+        meta = row.get("metadata")
+        if row.get("kind") != "evidence" or not isinstance(meta, dict):
+            continue
+        match = meta.get("temporal_match")
+        if isinstance(match, dict) and match.get("basis") == "effective":
+            if meta.get("temporal_fallback") is True:
+                versions.add(row["id"])
+            elif meta.get("temporal_fallback") is False and row.get("trust_tier", 0) in (0, 1):
+                active += 1
+        schema = meta.get("schema_fast_path")
+        if isinstance(schema, dict) and schema.get("applied") and row.get("trust_tier", 0) in (0, 1):
+            roles.append(schema.get("reason"))
+    if active != 1:
+        versions.clear()
+    if (roles.count("first-hop manager support") == roles.count("second-hop project-lead support") == 1
+            and "assigned" not in query.lower()):
+        versions.update(row["id"] for row in hits if row.get("kind") == "evidence"
+                        and _ASSIGNED_PROJECT_RE.fullmatch((row.get("text") or "").strip().rstrip(".")))
+    return versions
+
+
 def compose_context(query, packet, budget, *, envelope=None):
     """Return compact packet plus exact bounded delivery string and selected IDs.
 
@@ -1181,6 +1212,7 @@ def compose_context(query, packet, budget, *, envelope=None):
     irrelevant = 0
     query_words = _words(query)
     historical = _history_request(query)
+    alternatives = set() if historical else _alternate_evidence(query, packet.get("hits", []))
     content_free = _content_free(query)
     query_echo = _echo_key(query)
     hit_scores = [row.get("score") for row in packet.get("hits", [])]
@@ -1209,7 +1241,7 @@ def compose_context(query, packet, budget, *, envelope=None):
                      # The agent restating memory served to it repeats that memory.
                      or metadata.get("memory_role") == "memory_echo")
             )
-            if is_conv_req and not required and not historical:
+            if not required and not historical and (is_conv_req or (section == "hits" and row.get("id") in alternatives)):
                 irrelevant += 1
                 continue
             # The prompt is already in the model's context, so a stored copy of it answers

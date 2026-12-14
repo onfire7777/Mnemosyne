@@ -7,12 +7,15 @@ import asyncio
 import hmac
 import inspect
 import json
+import math
 import os
 import ssl
 import sys
 import threading
 from contextlib import asynccontextmanager, nullcontext, suppress
-from functools import lru_cache
+from copy import deepcopy
+from datetime import datetime
+from functools import cache, cached_property
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import UnionType
@@ -193,42 +196,32 @@ class MnemosyneMcpServer:
             else _env_flag("MNEMOSYNE_MCP_REQUIRE_SESSION", default=False)
         )
         self._enforce_production_profile()
-        from mnemosyne.mcp_tools import TOOL_SPEC
-
-        extra_specs = [
-            {
-                "name": "document_reconcile_branch",
-                "description": "Reconcile branch-level document manifests from a source branch into a target branch.",
-                "arguments": ["tenant_id", "user_id", "source_branch", "target_branch"],
-            },
-        ]
-        all_specs = [*TOOL_SPEC, *(s for s in extra_specs if not any(t["name"] == s["name"] for t in TOOL_SPEC))]
-        self.tool_names = {item["name"] for item in all_specs}
-        self.tool_specs = [_to_mcp_tool_spec(item) for item in all_specs]
-        # Agent-facing hosts answer search/deep_search lean unless the caller passes lean=false;
-        # the signed-session default stays the full answer for existing clients.
         self.lean_reads_default = lean_reads_default
-        if lean_reads_default:
-            for spec in self.tool_specs:
-                if spec["name"] in _LEAN_READ_TOOLS:
-                    spec["inputSchema"]["properties"]["lean"]["default"] = True
-        # What tools/list publishes; calls still validate against the full tool_specs.
-        self.listed_tool_specs = (
-            [
-                _agent_tool_spec(spec, require_session=self.require_session)
-                for spec in self.tool_specs
-                if spec["name"] in _AGENT_TOOLS
-            ]
-            if self.tool_profile == "agent"
-            else self.tool_specs
-        )
-        self.tool_schemas_by_name = {item["name"]: item["inputSchema"] for item in self.tool_specs}
         self._stateless_tools_cache: dict[tuple[Any, ...], tuple[Any, Any, Any, Any]] = {}
         self._stateless_tools_cache_lock = threading.Lock()
         self._stateless_transaction_lock = threading.Lock()
         self._stateful_tools_closed = False
         if not self.stateless:
             self.engine, self.queue, self.runtime_state, self.tools = self._build_tools()
+
+    @cached_property
+    def tool_names(self) -> frozenset[str]:
+        return frozenset(_tool_registry())
+
+    def _published_tools(self, names: frozenset[str] | None = None, *, agent: bool = False) -> list[dict[str, Any]]:
+        return json.loads(_tool_listing(names, self.lean_reads_default, agent, agent and self.require_session))
+
+    @property
+    def tool_specs(self) -> list[dict[str, Any]]:
+        return self._published_tools()
+
+    @property
+    def listed_tool_specs(self) -> list[dict[str, Any]]:
+        return self._published_tools(_AGENT_TOOLS, agent=True) if self.tool_profile == "agent" else self.tool_specs
+
+    @property
+    def tool_schemas_by_name(self) -> dict[str, dict[str, Any]]:
+        return {item["name"]: item["inputSchema"] for item in self.tool_specs}
 
     def close(self) -> None:
         """Release MCP-owned engines, queues, and cached stateless bundles.
@@ -477,12 +470,7 @@ class MnemosyneMcpServer:
                             result = _tool_error("Tool arguments must be a JSON object")
                         else:
                             prepared_arguments = self.prepare_tool_arguments(name, params, arguments)
-                            public_arguments = {
-                                key: value
-                                for key, value in prepared_arguments.items()
-                                if key != "session_identity"
-                            }
-                            _validate_tool_arguments(name, public_arguments, self.tool_schemas_by_name)
+                            _validate_tool_arguments(name, prepared_arguments)
                             result = _tool_result(self.call_tool(name, prepared_arguments))
                 except Exception as exc:  # noqa: BLE001 - tool errors are MCP results, not transport failures.
                     result = _tool_error(str(exc))
@@ -513,6 +501,8 @@ class MnemosyneMcpServer:
 
         if not isinstance(arguments, dict):
             raise ValueError("Tool arguments must be a JSON object")
+        if "session_identity" in arguments:
+            raise PermissionError("session identity is transport-controlled")
         clean_arguments = dict(arguments)
         argument_meta = clean_arguments.pop("_meta", None)
         clean_arguments.pop("auth_token", None)
@@ -584,82 +574,19 @@ class MnemosyneMcpServer:
             revoked_session_ids=revoked_session_ids,
         )
 
+    @staticmethod
     def _bind_session_identity(
-        self,
-        name: str,
-        arguments: dict[str, Any],
-        identity: SessionIdentity,
+        name: str, arguments: dict[str, Any], identity: SessionIdentity,
     ) -> dict[str, Any]:
-        parameter_names = self._tool_parameter_names(name)
-        for key in ("tenant_id", "tenant"):
-            if key in arguments:
-                self._bind_string_claim(arguments, key, identity.tenant_id, "tenant")
-        for key in ("user_id", "user"):
-            if key in arguments:
-                self._bind_string_claim(arguments, key, identity.user_id, "user")
-        if "tenant_id" in parameter_names:
-            self._bind_string_claim(arguments, "tenant_id", identity.tenant_id, "tenant")
-        if "tenant" in parameter_names:
-            self._bind_string_claim(arguments, "tenant", identity.tenant_id, "tenant")
-        if "user_id" in parameter_names:
-            self._bind_string_claim(arguments, "user_id", identity.user_id, "user")
-        if "user" in parameter_names:
-            self._bind_string_claim(arguments, "user", identity.user_id, "user")
-        if "cancelled_by" in parameter_names:
-            # Explicit null/empty means "unset" exactly like an absent key.
-            selected = arguments.get("cancelled_by") or identity.user_id
-            allowed = {identity.user_id}
-            if identity.agent_id:
-                allowed.add(identity.agent_id)
-            if selected not in allowed:
-                raise PermissionError("session cancellation principal mismatch")
-            arguments["cancelled_by"] = selected
-        # Working-memory agent_id is an explicitly authorized subject scope;
-        # prospective writes instead bind the authenticated agent principal.
-        if "agent_id" in parameter_names and not name.startswith("working_"):
-            if not identity.agent_id:
-                raise PermissionError("session agent identity required")
-            self._bind_string_claim(arguments, "agent_id", identity.agent_id, "agent")
-        if name in ("capture", "ingest") and identity.agent_id and isinstance(arguments.get("metadata"), dict):
-            # Search hits show metadata.agent_id as the writer, so a session may only record its own.
-            self._bind_string_claim(arguments["metadata"], "agent_id", identity.agent_id, "agent")
-        if "session_id" in parameter_names and not (
-            name in _SESSION_OPT_IN_TOOLS and arguments.get("session_id") in (None, "")
-        ):
-            if not identity.session_id:
-                raise PermissionError("authenticated session has no session identifier")
-            self._bind_string_claim(arguments, "session_id", identity.session_id, "session")
-        if "role" in parameter_names:
-            arguments["role"] = identity.role
-        if "source_trust_tier" in parameter_names:
-            arguments["source_trust_tier"] = identity.source_trust_tier
-        if "trust_tier" in parameter_names:
-            arguments["trust_tier"] = identity.source_trust_tier
-        if "source_identity" in parameter_names and "source_identity" not in arguments and identity.session_id:
-            arguments["source_identity"] = identity.session_id
-        if "session_identity" in parameter_names:
-            if "session_identity" in arguments:
-                raise PermissionError("session identity is transport-controlled")
-            arguments["session_identity"] = identity
-        return arguments
+        from mnemosyne.mcp_tools import bind_tool_session
+
+        return bind_tool_session(name, arguments, identity)
 
     @staticmethod
-    def _bind_string_claim(arguments: dict[str, Any], key: str, value: str, label: str) -> None:
-        current = arguments.get(key)
-        if current is None or current == "":
-            arguments[key] = value
-            return
-        if str(current) != value:
-            raise PermissionError(f"session {label} mismatch: tool argument does not match authenticated session")
+    def _tool_parameter_names(name: str) -> frozenset[str]:
+        from mnemosyne.mcp_tools import tool_parameter_names
 
-    @staticmethod
-    def _tool_parameter_names(name: str) -> set[str]:
-        from mnemosyne.mcp_tools import MemoryTools
-
-        if not hasattr(MemoryTools, name):
-            return set()
-        signature = inspect.signature(getattr(MemoryTools, name))
-        return {key for key in signature.parameters if key != "self"}
+        return tool_parameter_names(name)
 
     def call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if name not in self.tool_names:
@@ -710,11 +637,6 @@ class MnemosyneMcpServer:
                 stdout.flush()
 
 
-#: Read tools on which ``session_id`` is an opt-in argument: a token proves the
-#: session when the caller names it, but is never read as a request for it. A
-#: signed search that does not name a session answers as it always has.
-_SESSION_OPT_IN_TOOLS = frozenset({"search", "deep_search", "capture"})
-
 #: Reads that answer lean by default on a server built with ``lean_reads_default``.
 _LEAN_READ_TOOLS = frozenset({"search", "deep_search"})
 
@@ -730,7 +652,7 @@ _READ_ONLY_TOOLS = frozenset({
     "residency_policy",
 })
 _DESTRUCTIVE_TOOLS = frozenset({
-    "forget", "discard", "working_expire", "profile_retire", "profile_retire_support_strategy",
+    "forget", "forget_matching", "discard", "working_expire", "profile_retire", "profile_retire_support_strategy",
     "procedure_rollback", "parametric_rollback", "skill_forget", "mental_model_delete",
 })
 
@@ -853,7 +775,38 @@ def _agent_tool_spec(spec: dict[str, Any], *, require_session: bool) -> dict[str
     }
 
 
-@lru_cache(maxsize=1)
+@cache
+def _tool_registry() -> dict[str, dict[str, Any]]:
+    from mnemosyne.mcp_tools import TOOL_SPEC
+
+    return {spec["name"]: spec for spec in TOOL_SPEC}
+
+
+@cache
+def _tool_spec(name: str) -> dict[str, Any]:
+    """Lazy, private validation schema. Only allowlisted names enter the cache."""
+    spec = _tool_registry().get(name)
+    if spec is None:
+        raise ValueError(f"Unknown tool: {name}")
+    return _to_mcp_tool_spec(spec)
+
+
+@cache
+def _tool_listing(names: frozenset[str] | None, lean: bool, agent: bool, require_session: bool) -> str:
+    """Cache only the static JSON for each host profile. No caller can mutate validation."""
+    tools = []
+    for name in _tool_registry():
+        if names is not None and name not in names:
+            continue
+        spec = _tool_spec(name)
+        if lean and name in _LEAN_READ_TOOLS:
+            spec = deepcopy(spec)
+            spec["inputSchema"]["properties"]["lean"]["default"] = True
+        tools.append(_agent_tool_spec(spec, require_session=require_session) if agent else spec)
+    return json.dumps(tools, separators=(",", ":"))
+
+
+@cache
 def _argument_schema_patches() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, dict[str, Any]]]]:
     """Numeric bounds and item shapes published in the tool input schemas.
 
@@ -953,6 +906,8 @@ def _to_mcp_tool_spec(spec: dict[str, Any]) -> dict[str, Any]:
         hints = get_type_hints(method)
         properties = {}
         required = []
+        by_argument, by_tool = _argument_schema_patches()
+        overrides = by_tool.get(spec["name"], {})
         for name, parameter in signature.parameters.items():
             if name in {"self", "session_identity"}:
                 continue
@@ -961,9 +916,9 @@ def _to_mcp_tool_spec(spec: dict[str, Any]) -> dict[str, Any]:
                 schema["default"] = parameter.default
             else:
                 required.append(name)
-            by_argument, by_tool = _argument_schema_patches()
             schema.update(by_argument.get(name, {}))
-            schema.update(by_tool.get(spec["name"], {}).get(name, {}))
+            if name in overrides:
+                schema.update(deepcopy(overrides[name]))
             properties[name] = schema
     return {
         "name": spec["name"],
@@ -990,7 +945,9 @@ def _schema_for_type(annotation: Any) -> dict[str, Any]:
     origin = get_origin(annotation)
     args = get_args(annotation)
     if origin in {Union, UnionType}:
-        return {"anyOf": [_schema_for_type(arg) for arg in args]}
+        # A datetime crosses the JSON boundary as an ISO string.
+        options = [_schema_for_type(arg) for arg in args if arg is not datetime or str not in args]
+        return options[0] if len(options) == 1 else {"anyOf": options}
     if origin is Literal:
         values = list(args)
         schema: dict[str, Any] = {"enum": values}
@@ -1002,7 +959,7 @@ def _schema_for_type(annotation: Any) -> dict[str, Any]:
         return {"type": "array", "items": _schema_for_type(item_type)}
     if origin is dict:
         return {"type": "object", "additionalProperties": True}
-    if annotation is str:
+    if annotation in {str, datetime}:
         return {"type": "string"}
     if annotation is int:
         return {"type": "integer"}
@@ -1031,96 +988,70 @@ def _require_source_truth_root(root: Any) -> None:
         )
 
 
-def _validate_tool_arguments(name: str, arguments: dict[str, Any], schemas_by_name: dict[str, dict[str, Any]]) -> None:
-    schema = schemas_by_name.get(name)
-    if schema is None:
-        raise ValueError(f"Unknown tool: {name}")
-    try:
-        import jsonschema
-    except ImportError:
-        _validate_json_schema_subset(arguments, schema)
-        return
-    try:
-        jsonschema.validate(instance=arguments, schema=schema)
-    except jsonschema.ValidationError as exc:
-        raise ValueError(f"Input validation error: {exc.message}") from exc
+def _validate_tool_arguments(
+    name: str, arguments: dict[str, Any], schemas_by_name: dict[str, dict[str, Any]] | None = None,
+) -> None:
+    if schemas_by_name is None:
+        schema = _tool_spec(name)["inputSchema"]
+        # Only prepare_tool_arguments may inject this private, signed claim.
+        if "session_identity" in arguments:
+            arguments = {key: value for key, value in arguments.items() if key != "session_identity"}
+    else:
+        schema = schemas_by_name.get(name)
+        if schema is None:
+            raise ValueError(f"Unknown tool: {name}")
+    _validate_json_schema_subset(arguments, schema)
 
 
-def _validate_numeric_bounds(instance: Any, schema: dict[str, Any], path: str) -> None:
-    """Enforce ``minimum``/``maximum`` in the no-jsonschema fallback path.
-
-    Booleans are not numbers here, matching :func:`_json_type_matches`.
-    """
-
-    if isinstance(instance, bool) or not isinstance(instance, (int, float)):
-        return
-    minimum = schema.get("minimum")
-    if minimum is not None and instance < minimum:
-        raise ValueError(f"Input validation error: {path} must be >= {minimum}")
-    maximum = schema.get("maximum")
-    if maximum is not None and instance > maximum:
-        raise ValueError(f"Input validation error: {path} must be <= {maximum}")
+_JSON_TYPES = {
+    "null": type(None), "object": dict, "array": list, "string": str,
+    "integer": int, "number": (int, float), "boolean": bool,
+}
 
 
 def _validate_json_schema_subset(instance: Any, schema: dict[str, Any], path: str = "$") -> None:
+    """Validate the fixed vocabulary emitted by _to_mcp_tool_spec on both transports."""
     if "anyOf" in schema:
-        errors = []
         for option in schema["anyOf"]:
             try:
                 _validate_json_schema_subset(instance, option, path)
                 break
-            except ValueError as exc:
-                errors.append(str(exc))
+            except ValueError:
+                pass
         else:
-            raise ValueError(f"Input validation error: {path} does not match any allowed schema: {'; '.join(errors)}")
-        # Bounds sit alongside `anyOf` (an optional bounded number is
-        # `anyOf: [integer, null]` plus a minimum), so they still apply.
-        _validate_numeric_bounds(instance, schema, path)
-        return
-    expected_type = schema.get("type")
-    if expected_type and not _json_type_matches(instance, expected_type):
-        raise ValueError(f"Input validation error: {path} must be {expected_type}")
+            raise ValueError(f"Input validation error: {path} does not match any allowed schema")
+        # Bounds on optional numbers sit beside anyOf and must still apply.
+    expected = schema.get("type")
+    if expected:
+        valid = isinstance(instance, _JSON_TYPES[expected])
+        if expected in ("integer", "number") and isinstance(instance, bool):
+            valid = False
+        elif expected == "integer" and isinstance(instance, float):
+            valid = instance.is_integer()
+        if not valid:
+            raise ValueError(f"Input validation error: {path} must be {expected}")
     if "enum" in schema and instance not in schema["enum"]:
         raise ValueError(f"Input validation error: {path} must be one of {schema['enum']}")
-    _validate_numeric_bounds(instance, schema, path)
-    if expected_type == "object" or isinstance(instance, dict):
-        if not isinstance(instance, dict):
-            return
+    if isinstance(instance, dict):
         properties = schema.get("properties", {})
-        for key in schema.get("required", []):
+        for key in schema.get("required", ()):
             if key not in instance:
                 raise ValueError(f"Input validation error: {path}.{key} is required")
-        if schema.get("additionalProperties") is False:
-            extra = sorted(set(instance) - set(properties))
-            if extra:
-                raise ValueError(f"Input validation error: {path} has unexpected properties: {', '.join(extra)}")
         for key, value in instance.items():
             if key in properties:
                 _validate_json_schema_subset(value, properties[key], f"{path}.{key}")
-    if expected_type == "array" or isinstance(instance, list):
-        if not isinstance(instance, list):
-            return
-        item_schema = schema.get("items", {})
+            elif schema.get("additionalProperties") is False:
+                raise ValueError(f"Input validation error: {path} has unexpected property: {key}")
+    elif isinstance(instance, list) and "items" in schema:
         for index, value in enumerate(instance):
-            _validate_json_schema_subset(value, item_schema, f"{path}[{index}]")
-
-
-def _json_type_matches(value: Any, expected_type: str) -> bool:
-    if expected_type == "null":
-        return value is None
-    if expected_type == "object":
-        return isinstance(value, dict)
-    if expected_type == "array":
-        return isinstance(value, list)
-    if expected_type == "string":
-        return isinstance(value, str)
-    if expected_type == "integer":
-        return isinstance(value, int) and not isinstance(value, bool)
-    if expected_type == "number":
-        return (isinstance(value, int | float) and not isinstance(value, bool))
-    if expected_type == "boolean":
-        return isinstance(value, bool)
-    return True
+            _validate_json_schema_subset(value, schema["items"], f"{path}[{index}]")
+    elif isinstance(instance, (int, float)) and not isinstance(instance, bool):
+        if isinstance(instance, float) and not math.isfinite(instance):
+            raise ValueError(f"Input validation error: {path} must be finite")
+        if "minimum" in schema and instance < schema["minimum"]:
+            raise ValueError(f"Input validation error: {path} must be >= {schema['minimum']}")
+        if "maximum" in schema and instance > schema["maximum"]:
+            raise ValueError(f"Input validation error: {path} must be <= {schema['maximum']}")
 
 
 def _error(request_id: Any, code: int, message: str) -> dict[str, Any]:
@@ -1157,8 +1088,6 @@ def build_sdk_server(**kwargs: Any) -> Any:
     # time, as the stdlib transport's facade_lock does: the stateful facade is not thread-safe.
     limiter = anyio.CapacityLimiter(1)
     try:
-        tool_specs = facade.tool_specs
-        schemas_by_name = {item["name"]: item["inputSchema"] for item in tool_specs}
         from mnemosyne.buildinfo import build_version
 
         async def list_tools(_ctx: Any, _params: Any) -> Any:
@@ -1183,23 +1112,12 @@ def build_sdk_server(**kwargs: Any) -> Any:
                 auth_params["_meta"] = meta
             if not facade._authorized(auth_params):
                 return _sdk_tool_error(types, "unauthorized: valid MCP auth token required")
-            schema = schemas_by_name.get(name)
-            if schema is None:
+            if name not in facade.tool_names:
                 return _sdk_tool_error(types, f"Unknown tool: {name}")
             try:
                 raw_arguments = facade.prepare_tool_arguments(name, auth_params, raw_arguments)
+                _validate_tool_arguments(name, raw_arguments)
             except Exception as exc:  # noqa: BLE001 - SDK tool calls report failures as tool results.
-                return _sdk_tool_error(types, str(exc))
-            # The bound session identity is an internal keyword the published
-            # schema never lists: validate the public view, exactly as handle()
-            # does, or every signed call to a session_identity tool is refused
-            # as an unexpected property.
-            public_arguments = {
-                key: value for key, value in raw_arguments.items() if key != "session_identity"
-            }
-            try:
-                _validate_tool_arguments(name, public_arguments, schemas_by_name)
-            except ValueError as exc:
                 return _sdk_tool_error(types, str(exc))
             try:
                 return await anyio.to_thread.run_sync(facade.call_tool, name, raw_arguments, limiter=limiter)

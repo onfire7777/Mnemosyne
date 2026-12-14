@@ -33,10 +33,10 @@ from mnemosyne.engine import (
 )
 from mnemosyne.ids import content_cid
 from mnemosyne.mcp_tools import MemoryTools
-from mnemosyne.models import Evidence
 from mnemosyne.postgres_engine import PostgresEngine, _cid_to_bytes, _stable_uuid
 from mnemosyne.privacy import ErasureMode
 from mnemosyne.security import SessionIdentity, TrustTier
+from tests.records import seed_evidence
 
 psycopg = pytest.importorskip("psycopg")
 psycopg_sql = pytest.importorskip("psycopg.sql")
@@ -120,18 +120,11 @@ def _append_evidence(
     content: str = "Remind me to submit the report.",
 ) -> str:
     engine._prospective_test_tenants.add(tenant_id)
-    return engine.append_evidence(
-        Evidence(
-            tenant_id=tenant_id,
-            user_id=user_id,
-            actor="assistant",
-            source_type="episode",
-            source_identity=f"conversation:prospective-memory-pg:{agent_id}",
-            content=content,
-            trust_tier=trust_tier,
-            capability_tags=capability_tags or ["prospective-memory"],
-            access_policy={"tenant": tenant_id},
-        )
+    return seed_evidence(
+        engine, tenant_id, user_id, content,
+        actor="assistant", source_type="episode",
+        source_identity=f"conversation:prospective-memory-pg:{agent_id}", trust_tier=trust_tier,
+        capability_tags=capability_tags or ["prospective-memory"], access_policy={"tenant": tenant_id},
     )
 
 
@@ -1779,20 +1772,18 @@ class TestSnapshotLocks:
             dependencies=[dependency.intention_id],
         )
         contender = PostgresEngine(_DSN, require_safe_role=False)
-        original = contender._intention_provenance_rows
+        original = contender._intention_sources
         snapshots_locked = Event()
         release = Event()
 
-        def pause_after_locks(cur, *, db_tenant_id, intention):
-            rows = original(
-                cur, db_tenant_id=db_tenant_id, intention=intention
-            )
+        def pause_after_locks(cur, tenant, ids):
+            rows = original(cur, tenant, ids)
             snapshots_locked.set()
             if not release.wait(timeout=5):
                 raise TimeoutError("test did not release the schedule transaction")
             return rows
 
-        contender._intention_provenance_rows = pause_after_locks
+        contender._intention_sources = pause_after_locks
         db_tenant_id = _stable_uuid("tenant", tid)
         try:
             with ThreadPoolExecutor(max_workers=1) as executor:
@@ -1857,20 +1848,18 @@ class TestSnapshotLocks:
         )
         engine.schedule_intention(dependent)
         contender = PostgresEngine(_DSN, require_safe_role=False)
-        original = contender._intention_provenance_rows
+        original = contender._intention_sources
         snapshots_locked = Event()
         release = Event()
 
-        def pause_after_locks(cur, *, db_tenant_id, intention):
-            rows = original(
-                cur, db_tenant_id=db_tenant_id, intention=intention
-            )
+        def pause_after_locks(cur, tenant, ids):
+            rows = original(cur, tenant, ids)
             snapshots_locked.set()
             if not release.wait(timeout=5):
                 raise TimeoutError("test did not release the evaluation transaction")
             return rows
 
-        contender._intention_provenance_rows = pause_after_locks
+        contender._intention_sources = pause_after_locks
         db_tenant_id = _stable_uuid("tenant", tid)
         try:
             with ThreadPoolExecutor(max_workers=1) as executor:
@@ -2277,3 +2266,41 @@ class TestNaiveClock:
                 trigger_context=_ctx(),
                 operating_point=_OP,
             )
+
+
+@pytest.mark.parametrize("operation", ["update", "cancel"])
+def test_current_reminder_owner_is_the_external_identity(engine, tenant_user_agent, operation):
+    tenant, owner, agent = tenant_user_agent
+    cid = _append_evidence(engine, tenant_id=tenant, user_id=owner, agent_id=agent)
+    due = _EVALUATED_AT + timedelta(hours=1)
+    item = _make_intention(
+        tenant_id=tenant, user_id=owner, agent_id=agent, evidence_id=cid,
+        trigger_type="exact_time", trigger_expression={"at": due.isoformat()}, due_at=due,
+    )
+    identifier = engine.schedule_intention(item)
+    internal = _stable_uuid("user", owner)
+    before = engine.export_tenant(tenant)
+    with pytest.raises(PermissionError):
+        if operation == "cancel":
+            engine.cancel_intention(tenant, identifier, cancelled_by=internal, session_id="s")
+        else:
+            engine.update_intention(
+                tenant, identifier, user_id=internal, agent_id=agent,
+                session_id="s", due_at=due + timedelta(days=1),
+            )
+    assert engine.export_tenant(tenant) == before
+
+
+def test_invalid_first_reminder_rolls_back_new_tenant(engine, tenant_user_agent):
+    tenant, owner, agent = tenant_user_agent
+    due = _EVALUATED_AT + timedelta(hours=1)
+    item = _make_intention(
+        tenant_id=tenant, user_id=owner, agent_id=agent, evidence_id="ab" * 32,
+        trigger_type="exact_time", trigger_expression={"at": due.isoformat()}, due_at=due,
+    )
+    with pytest.raises(ValueError, match="missing"):
+        engine.schedule_intention(item)
+    with engine.connect() as conn, conn.cursor() as cur:
+        engine._set_tenant(cur, _stable_uuid("tenant", tenant))
+        cur.execute("SELECT 1 FROM tenants WHERE name = %s", (tenant,))
+        assert cur.fetchone() is None

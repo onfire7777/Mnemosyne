@@ -153,3 +153,50 @@ def test_as_of_question_returns_the_value_in_force_first(engine_name: str, tmp_p
         assert ask("As of 2025-05-20, what did I adopt?").abstained is True  # an event, not a state
     finally:
         engine.close()
+
+
+def test_effective_dates_outweigh_import_order_for_the_same_setting(engine):
+    from uuid import uuid4
+
+    tenant = f"dated-setting-{uuid4()}"
+    scope = {"user_id": "u", "query_timezone": "UTC", "evaluated_at": "2025-05-05T12:00:00Z"}
+    for index, (day, city) in enumerate([
+        ("2026-01-02", "Lima"), ("2025-01-01", "Kyoto"), ("2024-01-01", "London"),
+    ]):
+        engine.append_evidence(Evidence(
+            tenant, "u", "user", "note", f"As of {day}, the dispatch office was set to {city}.",
+            created_at=datetime(2025, 5, 5, index + 1, tzinfo=UTC),
+        ))
+    # A different owner's change and a different setting must never close this interval.
+    for owner, setting in [("other", "dispatch office"), ("u", "returns office")]:
+        engine.append_evidence(Evidence(
+            tenant, owner, "user", "note", f"As of 2025-03-01, the {setting} was set to Boston.",
+            access_policy={"allow_principals": [owner]},
+        ))
+    engine.append_evidence(Evidence(
+        tenant, "other", "user", "note", "As of 2025-04-01, the dispatch office was set to Athens.",
+    ))
+
+    def ask(question):
+        return engine.retrieve(question, tenant, filt=scope, record_access=False)
+
+    for query, expected in [
+        ("As of 2024-12-31, what was the dispatch office?", "London"),
+        ("As of 2025-03-20, what was the dispatch office?", "Kyoto"),
+        ("What is the current dispatch office?", "Kyoto"),
+        ("What is the dispatch office as of today?", "Kyoto"),
+    ]:
+        result = ask(query)
+        assert not result.abstained and result.hits[0].text.endswith(f"to {expected}.")
+        assert not any("Boston" in h.text and "dispatch" in h.text for h in result.hits)
+        assert result.hits[0].metadata["temporal_match"]["start"].startswith("2024" if expected == "London" else "2025-01")
+    assert ask("As of 2023-01-01, what was the dispatch office?").abstained
+
+
+@pytest.mark.parametrize("zone, expected", [("America/New_York", 24), ("Asia/Tokyo", 25)])
+def test_as_of_today_uses_the_request_calendar(zone, expected):
+    now = datetime(2026, 11, 25, 1, tzinfo=UTC)
+    window = query_time_window("What is the delivery location as of today?", now, query_timezone=zone)
+    assert window is not None and window.axis == "state"
+    assert window.start.day == expected and window.start.hour == 0
+    assert "today" not in window.rest and "delivery location" in window.rest

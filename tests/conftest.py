@@ -4,6 +4,8 @@ import os
 import shutil
 import sys
 import time
+from contextlib import closing
+from datetime import UTC, datetime
 
 import pytest
 
@@ -182,3 +184,47 @@ def pytest_unconfigure(config):
     os.environ.update(_session_env)
     _session_env.clear()
     _drop_session_database()
+
+
+@pytest.fixture
+def expiry_clock(monkeypatch):
+    """Advance custody and retrieval to an exact expiry boundary without a write."""
+    instant = [datetime.now(UTC)]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return instant[0].astimezone(tz) if tz else instant[0].replace(tzinfo=None)
+
+    monkeypatch.setattr("mnemosyne.access_policy.datetime", Clock)
+    monkeypatch.setattr("mnemosyne.engine.utc_now", lambda: instant[0])
+    monkeypatch.setattr("mnemosyne.retrieval.utc_now", lambda: instant[0])
+    monkeypatch.setattr("mnemosyne.pipeline.utc_now", lambda: instant[0])
+    return instant
+
+
+@pytest.fixture
+def engine_policy():
+    """Tests can override the operating policy while keeping the same engine matrix."""
+    return None
+
+
+@pytest.fixture(params=["local", "sqlite", "postgres"])
+def engine(request, tmp_path, engine_policy):
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    if request.param == "local":
+        store = LocalMemoryEngine(policy=engine_policy)
+    elif request.param == "sqlite":
+        store = SqliteEngine(tmp_path / "db", policy=engine_policy)
+    else:
+        dsn = os.environ.get("MNEMOSYNE_POSTGRES_DSN")
+        if not dsn:
+            pytest.skip("live PostgreSQL DSN not configured")
+        pytest.importorskip("psycopg")
+        from mnemosyne.postgres_engine import PostgresEngine
+
+        store = PostgresEngine(dsn, policy=engine_policy)
+    with closing(store):
+        yield store

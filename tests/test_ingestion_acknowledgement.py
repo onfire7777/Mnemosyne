@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from uuid import uuid4
 
 import pytest
@@ -12,29 +11,14 @@ from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.ingestion import IngestionPipeline, IngestRequest
 from mnemosyne.mcp_tools import MemoryTools
 from mnemosyne.policy import OperatingPolicy
-from mnemosyne.postgres_engine import PostgresEngine
 from mnemosyne.queue import InProcessQueue
 from mnemosyne.sqlite_engine import SqliteEngine
 from mnemosyne.storage import LocalObjectStore
 
 
-@pytest.fixture(params=["local", "sqlite", "postgres"])
-def engine(request, tmp_path):
-    policy = OperatingPolicy(self_generation_budget_max_events=0)
-    if request.param == "local":
-        value = LocalMemoryEngine(policy=policy)
-    elif request.param == "sqlite":
-        value = SqliteEngine(tmp_path / "db", policy=policy)
-    else:
-        dsn = os.environ.get("MNEMOSYNE_POSTGRES_DSN")
-        if not dsn:
-            pytest.skip("live PostgreSQL DSN not configured")
-        value = PostgresEngine(dsn, policy=policy)
-    yield value
-    if isinstance(value, PostgresEngine):
-        value.close_connections()
-    else:
-        value.close()
+@pytest.fixture
+def engine_policy():
+    return OperatingPolicy(self_generation_budget_max_events=0)
 
 
 @pytest.fixture

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -77,6 +77,16 @@ def test_periods_past_the_calendar_edges_resolve_to_nothing() -> None:
         assert extract_write_time_temporal_intervals(text, created_at=datetime(1, 1, 2, tzinfo=UTC)) == []
 
 
+@pytest.mark.parametrize(("when", "phrase"), [
+    (date.min, "last month"), (date.max, "next year"), (date.min, "a few weeks ago"),
+    (date.max, "this week"), (date.min, "last weekend"), (date.max, "we plan to meet in January"),
+])
+def test_out_of_range_period_keeps_independent_interval(when: date, phrase: str) -> None:
+    assert extract_write_time_temporal_intervals(f"{phrase}. Also Q12025.", created_at=when) == [
+        _iv("2025-01-01", "2025-03-31", "quarter")
+    ]
+
+
 def test_window_bounds_skip_an_interval_ending_at_date_max() -> None:
     hit = Hit(id="h", kind="evidence", tenant_id="t", branch="main", text="This year was great.", score=1.0,
               channel="candidate", metadata={"temporal_intervals": [_iv("9999-01-01", "9999-12-31", "year")]})
@@ -89,7 +99,7 @@ def test_normalize_rejects_malformed_intervals() -> None:
     good = _iv("2026-11-01", "2026-11-30", "month")
     raw = [good, good, _iv("2026-11-30", "2026-11-01", "month"), _iv("nope", "2026-11-30", "month"),
            _iv("2026-11-01", "2026-11-30", "decade"), "2026-11-01", {"start": "2026-11-01", "precision": "week"}]
-    assert normalize_temporal_intervals(raw) == [good]
+    assert normalize_temporal_intervals([dict(good, precision=[]), *raw, dict(good, precision={})]) == [good]
 
 
 def _hit(intervals: list[dict[str, str]]) -> Hit:
@@ -187,6 +197,28 @@ def test_intervals_follow_erasure_redaction_export_and_branches(backend: str, tm
             assert stored == "[]"
         if backend == "local":
             assert eng._evidence_key(tenant, "main", cid) not in eng._temporal_intervals_cache()
+    finally:
+        eng.close()
+
+
+def test_interval_only_backfill_invalidates_readers_once(tmp_path: Path) -> None:
+    tenant = "intervals_only"
+    eng = SqliteEngine(tmp_path)
+    try:
+        cid = eng.append_evidence(_ev(tenant, "We moved last year.", "a"))
+        conn = eng._connect(tenant)
+        with conn:
+            conn.execute("UPDATE evidence SET anchor_version = 0, temporal_intervals = '[]' WHERE cid = ?", (cid,))
+        before = eng.mental_model_source_revision(tenant)
+        eng.backfill_temporal_anchors(tenant)
+        assert eng.mental_model_source_revision(tenant) == before + 1
+        hit = next(h for h in eng.passage_candidates({"tenant_id": tenant, "branch": "main"}) if h.id == cid)
+        assert hit.metadata["temporal_intervals"] == [_iv("2025-01-01", "2025-12-31", "year")]
+        with conn:
+            conn.execute("UPDATE evidence SET anchor_version = 0 WHERE cid = ?", (cid,))
+        before = eng.mental_model_source_revision(tenant)
+        eng.backfill_temporal_anchors(tenant)
+        assert eng.mental_model_source_revision(tenant) == before
     finally:
         eng.close()
 

@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import copy
+import json
 import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 
 import pytest
 
 from mnemosyne.journal import CIDJournal, journal_filename
 from mnemosyne.models import Assertion, Evidence
+from mnemosyne.policy import OperatingPolicy
 from mnemosyne.privacy import ErasureMode
 from mnemosyne.sqlite_engine import SqliteEngine, _evidence_from_row
 
@@ -17,6 +21,96 @@ from mnemosyne.sqlite_engine import SqliteEngine, _evidence_from_row
 def evidence(text, *, tenant="tenant", owner="owner", segment=None):
     return Evidence(tenant_id=tenant, user_id=owner, actor="user", source_type="document",
                     content=text, document_segment_id=segment, metadata={"revision": 1})
+
+
+@pytest.mark.parametrize("operation, writes", [
+    ("metadata", {"metadata"}),
+    ("retire", {"retired_at"}),
+    ("privacy", {"metadata", "access_policy", "sensitivity"}),
+])
+def test_source_edits_leave_body_and_stored_vector_in_place(tmp_path, operation, writes):
+    with SqliteEngine(tmp_path) as engine:
+        ev = evidence("Retain the original projection.")
+        ev.embedding = [0.25, -0.5] * 512
+        ev.trust_tier, ev.capability_tags = 1, ["notes"]
+        cid = engine.append_evidence(ev)
+        before = engine.get_evidence("tenant", cid)
+        conn = engine._connect("tenant")
+        touched = set()
+
+        def record(action, table, column, db, trigger):
+            if table == "evidence" and not trigger:
+                if action == sqlite3.SQLITE_UPDATE or (
+                    action == sqlite3.SQLITE_READ and column in {"embedding", "content"}
+                ):
+                    touched.add(column)
+            return sqlite3.SQLITE_OK
+
+        conn.set_authorizer(record)
+        try:
+            if operation == "retire":
+                assert engine.retire_evidence("tenant", cid)
+            elif operation == "privacy":
+                assert engine.backfill_evidence_privacy("tenant", cid, [])
+            else:
+                assert engine.update_evidence_metadata("tenant", cid, {"lifecycle": "active"})
+        finally:
+            conn.set_authorizer(None)
+        after = engine.get_evidence("tenant", cid)
+        assert (after.content, after.embedding) == (ev.content, ev.embedding)
+        audit = json.loads(conn.execute("SELECT record FROM audit_log ORDER BY rowid DESC LIMIT 1").fetchone()[0])
+        assert (audit["target_id"], audit["trust_tier"], audit["capability_tags"]) == (cid, 1, ["notes"])
+        if operation == "metadata":
+            assert after.metadata == {**before.metadata, "lifecycle": "active"}
+            assert audit["diff"]["before_keys"] == sorted(before.metadata)
+            assert audit["diff"]["after_keys"] == sorted(after.metadata)
+        elif operation == "retire":
+            assert after.retired_at is not None
+        else:
+            assert audit["diff"]["after"]["sensitivity"] == after.sensitivity == before.sensitivity
+        assert touched == writes
+
+
+@pytest.mark.parametrize("operation", ["forget", "budget"])
+def test_append_checks_committed_state_after_waiting_for_other_writer(tmp_path, operation):
+    policy = OperatingPolicy(self_generation_budget_max_events=1)
+    first, second = (SqliteEngine(tmp_path, policy=policy) for _ in range(2))
+    waiting = threading.Event()
+
+    def trace(sql):
+        if sql.lstrip().startswith(("BEGIN IMMEDIATE", "INSERT INTO evidence")):
+            waiting.set()
+
+    try:
+        initial = evidence("First statement")
+        incoming = evidence(initial.content, owner="other-owner")
+        if operation == "budget":
+            incoming = evidence("Second thought")
+            initial.actor = incoming.actor = "assistant"
+        else:
+            initial.sensitivity = incoming.sensitivity = 3
+            cid = first.append_evidence(initial)
+            assert incoming.computed_cid() != cid  # Different scoped ID, same replayed content.
+        conn = second._connect("tenant")
+        conn.set_trace_callback(trace)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with first.source_transaction("tenant"):
+                if operation == "forget":
+                    assert first.forget("tenant", cid)["erased"]
+                else:
+                    cid = first.append_evidence(initial)
+                future = pool.submit(second.append_evidence, incoming)
+                assert waiting.wait(3)
+            returned = future.result(timeout=5)
+        assert second.get_evidence("tenant", incoming.computed_cid()) is None
+        if operation == "forget":
+            assert returned == cid
+        else:
+            assert second.get_evidence("tenant", cid).content == initial.content
+            assert returned == incoming.computed_cid()
+    finally:
+        first.close()
+        second.close()
 
 
 def test_failed_source_batch_restores_sources_projections_metadata_and_journal(tmp_path):

@@ -117,9 +117,12 @@ def resolve_task(query, tools, task_type, *, tenant_id, user_id, risk_level,
     exact scope and the observed episode that justifies its interpretation.
     """
     task = classify(query, tools, task_type)
+    if task_type:
+        return task, query, None
     contract = _request_contract(query)
     semantic = semantic_contract(query, tools, risk_level)
-    if task_type:
+    can_propose = callable(proposer)
+    if not (contract or semantic or can_propose):
         return task, query, None
     candidates = []
     proposal_candidates = []
@@ -131,27 +134,32 @@ def resolve_task(query, tools, task_type, *, tenant_id, user_id, risk_level,
             or not episode.get("task_class", "").startswith("lexical:v3:")
         ):
             continue
-        literal_match = bool(contract and _request_contract(episode.get("user_text", "")) == contract
-                             and _request_contract(scope_query(episode)) == contract)
-        semantic_match = bool(
-            episode.get("status") == "resolved"
-            and any(s.get("kind") in {"tests", "verifier"} for s in episode.get("signals", []))
-            and _semantic_equal(semantic, semantic_contract(episode.get("user_text", ""), tools, risk_level))
-            and _semantic_equal(semantic, semantic_contract(scope_query(episode), tools, risk_level))
+        text, scope = episode.get("user_text", ""), scope_query(episode)
+        literal_match = bool(contract and _request_contract(text) == contract
+                             and (text == scope or _request_contract(scope) == contract))
+        verified = episode["status"] == "resolved" and any(
+            s.get("kind") in {"tests", "verifier"} for s in episode.get("signals", [])
         )
-        receipts = [state["receipts"][key] for key in episode.get("receipt_ids", [])
-                    if key in state["receipts"]]
+        matches = literal_match or (
+            verified and semantic
+            and _semantic_equal(semantic, semantic_contract(text, tools, risk_level))
+            and (text == scope or _semantic_equal(semantic, semantic_contract(scope, tools, risk_level)))
+        )
+        # Only possible matches need custody checks. A configured proposer can
+        # also use verified examples that do not match the bounded grammar.
+        if not matches and not (can_propose and verified):
+            continue
         if not any(
-            _compatible_tools(episode, receipt, tools)
+            (receipt := state["receipts"].get(key)) is not None
             and receipt.get("risk_level", "normal") == (risk_level or "normal")
-            for receipt in receipts
+            and _compatible_tools(episode, receipt, tools)
+            for key in episode.get("receipt_ids", [])
         ) or not source_is_live(episode.get("source_cids", [])):
             continue
-        if episode.get("status") == "resolved" and any(s.get("kind") in {"tests", "verifier"} for s in episode.get("signals", [])):
+        if matches:
+            candidates.append((episode, literal_match))
+        else:
             proposal_candidates.append(episode)
-        if not literal_match and not semantic_match:
-            continue
-        candidates.append((episode, literal_match))
     if not candidates:
         from .task_contracts import proposed_match
         proposed = proposed_match(query, tools, risk_level, proposal_candidates, proposer)

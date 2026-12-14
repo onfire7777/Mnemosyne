@@ -6,12 +6,12 @@ from dataclasses import replace
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 import os
-from threading import Event
-import time
 from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+
+from tests.records import assert_pg_blocked, observe_backend_pids
 
 from mnemosyne.answering import AnswerReadContext
 from mnemosyne.document_storage import DocumentConflict
@@ -263,30 +263,12 @@ def test_source_reads_lock_privacy_until_document_append_commits(storage, monkey
     engine, writer, context, service = storage
     service.create(context, "notes", "Amber launch.", operation_id="create")
     cid = service.get(context, "notes").segment_cids[0]
-    entered = Event()
-    writer_pid = []
-    set_tenant = writer._set_tenant
-
-    def identify_writer(cur, tenant):
-        set_tenant(cur, tenant)
-        cur.execute("SELECT pg_backend_pid()")
-        row = cur.fetchone()
-        writer_pid.append(row["pg_backend_pid"] if isinstance(row, dict) else row[0])
-        entered.set()
-
-    monkeypatch.setattr(writer, "_set_tenant", identify_writer)
+    writer_pid = observe_backend_pids(monkeypatch, writer)
     with ThreadPoolExecutor(max_workers=1) as pool:
         with engine.source_transaction(context.tenant_id):
             engine.get_evidence(context.tenant_id, cid)
             future = pool.submit(writer.backfill_evidence_privacy, context.tenant_id, cid, ["email"])
-            assert entered.wait(5)
-            deadline = time.monotonic() + 5
-            with engine._psycopg.connect(engine.dsn) as probe:
-                while not probe.execute("SELECT cardinality(pg_blocking_pids(%s)) > 0",
-                                        (writer_pid[0],)).fetchone()[0]:
-                    assert not future.done()
-                    assert time.monotonic() < deadline, "privacy writer was not blocked by the source read"
-                    time.sleep(0.01)
+            assert_pg_blocked(engine, writer_pid, future)
             service.append(context, "notes", " Added.", operation_id="append", expected_revision=1)
             assert not future.done()
         assert future.result(timeout=10)

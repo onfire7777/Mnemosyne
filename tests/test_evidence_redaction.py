@@ -84,3 +84,32 @@ def test_redaction_scan_fails_closed_on_skipped_files() -> None:
 
     assert scan["ok"] is False
     assert scan["skipped_files"] == [{"path": "evidence/blob.bin", "reason": "not utf-8 text"}]
+
+
+def test_structured_scan_does_not_retain_sensitive_text_until_cycle_collection():
+    import gc
+    import weakref
+
+    class Input(str):
+        pass
+
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        text = Input(' {"nested": [{"password":"example-a"}], "api_key":"example-b"}')
+        ref = weakref.ref(text)
+        findings = redaction_findings("record", text)
+        del text
+        assert [item["path"] for item in findings if "path" in item] == ["$.nested[0].password", "$.api_key"]
+        assert ref() is None
+    finally:
+        if enabled:
+            gc.enable()
+
+
+def test_structured_scan_fails_closed_when_json_exceeds_the_parser_limit():
+    import sys
+
+    n = sys.getrecursionlimit() + 1
+    result = redaction_findings("payload", "[" * n + '{"api_key":"opaque"}' + "]" * n)
+    assert result == [{"source": "payload", "line": 1, "kind": "structured_json_limit"}]

@@ -31,10 +31,11 @@ from mnemosyne.hosts.query_embedding import (
 )
 from mnemosyne.knowledge_pages import KnowledgePage
 from mnemosyne.mcp_server import MnemosyneMcpServer
-from mnemosyne.models import Assertion, Evidence, Preference
+from mnemosyne.models import Assertion, Preference
 from mnemosyne.observations import Observation
 from mnemosyne.retrieval import RetrievalAdapters, retrieval_adapters_from_env
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.records import seed_evidence
 from tests.e2e_mnemosyne.harness import (
     DeterministicReranker,
     build_codex_hook_payload,
@@ -544,14 +545,8 @@ def test_tier1_f12_shared_warm_recall_sock_serves_all_three_hosts(
         adapters=RetrievalAdapters(reranker=DeterministicReranker()),
     )
     tenant = "personal"
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id="jake",
-            actor="user",
-            source_type="chat",
-            content="Mnemosyne warm recall socket serves claude, codex, and antigravity hosts.",
-        )
+    cid = seed_evidence(
+        engine, tenant, "jake", "Mnemosyne warm recall socket serves claude, codex, and antigravity hosts.",
     )
     assert len(cid) == 64
 
@@ -635,15 +630,7 @@ def test_tier1_f12_codex_user_prompt_succeeds_over_recall_sock(
         session_secret="e2e-test-session-secret-0123456789",
         require_session=False,
     )
-    facade.engine.append_evidence(
-        Evidence(
-            tenant_id="personal",
-            user_id="jake",
-            actor="user",
-            source_type="chat",
-            content="Codex user prompt hook uses compact compiled context.",
-        )
-    )
+    seed_evidence(facade.engine, "personal", "jake", "Codex user prompt hook uses compact compiled context.")
 
     def _invoke(fac: Any, name: str, arguments: dict[str, Any], session_id: str | None = None, agent_id: str | None = None) -> dict[str, Any]:
         return fac.tools.prepare_context(
@@ -933,16 +920,9 @@ def test_tier1_f13_reembed_store_migrates_all_tables_via_unix_socket(
     engine = SqliteEngine(tmp_path / "store")
     old_vec = [1.0] + [0.0] * 4095
     try:
-        cid = engine.append_evidence(
-            Evidence(
-                tenant_id="personal",
-                user_id="jake",
-                actor="user",
-                source_type="chat",
-                content="Migrated evidence text for local 384-d embeddings.",
-                embedding=old_vec,
-                branch="main",
-            )
+        cid = seed_evidence(
+            engine, "personal", "jake", "Migrated evidence text for local 384-d embeddings.",
+            embedding=old_vec, branch="main",
         )
         aid = engine.upsert_assertion(
             Assertion(
@@ -1058,16 +1038,7 @@ def test_tier1_f13_reembed_store_dry_run_does_not_mutate_store(
     emb = _load_module(EMBEDDING_SERVICE_PATH, "_e2e_emb_f13_2")
     engine = SqliteEngine(tmp_path / "store")
     try:
-        cid = engine.append_evidence(
-            Evidence(
-                tenant_id="personal",
-                user_id="jake",
-                actor="user",
-                source_type="chat",
-                content="Dry run check",
-                embedding=[1.0, 0.0, 0.0, 0.0],
-            )
-        )
+        cid = seed_evidence(engine, "personal", "jake", "Dry run check", embedding=[1.0, 0.0, 0.0, 0.0])
         backend = emb.DeterministicTestBackend("BAAI/bge-small-en-v1.5", 384)
         dry = emb.reembed_store(
             engine,
@@ -1217,15 +1188,10 @@ def test_tier1_f13_post_migration_recall_retrieves_via_local_unix_socket(
     store_dir = tmp_path / "store"
     seed_engine = SqliteEngine(store_dir)
     try:
-        cid = seed_engine.append_evidence(
-            Evidence(
-                tenant_id="personal",
-                user_id="jake",
-                actor="user",
-                source_type="chat",
-                content="Migrated PostgreSQL advisory lock note for zero-egress semantic retrieval.",
-                embedding=[1.0] + [0.0] * 4095,
-            )
+        cid = seed_evidence(
+            seed_engine, "personal", "jake",
+            "Migrated PostgreSQL advisory lock note for zero-egress semantic retrieval.",
+            embedding=[1.0] + [0.0] * 4095,
         )
     finally:
         close_engine_safely(seed_engine)
@@ -1312,16 +1278,7 @@ def test_tier2_f13_reembed_store_without_confirm_or_dry_run_fails_closed(
     emb = _load_module(EMBEDDING_SERVICE_PATH, "_e2e_emb_f13_t2_1")
     engine = SqliteEngine(tmp_path / "store")
     try:
-        cid = engine.append_evidence(
-            Evidence(
-                tenant_id="personal",
-                user_id="jake",
-                actor="user",
-                source_type="chat",
-                content="Untouched vector",
-                embedding=[1.0, 0.0, 0.0, 0.0],
-            )
-        )
+        cid = seed_evidence(engine, "personal", "jake", "Untouched vector", embedding=[1.0, 0.0, 0.0, 0.0])
         backend = emb.DeterministicTestBackend("BAAI/bge-small-en-v1.5", 384)
         with pytest.raises(ValueError, match="confirm_reembed"):
             emb.reembed_store(engine, "personal", backend, model="BAAI/bge-small-en-v1.5", dims=384)
@@ -1383,7 +1340,7 @@ def test_tier2_f13_missing_or_corrupt_store_rejected_without_partial_backups(
         corrupt_dir = tmp_path / "corrupt_store"
         corrupt_dir.mkdir()
         (corrupt_dir / "personal.db").write_text("this is not a sqlite database\n", encoding="utf-8")
-        with pytest.raises(Exception):
+        with pytest.raises(RuntimeError, match="sqlite store failed to open cleanly"):
             emb._main(
                 [
                     "reembed",
@@ -1411,16 +1368,7 @@ def test_tier2_f13_reembed_phase1_failure_or_dim_mismatch_aborts_atomically(
     emb = _load_module(EMBEDDING_SERVICE_PATH, "_e2e_emb_f13_t2_4")
     engine = SqliteEngine(tmp_path / "store")
     try:
-        cid = engine.append_evidence(
-            Evidence(
-                tenant_id="personal",
-                user_id="jake",
-                actor="user",
-                source_type="chat",
-                content="Atomic abort check",
-                embedding=[0.5, 0.5, 0.5, 0.5],
-            )
-        )
+        cid = seed_evidence(engine, "personal", "jake", "Atomic abort check", embedding=[0.5, 0.5, 0.5, 0.5])
 
         class _WrongDimProvider:
             def embed_many(self, texts: list[str]) -> list[list[float]]:
@@ -1519,14 +1467,8 @@ def test_tier3_r4_f11_f12_multi_host_recall_sock_backed_by_live_embedding_sock(
         adapters=RetrievalAdapters(embedding=scoped, reranker=DeterministicReranker()),
     )
     try:
-        cid = engine.append_evidence(
-            Evidence(
-                tenant_id="personal",
-                user_id="jake",
-                actor="user",
-                source_type="chat",
-                content="Shared local MPS socket embedding serves all three hosts cleanly.",
-            )
+        cid = seed_evidence(
+            engine, "personal", "jake", "Shared local MPS socket embedding serves all three hosts cleanly.",
         )
 
         def invoke_search(fac: Any, tool: str, arguments: dict[str, Any], session_id: str | None = None, agent_id: str | None = None) -> dict[str, Any]:
@@ -1586,15 +1528,9 @@ def test_tier3_r4_f11_f13_host_config_reembed_install_and_live_socket_retrieval(
     store_dir = host_cfg["root"] / "codex-memory"
     seed_eng = SqliteEngine(store_dir)
     try:
-        cid = seed_eng.append_evidence(
-            Evidence(
-                tenant_id="personal",
-                user_id="jake",
-                actor="user",
-                source_type="chat",
-                content="End-to-end migrated host memory retrieved over local socket.",
-                embedding=[1.0] + [0.0] * 4095,
-            )
+        cid = seed_evidence(
+            seed_eng, "personal", "jake", "End-to-end migrated host memory retrieved over local socket.",
+            embedding=[1.0] + [0.0] * 4095,
         )
     finally:
         close_engine_safely(seed_eng)

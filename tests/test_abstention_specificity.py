@@ -1,22 +1,13 @@
 from __future__ import annotations
 
 from mnemosyne.engine import LocalMemoryEngine
-from mnemosyne.models import Evidence, Hit
+from mnemosyne.models import Hit
 from mnemosyne.retrieval import query_support
+from tests.records import sample_hit, seed_evidence
 
 
 def _make_hit(id: str, text: str, score: float = 1.0, metadata: dict | None = None) -> Hit:
-    return Hit(
-        id=id,
-        kind="evidence",
-        tenant_id="test-tenant",
-        branch="main",
-        text=text,
-        score=score,
-        channel="lexical",
-        trust_tier=0,
-        metadata=metadata or {},
-    )
+    return sample_hit(id, text, score, tenant_id="test-tenant", trust_tier=0, metadata=metadata or {})
 
 
 def test_proper_noun_absence_caps_support_and_abstains() -> None:
@@ -35,16 +26,9 @@ def test_proper_noun_absence_caps_support_and_abstains() -> None:
     # End-to-end engine verification: absence of proper noun Lakemoor triggers abstention
     engine = LocalMemoryEngine()
     try:
-        engine.append_evidence(
-            Evidence(
-                tenant_id="t1",
-                branch="main",
-                user_id="u",
-                actor="user",
-                source_type="conversation",
-                content="I stayed at the Kestrel Inn in Port Halden during my vacation.",
-                metadata={},
-            )
+        seed_evidence(
+            engine, "t1", "u", "I stayed at the Kestrel Inn in Port Halden during my vacation.",
+            branch="main", source_type="conversation", metadata={},
         )
         res = engine.retrieve(query, tenant_id="t1", record_access=False)
         assert res.abstained is True
@@ -66,16 +50,9 @@ def test_proper_noun_present_allows_full_support() -> None:
 
     engine = LocalMemoryEngine()
     try:
-        engine.append_evidence(
-            Evidence(
-                tenant_id="t1",
-                branch="main",
-                user_id="u",
-                actor="user",
-                source_type="conversation",
-                content="I stayed at the Wren Lodge in Lakemoor during my coastal vacation.",
-                metadata={},
-            )
+        seed_evidence(
+            engine, "t1", "u", "I stayed at the Wren Lodge in Lakemoor during my coastal vacation.",
+            branch="main", source_type="conversation", metadata={},
         )
         res = engine.retrieve(query, tenant_id="t1", record_access=False)
         assert res.abstained is False

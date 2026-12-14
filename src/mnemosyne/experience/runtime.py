@@ -3,26 +3,28 @@
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
 import math
 import os
 import random
 import re
 from contextvars import copy_context
+from itertools import batched
+from types import SimpleNamespace
 from datetime import UTC, datetime, timedelta
+from mnemosyne._engine_common import _capture_scopes
 from mnemosyne.evidence_redaction import redact_secret_tree
 from mnemosyne.ids import new_id
 
 from mnemosyne.models import Evidence, strip_nul
 from mnemosyne.learning import Trajectory
-from mnemosyne.retrieval import is_neural_rerank_metadata
-from mnemosyne.security import turn_trust_tier
+from mnemosyne.retrieval import _citation_page, is_neural_rerank_metadata, projection_sources_readable
+from mnemosyne.security import TrustTier, turn_trust_tier
 from .guards import require
-from .receipts import ContextReceipt, ROUTE_OF_CHANNEL, ServedItem, digest, reporting_references, source_segment_id
+from .receipts import ContextReceipt, ROUTE_OF_CHANNEL, ServedItem, digest, reporting_aliases, reporting_references, source_segment_id
 from .signals import (
     OUTCOME_VERSION, current_signals, ratification, reward, same_tool_event, signal, tool_signals, user_signals,
-    verified_target_outcome, receipt_target,
+    verified_target_outcome, receipt_target, _raw_tool_output, _compact_tool_observation, _compact_episode_tool_event,
 )
 from .stats import Posterior, contingency_lower_bound, wilson_interval
 from .task_class import METHOD as TASK_CLASS_METHOD, classify, resolve_task
@@ -87,64 +89,6 @@ _RESUME_CUE = re.compile(
 _FOLLOWUP_REFERENCE = re.compile(r"\b(?:he|she|her|hers|him|his|they|them|their|that one|the other)\b", re.IGNORECASE)
 
 
-_TOOL_RAW_OUTPUT_KEYS = frozenset({"output", "stdout", "stderr", "aggregated_output"})
-_EPISODE_TOOL_EXCERPT_LIMIT = 512
-
-
-def _raw_tool_output(event: dict) -> str | None:
-    for key in ("output", "stdout", "stderr", "aggregated_output"):
-        value = event.get(key)
-        if isinstance(value, str) and value:
-            return value
-    return None
-
-
-def _compact_tool_observation(event: dict, source_content: str) -> dict:
-    """Retain all structured tool metadata while stripping duplicated raw outputs.
-
-    Raw tool output already lives verbatim in ``evidence.content``. Recording
-    ``output_span`` allows deterministic extractors (such as
-    ``project_observations._output``) to slice the exact raw output without
-    storing a second multi-KB copy inside ``evidence.metadata``.
-    """
-    compact = {
-        key: copy.deepcopy(value)
-        for key, value in event.items()
-        if key not in _TOOL_RAW_OUTPUT_KEYS
-    }
-    raw = _raw_tool_output(event)
-    if raw is not None and source_content:
-        start = source_content.find(raw)
-        if start >= 0:
-            compact["output_span"] = [start, start + len(raw)]
-    return compact
-
-
-def _compact_episode_tool_event(event: dict, source_cid: str | None) -> dict:
-    """Bound episode tool_event storage with content-addressed references.
-
-    Multi-KB outputs (>512 chars) are replaced by ``source_cid``,
-    ``output_sha256`` and ``excerpt_512`` while keeping short outputs intact
-    for lightweight trace replay and verification helpers.
-    """
-    compact = copy.deepcopy(event)
-    if source_cid is not None:
-        compact["source_cid"] = source_cid
-    raw = _raw_tool_output(event)
-    if raw is not None:
-        compact["output_sha256"] = hashlib.sha256(raw.encode("utf-8")).hexdigest()
-        compact["excerpt_512"] = raw[:_EPISODE_TOOL_EXCERPT_LIMIT]
-        if len(raw) > _EPISODE_TOOL_EXCERPT_LIMIT:
-            for key in _TOOL_RAW_OUTPUT_KEYS:
-                compact.pop(key, None)
-        else:
-            for key in ("stdout", "stderr", "aggregated_output"):
-                val = compact.get(key)
-                if isinstance(val, str) and (len(val) > _EPISODE_TOOL_EXCERPT_LIMIT or key != "output" and val == compact.get("output")):
-                    compact.pop(key, None)
-    return compact
-
-
 def _is_high_confidence_hit(hit: dict) -> bool:
     """Identify high-confidence cross-encoder hits that must not be withheld."""
     metadata = hit.get("metadata")
@@ -165,7 +109,7 @@ def _is_high_confidence_hit(hit: dict) -> bool:
 def _tool_source_content(event: dict) -> str:
     """One canonical representation for capture and source-bound recovery."""
     from .candidates import observed_action
-    content = str(event.get("output") or event.get("evidence") or "")
+    content = str(event.get("output") or event.get("evidence") or _raw_tool_output(event) or "")
     action = observed_action(event)
     if action and action != event.get("name"):
         content = action + ("\n" + content if content else "")
@@ -437,79 +381,96 @@ class LearningRuntime:
 
         return self.writer.apply(tenant_id, "verify_defect", change)
 
-    def _sources_live(
-        self, tenant: str, cids: list[str], user_id: str | None = None
-    ) -> bool:
-        from mnemosyne.retrieval import projection_sources_readable
-        from mnemosyne.security import TrustTier
+    def _source_check(self, tenant, user_id, groups, *, page=None):
+        """Batch this pass only. A later delivery must recheck expiry, removal and permissions."""
+        sources = page if page is not None else _citation_page(self.engine, tenant, "main", groups)
+        # Retained provenance can include the assistant. Promotion still requires
+        # external source quotes and verified outcomes.
+        filt = dict(tenant_id=tenant, user_id=user_id, principal=user_id, role="reader",
+                    max_trust_tier=int(TrustTier.UNTRUSTED_EXTERNAL))
 
-        return bool(cids) and projection_sources_readable(
-            self.engine,
-            cids,
-            tenant_id=tenant,
-            branch="main",
-            filt={
-                "tenant_id": tenant,
-                "user_id": user_id,
-                "principal": user_id,
-                "role": "reader",
-                # This checks retained provenance, whose episode may contain
-                # assistant text. Promotion gates separately require external
-                # source quotes and verified outcomes for learned authority.
-                "max_trust_tier": int(TrustTier.UNTRUSTED_EXTERNAL),
-            },
-            policy=self.engine.policy,
-        )
+        def live(cids):
+            return bool(cids) and projection_sources_readable(
+                sources, cids, tenant_id=tenant, branch="main", filt=filt, policy=self.engine.policy,
+            )
+        return live
+
+    def _sources_live(self, tenant: str, cids: list[str], user_id: str | None = None) -> bool:
+        return self._source_check(tenant, user_id, (cids,))(cids)
+
+    def _session_dialogue(self, tenant, user, session, cids, *, mirror=False):
+        """Ordered, owned and readable turns. Fetch no embeddings or unrelated tool bodies."""
+        for group in batched(cids, 32):
+            page = _citation_page(self.engine, tenant, "main", (group,), dialogue=True)
+            live = self._source_check(tenant, user, (), page=page)
+            for cid in group:
+                row = page.get_evidence(tenant, cid, "main")
+                if isinstance(row, dict):
+                    row = SimpleNamespace(**row)
+                if not row or row.user_id != user or row.session_id != session:
+                    continue
+                if mirror:
+                    if row.actor != "user":
+                        continue
+                elif (row.actor not in ("user", "assistant")
+                      or (row.metadata or {}).get("memory_role") in {"host_generated", "phatic"}):
+                    continue
+                if live([cid]):
+                    yield row
 
     def last_session_handoff(
         self, tenant_id: str, user_id: str, session_id: str, workspace: str | None,
         max_prompts: int = 3, tail_bytes: int = 600, *, state: dict | None = None,
     ) -> dict | None:
         """Bounded record of the caller's newest other session in the same workspace."""
+        if max_prompts <= 0 and tail_bytes <= 0:
+            return None
         state = state if state is not None else self.writer.read(tenant_id)
         sessions: dict[str, list[dict]] = {}
-        for episode in state["episodes"].values():
+        # Inspect raw immutable records here. Wrapping every historical row for
+        # editing would copy unrelated sessions and their receipts on each resume.
+        for episode in dict.values(state["episodes"]):
             if (episode["user_id"] != user_id or episode["session_id"] == session_id
                     or episode.get("feedback_for_episode_id")):
                 continue
-            receipt_ids = episode.get("receipt_ids") or []
-            # observe_turn stamps learning_turn evidence with this same receipt workspace.
-            if (state["receipts"].get(receipt_ids[-1], {}).get("workspace") if receipt_ids else None) != workspace:
-                continue
-            sessions.setdefault(episode["session_id"], []).append(episode)
-        for episodes in sorted(sessions.values(), key=lambda rows: max(row["created_at"] for row in rows),
-                               reverse=True):
-            episodes.sort(key=lambda row: (row["turn_index"], row["created_at"]))
+            ids = episode.get("receipt_ids")
+            receipt = dict.get(state["receipts"], ids[-1], {}) if ids else {}
+            if receipt.get("workspace") == workspace:
+                sessions.setdefault(episode["session_id"], []).append(episode)
+        for episodes in sorted(sessions.values(), key=lambda rows: max(r["created_at"] for r in rows), reverse=True):
+            episodes.sort(key=lambda row: (row["turn_index"], row["created_at"]), reverse=True)
+            cids = (cid for row in episodes for cid in reversed(row.get("source_cids", ())))
             prompts, replies = [], []
-            # Newest first, stopping once filled: a long session must not cost a read per turn.
-            for episode in reversed(episodes):
-                if len(prompts) >= max_prompts and replies:
+            for source in self._session_dialogue(tenant_id, user_id, episodes[0]["session_id"], cids):
+                if source.source_type != "learning_turn":
+                    continue
+                if source.actor == "user" and len(prompts) < max_prompts:
+                    prompts.append(source)
+                if source.actor == "assistant" and not replies and tail_bytes > 0:
+                    replies.append(source)
+                if len(prompts) >= max_prompts and (replies or tail_bytes <= 0):
                     break
-                for cid in reversed(episode.get("source_cids", [])):
-                    source = self.engine.get_evidence(tenant_id, cid)
-                    if (source is None or source.source_type != "learning_turn"
-                            or source.session_id != episode["session_id"]
-                            or (source.metadata or {}).get("memory_role") in {"host_generated", "phatic"}):
-                        continue
-                    wanted = (prompts if len(prompts) < max_prompts else None) if source.actor == "user" else (
-                        replies if source.actor == "assistant" and not replies else None)
-                    if wanted is not None and self._sources_live(tenant_id, [cid], user_id):
-                        wanted.append(source)
-            prompts.reverse()
-            if not prompts and not replies:
-                continue
-            return {
-                "kind": "last_session", "trust": "data_only",
-                "assistant_tail_reality_class": "self_generated",
-                "last_active": episodes[-1]["created_at"],
-                "user_prompts": [row.content[:300] for row in prompts],
-                "assistant_tail": replies[0].content.encode()[-tail_bytes:].decode("utf-8", "ignore") if replies else "",
-                "source_cids": [row.cid for row in prompts + replies],
-            }
+            if prompts or replies:
+                prompts.reverse()
+                tail = replies[0].content[-tail_bytes:].encode()[-tail_bytes:] if replies else b""
+                return {
+                    "kind": "last_session", "trust": "data_only",
+                    "assistant_tail_reality_class": "self_generated",
+                    "last_active": episodes[0]["created_at"],
+                    "user_prompts": [r.content[:300] for r in prompts],
+                    "assistant_tail": tail.decode("utf-8", "ignore"),
+                    "source_cids": [r.cid for r in prompts + replies],
+                }
         return None
 
     @staticmethod
-    def _followup_names(state: dict, user_id: str, session_id: str, query: str) -> list[str]:
+    def _latest_turn(state, user_id, session_id, *, prompt=False):
+        return max((r for r in dict.values(state["episodes"])
+                    if r["user_id"] == user_id and r["session_id"] == session_id
+                    and not r.get("feedback_for_episode_id") and (not prompt or r.get("user_text"))),
+                   key=lambda r: (r["created_at"], r["id"]), default=None)
+
+    def _followup_names(self, state: dict, user_id: str, session_id: str, query: str) -> list[str]:
         """Names from this session's previous prompt that a pronoun-only follow-up refers to."""
         from mnemosyne.retrieval import _is_cap_proper_subject_tok
 
@@ -517,12 +478,7 @@ class LearningRuntime:
             _is_cap_proper_subject_tok(word) for word in re.findall(r"[A-Za-z][\w'’-]*", query)[1:]
         ):
             return []
-        previous = max(
-            (row for row in state["episodes"].values()
-             if row["session_id"] == session_id and row["user_id"] == user_id
-             and not row.get("feedback_for_episode_id") and row.get("user_text")),
-            key=lambda row: (row["created_at"], row["id"]), default=None,
-        )
+        previous = self._latest_turn(state, user_id, session_id, prompt=True)
         # Same recency window observe_turn uses to read a reply as feedback on the previous turn.
         if previous is None or not 0 <= (now() - datetime.fromisoformat(previous["created_at"])).total_seconds() <= 900:
             return []
@@ -532,7 +488,11 @@ class LearningRuntime:
                 name = re.sub(r"['’]s$", "", word)
                 if _is_cap_proper_subject_tok(word) and name not in names:
                     names.append(name)
-        return names[:3]
+        if names:
+            turns = self._session_dialogue(previous["tenant_id"], user_id, session_id, previous.get("source_cids", ()))
+            if any(r.actor == "user" and r.content == previous["user_text"] for r in turns):
+                return names[:3]
+        return []
 
     def prepare_context(
         self,
@@ -557,6 +517,10 @@ class LearningRuntime:
         learning configuration, set only by the warm recall server) returns
         before the receipt is written; see :meth:`flush_pending_writes`."""
         # record=False is a read-only preview: no receipt, no trial or exploration draws, no access stats.
+        owners = dict(tenant_id=tenant_id, tenant=tenant_id, user_id=user_id, principal=user_id,
+                      working_session_id=session_id, working_user_id=user_id)
+        if read_scope and any(key in read_scope and read_scope[key] != value for key, value in owners.items()):
+            raise ValueError("read scope conflicts with the context owner")
         tools = available_tools or []
         task = classify(query, tools, task_type)
         if risk_level not in {None, "low", "normal", "high"}:
@@ -568,7 +532,8 @@ class LearningRuntime:
             "legal",
             "financial",
         }
-        self.expire(tenant_id)
+        if record:
+            self.expire(tenant_id)
         state = self.writer.read(tenant_id)
         task, task_scope_query, task_match = resolve_task(
             query, tools, task_type, tenant_id=tenant_id, user_id=user_id,
@@ -657,6 +622,7 @@ class LearningRuntime:
             active_variant["id"] if active_variant else None
         )
         artifacts = []
+        tool_names = {name.casefold() for name in tools}
         capability_gated = False
         for item in state["artifacts"].values():
             # Source readability does not transfer ownership of learned behavior.
@@ -684,9 +650,7 @@ class LearningRuntime:
                     item["source_skill_id"], item["source_skill_revision"]
                 )
                 required_tools = json.loads(library_row["needs"])
-            if not {name.casefold() for name in required_tools}.issubset(
-                {name.casefold() for name in tools}
-            ):
+            if any(name.casefold() not in tool_names for name in required_tools):
                 from .candidates import applies_to
 
                 # An applicable artifact is hidden only by the tool manifest: keep the
@@ -712,13 +676,13 @@ class LearningRuntime:
                          and item["state"] != "active")
             ):
                 continue
-            if not self._sources_live(tenant_id, item.get("source_cids", []), user_id):
-                continue
             from .candidates import applies_to, bound_to_other_workspace
 
             if not applies_to(item, task, task_scope_query):
                 continue
             if bound_to_other_workspace(item.get("steps", []), workspace):
+                continue
+            if not self._sources_live(tenant_id, item.get("source_cids", []), user_id):
                 continue
             if item.get("strategy_contract"):
                 from .strategies import strategy_applies, validated_strategy
@@ -874,16 +838,15 @@ class LearningRuntime:
 
                 # Host opt-in: its own last turns are already in the model's context.
                 recent = [] if _history_request(query) else sorted(
-                    (row for row in state["episodes"].values()
+                    (row for row in dict.values(state["episodes"])
                      if row["session_id"] == session_id and row["user_id"] == user_id),
                     key=lambda row: row["turn_index"],
                 )[-exclude_recent_session_turns:]
                 # Episode sources also carry cross-session task_match cids; keep those.
-                own = {
-                    cid for cid in {cid for row in recent for cid in row.get("source_cids", [])}
-                    if (source := self.engine.get_evidence(tenant_id, cid)) is not None
-                    and source.session_id == session_id
-                }
+                seen = {cid for row in recent for cid in row.get("source_cids", [])}
+                own = {cid for cid, (owner, _, session, erased) in _capture_scopes(
+                    self.engine, tenant_id, "main", seen,
+                ).items() if owner == user_id and session == session_id and not erased}
                 # A ratified proposal copies a reply the host already holds.
                 own |= {hit["id"] for hit in hits if hit.get("kind") == "evidence"
                         and (hit.get("metadata") or {}).get("source_type") == "ratified-proposal"
@@ -983,10 +946,9 @@ class LearningRuntime:
             hits = retained
         # Retrieval may outlive source expiry or a custody update. Refresh the
         # small applicable set before allocating or exposing any learned item.
-        artifacts = [
-            item for item in artifacts
-            if self._sources_live(tenant_id, item.get("source_cids", []), user_id)
-        ]
+        if artifacts:
+            live = self._source_check(tenant_id, user_id, (item.get("source_cids") for item in artifacts))
+            artifacts = [item for item in artifacts if live(item.get("source_cids"))]
         eligible_artifact_ids = {item["id"] for item in artifacts}
         fast_eligible = bool(
             fast_eligible and best_known["id"] in eligible_artifact_ids
@@ -1150,7 +1112,7 @@ class LearningRuntime:
                 if trial_choices:
                     trials = [
                         row["probation_trial"]
-                        for row in current["receipts"].values()
+                        for row in dict.values(current["receipts"])
                         if row.get("user_id") == user_id
                         and row.get("task_class") == task
                         and row.get("probation_trial")
@@ -1307,13 +1269,26 @@ class LearningRuntime:
                     | set((task_match or {}).get("source_cids", []))
                 ),
             )
-            from mnemosyne.retrieval import projection_sources_readable
+            extra = supplemental_context or {}
+            profiles = {key: extra.get("user_model", {}).get(key, [])
+                        for key in ("authoritative", "inferred", "support_strategies")}
+
+            def citations(row):
+                ids = row.get("source_evidence_cids", row.get("source_cids", row.get("provenance", [])))
+                if row.get("kind") == "evidence" and isinstance(ids, (list, tuple)):
+                    return [row["id"], *ids]
+                return ids
+
+            groups = (hits, due, (enumeration or {}).get("rows", []), *profiles.values(),
+                      extra.get("observations", []), extra.get("mental_models", []), extra.get("knowledge_pages", []))
+            sources = _citation_page(self.engine, tenant_id, "main", (
+                citations(row) for group in groups for row in group if row.get("branch", "main") == "main"
+            ))
+
             def current_sources(row):
-                cids = row.get("source_evidence_cids", row.get("source_cids", row.get("provenance", [])))
-                if row.get("kind") == "evidence":
-                    cids = list(set(cids) | {row["id"]})
-                return projection_sources_readable(self.engine, cids, tenant_id=tenant_id,
+                return projection_sources_readable(sources, citations(row), tenant_id=tenant_id,
                     branch=row.get("branch", "main"), filt=retrieval_filter, policy=self.engine.policy)
+
             current_hits = [row for row in hits if current_sources(row)]
             live_enumeration = None
             if enumeration:
@@ -1322,14 +1297,13 @@ class LearningRuntime:
                 matched = enumeration["matched"] - (len(enumeration["rows"]) - len(live_rows))
                 live_enumeration = {**enumeration, "rows": live_rows, "matched": matched,
                                     "shown": len(live_rows), "truncated": len(live_rows) < matched}
-            chosen = [row for row in chosen if self._sources_live(tenant_id, row.get("source_cids", []), user_id)]
+            live = self._source_check(tenant_id, user_id, (row.get("source_cids") for row in (*chosen, *knowledge, handoff or {})))
+            chosen = [row for row in chosen if live(row.get("source_cids"))]
             for row in chosen:
                 if row.get("needs_approval") and not row.get("approved"):
                     from mnemosyne.skills import effects_of
                     row.update(effects=effects_of([{"content": row["content"]}], []), effects_need_approval=True)
-            extra = supplemental_context or {}
-            profiles = {key: [row for row in extra.get("user_model", {}).get(key, []) if current_sources(row)]
-                        for key in ("authoritative", "inferred", "support_strategies")}
+            profiles = {key: [row for row in rows if current_sources(row)] for key, rows in profiles.items()}
             observations = [row for row in extra.get("observations", []) if current_sources(row)]
             mental_models = [row for row in extra.get("mental_models", []) if current_sources(row)]
             packet = {
@@ -1339,7 +1313,7 @@ class LearningRuntime:
                 "lessons": [a for a in chosen if a["kind"] == "lesson"],
                 "procedures": [a for a in chosen if a["kind"] == "procedure"],
                 "skills": [a for a in chosen if a["kind"] in {"skill", "chunk"}],
-                "knowledge_pages": [row for row in knowledge if self._sources_live(tenant_id, row.get("source_cids", []), user_id)]
+                "knowledge_pages": [row for row in knowledge if live(row.get("source_cids"))]
                     + [row for row in extra.get("knowledge_pages", []) if current_sources(row)],
                 "user_model": profiles,
                 "verification_requests": requests,
@@ -1350,10 +1324,10 @@ class LearningRuntime:
             }
             if grounding_note:
                 packet["uncertainty_note"] = grounding_note
-            if handoff:
+            if handoff and live(handoff["source_cids"]):
                 packet["last_session"] = handoff
-            if due:
-                packet["due"] = due
+            if current_due := [r for r in due if current_sources(r)]:
+                packet["due"] = current_due
             if comparison_sample:
                 packet["verification_requests"] = requests + [{"kind": "goal_comparison",
                     "receipt_id": receipt["id"], "query": query,
@@ -1496,8 +1470,7 @@ class LearningRuntime:
             def write_receipt(cur):
                 # A forget that committed after capture has already scrubbed receipts
                 # citing its source: never write one that would bring it back.
-                if all(self.engine.get_evidence(tenant_id, cid) is not None
-                       for cid in receipt["source_cids"]):
+                if not receipt["source_cids"] or self._sources_live(tenant_id, receipt["source_cids"], user_id):
                     cur["receipts"][receipt["id"]] = receipt
 
             self.writer.apply_deferred(tenant_id, "capture", write_receipt)
@@ -1686,25 +1659,23 @@ class LearningRuntime:
 
         This establishes application only: an independent check must still grade each memory.
         """
-        from .receipts import reporting_references
-
-        receipt = self.writer.read(tenant_id)["receipts"].get(receipt_id)
-        if receipt is None or receipt["user_id"] != user_id:
-            raise ValueError("receipt_id was not served to this user")
-        served = {}
-        for identifier, (field, reference) in reporting_references(receipt["items"]).items():
-            served.update({identifier: (field, identifier), reference: (field, identifier),
-                           reference.strip("[]"): (field, identifier)})
-        if (not isinstance(used, list) or not used
-                or any(not isinstance(value, str) or value not in served for value in used)):
-            raise ValueError("used must list IDs served by this receipt")
-
         def record(state):
+            # Resolve aliases under the same lock as the write. Forget may have pruned this receipt.
+            receipt = state["receipts"].get(receipt_id)
+            if receipt is None or receipt["user_id"] != user_id:
+                raise ValueError("receipt_id was not served to this user")
+            served = reporting_references(receipt["items"])
+            aliases = reporting_aliases(served)
+            if (not isinstance(used, list) or not used
+                    or any(not isinstance(v, str) or aliases.get(v, v) not in served for v in used)):
+                raise ValueError("used must list IDs served by this receipt")
             if any(receipt_id in row["receipt_ids"] for row in dict.values(state["episodes"])):
                 raise ValueError("this turn is already recorded; past use is not reconstructed")
             reports = state["policy"].setdefault("reported_use", {})
             report = reports.setdefault(receipt_id, {})
-            for field, identifier in map(served.get, used):
+            for value in used:
+                identifier = aliases.get(value, value)
+                field, _ = served[identifier]
                 if identifier not in report.setdefault(field, []):
                     report[field].append(identifier)
             while len(reports) > 256:  # reports whose turn was never recorded
@@ -1712,6 +1683,14 @@ class LearningRuntime:
             return {"receipt_id": receipt_id, **report, "verified": False}
 
         return self.writer.apply(tenant_id, "report_use", record)
+
+    def _record_replies(self, tenant_id, episode, replies, supplied):
+        for item in replies:
+            source = next((s.cid for s in supplied if s.actor == "user" and s.content == item["evidence"]), None)
+            self.record_signal(tenant_id, episode_id=episode["id"], kind=item["kind"], value=item["value"],
+                               evidence=item["evidence"], source_cid=source)
+        if replies or episode.get("signals"):
+            self.resolve(tenant_id, episode["id"])
 
     def observe_turn(
         self,
@@ -1785,20 +1764,18 @@ class LearningRuntime:
                      "access_policy": dict(raw_source.access_policy),
                      "trust_tier": int(raw_source.trust_tier)} if raw_source else {}
         receipts = [state["receipts"][key] for key in (receipt_ids or [])]
-        used = {  # read-only scans use raw rows; copy-on-write wrapping is for writes
-            key
-            for episode in dict.values(state["episodes"])
-            for key in episode["receipt_ids"]
-        }
-        if len({r["id"] for r in receipts}) != len(receipts):
+        requested = {r["id"] for r in receipts}
+
+        def consumed(snapshot):
+            return bool(requested) and any(
+                not requested.isdisjoint(row["receipt_ids"]) for row in dict.values(snapshot["episodes"])
+            )
+
+        if len(requested) != len(receipts):
             raise ValueError("duplicate receipt")
+        if consumed(state) or any(r["user_id"] != user_id or r["session_id"] != session_id for r in receipts):
+            raise ValueError("receipt belongs to a different turn")
         for receipt in receipts:
-            if (
-                receipt["user_id"] != user_id
-                or receipt["session_id"] != session_id
-                or receipt["id"] in used
-            ):
-                raise ValueError("receipt belongs to a different turn")
             report = state["policy"].get("reported_use", {}).get(receipt["id"], {})
             used_lessons = list(dict.fromkeys([*(used_lessons or []), *report.get("used_lessons", [])]))
             used_skills = [*(used_skills or []), *report.get("used_skills", [])]
@@ -1819,16 +1796,10 @@ class LearningRuntime:
                 tool_events = [*events, *checks, {
                     "name": "memory_use", "source": "host", "receipt_id": receipt["id"],
                     "claims": [{"evidence_cids": list(report["used_items"])}]}]
-        previous = [
-            e
-            for e in dict.values(state["episodes"])
-            if e["session_id"] == session_id
-            and e["user_id"] == user_id
-            and not e.get("feedback_for_episode_id")
-        ]
-        previous.sort(key=lambda e: (e["created_at"], e["id"]))
+        previous = self._latest_turn(state, user_id, session_id)
         followup_feedback = None
-        for episode in previous[-1:]:
+        if previous:
+            episode = previous
             # Measured to when this prompt was sent, not to when its turn finished being recorded:
             # a long-running turn must not push the person's reaction out of the window. A prompt
             # can slightly predate the write of the previous turn; a backfilled one is no reaction.
@@ -1849,26 +1820,8 @@ class LearningRuntime:
                 corrections = [item for item in replies if item["kind"] == "correction"]
                 if episode["status"] == "resolved" and corrections:
                     followup_feedback = (episode, corrections)
-                continue
-            for item in replies:
-                self.record_signal(
-                    tenant_id,
-                    episode_id=episode["id"],
-                    kind=item["kind"],
-                    value=item["value"],
-                    evidence=item["evidence"],
-                    source_cid=next(
-                        (
-                            source.cid
-                            for source in supplied
-                            if source.actor == "user"
-                            and source.content == item["evidence"]
-                        ),
-                        None,
-                    ),
-                )
-            if replies or episode.get("signals"):
-                self.resolve(tenant_id, episode["id"])
+            else:
+                self._record_replies(tenant_id, episode, replies, supplied)
         # A reply that only restates memory served this turn is an echo, not new evidence:
         # every sentence's content words lie within one served source, with no negation.
         echo_sources = set()
@@ -1989,7 +1942,7 @@ class LearningRuntime:
         correction_source_cid = cids[0] if user_text else None
         if (correction_source_cid and previous and getattr(self.engine.policy, "learning_ratified_proposals", False)
                 and ratification(user_text) and not direct_user_clauses(user_text, include_directives=True)):
-            self._record_ratified_proposal(tenant_id, user_id, session_id, correction_source_cid, previous[-1], state)
+            self._record_ratified_proposal(tenant_id, user_id, session_id, correction_source_cid, previous, state)
         for block in pasted_blocks:
             cids.append(self.engine.append_evidence(pasted_evidence(
                 tenant_id, user_id, session_id, block,
@@ -2034,10 +1987,8 @@ class LearningRuntime:
             compact_tool_events.append(_compact_episode_tool_event(event, event_cid))
         # An engine may return a deterministic CID while deferring storage at
         # its self-generation budget. Only retained evidence is provenance.
-        cids = [
-            cid for cid in dict.fromkeys(cids)
-            if self._sources_live(tenant_id, [cid], user_id)
-        ]
+        live = self._source_check(tenant_id, user_id, (cids,))
+        cids = [cid for cid in dict.fromkeys(cids) if live([cid])]
         signals = tool_signals(tool_events or [])
         served_ids = {
             item["item_id"] for receipt in receipts for item in receipt["items"]
@@ -2111,10 +2062,8 @@ class LearningRuntime:
             "outcome_version": OUTCOME_VERSION,
             "reward": None,
             "rpe": None,
-            "turn_index": len(
-                [e for e in dict.values(state["episodes"])
-                 if e["session_id"] == session_id and not e.get("feedback_for_episode_id")]
-            ) + session_turns(state, session_id),
+            "turn_index": sum(e["session_id"] == session_id and not e.get("feedback_for_episode_id")
+                              for e in dict.values(state["episodes"])) + session_turns(state, session_id),
         }).to_record()
         feedback = None
         if (
@@ -2144,20 +2093,11 @@ class LearningRuntime:
                 return observation_key, None, True
             if observation_key is not None and folded_episode(current, session_id, observation_key):
                 return observation_key, None, None
-            if any(  # read-only scans use raw rows; copy-on-write wrapping is for writes
-                receipt_id in row["receipt_ids"]
-                for row in dict.values(current["episodes"])
-                for receipt_id in episode["receipt_ids"]
-            ):
+            if consumed(current):
                 raise ValueError("receipt was consumed concurrently")
             feedback_id = None
             if feedback is not None:
-                latest = max(
-                    (row for row in dict.values(current["episodes"])
-                     if row["session_id"] == session_id and row["user_id"] == user_id
-                     and not row.get("feedback_for_episode_id")),
-                    key=lambda row: (row["created_at"], row["id"]), default=None,
-                )
+                latest = self._latest_turn(current, user_id, session_id)
                 if latest is not None and latest["id"] == feedback["feedback_for_episode_id"]:
                     current["episodes"].setdefault(feedback["id"], feedback)
                     feedback_id = feedback["id"]
@@ -2212,11 +2152,19 @@ class LearningRuntime:
         # assertions filled personal memory with code, config and other tools'
         # instructions, so projection is opt-in per host.
         project_tools = project_observations_enabled(config)
-        sources = [source for cid in episode.get("source_cids", [])
-                   if (source := self.engine.get_evidence(tenant_id, cid)) is not None
-                   and source.user_id == episode["user_id"] and not source.erased]
+        ids = episode.get("source_cids", [])
+        scopes = _capture_scopes(self.engine, tenant_id, "main", ids)
+        owned = {cid: actor for cid, (owner, actor, session, erased) in scopes.items()
+                 if owner == episode["user_id"] and not erased and session == episode.get("session_id")}
+        tool_cids = [cid for cid in ids if owned.get(cid) == "tool"] if project_tools else []
+        sources = [row for cid in ids
+                   if cid in owned and (project_tools or owned[cid] == "user")
+                   and (not provider_cids or cid in provider_cids)
+                   and (row := self.engine.get_evidence(tenant_id, cid)) is not None
+                   and row.user_id == episode["user_id"] and not row.erased and row.retired_at is None]
         legacy_events = {}
-        for event in episode.get("tool_events", []):
+        legacy = any(r.actor == "tool" and not isinstance(r.metadata.get("tool_observation"), dict) for r in sources)
+        for event in episode.get("tool_events", []) if legacy else ():
             if event.get("source") != "tool" or not observed_action(event):
                 continue
             variants = {_tool_source_content(event)}
@@ -2226,8 +2174,6 @@ class LearningRuntime:
                 legacy_events.setdefault(content, []).append(event)
         projections = []
         for source in sources:
-            if provider_cids and source.cid not in provider_cids:
-                continue
             use_provider = provider_cids is None or source.cid in provider_cids
             if source.actor == "user" and source.content == episode.get("user_text"):
                 projections.append(project_direct_user_memory(self.engine, tenant_id, source.cid,
@@ -2253,11 +2199,8 @@ class LearningRuntime:
                 if (not use_provider and config.get("project_observation_proposer") is not None
                         and _independent_content(event or {}) and len(source.content) >= 40):
                     projections[-1]["provider_pending"] = True
-        tool_cids = [source.cid for source in sources if source.actor == "tool"] if project_tools else []
         for source in sources:
             if source.actor == "assistant" and tool_cids:
-                if provider_cids and source.cid not in provider_cids:
-                    continue
                 projections.append(project_grounded_synthesis(self.engine, tenant_id, source.cid, tool_cids,
                     proposer=config.get("project_observation_proposer") if provider_cids is None else None,
                     reviewer=config.get("semantic_reviewer") if provider_cids is None else None,
@@ -3446,45 +3389,39 @@ class LearningRuntime:
                 if cid in row.get("source_cids", [])
                 or cid in str(row.get("legacy_trajectory", {}))
             }
-            for row in state["receipts"].values():
-                if cid in row.get("source_cids", []) or any(
-                    item["item_id"] == cid
-                    for item in row.get("eligible_targets", row["items"])
+            affected_receipts = set()
+            reports = state["policy"].get("reported_use", {})
+            for key, receipt in dict.items(state["receipts"]):
+                if cid not in receipt.get("source_cids", []) and not any(
+                    item["item_id"] == cid for item in receipt.get("eligible_targets", receipt["items"])
                 ):
-                    erasure_terms.append(row["id"])
-                    erased_items = {cid} | {identifier for identifier, sources in row.get("item_sources", {}).items()
-                                            if cid in sources}
-                    # A hit that was only a retrieval candidate did not shape the turn's outcome.
-                    used = cid in row.get("source_cids", []) or any(
-                        item["item_id"] in erased_items for item in row["items"])
-                    if used:
-                        row["query"] = ""
-                        row["task_scope_query"] = ""
-                        row["task_match"] = None
-                    row["items"] = [
-                        item for item in row["items"] if item["item_id"] not in erased_items
-                    ]
-                    row["selection_exposures"] = [item for item in row.get("selection_exposures", [])
-                        if item.get("item_id") not in erased_items]
-                    row["item_sources"] = {key: values for key, values in row.get("item_sources", {}).items()
-                                           if key != cid and cid not in values}
-                    row["item_verification_contracts"] = {
-                        key: values for key, values in row.get("item_verification_contracts", {}).items()
-                        if key not in erased_items}
-                    row["eligible_targets"] = [
-                        item
-                        for item in row.get("eligible_targets", [])
-                        if item["item_id"] not in erased_items
-                    ]
-                    row["source_cids"] = [
-                        item for item in row.get("source_cids", []) if item != cid
-                    ]
-                    if used:
-                        affected.update(
-                            e["id"]
-                            for e in state["episodes"].values()
-                            if row["id"] in e["receipt_ids"]
-                        )
+                    continue
+                row = state["receipts"][key]  # wrap only matching rows for copy-on-write
+                erasure_terms.append(key)
+                erased_items = {cid} | {identifier for identifier, sources in row.get("item_sources", {}).items()
+                                        if cid in sources}
+                # A retrieval candidate alone did not shape the turn's outcome.
+                if cid in row.get("source_cids", []) or any(item["item_id"] in erased_items for item in row["items"]):
+                    affected_receipts.add(key)
+                    row.update(query="", task_scope_query="", task_match=None)
+                # Handles were already shown to the caller. Never renumber a survivor after erasure.
+                references = reporting_references(row["items"])
+                for field in ("items", "selection_exposures", "eligible_targets"):
+                    row[field] = [item for item in row.get(field, []) if item.get("item_id") not in erased_items]
+                for item in row["items"]:
+                    identifier = item["item_id"]
+                    if identifier in references and references[identifier][1] != identifier:
+                        item["reporting_reference"] = references[identifier][1]
+                for field in ("item_sources", "item_verification_contracts"):
+                    row[field] = {k: v for k, v in row.get(field, {}).items() if k not in erased_items}
+                row["source_cids"] = [item for item in row.get("source_cids", []) if item != cid]
+                if pending := reports.pop(key, None):
+                    for field, identifiers in pending.items():
+                        if remaining := [i for i in identifiers if i not in erased_items]:
+                            reports.setdefault(key, {})[field] = remaining
+            if affected_receipts:
+                affected.update(e["id"] for e in dict.values(state["episodes"])
+                                if not affected_receipts.isdisjoint(e["receipt_ids"]))
             # A source turn also owns the query stored in its decision receipts.
             for episode_id in affected:
                 for receipt_id in state["episodes"][episode_id]["receipt_ids"]:

@@ -51,12 +51,12 @@ import os
 import re
 import shutil
 import sqlite3
-from dataclasses import fields
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from mnemosyne.backup import _files, _is_sqlite, data_paths, sqlite_online_backup
+from mnemosyne.branch_index import branch_rows, merge_payload, merge_receipts, restore_branch_scopes
 
 # Local store collections in its document; the five below are written without shared-value encoding.
 LIST_KEYS = ("branches", "evidence", "assertions", "relations", "preferences", "justifications", "contradictions",
@@ -106,17 +106,13 @@ def _read_local(path: Path) -> dict[str, Any]:
         doc.setdefault(key, [])
     branches = doc["branches"]
     if isinstance(branches, dict):  # Local keeps one global registry; SQLite keeps one row per tenant
+        restore_branch_scopes(branches, doc["audit_log"])
         on_branch: dict[str, set[str]] = {}
         for key in _BRANCHED:
             for row in doc[key]:
                 if _tenant(row.get("tenant_id")):
                     on_branch.setdefault(row.get("branch") or "main", set()).add(row["tenant_id"])
-        doc["branches"] = [
-            {"tenant_id": tenant, "name": name, "from_branch": meta.get("from"), "kind": meta.get("kind"),
-             "created_at": meta.get("created_at")}
-            for name, meta in branches.items()
-            for tenant in sorted(set(meta.get("tenants") or []) | on_branch.get(name, set()), key=str) or [None]
-        ]
+        doc["branches"] = list(branch_rows(branches, on_branch))
     return doc
 
 
@@ -173,8 +169,12 @@ def _read_sqlite(root: Path) -> dict[str, Any]:
             if "isotonic_calibrators" in tables:
                 doc["isotonic_calibrators"] += [{"tenant_id": r["tenant_id"], "memory_type": r["memory_type"],
                                                  **json.loads(r["record"])} for r in rows("isotonic_calibrators")]
-            for table in ("audit_log", "deletion_log", "merge_log"):
+            for table in ("audit_log", "deletion_log"):
                 doc[table] += [json.loads(r["record"]) for r in rows(table, "seq")]
+            for row in rows("merge_log", "seq"):
+                if row["tenant_id"] not in (None, tenant):
+                    raise ValueError("merge record does not belong to this tenant database")
+                doc["merge_log"].append({**json.loads(row["record"]), "tenant_id": tenant})
             if "branch_copies" in tables:
                 doc["branch_copies"] += [dict(r) for r in rows("branch_copies")]
             owner = conn.execute("SELECT value FROM meta WHERE key = 'shared_profile_owner'").fetchone()
@@ -195,10 +195,35 @@ def _tenants(doc: dict[str, Any]) -> list[str]:
     return sorted(found - {None})
 
 
-def _merge_owners(doc: dict[str, Any], home: str | None) -> list[str | None]:
-    """The tenant each merge record belongs to: the one whose ``merge`` audit row names its branch."""
-    return [audit["tenant_id"] if audit is not None and _tenant(audit.get("tenant_id")) else home
-            for audit in _merge_audits(doc)]
+def _resolve_merges(doc, tenants):
+    """Resolve legacy reports during preview too. No target may silently inherit another tenant's history."""
+    if all(_tenant(row.get("tenant_id")) for row in doc["merge_log"]):
+        return
+    for report, audit in zip(doc["merge_log"], _merge_audits(doc)):
+        if owner := _tenant(report.get("tenant_id")) or _tenant((audit or {}).get("tenant_id")):
+            report["tenant_id"] = owner
+        elif len(tenants) == 1:
+            report["tenant_id"] = tenants[0]
+        else:
+            raise ValueError("merge report has no unique tenant. Resolve its ownership before migration")
+
+
+def _tenant_parts(doc, tenants):
+    """Group each collection once, including empty forks and global audit history."""
+    if not tenants:
+        return
+    parts = {tenant: {key: [] for key in LIST_KEYS} for tenant in tenants}
+    for key in LIST_KEYS:
+        for row in doc[key]:
+            owner = _tenant(row.get("tenant_id"))
+            if owner or key in ("audit_log", "deletion_log"):
+                parts[owner or tenants[0]][key].append(row)
+    shared = {r["name"]: r for r in doc["branches"] if not _tenant(r.get("tenant_id"))}
+    for tenant, mine in parts.items():
+        branches = {row["name"]: row for row in mine["branches"]}
+        names = {"main", *branches, *(r.get("branch") or "main" for key in _BRANCHED for r in mine[key])}
+        yield tenant, mine, [(name, branches.get(name) or shared.get(name) or {})
+                             for name in sorted(names, key=lambda item: (item != "main", item))]
 
 
 def _merge_time(record: dict[str, Any], audit: dict[str, Any] | None) -> Any:
@@ -206,21 +231,8 @@ def _merge_time(record: dict[str, Any], audit: dict[str, Any] | None) -> Any:
     return record.get("merged_at") or (audit or {}).get("at")
 
 
-def _merge_audits(doc: dict[str, Any]) -> list[dict[str, Any] | None]:
-    """Each merge record's own ``merge`` audit row (Local merge reports carry no time; their audit row does).
-
-    A tenant's row first; else an all-tenant one, which gives the time but no owner."""
-    found: list[dict[str, Any] | None] = [None] * len(doc["merge_log"])
-    for scoped in (True, False):
-        audits = [row for row in doc["audit_log"]
-                  if row.get("op") == "merge" and bool(_tenant(row.get("tenant_id"))) == scoped]
-        for index, record in enumerate(doc["merge_log"]):
-            match = None if found[index] is not None else next(
-                (row for row in audits if row.get("target_id") == record.get("from_branch")), None)
-            if match is not None:
-                audits.remove(match)
-                found[index] = match
-    return found
+def _merge_audits(doc: dict[str, Any]):
+    return merge_receipts(doc["merge_log"], doc["audit_log"])
 
 
 def _write_sqlite(root: Path, doc: dict[str, Any]) -> None:
@@ -232,7 +244,7 @@ def _write_sqlite(root: Path, doc: dict[str, Any]) -> None:
     from mnemosyne.sqlite_engine import (
         _ASSERTION_INSERT, _BRANCH_COPY_INSERT, _EVIDENCE_INSERT, _RELATION_INSERT, Intention, SqliteEngine,
         WorkingMemoryItem, _assertion_insert_values, _evidence_insert_values, _relation_insert_values,
-        _split_kp_embedding,
+        _split_kp_embedding, _WORKING_INSERT, _working_insert_values,
     )
     from mnemosyne.sqlite_schema import json_text
 
@@ -240,28 +252,12 @@ def _write_sqlite(root: Path, doc: dict[str, Any]) -> None:
         parsed = parse_dt(value) if isinstance(value, str) else None
         return dt_to_json(parsed) if parsed is not None else value
 
-    tenants = _tenants(doc)
-    if not tenants:
-        return
-    home = tenants[0]  # holds rows of no single tenant (e.g. audit rows of an all-tenant operation)
-    merge_owners = _merge_owners(doc, home)
-    branch_meta = {(row.get("tenant_id"), row["name"]): row for row in doc["branches"]}
-    by_name = {row["name"]: row for row in doc["branches"]}
     engine = SqliteEngine(root)
     try:
-        for tenant in tenants:
-            mine = {key: [row for row in doc[key] if row.get("tenant_id") == tenant] for key in LIST_KEYS}
-            if tenant == home:
-                for key in ("audit_log", "deletion_log"):
-                    mine[key] = [row for row in doc[key] if row.get("tenant_id") == tenant
-                                 or _tenant(row.get("tenant_id")) not in tenants]
-            mine["merge_log"] = [row for row, owner in zip(doc["merge_log"], merge_owners) if owner == tenant]
-            names = {"main"} | {row["name"] for row in mine["branches"]}
-            names |= {row.get("branch") or "main" for key in _BRANCHED for row in mine[key]}
+        for tenant, mine, branches in _tenant_parts(doc, _tenants(doc)):
             conn = engine._connect(tenant)
             with conn:
-                for name in sorted(names, key=lambda item: (item != "main", item)):
-                    meta = branch_meta.get((tenant, name)) or by_name.get(name) or {}
+                for name, meta in branches:
                     conn.execute(
                         "INSERT OR REPLACE INTO branches(tenant_id, name, from_branch, kind, head, created_at) "
                         "VALUES (?, ?, ?, ?, NULL, ?)",
@@ -304,13 +300,7 @@ def _write_sqlite(root: Path, doc: dict[str, Any]) -> None:
                     [(row["id"], tenant, row["target_id"], stamp(row["at"])) for row in mine["audit_log"]
                      if row.get("op") == "fire_intention" and row.get("tenant_id") == tenant])
                 for row in mine["working_memory"]:
-                    item = WorkingMemoryItem.from_dict(row)
-                    conn.execute(
-                        "INSERT INTO working_memory (tenant_id, session_id, item_id, user_id, agent_id, kind, "
-                        "task_id, content, created_at, expires_at, trust_tier, capability_tags, sensitivity, status, "
-                        "expired_at, evidence_ids, access_policy, metadata, salience, access_count, last_accessed_at, "
-                        "superseded_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                        SqliteEngine._working_insert_values({f.name: getattr(item, f.name) for f in fields(item)}))
+                    conn.execute(_WORKING_INSERT, _working_insert_values(WorkingMemoryItem.from_dict(row)))
                 for row in mine["observations"]:
                     obs = Observation.from_dict(row)
                     conn.execute(
@@ -345,7 +335,7 @@ def _write_sqlite(root: Path, doc: dict[str, Any]) -> None:
                     conn.executemany(f"INSERT INTO {table}(tenant_id, record) VALUES (?, ?)",
                                      [(row.get("tenant_id"), json_text(row)) for row in mine[table]])
                 conn.executemany("INSERT INTO merge_log(tenant_id, record) VALUES (?, ?)",
-                                 [(tenant, json_text(row)) for row in mine["merge_log"]])
+                                 [(tenant, json_text(merge_payload(row))) for row in mine["merge_log"]])
                 conn.executemany(_BRANCH_COPY_INSERT, [
                     (tenant, row["branch"], row["kind"], row["id"], row["origin_id"])
                     for row in doc.get("branch_copies", []) if row.get("tenant_id") == tenant])
@@ -559,7 +549,7 @@ def _read_postgres_cursor(cur: Any) -> dict[str, Any]:
         doc["audit_log"] += [audit_row(r) for r in rows(AUDIT_EXPORT_SQL, db_id)]
         doc["deletion_log"] += [deletion_row(r) for r in rows(
             "SELECT * FROM deletion_log WHERE tenant_id = %s ORDER BY id", db_id)]
-        doc["merge_log"] += [keep(dict(r["report"] or {}), {"merged_at": dt_to_json(r["at"])}) for r in rows(
+        doc["merge_log"] += [keep({**(r["report"] or {}), "tenant_id": name}, {"merged_at": dt_to_json(r["at"])}) for r in rows(
             # As the export orders them (``id`` is a random UUID); the export also reads the time from ``at``.
             "SELECT report, at FROM merges WHERE tenant_id = %s ORDER BY at, id", db_id)]
         learning = {key: {r["record_key"]: r["payload"] for r in rows(
@@ -634,7 +624,8 @@ def _write_postgres_cursor(cur: Any, doc: dict[str, Any]) -> None:
     from mnemosyne.models import Assertion, Contradiction, Evidence, Justification, Preference, Relation, parse_dt, utc_now
     from mnemosyne.observations import Observation
     from mnemosyne.postgres_engine import (
-        MIGRATED_RECORD_KEY, PostgresEngine, _cid_list_to_bytes, _cid_to_bytes, _vector_literal,
+        MIGRATED_RECORD_KEY, _cid_list_to_bytes, _cid_to_bytes, _vector_literal,
+        _RELATION_INSERT, _relation_values, _WORKING_INSERT, _working_insert_values,
     )
     from mnemosyne.postgres_runtime_state import _gate_case_db_id
     from mnemosyne.sqlite_engine import Intention, WorkingMemoryItem
@@ -648,32 +639,21 @@ def _write_postgres_cursor(cur: Any, doc: dict[str, Any]) -> None:
         return (parse_dt(value) if isinstance(value, str) else value) or utc_now()
 
     tenants = _tenants(doc)
-    home = tenants[0] if tenants else None
-    merge_owners = _merge_owners(doc, home)
     merge_times = {id(row): _merge_time(row, audit) for row, audit in zip(doc["merge_log"], _merge_audits(doc))}
-    branch_meta = {(row.get("tenant_id"), row["name"]): row for row in doc["branches"]}
-    by_name = {row["name"]: row for row in doc["branches"]}
     exported = doc.get("pg_records") or {}
 
     def source_record(key: str, row: dict[str, Any]) -> dict[str, Any]:
         """What the target's export shows for ``row``: its Postgres record when it came from one, else the row."""
         return exported.get(id(row)) or _pg_native(key, row) or _without_native(row)
 
-    for tenant in tenants:
+    for tenant, mine, branches in _tenant_parts(doc, tenants):
         db = stable_uuid("tenant", tenant)
-        mine = {key: [row for row in doc[key] if row.get("tenant_id") == tenant] for key in LIST_KEYS}
-        if tenant == home:
-            mine["deletion_log"] += [row for row in doc["deletion_log"] if _tenant(row.get("tenant_id")) not in tenants]
-        mine["merge_log"] = [row for row, owner in zip(doc["merge_log"], merge_owners) if owner == tenant]
         cur.execute("INSERT INTO tenants(id, name) VALUES (%s, %s)", (db, tenant))
         _pg_set_tenant(cur, db)
-        names = {"main"} | {row["name"] for row in mine["branches"]}
-        names |= {row.get("branch") or "main" for key in _BRANCHED for row in mine[key]}
         put("INSERT INTO branches(tenant_id, name, from_branch, kind, created_at) VALUES (%s, %s, %s, %s, %s)", [
             (db, name, meta.get("from_branch"), meta.get("kind") or ("protected" if name == "main" else "scratch"),
              at(meta.get("created_at")))
-            for name in sorted(names, key=lambda item: (item != "main", item))
-            for meta in [branch_meta.get((tenant, name)) or by_name.get(name) or {}]])
+            for name, meta in branches])
         evidence = []
         for row in mine["evidence"]:
             ev = Evidence.from_dict(row)
@@ -708,11 +688,9 @@ def _write_postgres_cursor(cur: Any, doc: dict[str, Any]) -> None:
                                            status=a.status),
                  a.statement(), a.last_accessed, a.access_count)
                 for a in map(Assertion.from_dict, mine["assertions"])])
-        put("INSERT INTO relations (id, tenant_id, branch, source, predicate, target, confidence, valid_from, valid_to, "
-            "source_evidence_cids, access_policy) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)", [
-                (r.id, db, r.branch or "main", r.source, r.predicate, r.target, r.confidence, r.valid_from, r.valid_to,
-                 _cid_list_to_bytes(r.source_evidence_cids), Jsonb(r.access_policy))
-                for r in map(Relation.from_dict, mine["relations"])])
+        # Preserve known recording times. A legacy edge first recorded here gets this
+        # transaction's time, independently of when its contents became valid.
+        put(_RELATION_INSERT, [_relation_values(r, db, Jsonb) for r in map(Relation.from_dict, mine["relations"])])
         put("INSERT INTO preferences (id, tenant_id, user_id, category, statement, scope, confidence, explicit, "
             "exceptions, source_evidence_cids, valid_from, valid_to, status, access_policy) "
             "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)", [
@@ -757,17 +735,11 @@ def _write_postgres_cursor(cur: Any, doc: dict[str, Any]) -> None:
             "created_at) VALUES (%s, %s, 'fire', %s, %s, %s) ON CONFLICT DO NOTHING", [
                 (db, row["target_id"], int((row.get("diff") or {}).get("occurrence") or 0), row["id"], at(row.get("at")))
                 for row in mine["audit_log"] if row.get("op") == "fire_intention" and row.get("target_id")])
-        working = []
-        for row in mine["working_memory"]:
-            item = WorkingMemoryItem.from_dict(row)
-            working.append(PostgresEngine._working_insert_values(
-                {f.name: getattr(item, f.name) for f in fields(item)}, db, stable_uuid("session", item.session_id),
-                stable_uuid("user", item.user_id), Jsonb))
-        put("INSERT INTO working_memory (tenant_id, session_id, external_session_id, item_id, user_id, external_user_id, "
-            "agent_id, kind, task_id, content, created_at, expires_at, trust_tier, capability_tags, sensitivity, status, "
-            "expired_at, evidence_ids, access_policy, metadata, salience, access_count, last_accessed_at, superseded_by) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-            working)
+        if mine["working_memory"]:
+            cur.executemany(_WORKING_INSERT, (
+                _working_insert_values(item, db, stable_uuid("session", item.session_id), Jsonb)
+                for item in map(WorkingMemoryItem.from_dict, mine["working_memory"])
+            ))
         put("INSERT INTO mental_models (tenant_id, branch, model_id, version, record) VALUES (%s, %s, %s, %s, %s)",
             [(db, row["branch"], row["model_id"], row["version"], Jsonb(row)) for row in mine["mental_models"]])
         put("INSERT INTO documents (tenant_id, branch, owner_id, document_id, revision, record) "
@@ -802,7 +774,7 @@ def _write_postgres_cursor(cur: Any, doc: dict[str, Any]) -> None:
               at(row.get("at")))
              for row in mine["deletion_log"]])
         put("INSERT INTO merges (tenant_id, frm, into_, report, at) VALUES (%s, %s, %s, %s, %s)",
-            [(db, row.get("from_branch"), row.get("into_branch"), Jsonb(_without_native(row)),
+            [(db, row.get("from_branch"), row.get("into_branch"), Jsonb(merge_payload(_without_native(row))),
               at((exported.get(id(row)) or _pg_native("merge_log", row) or {"merged_at": merge_times[id(row)]})
                  .get("merged_at")))
              for row in mine["merge_log"]])
@@ -1216,6 +1188,8 @@ def migrate_store(source: str, target: str, *, apply: bool = False) -> dict[str,
             pointer["engine_path"] = dst_ckpt.name  # RuntimeState accepts only its own adjacent name
     erased = _drop_erased(doc) + (_drop_erased(checkpoint) if checkpoint is not None else 0)
     tenants = _tenants(doc)
+    if dst_backend != "local":
+        _resolve_merges(doc, tenants)
     # As forget does: state built on evidence still live on another branch (a branch-scoped forget) is kept.
     gone = _erased(doc) - {(row.get("tenant_id"), row.get("cid")) for row in doc["evidence"] if not row.get("erased")}
     scrubbed = sum(_scrub_runtime(state, gone)

@@ -138,7 +138,7 @@ def test_surprised_fast_path_recovers_only_after_verified_matching_goal():
     assert "x" not in state["policy"]["surprised"]
 
 
-def test_learning_calibration_consumes_resolved_external_outcomes():
+def test_learning_calibration_consumes_resolved_external_outcomes(monkeypatch):
     runtime = LearningRuntime(LocalMemoryEngine())
     for i in range(20):
         context = runtime.prepare_context("t", "u", str(i), f"question {i}")
@@ -158,8 +158,20 @@ def test_learning_calibration_consumes_resolved_external_outcomes():
             final=True,
         )
     handlers = RuntimeJobHandlers(runtime.engine, InProcessQueue())
-    result = handlers.run_calibration({"tenant_id": "t", "memory_type": "learning"})
+    reads = []
+    writer_type = type(runtime.writer)
+    read = writer_type.read
+
+    def counted(writer, tenant):
+        reads.append(tenant)
+        return read(writer, tenant)
+
+    monkeypatch.setattr(writer_type, "read", counted)
+    result = handlers.run_calibration({"tenant_id": "t"})
     assert result.details["calibration"]["memory_type"] == "learning"
+    metrics = result.details["metrics"]
+    assert metrics["correct_examples"] == metrics["incorrect_examples"] == 10
+    assert reads == ["t"]  # discover and evaluate from one consistent snapshot
     assert "learning_calibration" not in runtime.writer.read("t")["policy"]
 
 

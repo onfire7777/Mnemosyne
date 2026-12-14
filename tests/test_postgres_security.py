@@ -33,6 +33,10 @@ class FakeConnection:
     def __init__(self, row: tuple[str, bool, bool] | None):
         self.row = row
         self.cursor_calls = 0
+        self.closed = False
+
+    def close(self):
+        self.closed = True
 
     def cursor(self) -> FakeCursor:
         self.cursor_calls += 1
@@ -103,6 +107,7 @@ def test_postgres_engine_connect_runs_safe_role_guard() -> None:
 
     with pytest.raises(RuntimeError, match="PostgresEngine production role"):
         engine.connect()
+    assert conn.closed, "failed role checks must release the physical connection"
 
 
 def test_mcp_production_profile_passes_safe_role_to_postgres_surfaces(

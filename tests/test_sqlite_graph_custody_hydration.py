@@ -69,3 +69,24 @@ def test_graph_hydration_retains_transitive_sources_and_privacy(tmp_path, monkey
     assert not query(sqlite)
     assert not query(local)
     sqlite.close()
+
+
+def test_untracked_source_revocation_invalidates_warm_relation_and_lexical_results(tmp_path):
+    with SqliteEngine(tmp_path) as engine:
+        cid = engine.append_evidence(Evidence("t", "u", "user", "note", "Café runs on lattes",
+                                               access_policy={"tenant": "t", "allow_principals": ["u"]}))
+        engine.add_relation(Relation("t", "café", "offers", "latte", source_evidence_cids=[cid]))
+        scope = {"tenant_id": "t", "branch": "main", "user_id": "u", "principal": "u"}
+
+        def fetch():
+            return (engine.graph_ppr(["café"], 3, tenant_id="t", branch="main", filt=scope),
+                    engine.lexical_search("Café", 3, scope))
+
+        graph, lexical = fetch()
+        assert graph and [h.id for h in lexical] == [cid]
+        conn = engine._connect("t")
+        with conn:
+            conn.execute("DROP TRIGGER memory_source_evidence_update")
+            conn.execute("UPDATE evidence SET access_policy = ? WHERE cid = ?",
+                         ('{"tenant":"t","allow_principals":["other"]}', cid))
+        assert fetch() == ([], [])

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass
 from enum import Enum
 from typing import Any
@@ -64,54 +65,56 @@ def classify_privacy(text: str, residency: str = "local", legal_erasure: bool = 
     )
 
 
+# Necessary substrings only. Full matches, boundaries and checksums still run
+# on the original text. Even a phone with a parenthesized area code ends in
+# seven digits, and cards can have repeated separators.
+_LONG_NUMBER = re.compile(r"\d(?:[. -]*\d){6}")
+_IP_OCTET = re.compile(r"\d\.\d{1,3}\.\d")
+_STREET_NUMBER = re.compile(r"\d\s")
+type _Rule = tuple[str, re.Pattern[str], Callable[[str], bool] | None]
+
+
+def _pii_rules(text: str, *, redact: bool = False) -> Iterator[_Rule]:
+    if "@" in text:
+        yield "email", EMAIL_RE, None
+    if _LONG_NUMBER.search(text):
+        yield "ssn", SSN_RE, None
+        phone = ("phone", PHONE_RE, None)
+        card = ("payment-card", PAYMENT_CARD_CANDIDATE_RE, _valid_payment_card)
+        # Labels are phone-first. Mask a valid card before any overlapping phone.
+        yield from ((card, phone) if redact else (phone, card))
+    if _IP_OCTET.search(text):
+        yield "ip-address", IPV4_RE, _valid_ipv4
+    # Avoid a second large copy of an entire document. re.I also recognizes
+    # dotted and dotless I in "birth" and a long s in "passport".
+    folded = text.casefold() if len(text) <= 65536 else None
+    if folded is None or any(word in folded for word in ("dob", "d.o.b", "born", "birth", "ı", "i\u0307")):
+        yield "date-of-birth", DOB_RE, None
+    if folded is None or "passport" in folded:
+        yield "passport", PASSPORT_RE, None
+    if _STREET_NUMBER.search(text):
+        yield "street-address", STREET_ADDRESS_RE, None
+
+
 def detect_pii_tags(text: str) -> list[str]:
-    tags: list[str] = []
-    if EMAIL_RE.search(text):
-        tags.append("email")
-    if SSN_RE.search(text):
-        tags.append("ssn")
-    if PHONE_RE.search(text):
-        tags.append("phone")
-    if _contains_payment_card(text):
-        tags.append("payment-card")
-    if _contains_ipv4(text):
-        tags.append("ip-address")
-    if DOB_RE.search(text):
-        tags.append("date-of-birth")
-    if PASSPORT_RE.search(text):
-        tags.append("passport")
-    if STREET_ADDRESS_RE.search(text):
-        tags.append("street-address")
-    return tags
+    return [
+        tag for tag, pattern, valid in _pii_rules(text)
+        if (pattern.search(text) if valid is None else any(valid(m[0]) for m in pattern.finditer(text)))
+    ]
 
 
 def redact_pii_text(text: str) -> str:
-    redacted = EMAIL_RE.sub("[REDACTED:email]", text)
-    redacted = SSN_RE.sub("[REDACTED:ssn]", redacted)
-    redacted = _redact_payment_cards(redacted)
-    redacted = PHONE_RE.sub("[REDACTED:phone]", redacted)
-    redacted = _redact_ipv4(redacted)
-    redacted = DOB_RE.sub("[REDACTED:date-of-birth]", redacted)
-    redacted = PASSPORT_RE.sub("[REDACTED:passport]", redacted)
-    redacted = STREET_ADDRESS_RE.sub("[REDACTED:street-address]", redacted)
-    return redacted
+    for tag, pattern, valid in _pii_rules(text, redact=True):
+        marker = f"[REDACTED:{tag}]"
+        if valid is None:
+            text = pattern.sub(marker, text)
+        else:
+            text = pattern.sub(lambda m: marker if valid(m[0]) else m[0], text)
+    return text
 
 
-def _contains_payment_card(text: str) -> bool:
-    return any(_valid_payment_card(_digits(match.group(0))) for match in PAYMENT_CARD_CANDIDATE_RE.finditer(text))
-
-
-def _redact_payment_cards(text: str) -> str:
-    def replace(match: re.Match[str]) -> str:
-        digits = _digits(match.group(0))
-        if _valid_payment_card(digits):
-            return "[REDACTED:payment-card]"
-        return match.group(0)
-
-    return PAYMENT_CARD_CANDIDATE_RE.sub(replace, text)
-
-
-def _valid_payment_card(digits: str) -> bool:
+def _valid_payment_card(text: str) -> bool:
+    digits = _digits(text)
     if not 13 <= len(digits) <= 19:
         return False
     if len(set(digits)) < 2:
@@ -126,20 +129,6 @@ def _valid_payment_card(digits: str) -> bool:
                 value -= 9
         checksum += value
     return checksum % 10 == 0
-
-
-def _contains_ipv4(text: str) -> bool:
-    return any(_valid_ipv4(match.group(0)) for match in IPV4_RE.finditer(text))
-
-
-def _redact_ipv4(text: str) -> str:
-    def replace(match: re.Match[str]) -> str:
-        value = match.group(0)
-        if _valid_ipv4(value):
-            return "[REDACTED:ip-address]"
-        return value
-
-    return IPV4_RE.sub(replace, text)
 
 
 def _valid_ipv4(value: str) -> bool:

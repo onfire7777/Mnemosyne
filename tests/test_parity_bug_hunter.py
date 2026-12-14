@@ -9,9 +9,9 @@ from uuid import uuid4
 import pytest
 
 from mnemosyne.engine import LocalMemoryEngine
-from mnemosyne.models import Assertion, Evidence, Relation
 from mnemosyne.postgres_engine import PostgresEngine
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.records import seed_assertion, seed_evidence, seed_relation
 
 
 def _live_dsn() -> str | None:
@@ -42,26 +42,13 @@ def test_parity_graph_ppr_tenant_in_filter(engine_bundle: tuple[Any, str, str]) 
     """When tenant_id is supplied via filt={'tenant_id': ...} with tenant_id=None,
     graph_ppr must return the relation hit across all backends."""
     engine, tenant, user = engine_bundle
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="interview",
-            content="Apples are deciduous orchard fruit.",
-            access_policy={"tenant": tenant},
-        )
+    cid = seed_evidence(
+        engine, tenant, user, "Apples are deciduous orchard fruit.",
+        source_type="interview", access_policy={"tenant": tenant},
     )
-    engine.add_relation(
-        Relation(
-            tenant_id=tenant,
-            source="apple",
-            predicate="classified_as",
-            target="fruit",
-            confidence=0.92,
-            source_evidence_cids=[cid],
-            access_policy={"tenant": tenant},
-        )
+    seed_relation(
+        engine, tenant, "apple", "classified_as", "fruit",
+        confidence=0.92, source_evidence_cids=[cid], access_policy={"tenant": tenant},
     )
 
     hits = engine.graph_ppr(["apple"], 5, filt={"tenant_id": tenant})
@@ -75,48 +62,26 @@ def test_parity_add_relation_update_fields(engine_bundle: tuple[Any, str, str]) 
     """Updating a relation with the same ID must update source, predicate, target,
     valid_from, valid_to, and confidence consistently across all backends."""
     engine, tenant, user = engine_bundle
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="doc",
-            content="Evidence for relation updates.",
-            access_policy={"tenant": tenant},
-        )
+    cid = seed_evidence(
+        engine, tenant, user, "Evidence for relation updates.",
+        source_type="doc", access_policy={"tenant": tenant},
     )
     rel_id = str(uuid4())
     t1 = datetime(2026, 2, 1, 10, 0, 0, tzinfo=UTC)
     t2 = datetime(2026, 2, 2, 10, 0, 0, tzinfo=UTC)
 
     # Initial relation
-    engine.add_relation(
-        Relation(
-            id=rel_id,
-            tenant_id=tenant,
-            source="node_alpha",
-            predicate="initial_pred",
-            target="node_beta",
-            confidence=0.6,
-            valid_from=t1,
-            source_evidence_cids=[cid],
-            access_policy={"tenant": tenant},
-        )
+    seed_relation(
+        engine, tenant, "node_alpha", "initial_pred", "node_beta",
+        id=rel_id, confidence=0.6, valid_from=t1, source_evidence_cids=[cid],
+        access_policy={"tenant": tenant},
     )
 
     # Update relation with new predicate, target, and confidence
-    engine.add_relation(
-        Relation(
-            id=rel_id,
-            tenant_id=tenant,
-            source="node_alpha_v2",
-            predicate="updated_pred",
-            target="node_beta_v2",
-            confidence=0.95,
-            valid_from=t2,
-            source_evidence_cids=[cid],
-            access_policy={"tenant": tenant},
-        )
+    seed_relation(
+        engine, tenant, "node_alpha_v2", "updated_pred", "node_beta_v2",
+        id=rel_id, confidence=0.95, valid_from=t2, source_evidence_cids=[cid],
+        access_policy={"tenant": tenant},
     )
 
     exported = engine.export_tenant(tenant)
@@ -141,47 +106,21 @@ def test_parity_as_of_identical_microsecond_timestamps(engine_bundle: tuple[Any,
     id_early = f"11111111-1111-4111-8111-{u}"
     id_late = f"22222222-2222-4222-8222-{u}"
 
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="sensor",
-            content="Entity state observation.",
-            access_policy={"tenant": tenant},
-        )
+    cid = seed_evidence(
+        engine, tenant, user, "Entity state observation.",
+        source_type="sensor", access_policy={"tenant": tenant},
     )
 
     # Insert id_late first, then id_early
-    engine.upsert_assertion(
-        Assertion(
-            id=id_late,
-            tenant_id=tenant,
-            user_id=user,
-            subject=sub,
-            predicate=pred,
-            object="state_late",
-            confidence=0.75,
-            valid_from=t0,
-            status="active",
-            source_evidence_cids=[cid],
-            access_policy={"tenant": tenant},
-        )
+    seed_assertion(
+        engine, tenant, sub, pred, "state_late",
+        id=id_late, user_id=user, confidence=0.75, valid_from=t0, status="active",
+        source_evidence_cids=[cid], access_policy={"tenant": tenant},
     )
-    engine.upsert_assertion(
-        Assertion(
-            id=id_early,
-            tenant_id=tenant,
-            user_id=user,
-            subject=sub,
-            predicate=pred,
-            object="state_early",
-            confidence=0.85,
-            valid_from=t0,
-            status="active",
-            source_evidence_cids=[cid],
-            access_policy={"tenant": tenant},
-        )
+    seed_assertion(
+        engine, tenant, sub, pred, "state_early",
+        id=id_early, user_id=user, confidence=0.85, valid_from=t0, status="active",
+        source_evidence_cids=[cid], access_policy={"tenant": tenant},
     )
 
     results = engine.as_of(sub, pred, t0, tenant_id=tenant)

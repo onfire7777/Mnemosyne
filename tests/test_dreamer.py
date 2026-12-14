@@ -5,31 +5,20 @@ from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.models import Evidence
 from mnemosyne.providers import ProviderRegistry, SpecialistBudget, SpecialistModuleSpec
 from mnemosyne.workspace import ShadowWorkspaceController, WorkspaceItem
+from tests.records import seed_evidence
 
 
 def test_sandboxed_dreamer_generates_low_trust_candidates_without_mutating_engine() -> None:
     engine = LocalMemoryEngine()
     tenant = "tenant-dreamer"
     user = "user-dreamer"
-    first = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="operator-evidence",
-            content="Alpha planning evidence links consolidation priorities to durable recall.",
-            access_policy={"tenant": tenant},
-        )
+    first = seed_evidence(
+        engine, tenant, user, "Alpha planning evidence links consolidation priorities to durable recall.",
+        source_type="operator-evidence", access_policy={"tenant": tenant},
     )
-    second = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="operator-evidence",
-            content="Omega runtime evidence links workspace focus to calibrated retrieval.",
-            access_policy={"tenant": tenant},
-        )
+    second = seed_evidence(
+        engine, tenant, user, "Omega runtime evidence links workspace focus to calibrated retrieval.",
+        source_type="operator-evidence", access_policy={"tenant": tenant},
     )
     before = engine.export_tenant(tenant)
 

@@ -22,7 +22,7 @@ from .consciousness import (
     workspace_bottleneck,
 )
 from .dreamer import DreamReport, SandboxedDreamer
-from .models import Evidence
+from .models import Evidence, record_dict, snapshot_value
 from .providers import SpecialistModuleRegistry, default_registry
 from .standing import SELF_GENERATION_BUDGET_VERSION, self_generation_budget_report, source_backed_summary  # noqa: F401
 
@@ -81,11 +81,8 @@ class WorkspaceCycleReport:
     escalation_required: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        data = asdict(self)
-        data["selected_items"] = [_redacted_selected_item(item) for item in self.selected_items]
-        data["proto_self"] = asdict(self.proto_self)
-        data["specialist_invocations"] = [item.to_dict() for item in self.specialist_invocations]
-        return data
+        return record_dict(self, selected_items=[_redacted_selected_item(item) for item in self.selected_items],
+                           specialist_invocations=[item.to_dict() for item in self.specialist_invocations])
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,9 +106,7 @@ class WorkspaceTraceEntry:
     data_not_instructions: bool = True
 
     def to_dict(self) -> dict[str, Any]:
-        data = asdict(self)
-        data["selected_item_ids"] = list(self.selected_item_ids)
-        return data
+        return record_dict(self, selected_item_ids=list(self.selected_item_ids))
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,11 +127,8 @@ class WorkspaceStreamReport:
     promotion_gate_required: bool = True
 
     def to_dict(self) -> dict[str, Any]:
-        data = asdict(self)
-        data["cycles"] = [cycle.to_dict() for cycle in self.cycles]
-        data["trace"] = [entry.to_dict() for entry in self.trace]
-        data["heartbeat_safety"] = dict(self.heartbeat_safety)
-        return data
+        return record_dict(self, cycles=[cycle.to_dict() for cycle in self.cycles],
+                           trace=[entry.to_dict() for entry in self.trace])
 
     def to_consolidation_advisory(self, *, max_items: int = 8) -> dict[str, Any]:
         """Return bounded shadow-only consolidation advice.
@@ -731,7 +723,7 @@ def _redacted_selected_item(row: Mapping[str, Any]) -> dict[str, Any]:
     text = str(data.pop("content", "") or "")
     data["content_chars"] = len(text)
     data["content_ref"] = _redact_trace_content(text) if text else ""
-    return data
+    return snapshot_value(data)
 
 
 def _redact_trace_content(text: str) -> str:

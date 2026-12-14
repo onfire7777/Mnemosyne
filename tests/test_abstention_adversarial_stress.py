@@ -5,20 +5,11 @@ from datetime import datetime, timezone
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.models import Evidence, Hit
 from mnemosyne.retrieval import query_support
+from tests.records import sample_hit
 
 
 def _make_hit(id: str, text: str, score: float = 1.0, metadata: dict | None = None) -> Hit:
-    return Hit(
-        id=id,
-        kind="evidence",
-        tenant_id="test-tenant",
-        branch="main",
-        text=text,
-        score=score,
-        channel="lexical",
-        trust_tier=0,
-        metadata=metadata or {},
-    )
+    return sample_hit(id, text, score, tenant_id="test-tenant", trust_tier=0, metadata=metadata or {})
 
 
 # ---------------------------------------------------------------------------

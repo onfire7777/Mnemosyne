@@ -9,24 +9,17 @@ from __future__ import annotations
 from mnemosyne.consolidation import ConsolidationJob, ConsolidationWorker
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.gate import RegressionCase, evaluate_fact_external_corroboration
-from mnemosyne.models import Evidence
 from mnemosyne.policy import OperatingPolicy
+from tests.records import seed_evidence
 
 TENANT = "tenant-g-consol"
 USER = "user-g-consol"
 
 
 def _evidence(engine: LocalMemoryEngine, content: str, *, source_type: str = "episode") -> str:
-    return engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type=source_type,
-            content=content,
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        )
+    return seed_evidence(
+        engine, TENANT, USER, content,
+        source_type=source_type, trust_tier=0, access_policy={"tenant": TENANT},
     )
 
 
@@ -82,29 +75,15 @@ def test_unit_signals_use_engine_oracle_not_raw_cid_cardinality() -> None:
     """Self-generated multi-CID must not satisfy the external floor."""
     engine = LocalMemoryEngine()
     # Mark both as self_generated via metadata so independent oracle rejects them.
-    cid_a = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="agent",
-            source_type="self",
-            content="I think the preferred database is Postgres.",
-            trust_tier=0,
-            metadata={"reality_class": "self_generated"},
-            access_policy={"tenant": TENANT},
-        )
+    cid_a = seed_evidence(
+        engine, TENANT, USER, "I think the preferred database is Postgres.",
+        actor="agent", source_type="self", trust_tier=0, metadata={"reality_class": "self_generated"},
+        access_policy={"tenant": TENANT},
     )
-    cid_b = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="agent",
-            source_type="self",
-            content="I still think preferred database is Postgres.",
-            trust_tier=0,
-            metadata={"reality_class": "self_generated"},
-            access_policy={"tenant": TENANT},
-        )
+    cid_b = seed_evidence(
+        engine, TENANT, USER, "I still think preferred database is Postgres.",
+        actor="agent", source_type="self", trust_tier=0, metadata={"reality_class": "self_generated"},
+        access_policy={"tenant": TENANT},
     )
     worker = ConsolidationWorker(engine, [_case()])
     signals = worker._fact_unit_signals_for_job(_job([cid_a, cid_b]))

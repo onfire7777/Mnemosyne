@@ -341,10 +341,6 @@ def _pytest_invocation(command, *, runner="pytest"):
     return None
 
 
-def _runs_pytest(command):
-    return _pytest_invocation(command) is not None
-
-
 def _detected_runner(command):
     for candidate in ("unittest", "pytest", "cargo_test", "go_test", "vitest", "ruff", "mypy"):
         if _pytest_invocation(command, runner=candidate) is not None:
@@ -594,8 +590,8 @@ def _tool_event(name, response, *, tool_id=None, command=None, status=None,
 
 
 #: What every host's memory block says about reporting; the block's receipt_id and per-line IDs are its inputs.
-REPORT_USE = ("If a memory below changed what you did, call the mnemosyne report_use tool once with this "
-              "receipt_id and the IDs shown after used_items, used_lessons or used_skills. Reading is not use.")
+REPORT_USE = ("Call mnemosyne report_use once with receipt_id and only IDs applied this turn "
+              "(used_items, used_lessons, used_skills). Reading alone doesn't count.")
 
 
 def _bound_verifications(events, reports, receipt_id, used_lessons, lesson_ids, served_ids=(), used_items=()):
@@ -868,11 +864,12 @@ class CodexAdapter:
             "capabilities_command": (self.report_command[:-1] + ["--report-capabilities"]
                                      if self.report_command else None),
             "session_id": session, "turn_id": state["turn_id"],
-            "usage": REPORT_USE + " Without that tool, send JSON on stdin to the command, "
-                     "with this session_id, turn_id, the receipt_id and the IDs under their field names. "
-                     "Optional verifications contain item_id, lesson_id or skill_id plus real call_id and check_id, never a grade. "
-                     "Before applying memory, send the complete current available_tools list to capabilities_command when known; "
-                     "use its refreshed receipt/context. Do not reconstruct past use.",
+            "usage": REPORT_USE + (
+                " First send complete available_tools if known to capabilities_command and use refreshed context. "
+                "Fallback: command with IDs grouped by field. Both take stdin JSON with session_id, turn_id, receipt_id. "
+                "Optional verifications: item_id/lesson_id/skill_id plus real call_id and check_id, never grades."
+                if self.report_command else ""
+            ),
         }, "correlation_id": state["correlation_id"],
            "capabilities_status": state.get("capabilities_status", "unknown")}
 
@@ -1282,35 +1279,24 @@ class CodexAdapter:
     def _report_use(self, facade, state, path, session, payload):
         """Retain explicit usage independently of any externally observed verdict."""
         receipt = self._current_receipt(facade, state, session, payload)
-        from mnemosyne.experience.receipts import reporting_references
+        from mnemosyne.experience.receipts import reporting_aliases, reporting_references
 
         receipt_id = receipt["id"]
-        aliases = {reference: key for key, (_, reference) in reporting_references(receipt.get("items", [])).items()
-                   if key != reference}
+        served = reporting_references(receipt.get("items", []))
+        aliases = reporting_aliases(served)
 
-        def canonical_ids(values):
-            if not isinstance(values, list):
-                return values
-            return [aliases.get(value, value) if isinstance(value, str) else value for value in values]
+        def canonical_ids(field):
+            values = payload.get(field, [])
+            if not isinstance(values, list) or any(not isinstance(v, str) for v in values):
+                raise ValueError(f"{field} must be a list of IDs served by this receipt")
+            identifiers = [aliases.get(v, v) for v in values]
+            if any(key not in served or served[key][0] != field for key in identifiers):
+                raise ValueError(f"{field} must contain only IDs served by this receipt")
+            return identifiers
 
-        lesson_ids = {item["item_id"] for item in receipt.get("items", [])
-                      if item.get("kind") == "lesson"}
-        lessons = canonical_ids(payload.get("used_lessons", []))
-        if (not isinstance(lessons, list) or any(not isinstance(key, str) for key in lessons)
-                or not set(lessons).issubset(lesson_ids)):
-            raise ValueError("used_lessons must contain only lessons served by this receipt")
-        item_ids = {item["item_id"] for item in receipt.get("items", [])
-                    if item.get("kind") == "item"}
-        items = canonical_ids(payload.get("used_items", []))
-        if (not isinstance(items, list) or any(not isinstance(key, str) for key in items)
-                or not set(items).issubset(item_ids)):
-            raise ValueError("used_items must contain only memory items served by this receipt")
-        skill_ids = {item["item_id"] for item in receipt.get("items", [])
-                     if item.get("kind") in {"skill", "chunk", "procedure"}}
-        skills = canonical_ids(payload.get("used_skills", []))
-        if (not isinstance(skills, list) or any(not isinstance(key, str) for key in skills)
-                or not set(skills).issubset(skill_ids)):
-            raise ValueError("used_skills must contain only skills or procedures served by this receipt")
+        lessons = canonical_ids("used_lessons")
+        items = canonical_ids("used_items")
+        skills = canonical_ids("used_skills")
         reports = payload.get("verifications", [])
         if not isinstance(reports, list):
             raise ValueError("verifications must be a list of evidence references")

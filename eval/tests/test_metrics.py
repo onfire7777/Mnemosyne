@@ -1,10 +1,12 @@
-"""Unit tests for the harness metric primitives (no Mnemosyne dependency)."""
+"""Numerical contracts for retrieval, calibration and latency measurements."""
 
 from __future__ import annotations
 
 import math
 import sys
 from pathlib import Path
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -34,6 +36,14 @@ def test_ndcg_duplicate_hits_do_not_repeat_gain_or_promote_later_hits():
     expected = (1.0 + 1.0 / math.log2(4)) / (1.0 + 1.0 / math.log2(3))
     assert metrics.ndcg_at_k(["a", "a", "b"], ["a", "b"], 3) == expected
     assert metrics.dcg_at_k(["a", "a", "b"], ["a", "b"], 2) == 1.0
+
+
+def test_graph_baseline_scores_unique_relevant_documents_only_in_the_first_five_ranks():
+    from eval.datasets.v2.qa_v2_helpers import _retrieval_score
+
+    ranked = ["a", "a", "x", "y", "z", "b"]
+    assert _retrieval_score(ranked, ["a", "a", "b"]) == pytest.approx((0.5, 1 / (1 + 1 / math.log2(3))))
+    assert _retrieval_score(ranked, []) == (0, 0)
 
 
 def test_percentile_interpolation():
@@ -85,3 +95,23 @@ def test_bootstrap_percentile_interval_brackets_point():
     vals = [float(x) for x in range(1, 51)]
     ci = metrics.bootstrap_percentile_interval(vals, 0.95, iterations=500)
     assert ci.low <= ci.point <= ci.high
+
+
+def test_ranking_scores_bounded_for_duplicates_and_empty_cutoffs():
+    ids = ["a", "a", "b"]
+    for k in (0, -1):
+        assert metrics.recall_at_k(ids, ["a"], k) == metrics.ndcg_at_k(ids, ["a"], k) == 0
+    assert metrics.precision_at_returned(ids, ["a"]) == 1 / 3
+    assert metrics.dcg_at_k(ids, ["a", "b"], 3) == 1.5
+
+
+def test_exact_calibration_boundaries_and_auroc_ties():
+    ece = metrics.expected_calibration_error([0.0, 0.1, 0.10000001, 0.9, 1.0], [False] * 5)
+    assert [b["count"] for b in ece.bins] == [2, 1, 0, 0, 0, 0, 0, 0, 1, 1]
+    assert metrics.discrimination_auroc([0.5, 0.9, 0.2, 0.5, 0.9], [True, True, False, False, False]) == 4 / 6
+
+
+@pytest.mark.parametrize("confidence", [-0.1, 1.1, math.nan, math.inf, -math.inf, True])
+def test_bad_confidences_cannot_disappear_from_bins(confidence):
+    with pytest.raises(ValueError, match="confidence"):
+        metrics.expected_calibration_error([confidence], [True])

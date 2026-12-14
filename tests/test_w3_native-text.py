@@ -21,7 +21,7 @@ def test_passage_stemmer_golden_stems():
     assert {w: passages._stem_passage_token(w) for w in golden} == golden
 
 
-def test_passage_sidecar_rejects_envelope_without_stemmer_version(tmp_path):
+def test_passage_sidecar_rejects_damaged_terms_and_missing_stemmer_version(tmp_path):
     if text_mod.NATIVE is None:
         pytest.skip("native passage index not available")
     texts = ["user: we stopped shipping the old widget"]
@@ -29,6 +29,11 @@ def test_passage_sidecar_rejects_envelope_without_stemmer_version(tmp_path):
     path = tmp_path / "x.mnpb"
     passages._save_passage_sidecar(path, 7, idx._native)
     assert passages._load_passage_sidecar(path, 7, ["s1"], texts) is not None
+    # A damaged term can still parse and pass the digest check on the original documents.
+    intact = path.read_bytes()
+    assert b"widget" in intact
+    path.write_bytes(intact.replace(b"widget", b"widgeu", 1))
+    assert passages._load_passage_sidecar(path, 7, ["s1"], texts) is None
     # Pre-stemmer-version envelope layout: MAGIC + rev + payload.
     path.write_bytes(
         passages._PASSAGE_SIDECAR_ENVELOPE_MAGIC

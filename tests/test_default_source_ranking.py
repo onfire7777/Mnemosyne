@@ -135,15 +135,31 @@ def forbid_passage_scan(monkeypatch, engine):
     monkeypatch.setattr(engine, "passage_candidates", forbidden)
 
 
-def test_mixed_assertion_route_keeps_existing_reranker(engine, monkeypatch):
+@pytest.mark.parametrize("hashable", [False, True])
+def test_mixed_assertion_route_keeps_existing_reranker(engine, monkeypatch, hashable):
+    import weakref
+
     source = append(engine, "Quasar observatory is in Cedar Valley.")
     assertion = engine.upsert_assertion(Assertion(
         tenant_id="t", user_id="u", subject="Quasar observatory", predicate="is in",
         object="Cedar Valley", status="active", source_evidence_cids=[source],
         access_policy={"tenant": "t"},
     ))
+    rank = engine._mmr
+
+    class TenantRanker:
+        __hash__ = object.__hash__ if hashable else None
+
+        def __call__(self, query, hits, k, *, filt):
+            assert filt["tenant_id"] == "t"
+            return rank(query, hits, k, filt=filt)
+
     forbid_passage_scan(monkeypatch, engine)
-    result = retrieve(engine)
+    with monkeypatch.context() as temporary:
+        temporary.setattr(engine, "_mmr", TenantRanker())
+        installed = weakref.ref(engine._mmr)
+        result = retrieve(engine)
+    assert installed() is None, "Signature inspection must not retain the tenant or its ranker"
     assert assertion in {hit.id for hit in result.hits}
     assert "source_only_local_fallback" not in result.explain
     assert all("rerank" in hit.channel for hit in result.hits)
@@ -188,36 +204,19 @@ def test_custom_embedder_and_reranker_keep_the_bm25_passage_route(engine, provid
 def test_custom_provider_routes_are_not_replaced(engine, monkeypatch, provider):
     append(engine, "Quasar observatory notes")
 
-    # Keep familiar names to ensure provider identity, not a display string, controls bypass.
-    class OtherEmbedding(HashingEmbeddingProvider):
-        pass
-
-    class OtherReranker(LocalSimilarityReranker):
-        pass
-
     class EmptyRetriever:
         def search(self, *args, **kwargs):
             return []
 
-    if provider == "embedding":
-        engine.adapters = replace(engine.adapters, embedding=OtherEmbedding())
-    elif provider == "reranker":
-        engine.adapters = replace(engine.adapters, reranker=OtherReranker())
-    elif provider == "lexical":
-        engine.adapters = replace(engine.adapters, lexical_retriever=EmptyRetriever())
-    else:
-        engine.adapters = replace(engine.adapters, graph_retriever=EmptyRetriever())
+    engine.adapters = replace(engine.adapters, **{f"{provider}_retriever": EmptyRetriever()})
     forbid_passage_scan(monkeypatch, engine)
     assert "source_only_local_fallback" not in retrieve(engine).explain
 
 
-# Deep reads on a source-only store now take the scoped BM25 route by design
-# (docs/retrieval-reliability.md; tests/test_sw_retrieval_leftovers.py); as-of reads keep theirs.
-@pytest.mark.parametrize("kwargs", [{"filt": {"as_of": datetime.fromisoformat(AT)}}])
-def test_deep_and_historical_search_keep_existing_routes(engine, monkeypatch, kwargs):
+def test_historical_search_keeps_existing_route(engine, monkeypatch):
     append(engine, "Quasar observatory notes")
     forbid_passage_scan(monkeypatch, engine)
-    assert "source_only_local_fallback" not in retrieve(engine, **kwargs).explain
+    assert "source_only_local_fallback" not in retrieve(engine, filt={"as_of": datetime.fromisoformat(AT)}).explain
 
 
 def test_empty_search_does_not_build_an_index(engine, monkeypatch):
@@ -311,3 +310,25 @@ def test_belief_sharing_only_function_words_does_not_hide_the_rare_word_memory(e
     result = retrieve(engine, "What is the name of my dog?")
     assert "source_only_local_fallback" not in result.explain
     assert dog in {hit.id for hit in result.hits}
+
+
+def test_warm_passage_search_reuses_dates_until_the_readable_corpus_changes(engine, monkeypatch):
+    from mnemosyne import passages
+
+    old = append(engine, "Cedar orchard journal 2019", created_at=datetime.fromisoformat("2024-01-01T12:00:00Z"))
+    new = append(engine, "Cedar orchard journal 2020", created_at=datetime.fromisoformat("2024-02-01T12:00:00Z"))
+    parsed = []
+    parse_dt = passages.parse_dt
+
+    def parse(value):
+        parsed.append(value)
+        return parse_dt(value)
+
+    monkeypatch.setattr(passages, "parse_dt", parse)
+    filt = {"tenant_id": "t", "user_id": "u", "query_mode": "passages"}
+    assert [h.id for h in engine.lexical_search("Cedar orchard", 2, filt)] == [new, old]
+    parsed.clear()
+    assert [h.id for h in engine.lexical_search("latest orchard journal", 2, filt)] == [new, old]
+    assert not parsed
+    engine.forget("t", new)
+    assert [h.id for h in engine.lexical_search("Cedar orchard", 2, filt)] == [old]

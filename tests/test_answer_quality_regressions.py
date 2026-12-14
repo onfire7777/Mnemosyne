@@ -17,7 +17,7 @@ from mnemosyne.answering import (
 )
 from mnemosyne.event_ledger import EventLedger
 from mnemosyne.engine import LocalMemoryEngine
-from mnemosyne.models import Evidence
+from tests.records import seed_evidence
 
 
 class _SaffronDecomposer:
@@ -32,15 +32,9 @@ class _UnresolvedReader:
 
 def _engine_with(content, *, actor="user", created_at=None):
     engine = LocalMemoryEngine()
-    engine.append_evidence(
-        Evidence(
-            tenant_id="synthetic",
-            user_id="invented",
-            actor=actor,
-            source_type="chat",
-            content=content,
-            created_at=created_at or datetime(2025, 1, 1, tzinfo=UTC),
-        )
+    seed_evidence(
+        engine, "synthetic", "invented", content,
+        actor=actor, created_at=created_at or datetime(2025, 1, 1, tzinfo=UTC),
     )
     return engine
 
@@ -351,6 +345,31 @@ def test_window_replay_checks_the_unselected_canonical_tail(monkeypatch):
     assert not result.evidence
 
 
+@pytest.mark.parametrize("drift", [0, 1, -1000])
+def test_duplicate_passages_cannot_change_the_speaker_of_a_selected_quote(monkeypatch, drift):
+    fact = "Saffron launch uses port 7421."
+    content = f"User: {fact}\nAssistant: {fact}"
+    start = content.rindex(fact)
+    engine = _engine_with(content)
+    retrieve = engine.retrieve
+
+    def selected_reply(*args, **kwargs):
+        result = retrieve(*args, **kwargs)
+        for hit in result.hits:
+            hit.text = "[... truncated for budget ...]\n\n" + fact
+            hit.metadata["text_window"] = {"trimmed": True, "char_start": start + drift, "char_end": len(content)}
+        return result
+
+    monkeypatch.setattr(engine, "retrieve", selected_reply)
+    assembled = _orchestrator(engine).assemble(_request())
+    if drift:
+        assert assembled.abstained and not assembled.evidence
+    else:
+        (row,) = assembled.evidence
+        assert row.content == fact and row.content_start == start
+        assert row.speaker_spans == (("assistant", start, len(content)),)
+
+
 def test_retrieved_window_must_resolve_to_authorized_canonical_text(monkeypatch):
     engine = _engine_with("Saffron launch uses port 7421.")
     retrieve = engine.retrieve
@@ -395,11 +414,10 @@ def test_adaptive_window_spans_remain_source_relative():
 def test_default_multirow_answer_keeps_all_support_within_strict_limits(question, fallback):
     engine = LocalMemoryEngine()
     for month, color in enumerate(("blue", "red", "green", "yellow"), 1):
-        engine.append_evidence(Evidence(
-            tenant_id="synthetic", user_id="invented", actor="user", source_type="chat",
-            content=f"I bought a {color} microscope for $240.",
+        seed_evidence(
+            engine, "synthetic", "invented", f"I bought a {color} microscope for $240.",
             created_at=datetime(2025, month, 1, tzinfo=UTC),
-        ))
+        )
 
     class Decomposer:
         def decompose(self, payload):

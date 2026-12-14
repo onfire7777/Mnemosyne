@@ -11,9 +11,15 @@ import unicodedata
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime
-from typing import Any, Literal, Mapping, Protocol, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 from mnemosyne.algorithms import cosine
+from mnemosyne.answer_context import (
+    AnswerReadContext as AnswerReadContext,
+    GroundedProvider as GroundedProvider,
+    GroundedReader as GroundedReader,
+    QueryDecomposer as QueryDecomposer,
+)
 from mnemosyne.engine import MemoryEngine
 from mnemosyne.event_ledger import EventLedger, canonical_speaker_spans
 from mnemosyne.premise_verifier import PremiseConsistencyVerifier
@@ -25,7 +31,10 @@ from mnemosyne.retrieval import (
     embed_query,
     normalise_query_term,
 )
-from mnemosyne.text import bm25_lexical_scan, tokenize
+from mnemosyne.text import BUDGET_MARKER, bm25_lexical_scan, tokenize
+
+
+type _Window = str | tuple[str, Mapping[str, Any]]
 
 
 _PUBLIC_ABSTENTION = "insufficient_authorized_evidence"
@@ -388,136 +397,6 @@ def _later_hop_anchors(
 
 
 @dataclass(frozen=True, slots=True)
-class AnswerReadContext:
-    """Complete immutable caller context reapplied at every retrieval hop."""
-
-    tenant_id: str
-    branch: str = "main"
-    user_id: str | None = None
-    role: str = "reader"
-    source_identity: str | None = None
-    # Provenance of this caller's input, used for write authorization. It must
-    # not become a filter on the independent trust labels of readable sources.
-    source_trust_tier: int | None = None
-    min_trust_tier: int | None = None
-    max_trust_tier: int | None = None
-    max_sensitivity: int | None = None
-    capability_tags: tuple[str, ...] = ()
-    purpose: tuple[str, ...] = ()
-    residency: str | None = None
-    region: str | None = None
-    lawful_basis: tuple[str, ...] = ()
-    break_glass: bool = False
-    as_of: datetime | str | None = None
-
-    def __post_init__(self) -> None:
-        if not self.tenant_id or not self.branch or not self.role:
-            raise ValueError("answer read context requires tenant, branch, and role")
-        if self.role not in {"reader", "agent", "consolidator", "operator"}:
-            raise ValueError("answer read context has invalid role")
-        if self.source_identity is not None and not self.source_identity:
-            raise ValueError("answer read context has invalid source identity")
-        for name, value in (
-            ("source_trust_tier", self.source_trust_tier),
-            ("min_trust_tier", self.min_trust_tier),
-            ("max_trust_tier", self.max_trust_tier),
-        ):
-            _bounded_int(value, name, maximum=5)
-        _bounded_int(self.max_sensitivity, "max_sensitivity", maximum=3)
-        if (
-            self.min_trust_tier is not None
-            and self.max_trust_tier is not None
-            and self.min_trust_tier != self.max_trust_tier
-        ):
-            raise ValueError("legacy min_trust_tier contradicts max_trust_tier")
-        effective_max_trust = (
-            self.max_trust_tier
-            if self.max_trust_tier is not None
-            else self.min_trust_tier
-        )
-        object.__setattr__(self, "min_trust_tier", None)
-        object.__setattr__(self, "max_trust_tier", effective_max_trust)
-        object.__setattr__(
-            self, "capability_tags", _strings(self.capability_tags, "capability_tags")
-        )
-        object.__setattr__(self, "purpose", _strings(self.purpose, "purpose"))
-        object.__setattr__(
-            self, "lawful_basis", _strings(self.lawful_basis, "lawful_basis")
-        )
-        object.__setattr__(self, "as_of", _as_of(self.as_of))
-
-    def to_filter(self) -> dict[str, Any]:
-        value: dict[str, Any] = {
-            "tenant_id": self.tenant_id,
-            "tenant": self.tenant_id,
-            "branch": self.branch,
-            "role": self.role,
-            "source_identity": self.source_identity,
-            "break_glass": self.break_glass,
-        }
-        optional = {
-            "user_id": self.user_id,
-            "min_trust_tier": self.min_trust_tier,
-            "max_trust_tier": self.max_trust_tier,
-            "max_sensitivity": self.max_sensitivity,
-            "residency": self.residency,
-            "region": self.region,
-            "as_of": self.as_of,
-        }
-        value.update({key: item for key, item in optional.items() if item is not None})
-        if self.capability_tags:
-            value["capability_tags"] = list(self.capability_tags)
-        if self.purpose:
-            value["purpose"] = list(self.purpose)
-        if self.lawful_basis:
-            value["lawful_basis"] = list(self.lawful_basis)
-        return value
-
-    def narrow(self, **changes: Any) -> AnswerReadContext:
-        """Return a context with equal or narrower authorization, never wider."""
-        changes = dict(changes)
-        if "min_trust_tier" in changes:
-            legacy = changes.pop("min_trust_tier")
-            if "max_trust_tier" in changes and changes["max_trust_tier"] != legacy:
-                raise ValueError("legacy min_trust_tier contradicts max_trust_tier")
-            changes["max_trust_tier"] = legacy
-        unknown = set(changes) - set(asdict(self))
-        if unknown:
-            raise ValueError("answer read context cannot add fields")
-        current = asdict(self)
-        for key in (
-            "tenant_id",
-            "branch",
-            "user_id",
-            "role",
-            "source_identity",
-            "residency",
-            "region",
-            "as_of",
-        ):
-            if key in changes and changes[key] != current[key]:
-                raise ValueError(f"answer read context cannot widen or replace {key}")
-        for key in ("capability_tags", "purpose", "lawful_basis"):
-            if key in changes and not set(changes[key]) <= set(current[key]):
-                raise ValueError(f"answer read context cannot widen {key}")
-        if "max_sensitivity" in changes and not _upper_bound_narrows(
-            current["max_sensitivity"], changes["max_sensitivity"]
-        ):
-            raise ValueError("answer read context cannot widen max_sensitivity")
-        if "max_trust_tier" in changes and not _upper_bound_narrows(
-            current["max_trust_tier"], changes["max_trust_tier"]
-        ):
-            raise ValueError("answer read context cannot widen max_trust_tier")
-        if "source_trust_tier" in changes and not _upper_bound_narrows(
-            current["source_trust_tier"], changes["source_trust_tier"]
-        ):
-            raise ValueError("answer read context cannot widen source_trust_tier")
-        if current["break_glass"] is False and changes.get("break_glass") is True:
-            raise ValueError("answer read context cannot widen break_glass")
-        return AnswerReadContext(**{**current, **changes})
-
-
-@dataclass(frozen=True, slots=True)
 class ReflectDisposition:
     """Bounded 5-trait disposition and scoped mission directive for reflection."""
 
@@ -759,19 +638,6 @@ class GroundedAnswer:
     dropped_claims: int = 0
     # Authorized ranked rows the evidence/character budgets left out.
     omitted_evidence: int = 0
-
-
-class QueryDecomposer(Protocol):
-    def decompose(self, payload: dict[str, object]) -> object: ...
-
-
-class GroundedReader(Protocol):
-    def read(self, payload: dict[str, object]) -> object: ...
-
-
-class GroundedProvider(QueryDecomposer, GroundedReader, Protocol):
-    @property
-    def disclosure(self) -> dict[str, object]: ...
 
 
 def public_grounded_answer(
@@ -1227,7 +1093,7 @@ class GroundedAnswerOrchestrator:
         Shared by the forward pass and the replay so both truncate identically.
         """
         ranked_per_query: list[list[str]] = []
-        windows: dict[str, str] = {}
+        windows: dict[str, _Window] = {}
         superseded: dict[str, tuple[str, ...]] = {}
         channels: set[str] = set()
         for query in queries:
@@ -1276,7 +1142,7 @@ class GroundedAnswerOrchestrator:
 
     def _authorized_rows(
         self, context: AnswerReadContext, referenced: set[str] | None,
-        *, windows: Mapping[str, str] | None = None,
+        *, windows: Mapping[str, _Window] | None = None,
     ) -> dict[str, dict[str, Any]]:
         if referenced is not None and not referenced:
             return {}
@@ -1354,7 +1220,7 @@ class GroundedAnswerOrchestrator:
 
     def _retrieve(
         self, query: str, context: AnswerReadContext,
-        *, windows: dict[str, str] | None = None,
+        *, windows: dict[str, _Window] | None = None,
         superseded: dict[str, tuple[str, ...]] | None = None,
     ) -> tuple[list[str], set[str]]:
         if not query or len(query) > self.limits.max_query_characters:
@@ -1417,7 +1283,10 @@ class GroundedAnswerOrchestrator:
                     # Retain the first selected passage per CID, not an unbounded
                     # union of distant passages or a fresh whole-source hydration.
                     # A real evidence passage outranks generated projection text.
-                    windows[str(hit.id)] = hit.text
+                    bounds = hit.metadata.get("text_window")
+                    windows[str(hit.id)] = (
+                        (hit.text, bounds) if isinstance(bounds, Mapping) and bounds.get("trimmed") is True else hit.text
+                    )
                 continue
             if hit.kind in {"observation", "knowledge_page"}:
                 raw_source_cids = hit.metadata.get("source_evidence_cids")
@@ -1832,20 +1701,29 @@ class _ProjectionWindow(str):
     """Window text taken from an assertion/relation/preference hit, not evidence."""
 
 
-def _canonical_window(content: str, selected: str) -> tuple[int, int]:
+def _canonical_window(content: str, selected: _Window) -> tuple[int, int]:
     """Recover a selected passage from authorized text, never from raw evidence.
 
     Retrieval may add budget markers and normalize whitespace. Those are selection
     hints only: return the original canonical slice and its source-relative offset.
     Any non-whitespace change fails closed instead of trusting a retrieval snippet.
     """
+    selected, bounds = selected if isinstance(selected, tuple) else (selected, None)
     if not isinstance(selected, str) or not selected:
         raise ValueError("retrieval selected an empty evidence window")
+    if bounds is not None:
+        # Equal words can have different speakers. Verify the selected occurrence
+        # against the authorized text, never substitute another occurrence.
+        start, end = bounds.get("char_start"), bounds.get("char_end")
+        if type(start) is int and type(end) is int and 0 <= start < end <= len(content):
+            excerpt = content[start:end]
+            if selected == excerpt or selected.removeprefix(BUDGET_MARKER + "\n\n").removesuffix("\n\n" + BUDGET_MARKER) == excerpt:
+                return start, end
+        raise ValueError("retrieved window does not match its authorized source offsets")
     start = content.find(selected)
     if start >= 0:
         return start, start + len(selected)
-    marker = "[... truncated for budget ...]"
-    candidate = selected.strip().removeprefix(marker).removesuffix(marker).strip()
+    candidate = selected.strip().removeprefix(BUDGET_MARKER).removesuffix(BUDGET_MARKER).strip()
     if not candidate:
         raise ValueError("retrieval selected an empty evidence window")
     match = re.search(r"\s+".join(re.escape(token) for token in candidate.split()), content)
@@ -2020,23 +1898,6 @@ def _strict_source_cids(value: object) -> tuple[str, ...]:
     return tuple(dict.fromkeys(value))
 
 
-def _as_of(value: datetime | str | None) -> datetime | None:
-    if value is None:
-        return None
-    if isinstance(value, str):
-        if not value or (
-            "Z" not in value and "+" not in value[10:] and "-" not in value[10:]
-        ):
-            raise ValueError("answer as_of must include a timezone")
-        try:
-            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        except ValueError as exc:
-            raise ValueError("answer as_of must be an ISO datetime") from exc
-    if not isinstance(value, datetime) or value.tzinfo is None:
-        raise ValueError("answer as_of must be timezone-aware")
-    return value.astimezone(UTC)
-
-
 def _validate_episode(episode: Mapping[str, Any], row: Mapping[str, Any]) -> None:
     if set(episode) != {"session_id", "source_identity", "turn_index"}:
         raise ValueError("episode metadata has invalid schema")
@@ -2054,36 +1915,10 @@ def _validate_episode(episode: Mapping[str, Any], row: Mapping[str, Any]) -> Non
         raise ValueError("episode metadata does not match canonical evidence")
 
 
-def _strings(value: Sequence[str], field: str) -> tuple[str, ...]:
-    if isinstance(value, (str, bytes)) or any(
-        not isinstance(item, str) or not item for item in value
-    ):
-        raise ValueError(f"{field} must contain non-empty strings")
-    return tuple(dict.fromkeys(value))
-
-
-def _upper_bound_narrows(current: int | None, candidate: int | None) -> bool:
-    return candidate is not None and (current is None or candidate <= current)
-
-
-def _bounded_int(value: object, name: str, *, maximum: int) -> None:
-    if value is None:
-        return
-    if (
-        not isinstance(value, int)
-        or isinstance(value, bool)
-        or value < 0
-        or value > maximum
-    ):
-        raise ValueError(f"answer read context has invalid {name}")
-
-
 def _query_substantive_terms(text: str) -> set[str]:
     terms = {
-        normalise_query_term(token)
-        for token in tokenize(text)
-        if len(normalise_query_term(token)) > 2
-        and normalise_query_term(token) not in QUERY_SUPPORT_STOPWORDS
+        term for term in map(normalise_query_term, tokenize(text))
+        if len(term) > 2 and term not in QUERY_SUPPORT_STOPWORDS
     }
     if not terms:
         terms = {

@@ -149,7 +149,21 @@ def build_erasure_placeholder_map(cids: Iterable[Any], tenant_id: str) -> dict[s
     return mapping
 
 
-def redact_erased_cids(value: Any, placeholder_map: Mapping[str, str]) -> Any:
+def audit_source_key(value, keys):
+    """Match PostgreSQL byte keys even when a receipt carries the legacy wire spelling."""
+    if not isinstance(value, str):
+        return None
+    if value in keys:
+        return value
+    if len(value) >= 64:
+        try:
+            return bytes.fromhex(value.removeprefix("cidv1:")).hex()
+        except ValueError:
+            pass
+    return None
+
+
+def redact_erased_cids(value: Any, placeholder_map: Mapping[str, str], *, rekey=None) -> Any:
     """Recursively rebuild ``value``, swapping any erased cid for its placeholder.
 
     Returns a NEW structure and never mutates the input, so ``forget`` can redact
@@ -158,15 +172,18 @@ def redact_erased_cids(value: Any, placeholder_map: Mapping[str, str]) -> Any:
     lists, and tuples; leaves non-cid strings untouched.
     """
     if isinstance(value, str):
-        return placeholder_map.get(value, value)
+        return placeholder_map.get(audit_source_key(value, placeholder_map), value)
     if isinstance(value, Mapping):
-        return {key: redact_erased_cids(item, placeholder_map) for key, item in value.items()}
+        data = {key: redact_erased_cids(item, placeholder_map, rekey=rekey) for key, item in value.items()}
+        if rekey is not None and audit_custody_names(value, placeholder_map):
+            return rekey_audit_custody(data, rekey())
+        return data
     if isinstance(value, (list, tuple)):
-        return [redact_erased_cids(item, placeholder_map) for item in value]
+        return [redact_erased_cids(item, placeholder_map, rekey=rekey) for item in value]
     return value
 
 
-def audit_custody_names(record: Mapping[str, Any], cids: set[str]) -> bool:
+def audit_custody_names(record: Mapping[str, Any], cids: set[str] | Mapping[str, str]) -> bool:
     """Whether an audit row's working-memory custody lists one of ``cids``.
 
     Such a row's id and digests are derived from the item it records, so a legal
@@ -175,7 +192,7 @@ def audit_custody_names(record: Mapping[str, Any], cids: set[str]) -> bool:
     """
     diff = record.get("diff")
     return any(
-        isinstance(listed, (list, tuple)) and any(isinstance(cid, str) and cid in cids for cid in listed)
+        isinstance(listed, (list, tuple)) and any(audit_source_key(cid, cids) in cids for cid in listed)
         for listed in (record.get("evidence_ids"), diff.get("evidence_ids") if isinstance(diff, Mapping) else None)
     )
 
@@ -188,10 +205,39 @@ def rekey_audit_custody(record: dict[str, Any], new_id: str) -> dict[str, Any]:
     return rekeyed
 
 
+PAGE_AUDIT_OPS = (
+    "create_knowledge_page", "update_knowledge_page", "archive_knowledge_page",
+    "knowledge_page_create", "knowledge_page_update", "knowledge_page_archive",
+)
+
+
+_SCALAR_TYPES = (str, int, float, bool, type(None))
+_AUDIT_PROVENANCE = frozenset((
+    "source_cid", "evidence_cid", "source_evidence_cid", "source_evidence_cids", "source_cids",
+    "evidence_ids", "source_summary_cids", "child_summary_cids", "input_cids",
+))
+
+
+def _audit_depends(value, affected):
+    if type(value) in _SCALAR_TYPES:
+        return False
+    if type(value) is dict or isinstance(value, Mapping):
+        for key, item in value.items():
+            if key in _AUDIT_PROVENANCE:
+                refs = item if isinstance(item, (list, tuple)) else (item,)
+                if any(audit_source_key(cid, affected) in affected for cid in refs):
+                    return True
+            if type(item) not in _SCALAR_TYPES and _audit_depends(item, affected):
+                return True
+    elif isinstance(value, (list, tuple)):
+        return any(_audit_depends(item, affected) for item in value)
+    return False
+
+
 def redact_source_audit_payload(
     diff: Mapping[str, Any], affected_cids: set[str], *,
     target_affected: bool = False, branch: str = "main",
-) -> dict[str, Any]:
+) -> Mapping[str, Any]:
     """Remove source-derived audit snapshots while keeping event custody.
 
     The audit envelope (event/target ids, action, actor and timestamp) is kept
@@ -199,25 +245,8 @@ def redact_source_audit_payload(
     affected target ids cover legacy projection audits without source fields.
     No plaintext matching or cross-tenant inference is involved.
     """
-    if diff.get("branch", branch) != branch:
-        return dict(diff)
-
-    def depends(value: Any) -> bool:
-        if isinstance(value, Mapping):
-            for key, item in value.items():
-                if key in {"source_cid", "evidence_cid"} and isinstance(item, str) and item in affected_cids:
-                    return True
-                if key in {"source_evidence_cids", "source_cids", "evidence_ids"} and isinstance(item, (list, tuple)):
-                    if any(isinstance(cid, str) and cid in affected_cids for cid in item):
-                        return True
-                if depends(item):
-                    return True
-        elif isinstance(value, (list, tuple)):
-            return any(depends(item) for item in value)
-        return False
-
-    if not target_affected and not depends(diff):
-        return dict(diff)
+    if diff.get("branch", branch) != branch or (not target_affected and not _audit_depends(diff, affected_cids)):
+        return diff
     # Even origin labels and tags inside an arbitrary diff can contain source
     # text. Event identity and custody remain in the enclosing audit record.
     return {"source_payload_erased": True}

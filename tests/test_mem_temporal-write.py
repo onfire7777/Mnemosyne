@@ -9,11 +9,24 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from mnemosyne import Evidence, LocalMemoryEngine
-from mnemosyne._temporal_anchors import TEMPORAL_ANCHOR_VERSION
+from mnemosyne._temporal_anchors import TEMPORAL_ANCHOR_VERSION, extract_write_time_dates
 from mnemosyne._temporal_anchors import extract_write_time_temporal_anchors as anchors
 from mnemosyne.sqlite_engine import SqliteEngine
 
 LA = ZoneInfo("America/Los_Angeles")
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("We'll sign in a couple of weeks.", ["2026-03-23"]),
+    ("We set out on the ３rd of March, 2026.", ["2026-03-03"]),
+    ("On 02.01.2026 there was a storm.", ["2026-01-02"]),
+    ("We left earlier today.", ["2026-03-09"]),
+    ("I may run 2-3 miles a day.", []),
+])
+def test_write_time_day_cues_preserve_the_period_in_the_same_turn(text, expected):
+    days, periods = extract_write_time_dates(f"{text} It happened this past week.", created_at=date(2026, 3, 9))
+    assert days == expected
+    assert periods == [{"start": "2026-03-02", "end": "2026-03-08", "precision": "week"}]
 
 
 def _evidence(content: str, created_at: datetime, identity: str, **metadata: str) -> Evidence:
@@ -167,3 +180,12 @@ def test_due_to_is_not_a_future_cue_and_overlapping_day_first_keeps_old_reading(
     assert anchors("Due to rain, the game moved to June 12.", created_at=created, tz="UTC") == ["2026-06-12"]
     assert anchors("The game was cancelled due to rain on Friday.", created_at=created, tz="UTC") == ["2026-11-27"]
     assert anchors("On 5 October 12 people came.", created_at=created, tz="UTC") == ["2026-10-12"]
+
+
+@pytest.mark.parametrize(("when", "phrase"), [
+    (date.min, "Yesterday"), (date.max, "Tomorrow"), (date.min, "one year ago"),
+    (date.max, "in two months"), (date.max, "Next Monday"), (date.min, "last Friday"),
+    (date(2026, 4, 1), "İERİ"), (date(2026, 4, 1), "last Frİday"),
+])
+def test_invalid_relative_date_cannot_drop_an_independent_valid_date(when, phrase):
+    assert anchors(f"{phrase}. The release was on 2025-09-27.", created_at=when) == ["2025-09-27"]

@@ -16,9 +16,13 @@ from uuid import uuid4
 
 import pytest
 
+from tests.records import assert_pg_blocked, observe_backend_pids, trace_sql
+
 import mnemosyne.mental_model_refresh as scheduling
 from mnemosyne.answering import AnswerReadContext
+from mnemosyne.engine import Intention
 from mnemosyne.mental_model_refresh import MentalModelRefreshWorker
+from mnemosyne.mental_model_storage import MentalModelConflict
 from mnemosyne.mental_models import MentalModelService
 from mnemosyne.models import Evidence
 from mnemosyne.postgres_engine import PostgresEngine
@@ -100,31 +104,93 @@ def test_live_source_changes_during_generation_are_withheld(live, operation):
     assert service.get(context, mid)["answer"] == ""
 
 
-@pytest.mark.parametrize("operation", ["privacy", "erase", "insert"])
-def test_live_publication_guard_blocks_another_session_source_write(live, operation):
+@pytest.mark.parametrize("operation", ["privacy", "erase", "insert", "merge", "discard"])
+def test_live_publication_guard_blocks_another_session_source_write(live, operation, monkeypatch):
     engine, other, service, _, context, mid, cid = live
-    started = Event()
+    tenant = context.tenant_id
+    if operation in {"merge", "discard"}:
+        engine.branch("feat", tenant_id=tenant)
+        branch_cid = engine.append_evidence(Evidence(tenant, "owner", "user", "chat", "A branch note"), "feat")
+    pids = observe_backend_pids(monkeypatch, other)
+
     def mutate():
-        started.set()
         if operation == "privacy":
-            return other.backfill_evidence_privacy(context.tenant_id, cid, ["secret"])
+            return other.backfill_evidence_privacy(tenant, cid, ["secret"])
         if operation == "erase":
-            return other.forget(context.tenant_id, cid)
-        return other.append_evidence(Evidence(tenant_id=context.tenant_id, user_id="owner", actor="user", source_type="chat",
-            content="Another source", access_policy={"tenant": context.tenant_id}))
+            return other.forget(tenant, cid)
+        if operation == "merge":
+            return other.merge("feat", tenant_id=tenant)
+        if operation == "discard":
+            return other.discard("feat", tenant_id=tenant)
+        return other.append_evidence(Evidence(tenant, "owner", "user", "chat", "Another source",
+                                               access_policy={"tenant": tenant}))
+
     with ThreadPoolExecutor(max_workers=1) as pool:
-        with engine.mental_model_guard(context.tenant_id):
+        with engine.mental_model_guard(tenant):
             before = service._snapshot(context)
             future = pool.submit(mutate)
-            assert started.wait(3)
-            time.sleep(0.2)
-            assert not future.done()
-            row = engine.get_mental_model_record(context.tenant_id, mid)
-            saved = engine.save_mental_model_record(context.tenant_id, mid, row, expected_version=row["version"])
+            blocker = engine._active_mental_model_connection(tenant).info.backend_pid
+            assert_pg_blocked(engine, pids, future, blocker=blocker, mode="ExclusiveLock")
+            row = engine.get_mental_model_record(tenant, mid)
+            saved = engine.save_mental_model_record(tenant, mid, row, expected_version=row["version"])
             assert saved["version"] == row["version"] + 1
             assert service._snapshot(context) == before
-        future.result(timeout=10)
-    assert service._snapshot(context) != before
+        result = future.result(timeout=10)
+    if operation == "discard":
+        assert "feat" not in engine.list_branches(tenant)
+        assert engine.get_evidence(tenant, branch_cid) is None
+        assert service._snapshot(context) == before
+    else:
+        assert service._snapshot(context) != before
+        if operation == "merge":
+            assert result.evidence_added == 1 and engine.get_evidence(tenant, branch_cid).content == "A branch note"
+
+
+@pytest.mark.parametrize("reuse", [True, False], ids=["pooled", "fresh"])
+def test_live_guard_pins_one_transaction_and_keeps_unpublished_changes_thread_local(live, reuse, monkeypatch):
+    engine, other, _, _, context, mid, cid = live
+    tenant = context.tenant_id
+    monkeypatch.setattr(engine, "_conn_reuse", reuse)
+    engine.close_connections()  # exercise a fresh role probe before setting the isolation level
+    before = other.get_mental_model_record(tenant, mid)
+    pids = observe_backend_pids(monkeypatch, engine)
+    with trace_sql(engine, tenant) as sql, engine.mental_model_guard(tenant):
+        conn = engine._active_mental_model_connection(tenant)
+        assert conn.execute("SHOW transaction_isolation").fetchone()[0] == "read committed"
+        assert conn.execute("SHOW lock_timeout").fetchone()[0] == "5s"
+        with engine.mental_model_guard(tenant):
+            row = engine.get_mental_model_record(tenant, mid)
+            assert row == before
+            updated = engine.save_mental_model_record(tenant, mid, row, expected_version=row["version"])
+        assert updated["version"] == before["version"] + 1
+        assert engine.get_mental_model_record(tenant, mid) == updated
+        assert engine.list_mental_model_records(tenant) == [updated]
+        assert engine.get_evidence(tenant, cid).content == "Project Zephyr launches Friday."
+        for snapshot in (engine.export_tenant(tenant), engine.export_tenant_filtered(
+                tenant, {"tenant_id": tenant, "user_id": "owner"})):
+            assert [item["cid"] for item in snapshot["evidence"]] == [cid]
+        assert pids == [conn.info.backend_pid]
+        assert sum("pg_advisory_xact_lock_shared" in q for q in sql) == 1
+        assert sum("FROM tenants" in q and "FOR SHARE" in q for q in sql) == 1
+        assert not any(q.lstrip().startswith(("LOCK TABLE", "ALTER ", "CREATE ", "INSERT INTO tenants",
+                                              "INSERT INTO branches")) for q in sql)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            assert pool.submit(engine._active_mental_model_connection, "another").result() is None
+            assert pool.submit(engine.get_mental_model_record, tenant, mid).result() == before
+        assert len(set(pids)) == 2
+    assert engine._active_mental_model_connection(tenant) is None
+    assert other.get_mental_model_record(tenant, mid) == updated
+
+
+def test_live_guard_conflict_reverts_earlier_writes(live):
+    engine, other, _, _, context, mid, _ = live
+    tenant = context.tenant_id
+    before = other.get_mental_model_record(tenant, mid)
+    with pytest.raises(MentalModelConflict), engine.mental_model_guard(tenant):
+        for _ in range(2):
+            engine.save_mental_model_record(tenant, mid, before, expected_version=before["version"])
+    assert engine._active_mental_model_connection(tenant) is None
+    assert other.get_mental_model_record(tenant, mid) == before
 
 
 def test_live_lease_takeover_fences_original_worker(live, monkeypatch):
@@ -161,10 +227,12 @@ def test_live_lease_expiry_without_takeover_cannot_publish(live, monkeypatch):
     assert service.get(context, mid)["answer"] == ""
 
 
+@pytest.mark.parametrize("reuse", [True, False], ids=["pooled", "fresh"])
 @pytest.mark.parametrize("operation", ["save", "delete"])
-def test_live_guard_rolls_back_model_write(live, operation):
+def test_live_guard_rolls_back_model_write(live, operation, reuse, monkeypatch):
     engine, other, _, _, context, mid, _ = live
     before = other.get_mental_model_record(context.tenant_id, mid)
+    monkeypatch.setattr(engine, "_conn_reuse", reuse)
     with pytest.raises(RuntimeError, match="validation failed"):
         with engine.mental_model_guard(context.tenant_id):
             if operation == "delete":
@@ -172,17 +240,27 @@ def test_live_guard_rolls_back_model_write(live, operation):
             else:
                 engine.save_mental_model_record(context.tenant_id, mid, before, expected_version=before["version"])
             raise RuntimeError("validation failed")
+    assert engine._active_mental_model_connection(context.tenant_id) is None
     assert other.get_mental_model_record(context.tenant_id, mid) == before
 
 
 def test_live_rls_owner_and_pooled_tenant_isolation(live):
-    engine, _, service, _, context, mid, _ = live
+    engine, _, service, _, context, mid, cid = live
     with pytest.raises(LookupError):
         service.get(replace(context, user_id="another-owner"), mid)
+    due = datetime.now(UTC) + timedelta(days=1)
+    reminder = Intention("launch", context.tenant_id, context.user_id, "agent", "exact_time",
+                         {"at": due.isoformat()}, {"summary": "Check launch"}, due, evidence_ids=[cid])
+    engine.schedule_intention(reminder)
     with engine.mental_model_guard(context.tenant_id):
         assert engine.get_mental_model_record(context.tenant_id, mid)
+        exported = engine.export_tenant(context.tenant_id)
+        assert [row["cid"] for row in exported["evidence"]] == [cid]
+        assert exported["intentions"] == [reminder.to_dict()]
     other_tenant = f"other-{uuid4().hex}"
     assert engine.get_mental_model_record(other_tenant, mid) is None
+    assert engine.get_evidence(other_tenant, cid) is None
+    assert engine.list_intentions(other_tenant) == []
     with engine.connect() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT count(*) FROM mental_models")
@@ -193,16 +271,7 @@ def test_live_rls_owner_and_pooled_tenant_isolation(live):
 def test_live_lock_wait_times_out_and_next_transaction_recovers(live, monkeypatch, conn_reuse):
     engine, other, _, _, context, mid, cid = live
     monkeypatch.setattr(engine, "_conn_reuse", conn_reuse)
-    attempted = Event()
-    guard_pids = []
-    set_tenant = engine._set_tenant
-
-    def identify_guard(cur, tenant):
-        set_tenant(cur, tenant)
-        guard_pids.append(cur.connection.info.backend_pid)
-        attempted.set()
-
-    monkeypatch.setattr(engine, "_set_tenant", identify_guard)
+    guard_pids = observe_backend_pids(monkeypatch, engine)
 
     def wait_for_guard():
         started = time.monotonic()
@@ -224,27 +293,12 @@ def test_live_lock_wait_times_out_and_next_transaction_recovers(live, monkeypatc
         # Exercise a real source mutation and keep its transaction uncommitted.
         with other.source_transaction(context.tenant_id):
             assert other.update_evidence_metadata(context.tenant_id, cid, {"timeout_probe": True})
-            blocking_pid = other._source_transaction_state()["connection"].info.backend_pid
             future = pool.submit(wait_for_guard)
-            assert attempted.wait(3), "publication guard did not attempt its tenant lock"
-            deadline = time.monotonic() + 3
-            with psycopg.connect(engine.dsn, autocommit=True) as observer:
-                while True:
-                    blocked = observer.execute(
-                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid = %s "
-                        "AND locktype = 'advisory' AND mode = 'ShareLock' AND NOT granted "
-                        "AND %s = ANY(pg_blocking_pids(pid)))",
-                        (guard_pids[0], blocking_pid),
-                    ).fetchone()[0]
-                    if blocked:
-                        break
-                    assert not future.done(), "guard finished without the intended advisory conflict"
-                    assert time.monotonic() < deadline, "guard did not wait for the source writer"
-                    time.sleep(0.01)
+            assert_pg_blocked(other, guard_pids, future, mode="ShareLock")
             future.result(timeout=9)
         pool.submit(recover).result(timeout=10)
     if conn_reuse:
-        assert guard_pids[-1] == guard_pids[0], "recovery must exercise the timed-out pooled connection"
+        assert len(guard_pids) >= 2 and guard_pids[-1] == guard_pids[0], "recovery must exercise the timed-out pooled connection"
     assert other.get_evidence(context.tenant_id, cid).metadata["timeout_probe"] is True
 
 

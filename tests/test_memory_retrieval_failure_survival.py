@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 import pytest
 
 from mnemosyne.engine import LocalMemoryEngine
-from mnemosyne.models import Evidence
+from tests.records import seed_evidence
 
 
 @pytest.mark.parametrize("parallel", ["0", "1"], ids=["serial", "parallel"])
@@ -17,16 +17,9 @@ def test_durable_hit_survives_working_store_failure(
     engine = LocalMemoryEngine()
     tenant = "tenant-failure-survival"
     session = "session-failure-survival"
-    evidence_id = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id="user-failure-survival",
-            actor="user",
-            source_type="chat",
-            session_id=session,
-            content="The Helios deployment rollback uses the cobalt snapshot.",
-            access_policy={"tenant": tenant},
-        )
+    evidence_id = seed_evidence(
+        engine, tenant, "user-failure-survival", "The Helios deployment rollback uses the cobalt snapshot.",
+        session_id=session, access_policy={"tenant": tenant},
     )
     filt = {
         "working_session_id": session,

@@ -18,29 +18,23 @@ def test_fault_injection_hits_its_guard(code):
     assert caught.value.code == code
 
 
-def test_runtime_never_imports_fault_injection():
-    for path in Path("src/mnemosyne").rglob("*.py"):
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                modules = [alias.name for alias in node.names]
-            elif isinstance(node, ast.ImportFrom):
-                modules = [node.module or ""]
-            else:
-                continue
-            assert all("fault_injection" not in module for module in modules), path
-
-
-def test_native_learning_storage_has_one_writer_entry_point():
+def test_runtime_excludes_injected_faults_and_uses_one_learning_writer():
     root = Path(__file__).resolve().parents[1] / "src" / "mnemosyne"
-    for path in root.rglob("*.py"):
+    files = list(root.rglob("*.py"))
+    assert root / "experience" / "writer.py" in files
+    for path in files:
         relative = path.relative_to(root).as_posix()
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom):
+        source = path.read_text(encoding="utf-8")
+        if not any(name in source for name in ("fault_injection", "LearningStore", "_learning_data")):
+            continue
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
                 names = {alias.name for alias in node.names}
-                if "LearningStore" in names:
-                    assert relative == "experience/writer.py", relative
+                if isinstance(node, ast.ImportFrom):
+                    names.add(node.module or "")
+                    if "LearningStore" in names:
+                        assert relative == "experience/writer.py", relative
+                assert not any("fault_injection" in name for name in names), relative
             if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
                 targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                 for target in targets:

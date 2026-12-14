@@ -35,6 +35,7 @@ from mnemosyne.evidence_signing import (
 from mnemosyne.models import Assertion, Evidence, MergeReport, Relation
 from mnemosyne.security import SecurityPolicy, SessionIdentity, TrustTier
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.records import seed_assertion, seed_relation
 
 CANARY = "w2-delete-canary-7f37"
 TENANT = "tenant-delete-a"
@@ -413,17 +414,10 @@ def test_r06_assertion_calibration_is_scrubbed() -> None:
 def test_r06_sqlite_assertion_calibration_is_scrubbed(tmp_path: Path) -> None:
     engine = SqliteEngine(tmp_path)
     source_ref = engine.append_evidence(_evidence())
-    engine.upsert_assertion(
-        Assertion(
-            tenant_id=TENANT,
-            user_id=USER,
-            subject="calibration-subject",
-            predicate="is",
-            object="secret",
-            confidence=1.0,
-            source_evidence_cids=[source_ref],
-            calibration={"note": CANARY, "pair": [CANARY, "kept-sample"]},
-        )
+    seed_assertion(
+        engine, TENANT, "calibration-subject", "is", "secret",
+        user_id=USER, confidence=1.0, source_evidence_cids=[source_ref],
+        calibration={"note": CANARY, "pair": [CANARY, "kept-sample"]},
     )
     world = FakeWorld(engine=engine, source_ref=source_ref)  # type: ignore[arg-type]
     manifest = _delete(world)
@@ -472,15 +466,7 @@ def test_r07_runtime_user_model_cannot_resurrect_deleted_value() -> None:
 
 def test_r08_relations_graph_cache_and_aliases_are_scrubbed_all_branches() -> None:
     world = _world()
-    world.engine.add_relation(
-        Relation(
-            tenant_id=TENANT,
-            source=CANARY,
-            predicate="reveals",
-            target="secret",
-            source_evidence_cids=[world.source_ref],
-        )
-    )
+    seed_relation(world.engine, TENANT, CANARY, "reveals", "secret", source_evidence_cids=[world.source_ref])
     world.process_cache["graph-ppr"] = {
         "tenant_id": TENANT,
         "source_ref": world.source_ref,

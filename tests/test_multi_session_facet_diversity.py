@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+
 from mnemosyne.engine import LocalMemoryEngine
-from mnemosyne.models import Evidence, Hit
+from mnemosyne.models import Hit
 from mnemosyne.pipeline import _diversify_facets, _extract_query_facets, _fit_budget, _trim_hit_window
 from mnemosyne.text import _tokenize_pure, approx_tokens, tokenize
+from tests.records import sample_hit, seed_evidence
 
 
 def _make_hit(
@@ -12,17 +15,7 @@ def _make_hit(
     score: float = 1.0,
     metadata: dict | None = None,
 ) -> Hit:
-    return Hit(
-        id=id,
-        kind="evidence",
-        tenant_id="test-tenant",
-        branch="main",
-        text=text,
-        score=score,
-        channel="lexical",
-        trust_tier=0,
-        metadata=metadata or {},
-    )
+    return sample_hit(id, text, score, tenant_id="test-tenant", trust_tier=0, metadata=metadata or {})
 
 
 def test_hyphenated_compound_token_expansion() -> None:
@@ -40,16 +33,9 @@ def test_hyphenated_compound_token_expansion() -> None:
     # Retrieval matching
     engine = LocalMemoryEngine()
     try:
-        e1 = engine.append_evidence(
-            Evidence(
-                tenant_id="t1",
-                branch="main",
-                user_id="u",
-                actor="user",
-                source_type="conversation",
-                content="I purchased several kayak-friendly components for the spring trip.",
-                metadata={},
-            )
+        e1 = seed_evidence(
+            engine, "t1", "u", "I purchased several kayak-friendly components for the spring trip.",
+            branch="main", source_type="conversation", metadata={},
         )
         res = engine.retrieve("What kayak components did I purchase?", tenant_id="t1", record_access=False)
         assert len(res.hits) >= 1
@@ -58,25 +44,19 @@ def test_hyphenated_compound_token_expansion() -> None:
         engine.close()
 
 
-def test_counting_synonyms_passage_scores() -> None:
+def test_counting_requires_evidence_of_ownership():
     engine = LocalMemoryEngine()
     try:
-        e1 = engine.append_evidence(
-            Evidence(
-                tenant_id="t1",
-                branch="main",
-                user_id="u",
-                actor="user",
-                source_type="conversation",
-                content="I ride a motorcycle to work most weekdays.",
-                metadata={},
-            )
+        e1 = seed_evidence(
+            engine, "t1", "u", "I ride a motorcycle to work most weekdays.",
+            branch="main", source_type="conversation", metadata={},
         )
         # Query uses "vehicles", passage uses "motorcycle": no lexical link (the passage shares
         # only function words with the query), so the relevance floor returns no padding hit.
         res = engine.retrieve("How many vehicles do I own?", tenant_id="t1", record_access=False)
-        assert res.abstained
-        assert all(hit.id == e1 for hit in res.hits)
+        assert res.abstained and res.hits == []
+        direct = engine.retrieve("What do I ride to work most weekdays?", tenant_id="t1", record_access=False)
+        assert not direct.abstained and [hit.id for hit in direct.hits] == [e1]
     finally:
         engine.close()
 
@@ -100,9 +80,50 @@ def test_facet_extraction_and_coverage_diversification() -> None:
     diversified_ids = [h.id for h in diversified[:3]]
     # Facet diversification must ensure teammates (h4) and roommates (h5) are promoted
     # into the top slots alongside the user hit (h0)
-    assert "h0" in diversified_ids
-    assert "h4" in diversified_ids
-    assert "h5" in diversified_ids
+    assert diversified_ids == ["h0", "h4", "h5"]
+
+
+def test_multi_session_counts_cover_both_facets_without_restemming_every_pass(monkeypatch):
+    from mnemosyne import pipeline
+
+    engine = LocalMemoryEngine()
+    try:
+        ids = [seed_evidence(
+            engine, "t", "u", f'I picked up {i+1} {"posters" if i%3 else "postcards"} during event {i} near Portland.',
+            created_at=datetime(2025, 1, 1, tzinfo=UTC) + timedelta(days=30*i),
+        ) for i in range(15)]
+        stem = pipeline._norm_stem
+        visits = 0
+
+        def count(word):
+            nonlocal visits
+            visits += word == "portland"
+            return stem(word)
+
+        monkeypatch.setattr(pipeline, "_norm_stem", count)
+        result = engine.retrieve("How many postcards and posters did I pick up?", tenant_id="t", record_access=False)
+        assert not result.abstained and result.explain["temporal_bucket_spread"]["per_facet"]
+        assert [h.id for h in result.hits[:4]] == [ids[i] for i in (12, 14, 9, 13)]
+        assert visits <= len(ids)
+    finally:
+        engine.close()
+
+
+def test_temporal_spread_respects_the_same_instant_across_types_and_offsets():
+    from mnemosyne.retrieval import spread_temporal_buckets
+
+    when = "2026-01-02T02:00:00+03:00"
+    hits = [_make_hit(str(i), "Trip", 3-i, {"created_at": value})
+            for i, value in enumerate(("2026-01-01T23:00Z", datetime.fromisoformat(when), "2026-01-03"))]
+    assert spread_temporal_buckets(hits, 2, "day") == [hits[0], hits[2]]
+
+
+def test_undated_and_short_rankings_never_repeat_a_source():
+    from mnemosyne.retrieval import spread_temporal_buckets
+
+    first, other = _make_hit("one", "First"), _make_hit("two", "Another")
+    for k in (2, 3):
+        assert spread_temporal_buckets([first, first, other], k) == [first, other]
 
 
 def test_comparison_diversifies_over_the_named_alternatives() -> None:
@@ -160,3 +181,18 @@ def test_family_query_expands_a_possessed_relative_without_expanding_relative_hu
     assert weights["cousin"] > 0
     humidity, _ = index._prepare_query_weights("What did my relative humidity sensor read?")
     assert "cousin" not in humidity
+
+
+def test_temporal_spread_keeps_distinct_kinds_and_reaches_past_duplicate_rounds():
+    from mnemosyne.retrieval import spread_temporal_buckets
+
+    def dated(key, score, month, kind="evidence"):
+        return sample_hit(key, key, score, kind=kind, metadata={"created_at": f"2026-{month:02d}-02"})
+
+    hits = [dated("x", 1, 1), dated("x", .9, 2, "assertion"),
+            dated("x", .8, 1), dated("x", .7, 2, "assertion"),
+            dated("y", .6, 1), dated("z", .5, 2)]
+    spread = spread_temporal_buckets(hits, k=4, bucket_granularity="month")
+    assert [(h.kind, h.id) for h in spread] == [
+        ("evidence", "x"), ("assertion", "x"), ("evidence", "y"), ("evidence", "z"),
+    ]

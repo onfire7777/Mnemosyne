@@ -9,6 +9,7 @@ cids, and provenance are exercise the actual SQLite store.
 """
 from __future__ import annotations
 
+import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -486,23 +487,18 @@ def test_intention_rejects_naive_clocks_and_evaluator_accepts_equal_offset_time(
         )
 
 
-def test_intention_from_dict_rejects_malformed_persisted_containers_and_owner() -> None:
-    row = _intention(
-        evidence_id="evidence",
-        due_at=EVALUATED_AT,
-    ).to_dict()
-    row["evidence_ids"] = "evidence"
-    with pytest.raises(ValueError, match="evidence_ids must be a list"):
-        Intention.from_dict(row)
-
-    row = _intention(
-        evidence_id="evidence",
-        due_at=EVALUATED_AT,
-    ).to_dict()
-    row["status"] = "cancelled"
-    row["cancellation_state"] = {"cancelled_by": "other-user"}
-    with pytest.raises(ValueError, match="owning user or agent"):
-        Intention.from_dict(row)
+@pytest.mark.parametrize("changes, message", [
+    ({"evidence_ids": "evidence"}, "evidence_ids must be a list"),
+    ({"status": "cancelled", "cancellation_state": {"cancelled_by": "other-user"}}, "owning user or agent"),
+])
+def test_sqlite_rejects_malformed_persisted_intentions(tmp_path, changes, message):
+    engine = SqliteEngine(tmp_path / "root")
+    item = _intention(evidence_id=_originating_episode(engine), due_at=EVALUATED_AT)
+    engine.schedule_intention(item)
+    with engine._connect(TENANT_ID) as conn:
+        conn.execute("UPDATE intentions SET record = ?", (json.dumps(item.to_dict() | changes),))
+    with pytest.raises(ValueError, match=message):
+        engine.list_intentions(TENANT_ID)
 
 
 @pytest.mark.parametrize(

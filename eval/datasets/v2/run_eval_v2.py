@@ -49,6 +49,7 @@ _REPO = _HERE.parents[2]
 if str(_REPO) not in sys.path:
     sys.path.insert(0, str(_REPO))
 
+from eval.datasets.v2.v2_judge import make_distractor_judge  # noqa: E402
 from eval.harness import suites  # noqa: E402
 
 
@@ -76,12 +77,6 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--print-json", action="store_true")
     args = p.parse_args(argv)
 
-    # If requested, point the harness's pluggable judge at our deterministic
-    # distractor-aware judge using the EXISTING env-var ABI (no harness change).
-    if args.distractor_judge and not os.environ.get("MNEMO_EVAL_JUDGE_CMD"):
-        os.environ["MNEMO_EVAL_QA_DATASET"] = str(_HERE / "qa_hard_v2.json")
-        os.environ["MNEMO_EVAL_JUDGE_CMD"] = f"{sys.executable} {_HERE / 'v2_judge.py'}"
-
     suites.configure_backend(args.backend, args.postgres_dsn)
     gf = list(args.global_flags)
 
@@ -95,7 +90,10 @@ def main(argv: list[str] | None = None) -> int:
     print("[v2] calibration_suite on retrieval_v2 ...", file=sys.stderr)
     cal = suites.calibration_suite(retrieval, global_flags=gf)
     print("[v2] answer_quality_suite (G2) on qa_hard_v2 ...", file=sys.stderr)
-    g2 = suites.answer_quality_suite(qa_hard, global_flags=gf)
+    judge = None
+    if args.distractor_judge and not os.environ.get("MNEMO_EVAL_JUDGE_CMD"):
+        judge = make_distractor_judge(qa_hard), "distractor_v2"
+    g2 = suites.answer_quality_suite(qa_hard, global_flags=gf, judge_spec=judge)
 
     verdicts = (
         ret.get("verdicts", [])

@@ -36,6 +36,7 @@ deterministic whitespace+punctuation word count, clearly labelled in the report.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -89,10 +90,14 @@ def make_llm_judge(command: str) -> Judge:
     except (TypeError, ValueError):
         judge_timeout = 60.0
 
+    if not math.isfinite(judge_timeout) or judge_timeout <= 0:
+        judge_timeout = 60.0
+    args = split_command(command)
+
     def _judge(question: str, context: str, gold: str) -> float:
         payload = json.dumps({"question": question, "context": context, "gold": gold})
         proc = subprocess.run(
-            split_command(command),
+            args,
             input=payload,
             capture_output=True,
             text=True,
@@ -101,7 +106,10 @@ def make_llm_judge(command: str) -> Judge:
         if proc.returncode != 0:
             raise RuntimeError(f"llm judge failed: {proc.stderr[-500:]}")
         data = json.loads(proc.stdout.strip())
-        return float(data["score"])
+        grade = data.get("score") if isinstance(data, dict) else None
+        if type(grade) not in (int, float) or not 0 <= grade <= 1:
+            raise ValueError("judge score must be a number in [0, 1]")
+        return float(grade)
 
     return _judge
 
@@ -142,9 +150,12 @@ def score_answer_cases(
     token_budget_fraction: float = 0.10,
 ) -> list[AnswerScore]:
     scores: list[AnswerScore] = []
+    full_counts: dict[str, int] = {}
     for case in cases:
         gold = case.gold or ""
-        full_tokens, _ = count_tokens(case.full_context)
+        if case.full_context not in full_counts:
+            full_counts[case.full_context] = count_tokens(case.full_context)[0]
+        full_tokens = full_counts[case.full_context]
         mem_tokens, _ = count_tokens(case.memory_context)
         frac = (mem_tokens / full_tokens) if full_tokens else 0.0
         scores.append(
@@ -155,7 +166,7 @@ def score_answer_cases(
                 full_tokens=full_tokens,
                 memory_tokens=mem_tokens,
                 token_fraction=frac,
-                within_budget=frac <= token_budget_fraction,
+                within_budget=mem_tokens <= full_tokens * token_budget_fraction,
             )
         )
     return scores

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from mnemosyne.models import Hit
+from mnemosyne import text
 from mnemosyne.passages import (
     PassageIndex,
     SubPassage,
@@ -12,6 +12,38 @@ from mnemosyne.passages import (
     rank_passages,
     retrieve_passages,
 )
+from tests.records import sample_hit
+
+
+def test_tied_quotes_use_source_order_and_unmatched_parts_have_no_citation(monkeypatch):
+    monkeypatch.setattr(text, "NATIVE", None)
+    docs = ["User: garden\nAssistant: hello\nUser: orchard\nAssistant: bye", "User: honey"]
+    receipts = PassageIndex(docs).multi_granularity_scores("orchard garden")
+    for part in ("turn", "round"):
+        assert receipts[0][f"best_{part}_id"] == f"0:{part}:0"
+        assert receipts[0][f"best_{part}_text"].startswith("User: garden")
+        assert receipts[1][f"best_{part}_id"] == receipts[1][f"best_{part}_text"] == ""
+
+
+def test_reply_only_match_cannot_cite_the_question_or_displace_a_matching_turn():
+    reply = sample_hit("a", "User: pear\nAssistant: orchard orchard orchard", 0, channel="evidence")
+    question = sample_hit("b", "User: In the orchard " + "plum " * 90, 0, channel="evidence")
+    rows = [reply, question, sample_hit("c", "User: pear", 0, channel="evidence")]
+    [session] = retrieve_passages(object(), "orchard", rows, 1)
+    assert session.id == "a"
+    receipt = session.metadata["multi_granularity"]
+    assert receipt["max_turn_score"] == 0 < receipt["max_round_score"]
+    assert receipt["best_turn_id"] == receipt["best_turn_text"] == ""
+    assert retrieve_passages(object(), "orchard", [reply], 1, granularity="turn") == []
+    [match] = retrieve_passages(object(), "orchard", rows, 1, granularity="turn")
+    assert match.id == "b:turn:0" and match.score > 0 and "orchard" in match.text
+
+
+def test_turn_id_follows_transcript_after_an_assistant_introduction():
+    hit = sample_hit("intro", "Assistant: hello\nUser: orchard", 0, channel="evidence")
+    [turn] = retrieve_passages(object(), "orchard", [hit], 1, granularity="turn")
+    assert turn.text == "User: orchard"
+    assert turn.id == turn.metadata["multi_granularity"]["best_turn_id"] == "intro:turn:1"
 
 
 def test_extract_session_subpassages_standard_dialogue():
@@ -160,24 +192,12 @@ def test_needle_boosting_long_session_outranks_short_distractor():
         "Assistant: Pets are not allowed in the main building."
     )
 
-    long_hit = Hit(
-        id="session_needle_long",
-        kind="evidence",
-        tenant_id="tenant_1",
-        branch="main",
-        text=long_session_text,
-        score=1.0,
-        channel="evidence",
+    long_hit = sample_hit(
+        "session_needle_long", long_session_text, 1.0, tenant_id="tenant_1", channel="evidence",
         metadata={"created_at": datetime(2023, 6, 1, 10, 0, tzinfo=UTC)},
     )
-    short_hit = Hit(
-        id="session_distractor_short",
-        kind="evidence",
-        tenant_id="tenant_1",
-        branch="main",
-        text=short_distractor_text,
-        score=1.0,
-        channel="evidence",
+    short_hit = sample_hit(
+        "session_distractor_short", short_distractor_text, 1.0, tenant_id="tenant_1", channel="evidence",
         metadata={"created_at": datetime(2023, 6, 1, 10, 0, tzinfo=UTC)},
     )
 
@@ -213,14 +233,8 @@ def test_retrieve_passages_granularity_and_receipts():
         "User: Thanks, found them!\n"
         "Assistant: Glad to hear that."
     )
-    hit1 = Hit(
-        id="session_keys_1",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text=text1,
-        score=1.0,
-        channel="evidence",
+    hit1 = sample_hit(
+        "session_keys_1", text1, 1.0, channel="evidence",
         metadata={"created_at": datetime(2023, 5, 10, 8, 30, tzinfo=UTC)},
     )
 

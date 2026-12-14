@@ -32,7 +32,7 @@ def prior_user_evidence(rows, source, scope) -> list:
     return [row for row in rows if row.get("cid") != source.cid
             and row.get("user_id") == source.user_id and row.get("actor") == "user"
             and row.get("branch", "main") == source.branch and source_entity_scope(row) == scope
-            and parse_dt(row.get("created_at")) is not None and parse_dt(row["created_at"]) < source.created_at]
+            and (at := parse_dt(row.get("created_at"))) is not None and at < source.created_at]
 
 
 def build_entity_context(engine, source, snapshot, *, eligible) -> dict:
@@ -152,35 +152,40 @@ def build_entity_context(engine, source, snapshot, *, eligible) -> dict:
         context["sensitivities"][alias] = max(context["sensitivities"][canonical], row.get("sensitivity", 0))
     context["roles"] = {role: sorted(names) for role, names in context["roles"].items()}
 
+    if not context["entities"]:
+        return context
     previous = prior_user_evidence(snapshot["evidence"], source, scope)
     in_session = [row for row in previous if row.get("session_id") == source.session_id]
-    # Cross-session bare references need an explicitly recorded project scope.
+    # Even a neutral local turn prevents cross-session fallback. Within the selected
+    # scope only the most recent non-neutral turn can establish (or break) focus.
     focus_sources = in_session or (previous if scope else [])
-    for row in sorted(focus_sources, key=lambda item: (parse_dt(item["created_at"]), item["cid"]), reverse=True):
-        if _NEUTRAL.fullmatch(row.get("content", "").strip()):
+    row = max(
+        (r for r in focus_sources if not _NEUTRAL.fullmatch(r.get("content", "").strip())),
+        key=lambda r: (parse_dt(r["created_at"]), r["cid"]), default=None,
+    )
+    if row is None:
+        return context
+    names = mentioned_by_source.get(row["cid"], set())
+    context["focus"] = sorted({context["aliases"].get(name, name) for name in names
+                                if name in context["entities"] and name not in context["ambiguous_names"]})
+    for _, _, assertion, spans, policies, primary in records:
+        if primary.cid != row["cid"]:
             continue
-        names = mentioned_by_source.get(row["cid"], set())
-        context["focus"] = sorted({context["aliases"].get(name, name) for name in names
-                                    if name in context["entities"] and name not in context["ambiguous_names"]})
-        for _, _, assertion, spans, policies, primary in records:
-            if primary.cid != row["cid"]:
+        meta = assertion["calibration"]
+        # A pronoun bridge carries its prior focus proof forward without
+        # requiring every intervening attribute statement forever.
+        if re.match(r"^It\s+", meta.get("source_quote", ""), re.I):
+            proof = [span for span in spans if span.to_dict() in meta.get("antecedent_spans", [])]
+            proof = proof or spans
+        else:
+            proof = spans
+        for name in meta.get("entity_mentions", []):
+            canonical = context["aliases"].get(name, name)
+            if canonical not in context["focus"]:
                 continue
-            meta = assertion["calibration"]
-            # A pronoun bridge carries its prior focus proof forward without
-            # requiring every intervening attribute statement forever.
-            if re.match(r"^It\s+", meta.get("source_quote", ""), re.I):
-                proof = [span for span in spans if span.to_dict() in meta.get("antecedent_spans", [])]
-                proof = proof or spans
-            else:
-                proof = spans
-            for name in meta.get("entity_mentions", []):
-                canonical = context["aliases"].get(name, name)
-                if canonical not in context["focus"]:
-                    continue
-                context["focus_dependencies"][canonical] = list(dict.fromkeys([
-                    *context["dependencies"].get(canonical, []), *proof]))
-                context["focus_policies"][canonical] = [*context["policies"].get(canonical, []), *policies]
-                context["focus_trust_tiers"][canonical] = assertion.get("trust_tier", 1)
-                context["focus_sensitivities"][canonical] = assertion.get("sensitivity", 0)
-        break
+            context["focus_dependencies"][canonical] = list(dict.fromkeys([
+                *context["dependencies"].get(canonical, []), *proof]))
+            context["focus_policies"][canonical] = [*context["policies"].get(canonical, []), *policies]
+            context["focus_trust_tiers"][canonical] = assertion.get("trust_tier", 1)
+            context["focus_sensitivities"][canonical] = assertion.get("sensitivity", 0)
     return context

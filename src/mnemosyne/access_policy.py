@@ -8,10 +8,21 @@ cannot drift into a wider disclosure boundary than the other.
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any
+
+from mnemosyne.ids import stable_uuid
+
+
+def allowed_owner_ids(owner_id: str) -> set[str]:
+    """Postgres may return the canonical UUID even when the caller supplied an alias."""
+    clean = str(owner_id or "").strip()
+    return {clean, stable_uuid("user", clean)} if clean else set()
+
 
 ROLE_SENSITIVITY_CEILINGS: dict[str, int] = {
     "reader": 1,
@@ -79,6 +90,7 @@ _PRIVATE_VECTOR_DATA_CLASSES = {
     "credentials",
     "financial",
     "health",
+    "mixed",  # A merged class may include personal information.
     "phi",
     "pii",
     "secret",
@@ -89,6 +101,10 @@ _PRIVATE_VECTOR_DATA_CLASSES = {
 
 
 _EMPTY_MAP: dict[str, Any] = {}
+_OWNER_POLICY = frozenset({"tenant", "tenant_id", "allow_principals"})
+_NO_TERMS: frozenset[str] = frozenset()
+_PRINCIPAL_KEYS = ("user_id", "subject", "principal", "source_identity")
+_RESIDENCY_KEYS = ("residency", "residencies", "region", "regions", "allowed_residencies", "runtime_residency")
 _ACTIVE_STATUSES = frozenset({"active", "candidate", "contested"})
 
 
@@ -107,26 +123,33 @@ def effective_max_sensitivity(context: Mapping[str, Any] | None, policy_max_sens
     """Return the caller's effective ceiling, never wider than role or policy."""
 
     ctx = context if context is not None else _EMPTY_MAP
-    role = role_for_context(ctx)
-    role_ceiling = ROLE_SENSITIVITY_CEILINGS.get(role)
-    if role_ceiling is None:
-        return -1
-    if role == "operator" and bool(ctx.get("break_glass")):
-        role_ceiling = max(role_ceiling, 3)
-    ceiling = min(int(policy_max_sensitivity), role_ceiling)
-    requested = ctx.get("max_sensitivity")
-    if requested is not None:
-        try:
+    return _ceiling(ctx, role_for_context(ctx), policy_max_sensitivity)
+
+
+def _ceiling(ctx: Mapping[str, Any], role: str, limit: int) -> int:
+    ceiling = ROLE_SENSITIVITY_CEILINGS.get(role, -1)
+    if role == "operator" and ctx.get("break_glass") is True:
+        ceiling = 3
+    try:
+        ceiling = min(int(limit), ceiling)
+        requested = ctx.get("max_sensitivity")
+        if requested is not None:
             ceiling = min(ceiling, int(requested))
-        except (TypeError, ValueError):
-            return -1
-    return max(-1, ceiling)
+        return max(-1, ceiling)
+    except (TypeError, ValueError, OverflowError):
+        return -1
+
+
+def _restricted(policy: Mapping[str, Any]) -> bool:
+    return bool(policy.get("restricted") or policy.get("hold")) or any(
+        value and str(key).startswith("hold:") for key, value in policy.items()
+    )
 
 
 def unknown_access_policy_keys(access_policy: Mapping[str, Any] | None) -> tuple[str, ...]:
     """Return policy keys this runtime cannot enforce."""
 
-    if not access_policy:
+    if not access_policy or (type(access_policy) is dict and access_policy.keys() <= ALLOWED_ACCESS_POLICY_KEYS):
         return ()
     return tuple(
         sorted(
@@ -168,7 +191,8 @@ def validate_access_policy(
         raise ValueError(f"{location} tenant keys disagree")
     if tenant_id is not None and policy_tenants and next(iter(policy_tenants)) != str(tenant_id):
         raise ValueError(f"{location} tenant does not match row tenant")
-    return policy
+    # Callers can reuse or mutate lists after the write. Persist a private snapshot.
+    return deepcopy(policy) if policy else policy
 
 
 def may_embed_item(
@@ -188,6 +212,20 @@ def may_embed_item(
     ) != VECTOR_PARTITION_NONE
 
 
+_VECTOR_UNGUARDED_KEYS = ALLOWED_ACCESS_POLICY_KEYS - {"embed_ok", "hold", "restricted", "expires_at"}
+
+
+def _embedding_allowed(policy: Mapping[str, Any] | None) -> bool:
+    if policy is None:
+        return True
+    if type(policy) is not dict and not isinstance(policy, Mapping):
+        return False
+    if policy.keys() <= _VECTOR_UNGUARDED_KEYS:
+        return True
+    return not (policy.get("embed_ok") is False or unknown_access_policy_keys(policy)
+                or _restricted(policy) or _expired(policy.get("expires_at")))
+
+
 def vector_partition_for_item(
     *,
     sensitivity: int,
@@ -203,30 +241,11 @@ def vector_partition_for_item(
     a redacted projection.
     """
 
-    policy = access_policy if access_policy is not None else _EMPTY_MAP
-    if not policy:
-        if erased or status not in _ACTIVE_STATUSES:
-            return VECTOR_PARTITION_NONE
-        sens = int(sensitivity)
-        if sens >= 4:
-            return VECTOR_PARTITION_NONE
-        if sens >= 2:
-            return VECTOR_PARTITION_PRIVATE
-        return VECTOR_PARTITION_PUBLIC
-    if unknown_access_policy_keys(policy):
+    if erased or status not in _ACTIVE_STATUSES or int(sensitivity) >= 4:
         return VECTOR_PARTITION_NONE
-    if erased or status not in _ACTIVE_STATUSES:
+    if not _embedding_allowed(access_policy):
         return VECTOR_PARTITION_NONE
-    if policy.get("embed_ok") is False:
-        return VECTOR_PARTITION_NONE
-    if bool(policy.get("restricted")) or bool(policy.get("hold")) or any(
-        str(key).startswith("hold:") and bool(value) for key, value in policy.items()
-    ):
-        return VECTOR_PARTITION_NONE
-    if int(sensitivity) >= 4:
-        return VECTOR_PARTITION_NONE
-
-    if _raw_vector_restricted(policy, int(sensitivity)):
+    if int(sensitivity) >= 2 or (access_policy and _raw_vector_restricted(access_policy)):
         return VECTOR_PARTITION_PRIVATE
     return VECTOR_PARTITION_PUBLIC
 
@@ -240,16 +259,24 @@ def may_use_stored_embedding(
 ) -> bool:
     """Return whether a stored raw embedding may influence this caller's rank."""
 
-    if not decision.allowed:
+    if not decision.allowed or decision.redacted or sensitivity >= 4:
         return False
-    partition = _normalise_vector_partition(embedding_partition)
-    if partition is None:
-        partition = vector_partition_for_item(sensitivity=sensitivity, access_policy=access_policy)
-    if partition == VECTOR_PARTITION_NONE:
+    if _normalise_vector_partition(embedding_partition) == VECTOR_PARTITION_NONE:
         return False
-    if partition == VECTOR_PARTITION_PUBLIC:
+    # A persisted partition may predate a hold or revocation.
+    return _embedding_allowed(access_policy)
+
+
+def _principal_allowed(value: Any, ctx: Mapping[str, Any]) -> bool:
+    if value is None:
         return True
-    return not decision.redacted
+    if type(value) is list and len(value) == 1 and type(value[0]) is str and value[0] == ctx.get("user_id"):
+        return True
+    principals = _str_set(value)
+    return not principals or any(
+        str(identity).strip().lower() in principals
+        for key in _PRINCIPAL_KEYS if (identity := ctx.get(key)) is not None
+    )
 
 
 def may_read_item(
@@ -271,103 +298,103 @@ def may_read_item(
     ctx = context if context is not None else _EMPTY_MAP
     policy = access_policy if access_policy is not None else _EMPTY_MAP
     role = role_for_context(ctx)
-    ceiling = effective_max_sensitivity(ctx, policy_max_sensitivity)
+    ceiling = _ceiling(ctx, role, policy_max_sensitivity)
     if role not in ROLE_RANK:
         return AccessDecision(False, "invalid_role", role, ceiling)
-    if not policy:
-        if erased:
-            return AccessDecision(False, "erased", role, ceiling)
-        if status not in _ACTIVE_STATUSES:
-            return AccessDecision(False, "inactive_status", role, ceiling)
-        ctx_tenant_raw = ctx.get("tenant_id") or ctx.get("tenant")
-        if ctx_tenant_raw:
-            ctx_tenant = ctx_tenant_raw if type(ctx_tenant_raw) is str else str(ctx_tenant_raw)
-            if ctx_tenant != item_tenant_id:
-                return AccessDecision(False, "tenant_mismatch", role, ceiling)
-        if sensitivity >= 4:
-            return AccessDecision(False, "s4_raw_not_retrievable", role, ceiling)
-        if role == "operator" and sensitivity >= 2:
-            return AccessDecision(False, "operator_break_glass_required", role, ceiling)
-        if sensitivity > ceiling:
-            return AccessDecision(False, "sensitivity_ceiling", role, ceiling)
-        return AccessDecision(True, "allowed", role, ceiling, redacted=False)
-    unknown = unknown_access_policy_keys(policy)
-    if unknown:
+    if type(policy) is not dict and not isinstance(policy, Mapping):
+        return AccessDecision(False, "invalid_access_policy", role, ceiling)
+    # Most captured rows carry only the tenant and an owner allow list.
+    # A new key must always take the complete validation path.
+    simple = not policy or policy.keys() <= _OWNER_POLICY
+    if not simple and (unknown := unknown_access_policy_keys(policy)):
         return AccessDecision(False, "unknown_access_policy_key", role, ceiling, unknown_keys=unknown)
     if erased:
         return AccessDecision(False, "erased", role, ceiling)
     if status not in _ACTIVE_STATUSES:
         return AccessDecision(False, "inactive_status", role, ceiling)
-    ctx_tenant = str(ctx.get("tenant_id") or ctx.get("tenant") or "")
-    policy_tenant = str(policy.get("tenant") or policy.get("tenant_id") or item_tenant_id)
-    if ctx_tenant and ctx_tenant != item_tenant_id:
-        return AccessDecision(False, "tenant_mismatch", role, ceiling)
-    if policy_tenant and policy_tenant != item_tenant_id:
-        return AccessDecision(False, "policy_tenant_mismatch", role, ceiling)
-    if bool(policy.get("restricted")) or bool(policy.get("hold")) or any(
-        str(key).startswith("hold:") and bool(value) for key, value in policy.items()
-    ):
-        return AccessDecision(False, "restricted", role, ceiling)
-    if _expired(policy.get("expires_at")):
-        return AccessDecision(False, "expired_access_policy", role, ceiling)
-
+    for key in ("tenant_id", "tenant"):
+        if (tenant := ctx.get(key)) and str(tenant) != item_tenant_id:
+            return AccessDecision(False, "tenant_mismatch", role, ceiling)
+        if (tenant := policy.get(key)) and str(tenant) != item_tenant_id:
+            return AccessDecision(False, "policy_tenant_mismatch", role, ceiling)
+    if not simple:
+        if _restricted(policy):
+            return AccessDecision(False, "restricted", role, ceiling)
+        if _expired(policy.get("expires_at")):
+            return AccessDecision(False, "expired_access_policy", role, ceiling)
     if sensitivity >= 4:
         return AccessDecision(False, "s4_raw_not_retrievable", role, ceiling)
-
-    break_glass = bool(ctx.get("break_glass")) and bool(policy.get("break_glass")) and role == "operator"
-    if break_glass and sensitivity < 4:
-        ceiling = max(ceiling, min(int(policy_max_sensitivity), 3))
-    elif role == "operator" and sensitivity >= 2:
+    if role == "operator" and sensitivity >= 2 and not (
+        ctx.get("break_glass") is True and policy.get("break_glass") is True
+    ):
         return AccessDecision(False, "operator_break_glass_required", role, ceiling)
-
-    policy_max = policy.get("max_sensitivity")
-    if policy_max is not None:
+    if not simple and (policy_max := policy.get("max_sensitivity")) is not None:
         try:
             ceiling = min(ceiling, int(policy_max))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return AccessDecision(False, "invalid_policy_max_sensitivity", role, ceiling)
     if sensitivity > ceiling:
         return AccessDecision(False, "sensitivity_ceiling", role, ceiling)
 
-    allowed_roles = _str_set(policy.get("allow_roles"))
-    if allowed_roles and role not in allowed_roles:
-        return AccessDecision(False, "role_not_allowed", role, ceiling)
-    required_caps = _str_set(policy.get("require_capabilities"))
-    if required_caps:
-        caller_caps = _str_set(ctx.get("capability_tags") or ctx.get("capabilities") or ctx.get("capability_set"))
-        if not required_caps.issubset(caller_caps):
-            return AccessDecision(False, "missing_capability", role, ceiling)
-    principals = _str_set(policy.get("allow_principals"))
-    if principals:
-        caller_principals = _str_set(
-            [
-                ctx.get("user_id"),
-                ctx.get("subject"),
-                ctx.get("principal"),
-                ctx.get("source_identity"),
-            ]
-        )
-        if principals.isdisjoint(caller_principals):
-            return AccessDecision(False, "principal_not_allowed", role, ceiling)
-    if not _scope_allows(policy.get("scope") or policy.get("scopes"), ctx.get("scope") or ctx.get("scopes")):
+    if not simple:
+        if (roles := _str_set(policy.get("allow_roles"))) and role not in roles:
+            return AccessDecision(False, "role_not_allowed", role, ceiling)
+        if required := _str_set(policy.get("require_capabilities")):
+            caps = ctx.get("capability_tags") or ctx.get("capabilities") or ctx.get("capability_set")
+            if not required.issubset(_str_set(caps)):
+                return AccessDecision(False, "missing_capability", role, ceiling)
+    if policy and not _principal_allowed(policy.get("allow_principals"), ctx):
+        return AccessDecision(False, "principal_not_allowed", role, ceiling)
+    if simple:
+        return AccessDecision(True, "allowed", role, ceiling)
+    scope = policy.get("scope") or policy.get("scopes")
+    if scope and not _scope_allows(scope, ctx.get("scope") or ctx.get("scopes")):
         return AccessDecision(False, "scope_mismatch", role, ceiling)
-    if not _intersects_if_policy_set(policy.get("purpose") or policy.get("purposes"), ctx.get("purpose") or ctx.get("purposes")):
+    purpose = policy.get("purpose") or policy.get("purposes")
+    if purpose and not _intersects_if_policy_set(purpose, ctx.get("purpose") or ctx.get("purposes")):
         return AccessDecision(False, "purpose_mismatch", role, ceiling)
     if not _residency_allows(policy, ctx):
         return AccessDecision(False, "residency_mismatch", role, ceiling)
     if not _intersects_if_policy_set(policy.get("lawful_basis"), ctx.get("lawful_basis")):
         return AccessDecision(False, "lawful_basis_mismatch", role, ceiling)
 
-    redacted = False
-    redact_fields = _str_list(policy.get("redact_fields"))
     min_raw = str(policy.get("min_role_for_raw") or "").strip().lower()
     if min_raw and min_raw not in ROLE_RANK:
         return AccessDecision(False, "invalid_min_role_for_raw", role, ceiling)
-    if redact_fields and min_raw and ROLE_RANK.get(role, -1) < ROLE_RANK.get(min_raw, 99):
-        redacted = True
-    elif min_raw and ROLE_RANK.get(role, -1) < ROLE_RANK.get(min_raw, 99):
+    redacted = ROLE_RANK[role] < ROLE_RANK.get(min_raw, 0)
+    if redacted and not _str_list(policy.get("redact_fields")):
         return AccessDecision(False, "raw_role_required", role, ceiling)
     return AccessDecision(True, "allowed", role, ceiling, redacted=redacted)
+
+
+_FIELD_END = re.compile(r"[,;\r\n]")
+_NEXT_FIELD = re.compile(r"\s*(?:\Z|[,;\r\n]\s*[\w.-]+\s*[:=])")
+_JSON = json.JSONDecoder()
+
+
+def _mask_label(text: str, field: str) -> str | None:
+    """Consume a complete value. A comma inside a quoted address is not a separator."""
+    pieces = []
+    offset = 0
+    for match in re.finditer(rf"(?i)\b{re.escape(field)}\b\s*[:=]\s*", text):
+        if match.start() < offset:
+            continue
+        start = match.end()
+        if start == len(text) or text[start] == "'":
+            return None
+        if text[start] in '"[{':
+            try:
+                _, end = _JSON.raw_decode(text, start)
+            except (ValueError, RecursionError):
+                return None
+        else:
+            delimiter = _FIELD_END.search(text, start)
+            end = delimiter.start() if delimiter else len(text)
+        if start == end or not _NEXT_FIELD.match(text, end):
+            return None
+        pieces.extend((text[offset:start], f"[REDACTED:{field}]"))
+        offset = end
+    return "".join(pieces) + text[offset:] if pieces else None
 
 
 def apply_text_redactions(text: str, access_policy: Mapping[str, Any] | None, decision: AccessDecision) -> tuple[str, dict[str, Any]]:
@@ -385,17 +412,11 @@ def apply_text_redactions(text: str, access_policy: Mapping[str, Any] | None, de
         return redacted, metadata
 
     redacted = text
-    for field in fields:
-        label = re.escape(field)
-        redacted = re.sub(
-            rf"(?i)(\b{label}\b\s*[:=]\s*)([^,;\n]+)",
-            rf"\1[REDACTED:{field}]",
-            redacted,
-        )
-    if redacted == text:
-        return _redaction_placeholder(fields, metadata)
-    else:
-        metadata["redaction_mode"] = "label"
+    for field in dict.fromkeys(fields):
+        redacted = _mask_label(redacted, field)
+        if redacted is None:
+            return _redaction_placeholder(fields, metadata)
+    metadata["redaction_mode"] = "label"
     metadata["redacted"] = True
     metadata["redact_fields"] = fields
     return redacted, metadata
@@ -467,6 +488,72 @@ def apply_record_redactions(
     return copied, metadata
 
 
+def valid_citations(cids: Any) -> bool:
+    """Missing and malformed references must never become source-free records."""
+    return isinstance(cids, (list, tuple)) and all(
+        isinstance(cid, str) and cid and cid == cid.strip() for cid in cids
+    )
+
+
+def _evidence_omission(item, ctx, gate) -> str | None:
+    if item.get("retired_at") is not None:
+        return "retired"
+    if item.get("document_segment_id") is not None and (
+        not item.get("user_id") or item.get("user_id") != ctx.get("user_id")
+    ):
+        return "document_owner_mismatch"
+    deadline = evidence_expiry_deadline(item.get("access_policy"), item.get("metadata"))
+    if deadline is not None and deadline <= datetime.now(UTC):
+        return "expired"
+    if gate is not None and not gate(item):
+        return "source_custody_denied"
+    return None
+
+
+_WITHHELD = {
+    "evidence": ("embedding",),
+    "assertions": ("access_count", "calibration", "justification_id", "last_accessed", "scope", "user_id"),
+    "preferences": ("exceptions", "scope", "user_id"),
+}
+_TRIPLES = {"assertions": ("subject", "predicate", "object"), "relations": ("source", "predicate", "target")}
+
+
+def _export_record(name: str, item: Mapping[str, Any], decision: AccessDecision) -> dict[str, Any]:
+    record = dict(item)
+    policy = record.pop("access_policy", None) or _EMPTY_MAP
+    for key in _WITHHELD.get(name, ()):
+        record.pop(key, None)
+    if name in ("evidence", "preferences"):
+        key = "content" if name == "evidence" else "statement"
+        record[key], privacy = apply_text_redactions(str(item.get(key) or ""), policy, decision)
+        if name == "evidence" and decision.redacted:
+            # Free-form annotations and pointers can repeat the hidden text.
+            for field in ("metadata", "signed_provenance", "content_pointer"):
+                record.pop(field, None)
+            for field in _str_list(policy.get("redact_fields")):
+                if field in record and field != key:
+                    record[field] = f"[REDACTED:{field}]"
+                    privacy["redaction_mode"] = "structured"
+    elif not decision.redacted:
+        privacy = _redaction_metadata(decision)
+    elif name == "entities":
+        record, privacy = apply_record_redactions(
+            record, policy, decision, redactable_keys=("canonical", "type", "summary", "aliases"),
+        )
+    else:
+        keys = _TRIPLES[name]
+        triple = {key: str(item.get(key) or "") for key in keys}
+        structured = _apply_structured_record_redactions(triple, keys, policy, decision)
+        if structured is not None:
+            _, privacy = structured
+            record.update(privacy["redacted_record"])
+        else:
+            text, privacy = apply_text_redactions(" ".join(triple.values()), policy, decision)
+            record[keys[0]], record[keys[1]], record[keys[2]] = text, "[REDACTED]", "[REDACTED]"
+    record["privacy"] = privacy
+    return record
+
+
 def filter_export_for_context(
     exported: Mapping[str, Any],
     context: Mapping[str, Any],
@@ -490,310 +577,83 @@ def filter_export_for_context(
         reasons = omitted_by_reason.setdefault(collection, {})
         reasons[reason] = reasons.get(reason, 0) + 1
 
-    def record_redaction(collection: str, privacy: Mapping[str, Any]) -> None:
-        if bool(privacy.get("redacted")):
-            redacted[collection] = redacted.get(collection, 0) + 1
-
-    evidence_by_cid: dict[tuple[str, str], Mapping[str, Any]] = {
-        (str(item.get("branch") or "main"), str(item.get("cid"))): item
-        for item in exported.get("evidence", [])
-        if isinstance(item, Mapping) and item.get("cid")
-    }
-    allowed_evidence_cids: set[tuple[str, str]] = set()
-
-    def foreign_branch(row: Mapping[str, Any]) -> bool:
-        return bool(ctx.get("branch")) and str(row.get("branch") or "main") != ctx["branch"]
-
-    def source_sensitivity(row: Mapping[str, Any]) -> int:
-        sensitivities: list[int] = []
-        if row.get("sensitivity") is not None:
-            sensitivities.append(_int_or_zero(row.get("sensitivity")))
-        for cid in _str_list(row.get("source_evidence_cids")):
-            source = evidence_by_cid.get((str(row.get("branch") or "main"), cid))
-            if source is not None:
-                sensitivities.append(_int_or_zero(source.get("sensitivity")))
-        return max(sensitivities or [0])
-
-    def source_denial_reason(row: Mapping[str, Any]) -> str | None:
-        for cid in _str_list(row.get("source_evidence_cids")):
-            key = (str(row.get("branch") or "main"), cid)
-            if key not in evidence_by_cid:
-                return "source_evidence_missing"
-            if key not in allowed_evidence_cids:
-                return "source_evidence_denied"
-        return None
-
-    def attach_privacy(record: Mapping[str, Any], privacy: Mapping[str, Any]) -> dict[str, Any]:
-        copied = dict(record)
-        copied["privacy"] = dict(privacy)
-        return copied
-
-    def scrub(record: Mapping[str, Any], drop_keys: Sequence[str]) -> dict[str, Any]:
-        copied = dict(record)
-        for key in drop_keys:
-            copied.pop(key, None)
-        return copied
-
-    def decision_for(
-        row: Mapping[str, Any],
-        *,
-        sensitivity: int,
-        status: str = "active",
-        erased: bool = False,
-    ) -> AccessDecision:
-        return may_read_item(
-            item_tenant_id=str(row.get("tenant_id") or tenant_id),
-            sensitivity=int(sensitivity),
-            access_policy=row.get("access_policy") if isinstance(row.get("access_policy"), Mapping) else {},
-            context=ctx,
-            policy_max_sensitivity=policy_max_sensitivity,
-            status=status,
-            erased=erased,
-        )
-
-    filtered_evidence: list[dict[str, Any]] = []
-    for item in exported.get("evidence", []):
-        if not isinstance(item, Mapping):
-            omit("evidence", "invalid_record")
-            continue
-        if foreign_branch(item):
-            omit("evidence", "foreign_branch")
-            continue
-        if item.get("retired_at") is not None:
-            omit("evidence", "retired")
-            continue
-        if item.get("document_segment_id") is not None and (
-            not item.get("user_id") or item.get("user_id") != ctx.get("user_id")
-        ):
-            omit("evidence", "document_owner_mismatch")
-            continue
-        deadline = evidence_expiry_deadline(item.get("access_policy"), item.get("metadata"))
-        if deadline is not None and deadline <= datetime.now(UTC):
-            omit("evidence", "expired")
-            continue
-        if evidence_gate is not None and not evidence_gate(item):
-            omit("evidence", "source_custody_denied")
-            continue
-        decision = decision_for(
-            item,
-            sensitivity=_int_or_zero(item.get("sensitivity")),
-            status="active",
-            erased=bool(item.get("erased")),
-        )
-        if not decision.allowed:
-            omit("evidence", decision.reason)
-            continue
-        policy = item.get("access_policy") if isinstance(item.get("access_policy"), Mapping) else {}
-        record = scrub(item, ("access_policy", "embedding"))
-        content, privacy = apply_text_redactions(str(record.get("content") or ""), policy, decision)
-        record["content"] = content
-        if decision.redacted:
-            for field in _str_list(policy.get("redact_fields")):
-                if field in record and field != "content":
-                    record[field] = f"[REDACTED:{field}]"
-                    privacy["redacted"] = True
-                    privacy["redaction_mode"] = "structured"
-        record = attach_privacy(record, privacy)
-        record_redaction("evidence", privacy)
-        filtered_evidence.append(record)
-        if record.get("cid"):
-            allowed_evidence_cids.add((str(record.get("branch") or "main"), str(record["cid"])))
-
-    def filter_assertions() -> list[dict[str, Any]]:
-        rows: list[dict[str, Any]] = []
-        allowed_assertion_ids.clear()
-        for item in exported.get("assertions", []):
-            if not isinstance(item, Mapping):
-                omit("assertions", "invalid_record")
+    projections = ("assertions", "relations", "preferences", "entities")
+    sources: dict[str, dict[str, tuple[int, bool] | None]] = {}
+    track_sources = any(exported.get(name) for name in projections)
+    branch = ctx.get("branch")
+    readers = allowed_owner_ids(str(ctx.get("user_id") or "")) if exported.get("preferences") else ()
+    filtered: dict[str, Any] = {"tenant_id": tenant_id}
+    for name in ("evidence", *projections):
+        rows = filtered[name] = []
+        for item in exported.get(name, ()):
+            if type(item) is not dict and not isinstance(item, Mapping):
+                omit(name, "invalid_record")
                 continue
-            if foreign_branch(item):
-                omit("assertions", "foreign_branch")
+            item_branch = str(item.get("branch") or "main")
+            if branch and item_branch != branch and (name not in ("entities", "preferences") or item.get("branch")):
+                omit(name, "foreign_branch")
                 continue
-            source_denial = source_denial_reason(item)
-            if source_denial:
-                omit("assertions", source_denial)
-                continue
-            decision = decision_for(
-                item,
-                sensitivity=source_sensitivity(item),
-                status=str(item.get("status") or "candidate"),
+
+            sensitivity = _export_sensitivity(item.get("sensitivity"))
+            masked_source = False
+            if name == "evidence":
+                # Store denial before checking custody. A surviving copy on a
+                # different branch cannot authorize this branch's projections.
+                if track_sources and item.get("cid"):
+                    by_cid = sources.setdefault(item_branch, {})
+                    cid = str(item["cid"])
+                    ambiguous = cid in by_cid
+                    by_cid[cid] = None
+                if reason := _evidence_omission(item, ctx, evidence_gate):
+                    omit(name, reason)
+                    continue
+            else:
+                if name == "preferences" and item.get("user_id") and str(item["user_id"]) not in readers:
+                    omit(name, "owner_mismatch")
+                    continue
+                cids = item.get("source_evidence_cids", ())
+                if not valid_citations(cids):
+                    omit(name, "invalid_citations")
+                    continue
+                by_cid = sources.get(item_branch, {})
+                denial = None
+                for cid in cids:
+                    if (source := by_cid.get(cid)) is None:
+                        denial = "source_evidence_denied" if cid in by_cid else "source_evidence_missing"
+                        break
+                    sensitivity = max(sensitivity, source[0])
+                    masked_source |= source[1]
+                if denial:
+                    omit(name, denial)
+                    continue
+
+            decision = may_read_item(
+                item_tenant_id=str(item.get("tenant_id") or tenant_id), sensitivity=sensitivity,
+                access_policy=item.get("access_policy"), context=ctx, policy_max_sensitivity=policy_max_sensitivity,
+                status=str(item.get("status") or "active"), erased=bool(item.get("erased")),
             )
             if not decision.allowed:
-                omit("assertions", decision.reason)
+                omit(name, decision.reason)
                 continue
-            text, privacy = apply_statement_redactions(
-                subject=str(item.get("subject") or ""),
-                predicate=str(item.get("predicate") or ""),
-                object_value=str(item.get("object") or ""),
-                access_policy=item.get("access_policy") if isinstance(item.get("access_policy"), Mapping) else {},
-                decision=decision,
-            )
-            record = scrub(
-                item,
-                (
-                    "access_policy",
-                    "access_count",
-                    "calibration",
-                    "justification_id",
-                    "last_accessed",
-                    "scope",
-                    "user_id",
-                ),
-            )
-            redacted_record = privacy.get("redacted_record")
-            if isinstance(redacted_record, Mapping):
-                record["subject"] = str(redacted_record.get("subject", record.get("subject", "")))
-                record["predicate"] = str(redacted_record.get("predicate", record.get("predicate", "")))
-                record["object"] = str(redacted_record.get("object", record.get("object", "")))
-            elif decision.redacted:
-                record["subject"] = text
-                record["predicate"] = "[REDACTED]"
-                record["object"] = "[REDACTED]"
-            record = attach_privacy(record, privacy)
-            record_redaction("assertions", privacy)
+            if masked_source and not decision.redacted:
+                omit(name, "source_evidence_redacted")
+                continue
+            record = _export_record(name, item, decision)
+            if record["privacy"]["redacted"]:
+                redacted[name] = redacted.get(name, 0) + 1
             rows.append(record)
-            if record.get("id"):
-                allowed_assertion_ids.add(str(record["id"]))
-        return rows
+            if name == "evidence" and track_sources and item.get("cid") and not ambiguous:
+                by_cid[cid] = (sensitivity, decision.redacted)
 
-    allowed_assertion_ids: set[str] = set()
-    filtered_assertions = filter_assertions()
-
-    def filter_relations() -> list[dict[str, Any]]:
-        rows: list[dict[str, Any]] = []
-        for item in exported.get("relations", []):
-            if not isinstance(item, Mapping):
-                omit("relations", "invalid_record")
-                continue
-            if foreign_branch(item):
-                omit("relations", "foreign_branch")
-                continue
-            source_denial = source_denial_reason(item)
-            if source_denial:
-                omit("relations", source_denial)
-                continue
-            decision = decision_for(item, sensitivity=source_sensitivity(item), status="active")
-            if not decision.allowed:
-                omit("relations", decision.reason)
-                continue
-            text, privacy = apply_relation_redactions(
-                source=str(item.get("source") or ""),
-                predicate=str(item.get("predicate") or ""),
-                target=str(item.get("target") or ""),
-                access_policy=item.get("access_policy") if isinstance(item.get("access_policy"), Mapping) else {},
-                decision=decision,
-            )
-            record = scrub(item, ("access_policy",))
-            redacted_record = privacy.get("redacted_record")
-            if isinstance(redacted_record, Mapping):
-                record["source"] = str(redacted_record.get("source", record.get("source", "")))
-                record["predicate"] = str(redacted_record.get("predicate", record.get("predicate", "")))
-                record["target"] = str(redacted_record.get("target", record.get("target", "")))
-            elif decision.redacted:
-                record["source"] = text
-                record["predicate"] = "[REDACTED]"
-                record["target"] = "[REDACTED]"
-            record = attach_privacy(record, privacy)
-            record_redaction("relations", privacy)
-            rows.append(record)
-        return rows
-
-    def filter_preferences() -> list[dict[str, Any]]:
-        from mnemosyne.consolidation import _allowed_owner_ids
-
-        # Postgres may hand back the owner's stable-UUID alias instead of the raw user_id.
-        readers = _allowed_owner_ids(str(ctx.get("user_id") or ""))
-        rows: list[dict[str, Any]] = []
-        for item in exported.get("preferences", []):
-            if not isinstance(item, Mapping):
-                omit("preferences", "invalid_record")
-                continue
-            if item.get("user_id") and str(item.get("user_id")) not in readers:
-                omit("preferences", "owner_mismatch")
-                continue
-            source_denial = source_denial_reason(item)
-            if source_denial:
-                omit("preferences", source_denial)
-                continue
-            decision = decision_for(
-                item,
-                sensitivity=source_sensitivity(item),
-                status=str(item.get("status") or "active"),
-            )
-            if not decision.allowed:
-                omit("preferences", decision.reason)
-                continue
-            statement, privacy = apply_text_redactions(
-                str(item.get("statement") or ""),
-                item.get("access_policy") if isinstance(item.get("access_policy"), Mapping) else {},
-                decision,
-            )
-            record = scrub(item, ("access_policy", "exceptions", "scope", "user_id"))
-            record["statement"] = statement
-            record = attach_privacy(record, privacy)
-            record_redaction("preferences", privacy)
-            rows.append(record)
-        return rows
-
-    def filter_entities() -> list[dict[str, Any]]:
-        rows: list[dict[str, Any]] = []
-        for item in exported.get("entities", []):
-            if not isinstance(item, Mapping):
-                omit("entities", "invalid_record")
-                continue
-            source_denial = source_denial_reason(item)
-            if source_denial:
-                omit("entities", source_denial)
-                continue
-            decision = decision_for(item, sensitivity=source_sensitivity(item), status="active")
-            if not decision.allowed:
-                omit("entities", decision.reason)
-                continue
-            record, privacy = apply_record_redactions(
-                item,
-                item.get("access_policy") if isinstance(item.get("access_policy"), Mapping) else {},
-                decision,
-                redactable_keys=("canonical", "type", "summary", "aliases"),
-            )
-            record = scrub(record, ("access_policy",))
-            record = attach_privacy(record, privacy)
-            record_redaction("entities", privacy)
-            rows.append(record)
-        return rows
-
-    filtered_relations = filter_relations()
-    filtered_preferences = filter_preferences()
-    filtered_entities = filter_entities()
-    for item in exported.get("justifications", []):
-        if not isinstance(item, Mapping):
-            omit("justifications", "invalid_record")
-            continue
-        omit("justifications", "derived_trace_withheld")
-
-    for item in exported.get("contradictions", []):
-        if not isinstance(item, Mapping):
-            omit("contradictions", "invalid_record")
-            continue
-        omit("contradictions", "derived_trace_withheld")
-
-    filtered = {
-        "tenant_id": tenant_id,
-        "evidence": filtered_evidence,
-        "assertions": filtered_assertions,
-        "relations": filtered_relations,
-        "preferences": filtered_preferences,
-        "calibrations": [dict(item) for item in exported.get("calibrations", []) if isinstance(item, Mapping)],
-        "entities": filtered_entities,
-        "justifications": [],
-        "contradictions": [],
-        "audit_log": [],
-        "deletion_log": [],
-        "merge_log": [],
-    }
-    for log_name in ("audit_log", "deletion_log", "merge_log"):
-        for item in exported.get(log_name, []):
+    filtered["calibrations"] = [dict(item) for item in exported.get("calibrations", ()) if isinstance(item, Mapping)]
+    for name in ("justifications", "contradictions", "audit_log", "deletion_log", "merge_log"):
+        filtered[name] = []
+        trace = name in ("justifications", "contradictions")
+        for item in exported.get(name, ()):
             if isinstance(item, Mapping):
-                omit(log_name, "raw_log_withheld")
+                omit(name, "derived_trace_withheld" if trace else "raw_log_withheld")
+            elif trace:
+                omit(name, "invalid_record")
 
     disclosure = {
         "filtered": True,
@@ -818,7 +678,7 @@ def merge_access_policies(policies: Sequence[Mapping[str, Any] | None], *, tenan
     rows = [
         validate_access_policy(item, tenant_id=tenant_id, location="source access_policy")
         for item in policies
-        if item
+        if item is not None
     ]
     if not rows:
         return {"tenant": tenant_id} if tenant_id else {}
@@ -833,32 +693,55 @@ def merge_access_policies(policies: Sequence[Mapping[str, Any] | None], *, tenan
         merged["restricted"] = True
         merged["hold"] = "tenant-conflict"
 
-    _merge_intersection(merged, rows, "allow_roles")
-    _merge_intersection(merged, rows, "allow_principals")
-    _merge_intersection(merged, rows, "purpose", aliases=("purposes",))
-    _merge_intersection(merged, rows, "residency", aliases=("residencies", "region", "regions"))
-    _merge_intersection(merged, rows, "lawful_basis")
     _merge_union(merged, rows, "require_capabilities")
     _merge_union(merged, rows, "redact_fields")
-
-    max_values = [item for row in rows if (item := row.get("max_sensitivity")) is not None]
-    if max_values:
-        try:
-            merged["max_sensitivity"] = min(int(item) for item in max_values)
-        except (TypeError, ValueError):
+    roles = []
+    expirations = []
+    scopes: dict[str, Any] = {}
+    labels = []
+    for row in rows:
+        if _restricted(row):
             merged["restricted"] = True
-    raw_roles = [str(row.get("min_role_for_raw") or "").lower() for row in rows if row.get("min_role_for_raw")]
-    if raw_roles:
-        merged["min_role_for_raw"] = max(raw_roles, key=lambda role: ROLE_RANK.get(role, 99))
-    expirations = [str(row.get("expires_at")) for row in rows if row.get("expires_at")]
-    if expirations:
-        merged["expires_at"] = sorted(expirations)[0]
-    if any(bool(row.get("restricted")) or bool(row.get("hold")) for row in rows):
+        if row.get("embed_ok") is False:
+            merged["embed_ok"] = False
+        if (limit := row.get("max_sensitivity")) is not None:
+            try:
+                limit = int(limit)
+                merged["max_sensitivity"] = min(limit, merged.get("max_sensitivity", limit))
+            except (TypeError, ValueError, OverflowError):
+                merged["restricted"] = True
+        if (value := row.get("expires_at")) is not None and value != "":
+            expirations.append((expiry_deadline(value) or datetime.min.replace(tzinfo=UTC), str(value)))
+        if scope := row.get("scope") or row.get("scopes"):
+            if isinstance(scope, Mapping):
+                if any(k in scopes and scopes[k] != v for k, v in scope.items()):
+                    merged["restricted"] = True
+                scopes.update(scope)
+            else:
+                labels.append(scope)
+        if raw := str(row.get("min_role_for_raw") or "").strip().lower():
+            roles.append(raw)
+            # No redaction fallback on this source. Redaction fields from
+            # another source must not grant access below its minimum role.
+            if "redact_fields" in merged and not _str_list(row.get("redact_fields")):
+                allowed = _str_set(row.get("allow_roles")) or set(ROLE_RANK)
+                row["allow_roles"] = [r for r in allowed if ROLE_RANK.get(r, -1) >= ROLE_RANK.get(raw, 99)]
+                if not row["allow_roles"]:
+                    merged["restricted"] = True
+    if scopes and labels:
         merged["restricted"] = True
-    if rows and all(bool(row.get("break_glass")) for row in rows):
+    elif scopes:
+        merged["scope"] = scopes
+    elif labels:
+        _merge_intersection(merged, "scope", labels)
+    if roles:
+        merged["min_role_for_raw"] = max(roles, key=lambda role: ROLE_RANK.get(role, 99))
+    if expirations:
+        merged["expires_at"] = min(expirations)[1]
+    if len(rows) == len(policies) and all(row.get("break_glass") is True for row in rows):
         merged["break_glass"] = True
-    if any(row.get("embed_ok") is False for row in rows):
-        merged["embed_ok"] = False
+    for keys in (("allow_roles",), ("allow_principals",), ("purpose", "purposes"), _RESIDENCY_KEYS, ("lawful_basis",)):
+        _merge_intersection(merged, keys[0], [_first_value(row, keys) for row in rows])
     data_classes = sorted({str(row.get("data_class")) for row in rows if row.get("data_class")})
     if len(data_classes) == 1:
         merged["data_class"] = data_classes[0]
@@ -876,9 +759,7 @@ def _normalise_vector_partition(value: object) -> str | None:
     return VECTOR_PARTITION_NONE
 
 
-def _raw_vector_restricted(policy: Mapping[str, Any], sensitivity: int) -> bool:
-    if sensitivity >= 2:
-        return True
+def _raw_vector_restricted(policy: Mapping[str, Any]) -> bool:
     if _str_list(policy.get("redact_fields")):
         return True
     if str(policy.get("min_role_for_raw") or "").strip():
@@ -901,9 +782,11 @@ def _redaction_metadata(decision: AccessDecision) -> dict[str, Any]:
 
 def _redact_json_text(text: str, fields: Sequence[str]) -> tuple[str, dict[str, Any]] | None:
     try:
+        if not text.lstrip().startswith(("{", "[")):
+            return None
         parsed = json.loads(text)
-    except json.JSONDecodeError:
-        return None
+    except (ValueError, RecursionError):
+        return _redaction_placeholder(fields, {})
     if not isinstance(parsed, (Mapping, list)):
         return None
     structured = _redact_structured_value(parsed, fields)
@@ -915,6 +798,10 @@ def _redact_json_text(text: str, fields: Sequence[str]) -> tuple[str, dict[str, 
 
 def _redact_structured_value(value: Any, fields: Sequence[str]) -> tuple[Any, dict[str, Any]] | None:
     normalized_fields = [field for field in fields if field]
+    by_key: dict[str, list[tuple[tuple[str, ...], str]]] = {}
+    for field in normalized_fields:
+        if suffix := tuple(part for part in field.split(".") if part):
+            by_key.setdefault(suffix[-1], []).append((suffix, field))
     found: set[str] = set()
 
     def walk(node: Any, path: tuple[str, ...]) -> Any:
@@ -924,9 +811,8 @@ def _redact_structured_value(value: Any, fields: Sequence[str]) -> tuple[Any, di
                 key_text = str(key).strip().lower()
                 child_path = (*path, key_text)
                 matching_fields = [
-                    field
-                    for field in normalized_fields
-                    if _field_matches_path(field, child_path)
+                    label for suffix, label in by_key.get(key_text, ())
+                    if len(suffix) == 1 or child_path[-len(suffix):] == suffix
                 ]
                 if matching_fields:
                     label = max(matching_fields, key=lambda item: (item.count("."), len(item)))
@@ -952,15 +838,6 @@ def _redact_structured_value(value: Any, fields: Sequence[str]) -> tuple[Any, di
             "redacted_field_count": len(found),
         },
     )
-
-
-def _field_matches_path(field: str, path: tuple[str, ...]) -> bool:
-    segments = tuple(part for part in field.split(".") if part)
-    if not segments:
-        return False
-    if len(segments) == 1:
-        return bool(path and path[-1] == segments[0])
-    return path[-len(segments) :] == segments
 
 
 def _apply_structured_record_redactions(
@@ -999,13 +876,20 @@ def _redaction_placeholder(fields: Sequence[str], metadata: dict[str, Any]) -> t
     return "[REDACTED fields: " + label + "]", metadata
 
 
-def _merge_intersection(merged: dict[str, Any], rows: Sequence[dict[str, Any]], key: str, aliases: tuple[str, ...] = ()) -> None:
-    values = [_str_set(row.get(key) or next((row.get(alias) for alias in aliases if row.get(alias)), None)) for row in rows]
-    present = [value for value in values if value]
-    if not present:
-        return
-    intersection = set.intersection(*present) if len(present) > 1 else set(present[0])
-    merged[key] = sorted(intersection)
+def _first_value(row: Mapping[str, Any], keys: tuple[str, ...]) -> Any:
+    for key in keys:
+        if value := row.get(key):
+            return value
+    return None
+
+
+def _merge_intersection(merged: dict[str, Any], key: str, values: Sequence[Any]) -> None:
+    if present := [items for value in values if (items := _str_set(value))]:
+        common = present[0].intersection(*present[1:])
+        # An empty allow list on its own means unconstrained at read time.
+        if not common:
+            merged["restricted"] = True
+        merged[key] = sorted(common)
 
 
 def _merge_union(merged: dict[str, Any], rows: Sequence[dict[str, Any]], key: str) -> None:
@@ -1017,28 +901,18 @@ def _merge_union(merged: dict[str, Any], rows: Sequence[dict[str, Any]], key: st
 
 
 def _scope_allows(policy_scope: Any, context_scope: Any) -> bool:
-    if policy_scope in (None, "", [], {}, ()):
-        return True
-    if context_scope in (None, "", [], {}, ()):
+    if not context_scope:
         return False
     if isinstance(policy_scope, Mapping):
         if not isinstance(context_scope, Mapping):
             return False
-        return all(context_scope.get(key) == value for key, value in policy_scope.items())
+        return all(key in context_scope and context_scope[key] == value for key, value in policy_scope.items())
     return bool(_str_set(policy_scope) & _str_set(context_scope))
 
 
 def _residency_allows(policy: Mapping[str, Any], context: Mapping[str, Any]) -> bool:
-    policy_value = (
-        policy.get("residency")
-        or policy.get("residencies")
-        or policy.get("region")
-        or policy.get("regions")
-        or policy.get("allowed_residencies")
-        or policy.get("runtime_residency")
-    )
-    policy_set = _str_set(policy_value)
-    if not policy_set:
+    value = _first_value(policy, _RESIDENCY_KEYS)
+    if not value or not (policy_set := _str_set(value)):
         return True
     context_set = _str_set(context.get("residency") or context.get("runtime_residency") or context.get("region"))
     if not context_set:
@@ -1054,21 +928,18 @@ def _residency_allows(policy: Mapping[str, Any], context: Mapping[str, Any]) -> 
     return bool(transfer_set and context_set <= transfer_set)
 
 
-def _int_or_zero(value: Any) -> int:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
+def _export_sensitivity(value: Any) -> int:
+    if value is None:
         return 0
+    try:
+        level = int(value)
+        return level if level >= 0 else 4
+    except (TypeError, ValueError, OverflowError):
+        return 4
 
 
-def _intersects_if_policy_set(policy_value: Any, context_value: Any, *, allow_absent_context: bool = False) -> bool:
-    policy_set = _str_set(policy_value)
-    if not policy_set:
-        return True
-    context_set = _str_set(context_value)
-    if not context_set:
-        return allow_absent_context
-    return bool(policy_set & context_set)
+def _intersects_if_policy_set(policy_value: Any, context_value: Any) -> bool:
+    return not policy_value or not (required := _str_set(policy_value)) or not required.isdisjoint(_str_list(context_value))
 
 
 def expiry_deadline(value: Any) -> datetime | None:
@@ -1124,7 +995,7 @@ def evidence_expiry_deadline(
 
 
 def _expired(value: Any) -> bool:
-    if not value:
+    if value is None or value == "":
         return False
     deadline = expiry_deadline(value)
     if deadline is None:
@@ -1132,33 +1003,22 @@ def _expired(value: Any) -> bool:
     return deadline <= datetime.now(UTC)
 
 
-def _str_set(value: Any) -> set[str]:
-    if value is None or value == "":
-        return set()
+def _str_set(value: Any) -> set[str] | frozenset[str]:
+    if value is None:
+        return _NO_TERMS
+    if type(value) is str:
+        return {item} if (item := value.strip().lower()) else _NO_TERMS
     return set(_str_list(value))
 
 
 def _str_list(value: Any) -> list[str]:
     if value is None:
         return []
-    vtype = type(value)
-    if vtype is str:
-        stripped = value.strip().lower()
-        return [stripped] if stripped else []
-    if vtype is list or vtype is tuple or vtype is set:
-        if not value:
-            return []
-        return [s for item in value if (s := str(item).strip().lower())]
-    if vtype is dict:
-        if not value:
-            return []
-        return [s for key, enabled in value.items() if enabled and (s := str(key).strip().lower())]
     if isinstance(value, str):
-        stripped = value.strip().lower()
-        return [stripped] if stripped else []
-    if isinstance(value, Mapping):
-        return [str(key).strip().lower() for key, enabled in value.items() if enabled and str(key).strip()]
-    if isinstance(value, Sequence):
-        return [str(item).strip().lower() for item in value if str(item).strip()]
-    stripped = str(value).strip().lower()
-    return [stripped] if stripped else []
+        return [item] if (item := value.strip().lower()) else []
+    if type(value) not in (list, tuple, set):
+        if isinstance(value, Mapping):
+            value = (key for key, enabled in value.items() if enabled)
+        elif not isinstance(value, Sequence):
+            value = (value,)
+    return [item for raw in value if (item := str(raw).strip().lower())]

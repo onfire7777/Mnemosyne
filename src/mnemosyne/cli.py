@@ -17,16 +17,19 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
-from hashlib import sha256
+from functools import partial
+from hashlib import file_digest, sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib import error as urlerror, request as urlrequest
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from uuid import UUID
 
+from mnemosyne._compaction import compact_embedding_cache, compact_local_store, _is_sqlite_file
+from mnemosyne._measurements import as_float, as_int, measurement
 from mnemosyne.command_line import split_command
 
 if TYPE_CHECKING:
@@ -716,119 +719,54 @@ def _role_http_api_key(api_key_env: str | None) -> str | None:
     return value
 
 
+def _load_role_provider(args: argparse.Namespace, name: str, command: type, http: type) -> Any:
+    """All consolidation roles share endpoint selection and disclosure policy."""
+    mode = getattr(args, f"{name}_provider")
+    if mode not in ("command", "http"):
+        return None
+    option = "command" if mode == "command" else "url"
+    endpoint = getattr(args, f"{name}_{option}")
+    if not endpoint:
+        flag = name.replace("_", "-")
+        raise SystemExit(f"--{flag}-provider {mode} requires --{flag}-{option}.")
+    key = {} if mode == "command" else {"api_key": _role_http_api_key(getattr(args, f"{name}_api_key_env", None))}
+    provider = command if mode == "command" else http
+    return provider(
+        endpoint,
+        timeout_seconds=float(getattr(args, f"{name}_timeout")),
+        disclosure_policy=load_proposal_disclosure_policy(args),
+        **key,
+    )
+
+
 def load_entity_resolver(args: argparse.Namespace) -> EntityResolver | None:
     from mnemosyne.consolidation import CommandEntityResolver, HttpEntityResolver
 
-    if args.entity_resolver_provider == "command":
-        if not args.entity_resolver_command:
-            raise SystemExit("--entity-resolver-provider command requires --entity-resolver-command.")
-        return CommandEntityResolver(
-            args.entity_resolver_command,
-            timeout_seconds=float(args.entity_resolver_timeout),
-            disclosure_policy=load_proposal_disclosure_policy(args),
-        )
-    if args.entity_resolver_provider == "http":
-        if not args.entity_resolver_url:
-            raise SystemExit("--entity-resolver-provider http requires --entity-resolver-url.")
-        return HttpEntityResolver(
-            args.entity_resolver_url,
-            api_key=_role_http_api_key(getattr(args, "entity_resolver_api_key_env", None)),
-            timeout_seconds=float(args.entity_resolver_timeout),
-            disclosure_policy=load_proposal_disclosure_policy(args),
-        )
-    return None
+    return _load_role_provider(args, "entity_resolver", CommandEntityResolver, HttpEntityResolver)
 
 
 def load_candidate_extractor(args: argparse.Namespace) -> CandidateExtractor | None:
     from mnemosyne.consolidation import CommandCandidateExtractor, HttpCandidateExtractor
 
-    if args.candidate_extractor_provider == "command":
-        if not args.candidate_extractor_command:
-            raise SystemExit("--candidate-extractor-provider command requires --candidate-extractor-command.")
-        return CommandCandidateExtractor(
-            args.candidate_extractor_command,
-            timeout_seconds=float(args.candidate_extractor_timeout),
-            disclosure_policy=load_proposal_disclosure_policy(args),
-        )
-    if args.candidate_extractor_provider == "http":
-        if not args.candidate_extractor_url:
-            raise SystemExit("--candidate-extractor-provider http requires --candidate-extractor-url.")
-        return HttpCandidateExtractor(
-            args.candidate_extractor_url,
-            api_key=_role_http_api_key(getattr(args, "candidate_extractor_api_key_env", None)),
-            timeout_seconds=float(args.candidate_extractor_timeout),
-            disclosure_policy=load_proposal_disclosure_policy(args),
-        )
-    return None
+    return _load_role_provider(args, "candidate_extractor", CommandCandidateExtractor, HttpCandidateExtractor)
 
 
 def load_consolidation_summarizer(args: argparse.Namespace) -> EvidenceSummarizer | None:
     from mnemosyne.consolidation import CommandEvidenceSummarizer, HttpEvidenceSummarizer
 
-    if args.summarizer_provider == "command":
-        if not args.summarizer_command:
-            raise SystemExit("--summarizer-provider command requires --summarizer-command.")
-        return CommandEvidenceSummarizer(
-            args.summarizer_command,
-            timeout_seconds=float(args.summarizer_timeout),
-            disclosure_policy=load_proposal_disclosure_policy(args),
-        )
-    if args.summarizer_provider == "http":
-        if not args.summarizer_url:
-            raise SystemExit("--summarizer-provider http requires --summarizer-url.")
-        return HttpEvidenceSummarizer(
-            args.summarizer_url,
-            api_key=_role_http_api_key(getattr(args, "summarizer_api_key_env", None)),
-            timeout_seconds=float(args.summarizer_timeout),
-            disclosure_policy=load_proposal_disclosure_policy(args),
-        )
-    return None
+    return _load_role_provider(args, "summarizer", CommandEvidenceSummarizer, HttpEvidenceSummarizer)
 
 
 def load_lesson_distiller(args: argparse.Namespace) -> LessonDistiller | None:
     from mnemosyne.consolidation import CommandLessonDistiller, HttpLessonDistiller
 
-    if args.lesson_distiller_provider == "command":
-        if not args.lesson_distiller_command:
-            raise SystemExit("--lesson-distiller-provider command requires --lesson-distiller-command.")
-        return CommandLessonDistiller(
-            args.lesson_distiller_command,
-            timeout_seconds=float(args.lesson_distiller_timeout),
-            disclosure_policy=load_proposal_disclosure_policy(args),
-        )
-    if args.lesson_distiller_provider == "http":
-        if not args.lesson_distiller_url:
-            raise SystemExit("--lesson-distiller-provider http requires --lesson-distiller-url.")
-        return HttpLessonDistiller(
-            args.lesson_distiller_url,
-            api_key=_role_http_api_key(getattr(args, "lesson_distiller_api_key_env", None)),
-            timeout_seconds=float(args.lesson_distiller_timeout),
-            disclosure_policy=load_proposal_disclosure_policy(args),
-        )
-    return None
+    return _load_role_provider(args, "lesson_distiller", CommandLessonDistiller, HttpLessonDistiller)
 
 
 def load_procedure_inducer(args: argparse.Namespace) -> ProcedureInducer | None:
     from mnemosyne.consolidation import CommandProcedureInducer, HttpProcedureInducer
 
-    if args.skill_inducer_provider == "command":
-        if not args.skill_inducer_command:
-            raise SystemExit("--skill-inducer-provider command requires --skill-inducer-command.")
-        return CommandProcedureInducer(
-            args.skill_inducer_command,
-            timeout_seconds=float(args.skill_inducer_timeout),
-            disclosure_policy=load_proposal_disclosure_policy(args),
-        )
-    if args.skill_inducer_provider == "http":
-        if not args.skill_inducer_url:
-            raise SystemExit("--skill-inducer-provider http requires --skill-inducer-url.")
-        return HttpProcedureInducer(
-            args.skill_inducer_url,
-            api_key=_role_http_api_key(getattr(args, "skill_inducer_api_key_env", None)),
-            timeout_seconds=float(args.skill_inducer_timeout),
-            disclosure_policy=load_proposal_disclosure_policy(args),
-        )
-    return None
+    return _load_role_provider(args, "skill_inducer", CommandProcedureInducer, HttpProcedureInducer)
 
 
 def load_proposal_disclosure_policy(args: argparse.Namespace):
@@ -869,9 +807,6 @@ def runtime_state_tenant(args: argparse.Namespace) -> str:
 
 
 def load_runtime_state(args: argparse.Namespace) -> RuntimeState | PostgresRuntimeState | None:
-    from mnemosyne.postgres_runtime_state import PostgresRuntimeState
-    from mnemosyne.runtime_state import RuntimeState
-
     if bool(getattr(args, "evaluation_read_only", False)) or bool(
         getattr(args, "disable_runtime_state", False)
     ):
@@ -880,11 +815,15 @@ def load_runtime_state(args: argparse.Namespace) -> RuntimeState | PostgresRunti
         dsn = args.postgres_dsn
         if not dsn:
             raise SystemExit("--backend postgres requires --postgres-dsn or MNEMOSYNE_POSTGRES_DSN.")
+        from mnemosyne.postgres_runtime_state import PostgresRuntimeState
+
         return PostgresRuntimeState(
             dsn,
             tenant_id=runtime_state_tenant(args),
             require_safe_role=bool(getattr(args, "postgres_require_safe_role", False)),
         )
+    from mnemosyne.runtime_state import RuntimeState
+
     _hold_local_store(args)
     return RuntimeState.from_store_path(Path(args.store), tenant_id=runtime_state_tenant(args))
 
@@ -1164,8 +1103,11 @@ def cmd_idp_jwks_live_check(args: argparse.Namespace) -> None:
         raise SystemExit(1) from exc
 
 
-def _postgres_role_finding(code: str, message: str) -> dict[str, str]:
-    return {"code": code, "message": message}
+def _ops_finding(code: str, message: str, *, case_id: str | None = None) -> dict[str, str]:
+    finding: dict[str, str] = {"code": code, "message": message}
+    if case_id:
+        finding["case_id"] = case_id
+    return finding
 
 
 def _postgres_role_fingerprint(report: Mapping[str, Any]) -> str:
@@ -1316,7 +1258,7 @@ def cmd_postgres_role_check(args: argparse.Namespace) -> None:
     }
 
     def add(code: str, message: str) -> None:
-        findings.append(_postgres_role_finding(code, message))
+        findings.append(_ops_finding(code, message))
 
     def check(name: str, ok: bool, message: str, **details: Any) -> None:
         checks.append({"name": name, "ok": bool(ok), **details})
@@ -1502,7 +1444,7 @@ def cmd_postgres_role_check(args: argparse.Namespace) -> None:
     if args.expected_fingerprint and args.expected_fingerprint.strip().lower() != report["fingerprint"]:
         report["ok"] = False
         report["findings"].append(
-            _postgres_role_finding("fingerprint_mismatch", "postgres-role-check report fingerprint mismatch")
+            _ops_finding("fingerprint_mismatch", "postgres-role-check report fingerprint mismatch")
         )
     emit(report)
     if not report["ok"]:
@@ -1707,6 +1649,75 @@ def cmd_idp_authz_policy_rollout_check(args: argparse.Namespace) -> None:
     emit({"ok": True, "rollout": rollout})
 
 
+#: CLI commands whose name differs from the MCP tool they run, mapped to that
+#: tool's own hyphenated name, which is accepted as an alias. With these, every
+#: tool in ``mcp_tools.TOOL_SPEC`` is reachable as ``mneme <tool-name>``.
+MCP_TOOL_COMMAND_ALIASES: dict[str, str] = {
+    "assert": "assert-fact",
+    "intention-schedule": "schedule-intention",
+    "intention-cancel": "cancel-intention",
+    "intention-update": "update-intention",
+    "intention-evaluate": "evaluate-intentions",
+    "intention-list": "list-intentions",
+}
+_CANONICAL_COMMAND: dict[str, str] = {alias: command for command, alias in MCP_TOOL_COMMAND_ALIASES.items()}
+
+
+def _tool_arguments(args: argparse.Namespace, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """Apply verified claims before dispatch, including each row in a batch."""
+    if (identity := getattr(args, "session_identity", None)) is not None:
+        from mnemosyne.mcp_tools import bind_tool_session
+
+        return bind_tool_session(name, arguments, identity)
+    return arguments
+
+
+def _invoke_tool(tools: MemoryTools, name: str, args: argparse.Namespace, /, **arguments: Any) -> Any:
+    return getattr(tools, name)(**_tool_arguments(args, name, arguments))
+
+
+def _tool_command(name: str, /, *fields: str, _scope: Callable | None = None, **bindings) -> Callable:
+    """Declare CLI fields explicitly. A binding names a different flag or decodes its value.
+
+    Never forward the entire namespace. It can contain credentials, global
+    configuration and transport state unrelated to the requested operation.
+    """
+    sources = {field: field for field in fields}
+    decoders = {}
+    for key, source in bindings.items():
+        if isinstance(source, str):
+            sources[key] = source
+        else:
+            decoders[key] = source
+
+    def run(args: argparse.Namespace) -> None:
+        tools = load_tools(args)
+        arguments = _scope(args) if _scope else {}
+        for key, field in sources.items():
+            arguments[key] = getattr(args, field)
+        for key, decode in decoders.items():
+            arguments[key] = decode(args)
+        emit(_invoke_tool(tools, name, args, **arguments))
+
+    command = name.replace("_", "-")
+    run.__name__ = run.__qualname__ = "cmd_" + _CANONICAL_COMMAND.get(command, command).replace("-", "_")
+    return run
+
+
+def _read_context_kwargs(args: argparse.Namespace) -> dict[str, Any]:
+    return {
+        "role": getattr(args, "role", "reader"),
+        "user_id": getattr(args, "user", None),
+        "max_sensitivity": getattr(args, "max_sensitivity", None),
+        "capability_tags": getattr(args, "capability_tag", None) or None,
+        "purpose": getattr(args, "purpose", None),
+        "residency": getattr(args, "residency", None),
+        "region": getattr(args, "region", None),
+        "break_glass": bool(getattr(args, "break_glass", False)),
+        "lawful_basis": getattr(args, "lawful_basis", None),
+    }
+
+
 def _capture_metadata(args: argparse.Namespace) -> dict[str, Any] | None:
     """Evidence metadata for ``capture``: ``--metadata`` plus the episode fields.
 
@@ -1731,27 +1742,14 @@ def _capture_metadata(args: argparse.Namespace) -> dict[str, Any] | None:
         }
     return metadata
 
-
-def cmd_capture(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.capture(
-            tenant_id=args.tenant,
-            user_id=args.user,
-            actor=args.actor,
-            source_type=args.source_type,
-            source_identity=args.source_identity,
-            session_id=args.session_id,
-            metadata=_capture_metadata(args),
-            content=args.content,
-            branch=args.branch,
-            trust_tier=args.trust_tier,
-            mirror_turn=getattr(args, "mirror_turn", False),
-            session_identity=getattr(args, "session_identity", None),
-            mentioned_at=getattr(args, "mentioned_at", None),
-            fresh_user_statement=getattr(args, "fresh_user_statement", False),
-        )
-    )
+cmd_capture = _tool_command(
+    "capture", "actor", "source_type", "source_identity", "session_id", "content", "branch", "trust_tier",
+    tenant_id="tenant", user_id="user",
+    metadata=_capture_metadata,
+    mirror_turn=lambda args: getattr(args, "mirror_turn", False),
+    mentioned_at=lambda args: getattr(args, "mentioned_at", None),
+    fresh_user_statement=lambda args: getattr(args, "fresh_user_statement", False),
+)
 
 
 def _working_scope(args: argparse.Namespace) -> dict[str, str]:
@@ -1764,58 +1762,26 @@ def _working_scope(args: argparse.Namespace) -> dict[str, str]:
         "branch": args.branch,
     }
 
+cmd_working_seed = _tool_command(
+    "working_seed", "kind", "content", "ttl_seconds", "created_at", "role", "source_trust_tier", "item_id",
+    _scope=_working_scope, evidence_ids="evidence_cid",
+)
 
-def cmd_working_seed(args: argparse.Namespace) -> None:
-    emit(
-        load_tools(args).working_seed(
-            **_working_scope(args), kind=args.kind, content=args.content,
-            evidence_ids=args.evidence_cid, ttl_seconds=args.ttl_seconds,
-            created_at=args.created_at, role=args.role,
-            source_trust_tier=args.source_trust_tier, item_id=args.item_id,
-            session_identity=args.session_identity,
-        )
-    )
+cmd_working_replace = _tool_command(
+    "working_replace", "kind", "content", "ttl_seconds", "created_at", "supersedes_item_id", "role",
+    "source_trust_tier", "item_id", "salience", _scope=_working_scope, evidence_ids="evidence_cid",
+    metadata=lambda args: _json_object_arg(args.metadata, "--metadata"),
+)
 
+cmd_working_consolidate = _tool_command(
+    "working_consolidate", "as_of", "role", "source_trust_tier", _scope=_working_scope,
+    item_ids=lambda args: args.item_id or None,
+)
 
-def cmd_working_replace(args: argparse.Namespace) -> None:
-    emit(
-        load_tools(args).working_replace(
-            **_working_scope(args),
-            kind=args.kind,
-            content=args.content,
-            evidence_ids=args.evidence_cid,
-            ttl_seconds=args.ttl_seconds,
-            created_at=args.created_at,
-            supersedes_item_id=args.supersedes_item_id,
-            role=args.role,
-            source_trust_tier=args.source_trust_tier,
-            item_id=args.item_id,
-            salience=args.salience,
-            metadata=_json_object_arg(args.metadata, "--metadata"),
-            session_identity=args.session_identity,
-        )
-    )
-
-
-def cmd_working_consolidate(args: argparse.Namespace) -> None:
-    emit(
-        load_tools(args).working_consolidate(
-            **_working_scope(args),
-            item_ids=args.item_id or None,
-            as_of=args.as_of,
-            role=args.role,
-            source_trust_tier=args.source_trust_tier,
-            session_identity=args.session_identity,
-        )
-    )
-
-
-def cmd_working_query(args: argparse.Namespace) -> None:
-    emit(load_tools(args).working_query(
-        **_working_scope(args), as_of=args.as_of,
-        limit=args.limit, kinds=args.kind or None,
-        session_identity=args.session_identity,
-    ))
+cmd_working_query = _tool_command(
+    "working_query", "as_of", "limit", _scope=_working_scope,
+    kinds=lambda args: args.kind or None,
+)
 
 
 def cmd_working_promote(args: argparse.Namespace) -> None:
@@ -1823,23 +1789,58 @@ def cmd_working_promote(args: argparse.Namespace) -> None:
     if any(not isinstance(case, dict) for case in cases):
         raise ValueError("--regression-case must contain a JSON object")
     emit(
-        load_tools(args).working_promote(
+        _invoke_tool(load_tools(args), "working_promote", args,
             **_working_scope(args), item_id=args.item_id, as_of=args.as_of,
             cases=cases, role=args.role, source_trust_tier=args.source_trust_tier,
-            session_identity=args.session_identity,
         )
     )
 
+cmd_working_expire = _tool_command(
+    "working_expire", "expired_at", "role", "source_trust_tier", "consolidate", _scope=_working_scope,
+)
 
-def cmd_working_expire(args: argparse.Namespace) -> None:
-    emit(
-        load_tools(args).working_expire(
-            **_working_scope(args), expired_at=args.expired_at,
-            role=args.role, source_trust_tier=args.source_trust_tier,
-            session_identity=args.session_identity,
-            consolidate=args.consolidate,
-        )
-    )
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    value: dict[str, Any] = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError(f"duplicate key: {key}")
+        value[key] = item
+    return value
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(value)
+
+
+def _parse_strict_json(raw: str) -> Any:
+    return json.loads(raw, parse_constant=_reject_json_constant, object_pairs_hook=_unique_object,
+                      parse_float=lambda value: measurement(value, float))
+
+
+def _batch_rows(args: argparse.Namespace, label: str):
+    """Stream size-bounded JSONL with one-based diagnostics and strict numeric parsing."""
+    from mnemosyne.media_limits import ensure_file_within_limit
+
+    path = Path(args.input_jsonl)
+    if args.max_records < 1:
+        raise ValueError("--max-records must be positive")
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("--input-jsonl must be a real file, not a link")
+    ensure_file_within_limit(str(path), limit=max_ingest_bytes(args), label=label)
+    with path.open(encoding="utf-8") as handle:
+        for line_number, raw in enumerate(handle, 1):
+            if line_number > args.max_records:
+                raise ValueError(f"{label} exceeds --max-records={args.max_records}")
+            if not raw.strip():
+                raise ValueError(f"{label} line {line_number} is blank")
+            try:
+                row = _parse_strict_json(raw)
+            except ValueError as exc:
+                raise ValueError(f"{label} line {line_number} is invalid JSON") from exc
+            if not isinstance(row, dict):
+                raise ValueError(f"{label} line {line_number} has invalid schema")
+            yield line_number, row
 
 
 def cmd_capture_batch(args: argparse.Namespace) -> None:
@@ -1847,74 +1848,40 @@ def cmd_capture_batch(args: argparse.Namespace) -> None:
     from contextlib import ExitStack
 
     from mnemosyne.engine import LocalMemoryEngine
-    from mnemosyne.media_limits import ensure_file_within_limit
+    from mnemosyne.answering import episode_metadata
 
     if args.backend != "local":
         raise ValueError("capture-batch currently supports only the atomic local backend")
-    path = Path(args.input_jsonl)
-    if args.max_records < 1:
-        raise ValueError("--max-records must be positive")
-    if path.is_symlink() or not path.is_file():
-        raise ValueError("--input-jsonl must be a real file, not a link")
-    ensure_file_within_limit(str(path), limit=max_ingest_bytes(args), label="capture batch")
-    from mnemosyne.answering import episode_metadata
-
     allowed = {
         "tenant", "user", "actor", "source_type", "source_identity", "session_id",
         "turn_index", "content", "branch", "trust_tier", "mentioned_at",
     }
     required = {"tenant", "user", "source_type", "content"}
     rows: list[dict[str, Any]] = []
-    with path.open(encoding="utf-8") as handle:
-        for line_number, raw in enumerate(handle, 1):
-            if line_number > args.max_records:
-                raise ValueError(f"capture batch exceeds --max-records={args.max_records}")
-            if not raw.strip():
-                raise ValueError(f"capture batch line {line_number} is blank")
-            try:
-                def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-                    value: dict[str, Any] = {}
-                    for key, nested in pairs:
-                        if key in value:
-                            raise ValueError(f"duplicate key: {key}")
-                        value[key] = nested
-                    return value
-
-                row = json.loads(
-                    raw,
-                    parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)),
-                    object_pairs_hook=unique_object,
-                )
-            except (json.JSONDecodeError, ValueError) as exc:
-                raise ValueError(f"capture batch line {line_number} is invalid JSON") from exc
-            if not isinstance(row, dict) or set(row) - allowed or not required <= set(row):
-                raise ValueError(f"capture batch line {line_number} has invalid schema")
-            if any(not isinstance(row[key], str) or not row[key] for key in required):
-                raise ValueError(f"capture batch line {line_number} has invalid required values")
-            actor = row.get("actor", "user")
-            if actor not in {"user", "assistant", "tool", "system", "external"}:
-                raise ValueError(f"capture batch line {line_number} has invalid actor")
-            trust_tier = row.get("trust_tier", 0)
-            if not isinstance(trust_tier, int) or isinstance(trust_tier, bool):
-                raise ValueError(f"capture batch line {line_number} has invalid trust tier")
-            for key in ("branch", "source_identity", "mentioned_at"):
-                if key in row and (not isinstance(row[key], str) or not row[key]):
-                    raise ValueError(f"capture batch line {line_number} has invalid {key}")
-            episode_fields = {"session_id", "turn_index"} & set(row)
-            if episode_fields and (
-                episode_fields != {"session_id", "turn_index"}
-                or "source_identity" not in row
-            ):
-                raise ValueError(f"capture batch line {line_number} has incomplete episode metadata")
-            if episode_fields:
-                if not isinstance(row["session_id"], str) or not row["session_id"]:
-                    raise ValueError(f"capture batch line {line_number} has invalid session_id")
-                episode_metadata(
-                    session_id=row["session_id"],
-                    source_identity=row["source_identity"],
-                    turn_index=row["turn_index"],
-                )
-            rows.append(row)
+    for line, row in _batch_rows(args, "capture batch"):
+        if not required <= row.keys() <= allowed:
+            raise ValueError(f"capture batch line {line} has invalid schema")
+        if any(not isinstance(row[key], str) or not row[key] for key in required):
+            raise ValueError(f"capture batch line {line} has invalid required values")
+        actor = row.setdefault("actor", "user")
+        if actor not in ("user", "assistant", "tool", "system", "external"):
+            raise ValueError(f"capture batch line {line} has invalid actor")
+        trust_tier = row.get("trust_tier", 0)
+        if type(trust_tier) is not int or not 0 <= trust_tier <= 5:
+            raise ValueError(f"capture batch line {line} has invalid trust tier")
+        for key in ("branch", "source_identity", "mentioned_at"):
+            if key in row and (not isinstance(row[key], str) or not row[key]):
+                raise ValueError(f"capture batch line {line} has invalid {key}")
+        if "session_id" in row or "turn_index" in row:
+            if not {"session_id", "turn_index", "source_identity"} <= row.keys():
+                raise ValueError(f"capture batch line {line} has incomplete episode metadata")
+            if not isinstance(row["session_id"], str) or not row["session_id"]:
+                raise ValueError(f"capture batch line {line} has invalid session_id")
+            row["metadata"] = episode_metadata(
+                session_id=row["session_id"], source_identity=row["source_identity"], turn_index=row.pop("turn_index"),
+            )
+        row["tenant_id"], row["user_id"] = row.pop("tenant"), row.pop("user")
+        rows.append(_tool_arguments(args, "capture", row))
     if not rows:
         raise ValueError("capture batch must contain at least one row")
     requested_store = Path(args.store).expanduser()
@@ -1949,30 +1916,7 @@ def cmd_capture_batch(args: argparse.Namespace) -> None:
         tools = load_tools(staged_args)
         release.callback(tools.engine.close)
         with tools.engine.defer_persistence():
-            results = [
-                tools.capture(
-                    tenant_id=row["tenant"],
-                    user_id=row["user"],
-                    actor=row.get("actor", "user"),
-                    source_type=row["source_type"],
-                    source_identity=row.get("source_identity"),
-                    session_id=row.get("session_id"),
-                    metadata=(
-                        episode_metadata(
-                            session_id=row["session_id"],
-                            source_identity=row["source_identity"],
-                            turn_index=row["turn_index"],
-                        )
-                        if "session_id" in row
-                        else None
-                    ),
-                    content=row["content"],
-                    branch=row.get("branch", "main"),
-                    trust_tier=row.get("trust_tier", 0),
-                    mentioned_at=row.get("mentioned_at"),
-                )
-                for row in rows
-            ]
+            results = [tools.capture(**row) for row in rows]
             consolidation = (
                 _consolidate_captured_batch(staged_args, tools, rows, results)
                 if args.consolidate
@@ -2012,9 +1956,9 @@ def _consolidate_captured_batch(
     grouped: dict[tuple[str, str, str, int], dict[str, Any]] = {}
     for row, result in zip(rows, results, strict=True):
         key = (
-            row["tenant"],
+            row["tenant_id"],
             row.get("branch", "main"),
-            row["user"],
+            row["user_id"],
             int(row.get("trust_tier", 0)),
         )
         group = grouped.setdefault(
@@ -2142,7 +2086,6 @@ def cmd_index_passages(args: argparse.Namespace) -> None:
 
 def cmd_eval_query_batch(args: argparse.Namespace) -> None:
     """Run a bounded search shard and retain each result's embedded explanation."""
-    from mnemosyne.media_limits import ensure_file_within_limit
 
     if not args.evaluation_read_only:
         raise ValueError("eval-query-batch requires --evaluation-read-only")
@@ -2156,53 +2099,20 @@ def cmd_eval_query_batch(args: argparse.Namespace) -> None:
             if type(value) is not int or not 1 <= value <= maximum:
                 raise ValueError(f"--{option.replace('_', '-')} must be between 1 and {maximum}")
             overrides[field] = value
-    path = Path(args.input_jsonl)
-    if args.max_records < 1:
-        raise ValueError("--max-records must be positive")
-    if path.is_symlink() or not path.is_file():
-        raise ValueError("--input-jsonl must be a real file, not a link")
-    ensure_file_within_limit(
-        str(path), limit=max_ingest_bytes(args), label="evaluation query batch"
-    )
-    rows: list[dict[str, str]] = []
-    with path.open(encoding="utf-8") as handle:
-        for line_number, raw in enumerate(handle, 1):
-            if line_number > args.max_records:
-                raise ValueError(
-                    f"evaluation query batch exceeds --max-records={args.max_records}"
-                )
-            try:
-                def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-                    value: dict[str, Any] = {}
-                    for key, nested in pairs:
-                        if key in value:
-                            raise ValueError(f"duplicate key: {key}")
-                        value[key] = nested
-                    return value
-
-                row = json.loads(
-                    raw,
-                    parse_constant=lambda value: (_ for _ in ()).throw(
-                        ValueError(value)
-                    ),
-                    object_pairs_hook=unique_object,
-                )
-            except (json.JSONDecodeError, ValueError) as exc:
-                raise ValueError(
-                    f"evaluation query batch line {line_number} is invalid JSON"
-                ) from exc
-            if (
-                not isinstance(row, dict)
-                or set(row) - {"user"} != {"question_id", "tenant", "query"}
-                or any(not isinstance(value, str) or not value for value in row.values())
-            ):
-                raise ValueError(
-                    f"evaluation query batch line {line_number} has invalid schema"
-                )
-            rows.append(row)
+    rows = []
+    mode = getattr(args, "retrieval_mode", None)
+    for line, row in _batch_rows(args, "evaluation query batch"):
+        if set(row) - {"user"} != {"question_id", "tenant", "query"} or any(
+            not isinstance(value, str) or not value for value in row.values()
+        ):
+            raise ValueError(f"evaluation query batch line {line} has invalid schema")
+        request = {"tenant_id": row["tenant"], "user_id": row.get("user"), "query": row["query"]}
+        if mode:
+            request["query_mode"] = mode
+        rows.append((row["question_id"], _tool_arguments(args, "search", request)))
     if not rows:
         raise ValueError("evaluation query batch must contain at least one row")
-    if len({row["question_id"] for row in rows}) != len(rows):
+    if len({qid for qid, _ in rows}) != len(rows):
         raise ValueError("evaluation query batch has duplicate question IDs")
     tools = load_tools(args)
     if overrides:
@@ -2211,15 +2121,12 @@ def cmd_eval_query_batch(args: argparse.Namespace) -> None:
         # Evaluation-only overlay: read-only engine never persists this policy.
         tools.engine.policy = replace(tools.engine.policy, **overrides)
     passage_graph = getattr(tools.engine.adapters, "passage_graph", None)
-    if passage_graph is not None and getattr(args, "retrieval_mode", None) == "passages":
-        passage_graph.prepare([row["query"] for row in rows], tools.engine.adapters.embedding)
+    if passage_graph is not None and mode == "passages":
+        passage_graph.prepare([request["query"] for _, request in rows], tools.engine.adapters.embedding)
     results = []
-    for row in rows:
-        search_kwargs = {}
-        if getattr(args, "retrieval_mode", None):
-            search_kwargs["query_mode"] = args.retrieval_mode
+    for question_id, request in rows:
         started = time.perf_counter()
-        search = tools.search(tenant_id=row["tenant"], query=row["query"], user_id=row.get("user"), **search_kwargs)
+        search = tools.search(**request)
         latency_ms = round((time.perf_counter() - started) * 1000.0, 3)
         explanation = search.get("explain") if isinstance(search, dict) else None
         if not isinstance(explanation, dict):
@@ -2233,7 +2140,7 @@ def cmd_eval_query_batch(args: argparse.Namespace) -> None:
             }
             explanation = {key: explanation[key] for key in ("channels", "adapters", "query_mode")
                            if key in explanation}
-        result = {"question_id": row["question_id"], "search": search, "explanation": explanation}
+        result = {"question_id": question_id, "search": search, "explanation": explanation}
         if getattr(args, "compact", False):
             result["latency_ms"] = latency_ms
         results.append(result)
@@ -2288,11 +2195,16 @@ def _peak_rss_mb() -> float | None:
         return None
 
 
-def _answer_context(value: object) -> Any:
+def _answer_context(value: object, args: argparse.Namespace) -> Any:
     from mnemosyne.answering import AnswerReadContext
 
-    if not isinstance(value, dict) or set(value) - set(AnswerReadContext.__dataclass_fields__):
+    fields = AnswerReadContext.__dataclass_fields__
+    if not isinstance(value, dict) or value.keys() - fields.keys():
         raise ValueError("answer context has invalid schema")
+    if (identity := getattr(args, "session_identity", None)) is not None:
+        from mnemosyne.mcp_tools import bind_session_subject
+
+        bind_session_subject(value, identity, fields)
     try:
         return AnswerReadContext(**value)
     except (TypeError, ValueError) as exc:
@@ -2300,20 +2212,8 @@ def _answer_context(value: object) -> Any:
 
 
 def _parse_answer_context_json(raw: str) -> Any:
-    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        value: dict[str, Any] = {}
-        for key, item in pairs:
-            if key in value:
-                raise ValueError(key)
-            value[key] = item
-        return value
-
     try:
-        return json.loads(
-            raw,
-            parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)),
-            object_pairs_hook=unique_object,
-        )
+        return _parse_strict_json(raw)
     except (json.JSONDecodeError, ValueError) as exc:
         raise ValueError("answer context is invalid JSON") from exc
 
@@ -2341,7 +2241,7 @@ def cmd_answer(args: argparse.Namespace) -> None:
         raise ValueError("answer requires --evaluation-read-only")
     if not args.question.strip() or len(args.question) > 2_000:
         raise ValueError("answer question is invalid or exceeds the query limit")
-    context = _answer_context(_parse_answer_context_json(args.context_json))
+    context = _answer_context(_parse_answer_context_json(args.context_json), args)
     args.disable_runtime_state = True
     tools = load_tools(args)
     provider = CommandGroundedProvider.from_environment()
@@ -2356,58 +2256,18 @@ def cmd_answer(args: argparse.Namespace) -> None:
 
 def cmd_eval_answer_batch(args: argparse.Namespace) -> None:
     """Prevalidate and answer an immutable ordered public-evaluation shard."""
-    from mnemosyne.media_limits import ensure_file_within_limit
     from mnemosyne.providers.grounded_reader import CommandGroundedProvider
 
     if not args.evaluation_read_only:
         raise ValueError("eval-answer-batch requires --evaluation-read-only")
-    path = Path(args.input_jsonl)
-    if args.max_records < 1:
-        raise ValueError("--max-records must be positive")
-    if path.is_symlink() or not path.is_file():
-        raise ValueError("--input-jsonl must be a real file, not a link")
-    ensure_file_within_limit(
-        str(path), limit=max_ingest_bytes(args), label="evaluation answer batch"
-    )
-    rows: list[tuple[str, str, Any]] = []
-    with path.open(encoding="utf-8") as handle:
-        for line_number, raw in enumerate(handle, 1):
-            if line_number > args.max_records:
-                raise ValueError(
-                    f"evaluation answer batch exceeds --max-records={args.max_records}"
-                )
-            try:
-                def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-                    value: dict[str, Any] = {}
-                    for key, nested in pairs:
-                        if key in value:
-                            raise ValueError(f"duplicate key: {key}")
-                        value[key] = nested
-                    return value
-
-                row = json.loads(
-                    raw,
-                    parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)),
-                    object_pairs_hook=unique_object,
-                )
-            except (json.JSONDecodeError, ValueError) as exc:
-                raise ValueError(
-                    f"evaluation answer batch line {line_number} is invalid JSON"
-                ) from exc
-            if (
-                not isinstance(row, dict)
-                or set(row) != {"question_id", "question", "context"}
-                or not isinstance(row["question_id"], str)
-                or not row["question_id"]
-                or len(row["question_id"]) > 512
-                or not isinstance(row["question"], str)
-                or not row["question"].strip()
-                or len(row["question"]) > 2_000
-            ):
-                raise ValueError(
-                    f"evaluation answer batch line {line_number} has invalid schema"
-                )
-            rows.append((row["question_id"], row["question"], _answer_context(row["context"])))
+    rows = []
+    for line, row in _batch_rows(args, "evaluation answer batch"):
+        if (row.keys() != {"question_id", "question", "context"}
+                or not isinstance(row["question_id"], str) or not 1 <= len(row["question_id"]) <= 512
+                or not isinstance(row["question"], str) or not row["question"].strip()
+                or len(row["question"]) > 2_000):
+            raise ValueError(f"evaluation answer batch line {line} has invalid schema")
+        rows.append((row["question_id"], row["question"], _answer_context(row["context"], args)))
     if not rows:
         raise ValueError("evaluation answer batch must contain at least one row")
     if len({question_id for question_id, _, _ in rows}) != len(rows):
@@ -2454,7 +2314,7 @@ def cmd_ingest(args: argparse.Namespace) -> None:
     content = args.content
     if data is None and content is None:
         raise SystemExit("ingest requires --content or --file.")
-    result = tools.ingest(
+    result = _invoke_tool(tools, "ingest", args,
         tenant_id=args.tenant,
         user_id=args.user,
         actor=args.actor,
@@ -2506,81 +2366,32 @@ def cmd_ingest(args: argparse.Namespace) -> None:
         runtime_state.save_queue(ingestion_queue)
     emit(result)
 
+cmd_assert = _tool_command(
+    "assert_fact", "subject", "predicate", "confidence", "trust_tier", "branch", "role", "source_trust_tier",
+    "valid_from", tenant_id="tenant", user_id="user", object_value="object",
+    source_evidence_cids="evidence_cid",
+)
 
-def cmd_assert(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.assert_fact(
-            tenant_id=args.tenant,
-            user_id=args.user,
-            subject=args.subject,
-            predicate=args.predicate,
-            object_value=args.object,
-            source_evidence_cids=args.evidence_cid,
-            confidence=args.confidence,
-            trust_tier=args.trust_tier,
-            branch=args.branch,
-            role=args.role,
-            source_trust_tier=args.source_trust_tier,
-            valid_from=args.valid_from,
-        )
-    )
-
-
-def cmd_source_sync(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.source_sync(
-            tenant_id=args.tenant,
-            user_id=args.user,
-            root=args.root,
-            branch=args.branch,
-            apply=args.apply,
-            role=args.role,
-            source_trust_tier=args.source_trust_tier,
-            allow_dirty=args.allow_dirty,
-        )
-    )
+cmd_source_sync = _tool_command(
+    "source_sync", "root", "branch", "apply", "role", "source_trust_tier", "allow_dirty", tenant_id="tenant",
+    user_id="user",
+)
 
 
 def cmd_source_export(args: argparse.Namespace) -> None:
     tools = load_tools(args)
     emit(tools.source_export(args.tenant, root=args.root, branch=args.branch, **_read_context_kwargs(args)))
 
+cmd_relation = _tool_command(
+    "relation", "source", "predicate", "target", "confidence", "branch", "role", "source_trust_tier",
+    tenant_id="tenant", source_evidence_cids="evidence_cid",
+)
 
-def cmd_relation(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.relation(
-            tenant_id=args.tenant,
-            source=args.source,
-            predicate=args.predicate,
-            target=args.target,
-            confidence=args.confidence,
-            source_evidence_cids=args.evidence_cid,
-            branch=args.branch,
-            role=args.role,
-            source_trust_tier=args.source_trust_tier,
-        )
-    )
-
-
-def cmd_preference(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.preference(
-            tenant_id=args.tenant,
-            user_id=args.user,
-            category=args.category,
-            statement=args.statement,
-            explicit=args.explicit,
-            confidence=args.confidence,
-            source_evidence_cids=args.evidence_cid,
-            access_policy=_json_object_arg(args.access_policy, "--access-policy"),
-            role=args.role,
-            source_trust_tier=args.source_trust_tier,
-        )
-    )
+cmd_preference = _tool_command(
+    "preference", "category", "statement", "explicit", "confidence", "role", "source_trust_tier",
+    tenant_id="tenant", user_id="user", source_evidence_cids="evidence_cid",
+    access_policy=lambda args: _json_object_arg(args.access_policy, "--access-policy"),
+)
 
 
 def _query_timezone_arg(value: str) -> str:
@@ -2592,141 +2403,68 @@ def _query_timezone_arg(value: str) -> str:
         raise argparse.ArgumentTypeError(str(exc)) from exc
     return value
 
+cmd_reflect = _tool_command(
+    "reflect", "question", "branch", "role", "source_trust_tier", "max_trust_tier", "max_sensitivity",
+    "purpose", "residency", "region", "lawful_basis", "break_glass", "as_of", tenant_id="tenant",
+    user_id="user", capability_tags="capability_tag",
+    disposition=lambda args: _json_object_arg(getattr(args, "disposition", None), "--disposition"),
+    mission=lambda args: getattr(args, "mission", None),
+    hierarchy_first=lambda args: bool(getattr(args, "hierarchy_first", True)),
+)
 
-def cmd_reflect(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.reflect(
-            tenant_id=args.tenant,
-            question=args.question,
-            branch=args.branch,
-            role=args.role,
-            user_id=args.user,
-            source_trust_tier=args.source_trust_tier,
-            max_trust_tier=args.max_trust_tier,
-            max_sensitivity=args.max_sensitivity,
-            capability_tags=args.capability_tag,
-            purpose=args.purpose,
-            residency=args.residency,
-            region=args.region,
-            lawful_basis=args.lawful_basis,
-            break_glass=args.break_glass,
-            as_of=args.as_of,
-            disposition=_json_object_arg(getattr(args, "disposition", None), "--disposition"),
-            mission=getattr(args, "mission", None),
-            hierarchy_first=bool(getattr(args, "hierarchy_first", True)),
-        )
-    )
+cmd_entity_unmerge = _tool_command(
+    "entity_unmerge", "merged_entity_id", "split_canonical_key", "branch", "role", "source_trust_tier",
+    tenant_id="tenant",
+)
 
 
-def cmd_entity_unmerge(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.entity_unmerge(
-            tenant_id=args.tenant,
-            merged_entity_id=args.merged_entity_id,
-            split_canonical_key=args.split_canonical_key,
-            branch=args.branch,
-            role=args.role,
-            source_trust_tier=args.source_trust_tier,
-        )
-    )
+def _owner_scope(args: argparse.Namespace) -> dict[str, Any]:
+    return {"tenant_id": args.tenant, "user_id": args.user, "branch": args.branch}
+
+
+def _document_scope_args(args: argparse.Namespace) -> dict[str, Any]:
+    return {
+        **_owner_scope(args), "role": args.role, "source_trust_tier": args.source_trust_tier,
+        "max_trust_tier": args.max_trust_tier, "max_sensitivity": args.max_sensitivity,
+        "capability_tags": args.capability_tag, "purpose": args.purpose, "residency": args.residency,
+        "region": args.region, "lawful_basis": args.lawful_basis,
+    }
 
 
 def _mental_model_scope_args(args: argparse.Namespace) -> dict[str, Any]:
-    return {
-        "tenant_id": args.tenant,
-        "user_id": args.user,
-        "branch": args.branch,
-        "role": args.role,
-        "source_trust_tier": args.source_trust_tier,
-        "max_trust_tier": args.max_trust_tier,
-        "max_sensitivity": args.max_sensitivity,
-        "capability_tags": args.capability_tag,
-        "purpose": args.purpose,
-        "residency": args.residency,
-        "region": args.region,
-        "lawful_basis": args.lawful_basis,
-        "break_glass": args.break_glass,
-        "as_of": args.as_of,
-    }
+    return {**_document_scope_args(args), "break_glass": args.break_glass, "as_of": args.as_of}
 
 
 def cmd_mental_model(args: argparse.Namespace) -> None:
     raise SystemExit("mental-model requires a subcommand")
 
+cmd_mental_model_create = _tool_command(
+    "mental_model_create", "name", "question", _scope=_mental_model_scope_args,
+)
 
-def cmd_mental_model_create(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.mental_model_create(
-        **_mental_model_scope_args(args),
-        name=args.name,
-        question=args.question,
-    ))
+cmd_mental_model_get = _tool_command(
+    "mental_model_get", "model_id", "refresh_if_stale", _scope=_mental_model_scope_args,
+)
+cmd_mental_model_list = _tool_command("mental_model_list", _scope=_mental_model_scope_args)
 
+cmd_mental_model_refresh = _tool_command(
+    "mental_model_refresh", "model_id", "force", _scope=_mental_model_scope_args,
+)
 
-def cmd_mental_model_get(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.mental_model_get(
-        **_mental_model_scope_args(args),
-        model_id=args.model_id,
-        refresh_if_stale=args.refresh_if_stale,
-    ))
+cmd_mental_model_update = _tool_command(
+    "mental_model_update", "model_id", "name", "question", "expected_version", _scope=_mental_model_scope_args,
+)
 
+cmd_mental_model_delete = _tool_command(
+    "mental_model_delete", "model_id", "expected_version", _scope=_mental_model_scope_args,
+)
+cmd_mental_model_history = _tool_command("mental_model_history", "model_id", _scope=_mental_model_scope_args)
 
-def cmd_mental_model_list(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.mental_model_list(
-        **_mental_model_scope_args(args),
-    ))
-
-
-def cmd_mental_model_refresh(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.mental_model_refresh(
-        **_mental_model_scope_args(args),
-        model_id=args.model_id,
-        force=args.force,
-    ))
-
-
-def cmd_mental_model_update(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.mental_model_update(
-        **_mental_model_scope_args(args),
-        model_id=args.model_id,
-        name=args.name,
-        question=args.question,
-        expected_version=args.expected_version,
-    ))
-
-
-def cmd_mental_model_delete(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.mental_model_delete(
-        **_mental_model_scope_args(args),
-        model_id=args.model_id,
-        expected_version=args.expected_version,
-    ))
-
-
-def cmd_mental_model_history(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.mental_model_history(
-        **_mental_model_scope_args(args),
-        model_id=args.model_id,
-    ))
-
-
-def cmd_mental_model_schedule(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.mental_model_schedule(
-        **_mental_model_scope_args(args),
-        model_id=args.model_id,
-        interval_seconds=args.interval_seconds,
-        enabled=not args.disable,
-        expected_version=args.expected_version,
-    ))
+cmd_mental_model_schedule = _tool_command(
+    "mental_model_schedule", "model_id", "interval_seconds", "expected_version",
+    _scope=_mental_model_scope_args,
+    enabled=lambda args: not args.disable,
+)
 
 
 def cmd_mental_model_worker(args: argparse.Namespace) -> None:
@@ -2821,9 +2559,7 @@ def cmd_mental_model_worker(args: argparse.Namespace) -> None:
             closer()
 
 
-def _add_mental_model_args(parser: argparse.ArgumentParser, operation: str) -> None:
-    parser.add_argument("--tenant", required=True)
-    parser.add_argument("--user", required=True)
+def _add_projection_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--branch", default="main")
     parser.add_argument("--role", default="agent", choices=["reader", "agent", "consolidator", "operator"])
     parser.add_argument("--source-trust-tier", type=int)
@@ -2834,6 +2570,12 @@ def _add_mental_model_args(parser: argparse.ArgumentParser, operation: str) -> N
     parser.add_argument("--lawful-basis", action="append", default=[])
     parser.add_argument("--residency")
     parser.add_argument("--region")
+
+
+def _add_mental_model_args(parser: argparse.ArgumentParser, operation: str) -> None:
+    parser.add_argument("--tenant", required=True)
+    parser.add_argument("--user", required=True)
+    _add_projection_args(parser)
     parser.add_argument("--break-glass", action="store_true", help="Rejected for persistent mental models")
     parser.add_argument("--as-of")
     if operation not in {"create", "list", "worker"}:
@@ -2860,94 +2602,35 @@ def _add_mental_model_args(parser: argparse.ArgumentParser, operation: str) -> N
         parser.add_argument("--once", action="store_true", help="Run one cycle and exit")
 
 
-def _document_scope_args(args: argparse.Namespace) -> dict[str, Any]:
-    return {
-        "tenant_id": args.tenant,
-        "user_id": args.user,
-        "branch": args.branch,
-        "role": args.role,
-        "source_trust_tier": args.source_trust_tier,
-        "max_trust_tier": args.max_trust_tier,
-        "max_sensitivity": args.max_sensitivity,
-        "capability_tags": args.capability_tag,
-        "purpose": args.purpose,
-        "residency": args.residency,
-        "region": args.region,
-        "lawful_basis": args.lawful_basis,
-    }
-
-
 def cmd_document(args: argparse.Namespace) -> None:
     raise SystemExit("document requires a subcommand (create, replace, append, get)")
 
+cmd_document_create = _tool_command(
+    "document_create", "document_id", "content", "operation_id", "chunk_chars", "sensitivity",
+    _scope=_document_scope_args,
+    access_policy=lambda args: _json_object_arg(args.access_policy, "--access-policy"),
+)
 
-def cmd_document_create(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.document_create(
-        **_document_scope_args(args),
-        document_id=args.document_id,
-        content=args.content,
-        operation_id=args.operation_id,
-        chunk_chars=args.chunk_chars,
-        sensitivity=args.sensitivity,
-        access_policy=_json_object_arg(args.access_policy, "--access-policy"),
-        session_identity=getattr(args, "session_identity", None),
-    ))
+cmd_document_replace = _tool_command(
+    "document_replace", "document_id", "content", "expected_revision", "operation_id",
+    _scope=_document_scope_args,
+)
 
+cmd_document_append = _tool_command(
+    "document_append", "document_id", "suffix", "expected_revision", "operation_id",
+    _scope=_document_scope_args,
+)
+cmd_document_get = _tool_command("document_get", "document_id", _scope=_document_scope_args)
 
-def cmd_document_replace(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.document_replace(
-        **_document_scope_args(args),
-        document_id=args.document_id,
-        content=args.content,
-        expected_revision=args.expected_revision,
-        operation_id=args.operation_id,
-        session_identity=getattr(args, "session_identity", None),
-    ))
+cmd_memory = _tool_command(
+    "memory", "path", "view_range", "file_text", "old_str", "new_str", "insert_line", "insert_text", "old_path",
+    "new_path", "branch", "role", "source_trust_tier", tenant_id="tenant", user_id="user",
+    command="memory_command",
+)
 
-
-def cmd_document_append(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.document_append(
-        **_document_scope_args(args),
-        document_id=args.document_id,
-        suffix=args.suffix,
-        expected_revision=args.expected_revision,
-        operation_id=args.operation_id,
-        session_identity=getattr(args, "session_identity", None),
-    ))
-
-
-def cmd_document_get(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.document_get(
-        **_document_scope_args(args),
-        document_id=args.document_id,
-        session_identity=getattr(args, "session_identity", None),
-    ))
-
-
-def cmd_memory(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.memory(
-        tenant_id=args.tenant, user_id=args.user, command=args.memory_command, path=args.path,
-        view_range=args.view_range, file_text=args.file_text, old_str=args.old_str, new_str=args.new_str,
-        insert_line=args.insert_line, insert_text=args.insert_text, old_path=args.old_path,
-        new_path=args.new_path, branch=args.branch, role=args.role, source_trust_tier=args.source_trust_tier,
-        session_identity=getattr(args, "session_identity", None),
-    ))
-
-
-def cmd_document_reconcile_branch(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.document_reconcile_branch(
-        **_document_scope_args(args),
-        source_branch=args.source_branch,
-        target_branch=args.target_branch,
-        document_id=args.document_id,
-        session_identity=getattr(args, "session_identity", None),
-    ))
+cmd_document_reconcile_branch = _tool_command(
+    "document_reconcile_branch", "source_branch", "target_branch", "document_id", _scope=_document_scope_args,
+)
 
 
 def _add_document_args(parser: argparse.ArgumentParser, operation: str) -> None:
@@ -2959,16 +2642,7 @@ def _add_document_args(parser: argparse.ArgumentParser, operation: str) -> None:
         parser.add_argument("--target-branch", default="main")
     else:
         parser.add_argument("--document-id", required=True)
-    parser.add_argument("--branch", default="main")
-    parser.add_argument("--role", default="agent", choices=["reader", "agent", "consolidator", "operator"])
-    parser.add_argument("--source-trust-tier", type=int)
-    parser.add_argument("--max-trust-tier", type=int)
-    parser.add_argument("--max-sensitivity", type=int)
-    parser.add_argument("--capability-tag", action="append", default=[])
-    parser.add_argument("--purpose", action="append", default=[])
-    parser.add_argument("--lawful-basis", action="append", default=[])
-    parser.add_argument("--residency")
-    parser.add_argument("--region")
+    _add_projection_args(parser)
     if operation in {"create", "replace", "append"}:
         parser.add_argument("--operation-id")
     if operation in {"create", "replace"}:
@@ -2983,64 +2657,25 @@ def _add_document_args(parser: argparse.ArgumentParser, operation: str) -> None:
         parser.add_argument("--access-policy", help="JSON object stored as the document access policy")
 
 
-def _observation_scope_args(args: argparse.Namespace) -> dict[str, Any]:
-    return {
-        "tenant_id": args.tenant,
-        "user_id": args.user,
-        "branch": args.branch,
-    }
-
-
 def cmd_observation(args: argparse.Namespace) -> None:
     raise SystemExit("observation requires a subcommand (upsert, get, list, reconcile)")
 
+cmd_observation_upsert = _tool_command(
+    "observation_upsert", "subject", "topic", "content", "source_evidence_cids", "observation_id",
+    _scope=_owner_scope,
+    proof_quotes=lambda args: _json_array_arg(args.proof_quotes, "--proof-quotes"),
+)
+cmd_observation_get = _tool_command("observation_get", "observation_id", _scope=_owner_scope)
 
-def cmd_observation_upsert(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.observation_upsert(
-        **_observation_scope_args(args),
-        subject=args.subject,
-        topic=args.topic,
-        content=args.content,
-        proof_quotes=_json_array_arg(args.proof_quotes, "--proof-quotes"),
-        source_evidence_cids=args.source_evidence_cids,
-        observation_id=args.observation_id,
-        session_identity=getattr(args, "session_identity", None),
-    ))
+cmd_observation_list = _tool_command(
+    "observation_list", "subject", "topic", "status", "limit", _scope=_owner_scope,
+)
 
-
-def cmd_observation_get(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.observation_get(
-        **_observation_scope_args(args),
-        observation_id=args.observation_id,
-        session_identity=getattr(args, "session_identity", None),
-    ))
-
-
-def cmd_observation_list(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.observation_list(
-        **_observation_scope_args(args),
-        subject=args.subject,
-        topic=args.topic,
-        status=args.status,
-        limit=args.limit,
-        session_identity=getattr(args, "session_identity", None),
-    ))
-
-
-def cmd_observation_reconcile(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.observation_reconcile(
-        **_observation_scope_args(args),
-        subject=args.subject,
-        topic=args.topic,
-        content=args.content,
-        proof_quotes=_json_array_arg(args.proof_quotes, "--proof-quotes"),
-        source_evidence_cids=args.source_evidence_cids,
-        session_identity=getattr(args, "session_identity", None),
-    ))
+cmd_observation_reconcile = _tool_command(
+    "observation_reconcile", "subject", "topic", "content", "source_evidence_cids",
+    _scope=_owner_scope,
+    proof_quotes=lambda args: _json_array_arg(args.proof_quotes, "--proof-quotes"),
+)
 
 
 def _add_observation_args(parser: argparse.ArgumentParser, operation: str) -> None:
@@ -3069,292 +2704,109 @@ def _add_observation_args(parser: argparse.ArgumentParser, operation: str) -> No
         parser.add_argument("--source-evidence-cid", dest="source_evidence_cids", action="append", default=[])
 
 
-def _knowledge_page_scope_args(args: argparse.Namespace) -> dict[str, Any]:
-    return {
-        "tenant_id": args.tenant,
-        "user_id": args.user,
-        "branch": args.branch,
-    }
-
-
 def cmd_knowledge_page(args: argparse.Namespace) -> None:
     raise SystemExit("knowledge-page requires a subcommand (create, update, get, list, refresh, render-markdown)")
 
+cmd_knowledge_page_create = _tool_command(
+    "knowledge_page_create", "path", "title", "content_markdown", "source_observation_ids",
+    "source_evidence_cids", "tags", "page_id", _scope=_owner_scope,
+)
 
-def cmd_knowledge_page_create(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.knowledge_page_create(
-        **_knowledge_page_scope_args(args),
-        path=args.path,
-        title=args.title,
-        content_markdown=args.content_markdown,
-        source_observation_ids=args.source_observation_ids,
-        source_evidence_cids=args.source_evidence_cids,
-        tags=args.tags,
-        page_id=args.page_id,
-        session_identity=getattr(args, "session_identity", None),
-    ))
+cmd_knowledge_page_update = _tool_command(
+    "knowledge_page_update", "page_id", "path", "title", "content_markdown", "source_observation_ids",
+    "source_evidence_cids", "tags", "expected_version", _scope=_owner_scope,
+)
+cmd_knowledge_page_get = _tool_command("knowledge_page_get", "page_id", "path", _scope=_owner_scope)
 
+cmd_knowledge_page_list = _tool_command(
+    "knowledge_page_list", "path_prefix", "folder", "tags", "status", "limit",
+    _scope=_owner_scope,
+)
 
-def cmd_knowledge_page_update(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.knowledge_page_update(
-        **_knowledge_page_scope_args(args),
-        page_id=args.page_id,
-        path=args.path,
-        title=args.title,
-        content_markdown=args.content_markdown,
-        source_observation_ids=args.source_observation_ids,
-        source_evidence_cids=args.source_evidence_cids,
-        tags=args.tags,
-        expected_version=args.expected_version,
-        session_identity=getattr(args, "session_identity", None),
-    ))
+cmd_knowledge_page_refresh = _tool_command(
+    "knowledge_page_refresh", "page_id", "path", _scope=_owner_scope,
+)
 
-
-def cmd_knowledge_page_get(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.knowledge_page_get(
-        **_knowledge_page_scope_args(args),
-        page_id=args.page_id,
-        path=args.path,
-        session_identity=getattr(args, "session_identity", None),
-    ))
-
-
-def cmd_knowledge_page_list(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.knowledge_page_list(
-        **_knowledge_page_scope_args(args),
-        path_prefix=args.path_prefix,
-        folder=args.folder,
-        tags=args.tags,
-        status=args.status,
-        limit=args.limit,
-        session_identity=getattr(args, "session_identity", None),
-    ))
-
-
-def cmd_knowledge_page_refresh(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.knowledge_page_refresh(
-        **_knowledge_page_scope_args(args),
-        page_id=args.page_id,
-        path=args.path,
-        session_identity=getattr(args, "session_identity", None),
-    ))
-
-
-def cmd_knowledge_page_render_markdown(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.knowledge_page_render_markdown(
-        **_knowledge_page_scope_args(args),
-        page_id=args.page_id,
-        path=args.path,
-        include_frontmatter=not args.no_frontmatter,
-        include_citations_ledger=not args.no_citations_ledger,
-        session_identity=getattr(args, "session_identity", None),
-    ))
+cmd_knowledge_page_render_markdown = _tool_command(
+    "knowledge_page_render_markdown", "page_id", "path", _scope=_owner_scope,
+    include_frontmatter=lambda args: not args.no_frontmatter,
+    include_citations_ledger=lambda args: not args.no_citations_ledger,
+)
 
 
 def _add_knowledge_page_args(parser: argparse.ArgumentParser, operation: str) -> None:
     parser.add_argument("--tenant", required=True)
     parser.add_argument("--user", required=True)
     parser.add_argument("--branch", default="main")
-    if operation == "create":
-        parser.add_argument("--path", required=True)
-        parser.add_argument("--title", required=True)
-        parser.add_argument("--content-markdown", required=True)
-        parser.add_argument("--source-observation-id", dest="source_observation_ids", action="append", default=[])
-        parser.add_argument("--source-evidence-cid", dest="source_evidence_cids", action="append", default=[])
-        parser.add_argument("--tag", dest="tags", action="append", default=[])
-        parser.add_argument("--page-id")
-    elif operation == "update":
-        parser.add_argument("--page-id")
-        parser.add_argument("--path")
-        parser.add_argument("--title")
-        parser.add_argument("--content-markdown")
-        parser.add_argument("--source-observation-id", dest="source_observation_ids", action="append", default=[])
-        parser.add_argument("--source-evidence-cid", dest="source_evidence_cids", action="append", default=[])
-        parser.add_argument("--tag", dest="tags", action="append", default=[])
-        parser.add_argument("--expected-version", type=int)
-    elif operation == "get":
-        parser.add_argument("--page-id")
-        parser.add_argument("--path")
-    elif operation == "list":
+    if operation == "list":
         parser.add_argument("--path-prefix")
         parser.add_argument("--folder")
         parser.add_argument("--tag", dest="tags", action="append", default=[])
         parser.add_argument("--status", default="active")
         parser.add_argument("--limit", type=int, default=100)
-    elif operation == "refresh":
+        return
+    if operation != "create":
         parser.add_argument("--page-id")
-        parser.add_argument("--path")
-    elif operation == "render-markdown":
-        parser.add_argument("--page-id")
-        parser.add_argument("--path")
+    parser.add_argument("--path", required=operation == "create")
+    if operation in {"create", "update"}:
+        parser.add_argument("--title", required=operation == "create")
+        parser.add_argument("--content-markdown", required=operation == "create")
+        parser.add_argument("--source-observation-id", dest="source_observation_ids", action="append", default=[])
+        parser.add_argument("--source-evidence-cid", dest="source_evidence_cids", action="append", default=[])
+        parser.add_argument("--tag", dest="tags", action="append", default=[])
+        if operation == "create":
+            parser.add_argument("--page-id")
+        else:
+            parser.add_argument("--expected-version", type=int)
+    if operation == "render-markdown":
         parser.add_argument("--no-frontmatter", action="store_true")
         parser.add_argument("--no-citations-ledger", action="store_true")
 
 
-def cmd_search(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.search(
-            tenant_id=args.tenant,
-            query=args.query,
-            branch=args.branch,
-            min_trust_tier=args.min_trust_tier,
-            max_trust_tier=args.max_trust_tier,
-            session_id=args.session_id,
-            token_budget=args.token_budget,
-            lean=args.lean,
-            query_mode=args.query_mode,
-            evaluated_at=args.evaluated_at,
-            query_timezone=getattr(args, "query_timezone", None),
-            multi_hop=getattr(args, "multi_hop", False),
-            session_identity=getattr(args, "session_identity", None),
-            **_read_context_kwargs(args),
-        )
-    )
+cmd_search = _tool_command(
+    "search", "query", "branch", "min_trust_tier", "max_trust_tier", "session_id", "token_budget", "lean",
+    "query_mode", "evaluated_at", _scope=_read_context_kwargs, tenant_id="tenant",
+    query_timezone=lambda args: getattr(args, "query_timezone", None),
+    multi_hop=lambda args: getattr(args, "multi_hop", False),
+)
 
+cmd_deep_search = _tool_command(
+    "deep_search", "query", "branch", "session_id", "token_budget", "lean", _scope=_read_context_kwargs,
+    tenant_id="tenant",
+    multi_hop=lambda args: getattr(args, "multi_hop", False),
+    query_timezone=lambda args: getattr(args, "query_timezone", None),
+)
+cmd_explain = _tool_command("explain", "query", "branch", _scope=_read_context_kwargs, tenant_id="tenant")
+cmd_get = _tool_command("get", "id", "branch", _scope=_read_context_kwargs, tenant_id="tenant")
 
-def cmd_deep_search(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.deep_search(
-            tenant_id=args.tenant,
-            query=args.query,
-            branch=args.branch,
-            session_id=args.session_id,
-            token_budget=args.token_budget,
-            lean=args.lean,
-            multi_hop=getattr(args, "multi_hop", False),
-            session_identity=getattr(args, "session_identity", None),
-            query_timezone=getattr(args, "query_timezone", None),
-            **_read_context_kwargs(args),
-        )
-    )
+cmd_propose = _tool_command(
+    "propose", "subject", "predicate", "confidence", "trust_tier", "branch", "role", "source_trust_tier",
+    tenant_id="tenant", user_id="user", object_value="object", source_evidence_cids="evidence_cid",
+)
+cmd_confirm = _tool_command("confirm", "id", "role", "source_trust_tier", "branch", "into", tenant_id="tenant")
 
+cmd_supersede = _tool_command(
+    "supersede", "id", "branch", "confidence", "role", "source_trust_tier", "valid_from", "content", "actor",
+    tenant_id="tenant", user_id="user",
+    new=lambda args: parse_json_arg(args.new, {}),
+)
 
-def cmd_explain(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.explain(tenant_id=args.tenant, query=args.query, branch=args.branch, **_read_context_kwargs(args)))
+cmd_correct = _tool_command(
+    "correct", "subject", "predicate", "branch", "confidence", "role", "source_trust_tier", tenant_id="tenant",
+    user_id="user", object_value="object", correction_text="correction",
+)
 
+cmd_forget = _tool_command(
+    "forget", "cid", "branch", "requested_by", "role", "source_trust_tier", "erasure_mode", "all_branches",
+    tenant_id="tenant", user_id="user",
+)
 
-def cmd_get(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.get(args.tenant, args.id, branch=args.branch, **_read_context_kwargs(args)))
-
-
-def cmd_propose(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.propose(
-            tenant_id=args.tenant,
-            user_id=args.user,
-            subject=args.subject,
-            predicate=args.predicate,
-            object_value=args.object,
-            source_evidence_cids=args.evidence_cid,
-            confidence=args.confidence,
-            trust_tier=args.trust_tier,
-            branch=args.branch,
-            role=args.role,
-            source_trust_tier=args.source_trust_tier,
-        )
-    )
-
-
-def cmd_confirm(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.confirm(
-            args.id,
-            role=args.role,
-            source_trust_tier=args.source_trust_tier,
-            tenant_id=args.tenant,
-            branch=args.branch,
-            into=args.into,
-        )
-    )
-
-
-def cmd_supersede(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.supersede(
-            tenant_id=args.tenant,
-            user_id=args.user,
-            id=args.id,
-            new=parse_json_arg(args.new, {}),
-            branch=args.branch,
-            confidence=args.confidence,
-            role=args.role,
-            source_trust_tier=args.source_trust_tier,
-            valid_from=args.valid_from,
-            content=args.content,
-            actor=args.actor,
-        )
-    )
-
-
-def cmd_correct(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.correct(
-            tenant_id=args.tenant,
-            user_id=args.user,
-            subject=args.subject,
-            predicate=args.predicate,
-            object_value=args.object,
-            correction_text=args.correction,
-            branch=args.branch,
-            confidence=args.confidence,
-            role=args.role,
-            source_trust_tier=args.source_trust_tier,
-        )
-    )
-
-
-def cmd_forget(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.forget(
-            tenant_id=args.tenant,
-            cid=args.cid,
-            branch=args.branch,
-            requested_by=args.requested_by,
-            role=args.role,
-            source_trust_tier=args.source_trust_tier,
-            erasure_mode=args.erasure_mode,
-            all_branches=args.all_branches,
-            user_id=args.user,
-        )
-    )
-
-
-def cmd_forget_matching(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.forget_matching(
-            tenant_id=args.tenant,
-            query=args.query,
-            branch=args.branch,
-            dry_run=not args.confirm_token,
-            confirm_token=args.confirm_token,
-            user_id=args.user,
-            requested_by=args.requested_by,
-            role=args.role,
-            source_trust_tier=args.source_trust_tier,
-            erasure_mode=args.erasure_mode,
-        )
-    )
-
-
-def cmd_export(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.export(args.tenant, **_read_context_kwargs(args)))
+cmd_forget_matching = _tool_command(
+    "forget_matching", "query", "branch", "confirm_token", "requested_by", "role", "source_trust_tier",
+    "erasure_mode", tenant_id="tenant", user_id="user",
+    dry_run=lambda args: not args.confirm_token,
+)
+cmd_export = _tool_command("export", _scope=_read_context_kwargs, tenant_id="tenant")
 
 
 def cmd_backup(args: argparse.Namespace) -> None:
@@ -3374,40 +2826,9 @@ def cmd_store_migrate(args: argparse.Namespace) -> None:
 
     emit(migrate_store(args.source, args.target, apply=args.apply))
 
-
-def cmd_list_memories(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.list_memories(
-        args.tenant, limit=args.limit, cursor=args.cursor, branch=args.branch, **_read_context_kwargs(args)
-    ))
-
-
-def _read_context_kwargs(args: argparse.Namespace) -> dict[str, Any]:
-    return {
-        "role": getattr(args, "role", "reader"),
-        "user_id": getattr(args, "user", None),
-        "max_sensitivity": getattr(args, "max_sensitivity", None),
-        "capability_tags": getattr(args, "capability_tag", None) or None,
-        "purpose": getattr(args, "purpose", None),
-        "residency": getattr(args, "residency", None),
-        "region": getattr(args, "region", None),
-        "break_glass": bool(getattr(args, "break_glass", False)),
-        "lawful_basis": getattr(args, "lawful_basis", None),
-    }
-
-
-def _add_read_context_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--role", default="reader", choices=["reader", "agent", "consolidator", "operator"])
-    parser.add_argument(
-        "--user", help="the person whose memory to read; without it their captured memories are invisible"
-    )
-    parser.add_argument("--max-sensitivity", type=int)
-    parser.add_argument("--capability-tag", action="append", default=[])
-    parser.add_argument("--purpose")
-    parser.add_argument("--lawful-basis")
-    parser.add_argument("--residency")
-    parser.add_argument("--region")
-    parser.add_argument("--break-glass", action="store_true")
+cmd_list_memories = _tool_command(
+    "list_memories", "limit", "cursor", "branch", _scope=_read_context_kwargs, tenant_id="tenant",
+)
 
 
 def parse_json_arg(value: str, default: Any) -> Any:
@@ -3522,9 +2943,298 @@ def cmd_forgetting_policy_check(args: argparse.Namespace) -> None:
         raise SystemExit(1)
 
 
-def _load_policy_ops_bundle(args: argparse.Namespace) -> Mapping[str, Any]:
+def _ops_metric[T: (int, float)](
+    convert: type[T], findings: list[dict[str, Any]], value: Any, field: str, code: str, *,
+    default: T | None = None, required: bool = False, signed: bool = False, fraction: bool = False,
+) -> T:
+    """Keep missing-field defaults separate from malformed or impossible observations."""
+    fallback = convert() if default is None else default
+    if value is None and not required:
+        return fallback
+    try:
+        number = measurement(value, convert)
+    except ValueError:
+        message = f"{field} must be numeric"
+    else:
+        if fraction and not 0 <= number <= 1:
+            message = f"{field} must be between 0 and 1"
+        elif number < 0 and not signed:
+            message = f"{field} must be non-negative"
+        else:
+            return number
+    findings.append(_ops_finding(code, message))
+    return fallback
+
+
+def _forbidden_raw_paths(
+    value: Any, *, keys: frozenset[str] = frozenset(), fragments: tuple[str, ...] = (),
+) -> list[str]:
+    """Report paths only. Exact fields allow empty placeholders. Fragment checks skip redaction flags."""
+    paths: list[str] = []
+
+    def scan(node: Any, path: str) -> None:
+        if isinstance(node, Mapping):
+            for key, child in node.items():
+                child_path = f"{path}.{key}"
+                lowered = str(key).lower()
+                if fragments and child_path.startswith("$.redaction."):
+                    continue
+                if (lowered in keys and child not in (None, "", [], {})) or (fragments and any(part in lowered for part in fragments)):
+                    paths.append(child_path)
+                scan(child, child_path)
+        elif isinstance(node, list):
+            for index, child in enumerate(node):
+                scan(child, f"{path}[{index}]")
+
+    scan(value, "$")
+    return paths
+
+
+# Producers accept legacy aliases. Release audits require their canonical names.
+_OPS_OMISSIONS: dict[str, tuple[str | tuple[str, str], ...]] = {
+    "auth-ops-check": (
+        "raw_tokens_omitted", "raw_claims_omitted", "raw_secrets_omitted", "raw_cert_private_keys_omitted",
+    ),
+    "consolidation-ops-check": (
+        "raw_prompts_omitted", ("raw_provider_requests_omitted", "raw_llm_requests_omitted"),
+        ("raw_provider_responses_omitted", "raw_llm_responses_omitted"), "raw_evidence_omitted",
+        "raw_credentials_omitted", "raw_embeddings_omitted", "raw_cids_omitted",
+        "raw_tenant_user_values_omitted",
+    ),
+    "mcp-ops-check": (
+        "raw_tokens_omitted", "raw_session_tokens_omitted", "raw_requests_omitted", "raw_responses_omitted",
+    ),
+    "multimodal-ops-check": (
+        "raw_media_omitted", ("raw_asset_bytes_omitted", "asset_bytes_omitted"),
+        "raw_extractor_requests_omitted", "raw_extractor_responses_omitted", "raw_embeddings_omitted",
+        "raw_documents_omitted", "raw_credentials_omitted",
+    ),
+    "parametric-trainer-check": (
+        "raw_training_data_omitted", "raw_credentials_omitted", "raw_artifact_bytes_omitted",
+    ),
+    "privacy-ops-check": (
+        "raw_key_material_omitted", "raw_object_bytes_omitted", "raw_subject_identifiers_omitted",
+        "raw_kms_responses_omitted",
+    ),
+    "provenance-ops-check": (
+        "asset_bytes_omitted", ("raw_manifests_omitted", "raw_manifest_omitted"),
+        "raw_verifier_stdout_omitted", "raw_verifier_stderr_omitted", "raw_certificates_omitted",
+        "raw_credentials_omitted",
+    ),
+    "retrieval-ops-check": (
+        "raw_queries_omitted", "raw_embeddings_omitted", "raw_documents_omitted", "raw_credentials_omitted",
+    ),
+    "tls-lifecycle-ops-check": (
+        "raw_private_keys_omitted", "raw_certificate_pem_omitted", "raw_acme_tokens_omitted",
+        "raw_deployment_logs_omitted",
+    ),
+    "worker-ops-check": (
+        "raw_env_omitted", "raw_connection_strings_omitted", "raw_queue_payloads_omitted",
+        "raw_worker_logs_omitted",
+    ),
+}
+
+
+class _OpsChecks:
+    """Collect section errors in report order while still checking independent evidence."""
+
+    def __init__(self, bundle: Mapping[str, Any], name: str):
+        self.bundle = bundle
+        self.name = name
+        self.findings: list[dict[str, Any]] = []
+        self.checks: list[dict[str, Any]] = []
+        self.count = partial(_ops_metric, int, self.findings)
+        self.number = partial(_ops_metric, float, self.findings)
+
+    def fail(self, code: str, message: str, *, case_id: str | None = None) -> None:
+        self.findings.append(_ops_finding(code, message, case_id=case_id))
+
+    def verify(self, *rules: tuple[object, str, str]) -> bool:
+        """Each predicate drives both the check result and its diagnostic."""
+        start = len(self.findings)
+        for passed, code, message in rules:
+            if not passed:
+                self.fail(code, message)
+        return len(self.findings) == start
+
+    def record(self, name: str, ok: bool, **details: Any) -> None:
+        self.checks.append({"name": name, "ok": ok, **details})
+
+    def section(self, key: str, code: str, *, fallback: str | None = None) -> Mapping[str, Any]:
+        value = self.bundle.get(key)
+        if fallback and not value:
+            value = self.bundle.get(fallback)
+        if isinstance(value, Mapping):
+            return value
+        self.fail(code, f"{self.name} bundle requires {key} section")
+        return {}
+
+    def providers(
+        self, required: list[str], is_local: Callable[[Any], bool], *, report_skips: bool = False,
+    ) -> list[dict[str, Any]]:
+        evidence = self.section("provider_check", "provider_check_missing")
+        manifest, source = evidence.get("manifest"), evidence.get("checks")
+        external = isinstance(manifest, Mapping) and manifest.get("forbid_local") is True
+        ok = self.verify(
+            (evidence.get("ok") is True, "provider_check_not_ok", "provider_check evidence must be ok"),
+            (external, "provider_manifest_forbid_local_missing", "provider_check manifest must set forbid_local=true"),
+        )
+        rows = []
+        for name in required:
+            raw = source.get(name) if isinstance(source, Mapping) else None
+            present = isinstance(raw, Mapping)
+            provider = raw.get("provider") if present else None
+            skipped = present and raw.get("skipped") is True
+            local = not present or is_local(provider)
+            if not present:
+                self.fail("provider_check_required_missing", f"provider_check missing {name}")
+            elif raw.get("ok") is not True:
+                self.fail("provider_check_required_failed", f"provider_check {name} did not pass")
+            elif skipped:
+                self.fail("provider_check_skipped", f"provider_check {name} was skipped")
+            elif local:
+                self.fail("provider_check_local_provider", f"provider_check {name} uses a local provider")
+            passed = present and raw.get("ok") is True and not skipped and not local
+            row = {"check": name, "present": present, "ok": passed, "provider": provider, "local_provider": local}
+            if report_skips:
+                row["skipped"] = skipped
+            rows.append(row)
+        self.record("provider_check", ok and all(row["ok"] for row in rows),
+                    forbid_local=external, required_checks=required, checks=rows)
+        return rows
+
+    def validation_scope(self) -> Mapping[str, Any]:
+        scope = self.section("validation_scope", "validation_scope_missing")
+        validated = scope.get("production_validated") is True
+        target = scope.get("target_environment")
+        asserted = scope.get("operator_asserted") is True
+        ok = self.verify(
+            (validated, "production_validation_missing", f"{self.name} bundle must be production validated"),
+            (target == "production", "target_environment_not_production", f"{self.name} target environment must be production"),
+            (asserted, "operator_assertion_missing", "operator production assertion is required"),
+            *((scope.get(field), "validation_scope_field_missing", f"validation_scope.{field} is required")
+              for field in ("run_id", "started_at", "completed_at")),
+        )
+        self.record("validation_scope", ok, production_validated=validated, target_environment=target, operator_asserted=asserted)
+        return scope
+
+    def redaction(
+        self, section: Any, fields: tuple[str | tuple[str, str], ...], paths: list[str], raw_message: str, *,
+        missing: str = "redaction flag {} is not proven", flag_code: str = "redaction_flag_missing",
+        raw_code: str = "redaction_raw_field_present",
+    ) -> dict[str, bool]:
+        source = section if isinstance(section, Mapping) else {}
+        flags = {}
+        for field in fields:
+            # An alias proves the same omission. Only the canonical name is reported.
+            names = (field,) if isinstance(field, str) else field
+            flags[names[0]] = any(source.get(key) is True for key in names)
+            if not flags[names[0]]:
+                self.fail(flag_code, missing.format(names[0]))
+        if paths:
+            self.fail(raw_code, raw_message)
+        self.record("redaction", all(flags.values()) and not paths, **flags, forbidden_raw_paths=paths)
+        return {**flags, "forbidden_raw_fields_present": bool(paths)}
+
+    def emit(
+        self, expected: str | None, name: str, redaction: dict[str, bool], *,
+        bundle: dict[str, Any], requirements: dict[str, Any],
+    ) -> None:
+        report = {
+            "ok": not self.findings, "bundle": bundle, "requirements": requirements,
+            "redaction": redaction, "checks": self.checks, "findings": self.findings,
+        }
+        if report["ok"]:
+            for check in report["checks"]:
+                if check.get("ok") is not True and check.get("optional") is not True:
+                    report["findings"].append(_ops_finding("required_check_failed", f"{check['name']} did not pass"))
+                    report["ok"] = False
+        report["fingerprint"] = _ops_fingerprint(report)
+        report["expected_fingerprint_present"] = bool(expected)
+        if expected and expected.strip().lower() != report["fingerprint"]:
+            report["ok"] = False
+            report["findings"].append(_ops_finding("fingerprint_mismatch", f"{name} fingerprint mismatch"))
+        emit(report)
+        if not report["ok"]:
+            raise SystemExit(1)
+
+
+def _report_options(args: argparse.Namespace, *names: str) -> dict[str, Any]:
+    """Only explicitly selected thresholds may enter a published report."""
+    return {name: getattr(args, name) for name in names}
+
+
+_RAW_CREDENTIALS = frozenset({"credential", "credentials", "password", "private_key", "secret", "token"})
+_PRIVACY_RAW_FIELDS = _RAW_CREDENTIALS | frozenset({
+    "raw_key", "raw_keys", "key_material", "plaintext_key", "raw_object", "raw_objects",
+    "object_bytes", "raw_subject", "raw_subjects", "subject_id", "subject_identifier", "email",
+    "raw_claims", "raw_kms_response", "raw_kms_responses",
+})
+_PARAMETRIC_RAW_FIELDS = frozenset({
+    "raw_training_data", "raw_credentials", "artifact_bytes", "raw_logs", "raw_request",
+    "raw_response", "raw_stdout", "raw_stderr", "stdout", "stderr", "env", "environment", "command",
+    "command_args", "secret", "token", "private_key",
+})
+_RETRIEVAL_RAW_FIELDS = _RAW_CREDENTIALS | frozenset({
+    "query", "queries", "document", "documents", "embedding_vector", "embedding_vectors",
+    "embedding_values", "raw_query", "raw_queries", "raw_embedding", "raw_embeddings", "raw_document",
+    "raw_documents", "raw_result", "raw_results", "raw_stdout", "raw_stderr", "stdout", "stderr",
+    "command", "command_args", "env", "environment", "api_key",
+})
+_AUTH_RAW_FIELDS = frozenset({
+    "idp_token", "access_token", "refresh_token", "raw_token", "jwt", "raw_claims", "raw_jwks",
+    "private_key", "secret", "password", "key_material", "certificate_pem", "current_cert_pem",
+    "candidate_cert_pem", "client_private_key",
+})
+_MCP_RAW_FIELDS = frozenset({
+    "auth_token", "mcp_session_token", "bearer_token", "session_secret", "access_token",
+    "refresh_token", "token", "password", "private_key", "raw_request", "raw_requests", "request_body",
+    "raw_response", "raw_responses", "response_body", "headers",
+})
+_WORKER_RAW_FRAGMENTS = (
+    "token", "secret", "password", "dsn", "connection_string", "database_url", "raw_env",
+    "queue_payload", "worker_log", "stdout", "stderr",
+)
+_CONSOLIDATION_RAW_FIELDS = _RAW_CREDENTIALS | frozenset({
+    "access_token", "affected_evidence_cids", "api_key", "auth_token", "authorization", "bearer_token",
+    "changed_evidence_cids", "content", "contents", "document", "documents", "embedding_vector",
+    "embedding_vectors", "embedding_values", "evidence", "evidences", "headers", "prompt", "prompts",
+    "query", "queries", "raw_embedding", "raw_embeddings", "raw_evidence", "raw_prompt", "raw_prompts",
+    "raw_provider_request", "raw_provider_requests", "raw_provider_response", "raw_provider_responses",
+    "request", "raw_request", "raw_requests", "response", "raw_response", "raw_responses", "requests",
+    "responses", "request_body", "response_body", "source_evidence_cids", "tenant", "tenant_id",
+    "user", "user_id",
+})
+_PROVENANCE_RAW_FIELDS = _RAW_CREDENTIALS | frozenset({
+    "access_token", "api_key", "asset_bytes", "auth_token", "certificate", "certificates", "manifest",
+    "manifests", "raw_asset", "raw_assets", "raw_certificate", "raw_certificates", "raw_claim",
+    "raw_claims", "raw_manifest", "raw_manifests", "raw_report", "raw_reports", "raw_stderr",
+    "raw_stdout", "raw_verifier_stderr", "raw_verifier_stdout", "stderr", "stdout", "verifier_stderr",
+    "verifier_stdout",
+})
+_MULTIMODAL_RAW_FIELDS = _RAW_CREDENTIALS | frozenset({
+    "access_token", "api_key", "asset_bytes", "auth_token", "content", "contents", "derived_text",
+    "document", "documents", "embedding_vector", "embedding_vectors", "embedding_values",
+    "media_bytes", "raw_asset", "raw_assets", "raw_audio", "raw_caption", "raw_captions",
+    "raw_derived_text", "raw_document", "raw_documents", "raw_embedding", "raw_embeddings",
+    "raw_extractor_request", "raw_extractor_response", "raw_image", "raw_images", "raw_media",
+    "raw_media_bytes", "raw_request", "raw_requests", "raw_response", "raw_responses", "raw_text",
+    "raw_transcript", "raw_transcripts", "raw_video", "raw_videos", "request_body", "response_body",
+})
+_OPS_DASHBOARD_RAW_FRAGMENTS = (
+    "token", "secret", "password", "credential", "raw_html", "raw_snapshot", "raw_manifest",
+    "raw_user", "email", "stdout", "stderr",
+)
+_TLS_LIFECYCLE_RAW_FRAGMENTS = (
+    "raw_private_key", "private_key_pem", "acme_account_key", "key_pem", "tls_key", "token",
+    "password", "credential", "raw_cert", "certificate_pem", "fullchain_pem", "csr_pem", "raw_pem",
+    "pem_block", "raw_log", "stdout", "stderr",
+)
+
+
+def _load_ops_bundle(args: argparse.Namespace, name: str) -> Mapping[str, Any]:
     if bool(args.bundle) == bool(args.bundle_json):
-        raise SystemExit("policy-ops-check requires exactly one of --bundle or --bundle-json")
+        raise SystemExit(f"{name.replace(' ', '-')}-check requires exactly one of --bundle or --bundle-json")
     try:
         loaded = (
             json.loads(Path(args.bundle).expanduser().read_text(encoding="utf-8"))
@@ -3532,9 +3242,9 @@ def _load_policy_ops_bundle(args: argparse.Namespace) -> Mapping[str, Any]:
             else json.loads(args.bundle_json)
         )
     except (OSError, json.JSONDecodeError) as exc:
-        raise SystemExit(f"policy ops bundle denied: {exc}") from exc
+        raise SystemExit(f"{name} bundle denied: {exc}") from exc
     if not isinstance(loaded, Mapping):
-        raise SystemExit("policy ops bundle must be a JSON object")
+        raise SystemExit(f"{name} bundle must be a JSON object")
     return loaded
 
 
@@ -3542,7 +3252,7 @@ def cmd_policy_ops_check(args: argparse.Namespace) -> None:
     from mnemosyne.self_optimization import validate_policy_ops_bundle
 
     report = validate_policy_ops_bundle(
-        _load_policy_ops_bundle(args),
+        _load_ops_bundle(args, "policy ops"),
         min_variants=args.min_variants,
         min_outcomes=args.min_outcomes,
         min_tripwires=args.min_tripwires,
@@ -3567,34 +3277,7 @@ def cmd_policy_ops_check(args: argparse.Namespace) -> None:
         raise SystemExit(1)
 
 
-def _load_privacy_ops_bundle(args: argparse.Namespace) -> Mapping[str, Any]:
-    if bool(args.bundle) == bool(args.bundle_json):
-        raise SystemExit("privacy-ops-check requires exactly one of --bundle or --bundle-json")
-    try:
-        loaded = (
-            json.loads(Path(args.bundle).expanduser().read_text(encoding="utf-8"))
-            if args.bundle
-            else json.loads(args.bundle_json)
-        )
-    except (OSError, json.JSONDecodeError) as exc:
-        raise SystemExit(f"privacy ops bundle denied: {exc}") from exc
-    if not isinstance(loaded, Mapping):
-        raise SystemExit("privacy ops bundle must be a JSON object")
-    return loaded
-
-
-def _privacy_bool(value: Any, *, default: bool = False) -> bool:
-    return value if isinstance(value, bool) else default
-
-
-def _privacy_finding(code: str, message: str, *, case_id: str | None = None) -> dict[str, Any]:
-    finding: dict[str, Any] = {"code": code, "message": message}
-    if case_id:
-        finding["case_id"] = case_id
-    return finding
-
-
-def _privacy_ops_fingerprint(report: Mapping[str, Any]) -> str:
+def _ops_fingerprint(report: Mapping[str, Any]) -> str:
     payload = {
         "bundle": report.get("bundle"),
         "requirements": report.get("requirements"),
@@ -3610,44 +3293,6 @@ def _privacy_cases(raw: Any, *, section: str) -> list[Mapping[str, Any]]:
     if not isinstance(raw, list) or not all(isinstance(item, Mapping) for item in raw):
         raise SystemExit(f"privacy ops {section} cases must be an array of JSON objects")
     return raw
-
-
-def _privacy_forbidden_raw_paths(value: Any, *, path: str = "$") -> list[str]:
-    forbidden_keys = {
-        "raw_key",
-        "raw_keys",
-        "key_material",
-        "plaintext_key",
-        "private_key",
-        "raw_object",
-        "raw_objects",
-        "object_bytes",
-        "raw_subject",
-        "raw_subjects",
-        "subject_id",
-        "subject_identifier",
-        "email",
-        "raw_claims",
-        "raw_kms_response",
-        "raw_kms_responses",
-        "credential",
-        "credentials",
-        "secret",
-        "token",
-        "password",
-    }
-    paths: list[str] = []
-    if isinstance(value, Mapping):
-        for key, child in value.items():
-            key_name = str(key)
-            child_path = f"{path}.{key_name}"
-            if key_name.lower() in forbidden_keys and child not in (None, "", [], {}):
-                paths.append(child_path)
-            paths.extend(_privacy_forbidden_raw_paths(child, path=child_path))
-    elif isinstance(value, list):
-        for index, child in enumerate(value):
-            paths.extend(_privacy_forbidden_raw_paths(child, path=f"{path}[{index}]"))
-    return paths
 
 
 def _privacy_positive_int(value: Any) -> int | None:
@@ -4043,23 +3688,19 @@ def _validate_pii_sensitivity(value: Any) -> int:
 
 
 def cmd_privacy_ops_check(args: argparse.Namespace) -> None:
-    bundle = _load_privacy_ops_bundle(args)
-    findings: list[dict[str, Any]] = []
-    checks: list[dict[str, Any]] = []
+    bundle = _load_ops_bundle(args, "privacy ops")
+    ops = _OpsChecks(bundle, "privacy ops")
     raw_required_cases = bundle.get("required_cases") or []
     if isinstance(raw_required_cases, str):
         raw_required_cases = [raw_required_cases]
     if not isinstance(raw_required_cases, list):
         raise SystemExit("privacy ops required_cases must be a string or string array")
-    required_case_ids = list(dict.fromkeys([*raw_required_cases, *(args.require_case or [])]))
-    if not all(isinstance(item, str) for item in required_case_ids):
+    if not all(isinstance(item, str) for item in raw_required_cases):
         raise SystemExit("privacy ops required_cases must be string case IDs")
+    required_case_ids = list(dict.fromkeys([*raw_required_cases, *(args.require_case or [])]))
     seen_case_ids: set[str] = set()
 
-    kms = bundle.get("kms")
-    if not isinstance(kms, Mapping):
-        findings.append(_privacy_finding("missing_kms_section", "privacy ops bundle requires kms section"))
-        kms = {}
+    kms = ops.section("kms", "missing_kms_section")
     provider = str(kms.get("provider") or "")
     provider_kind = provider.strip().lower()
     local_provider = provider_kind in {"", "local", "json", "local-json", "file", "filesystem"}
@@ -4075,26 +3716,20 @@ def cmd_privacy_ops_check(args: argparse.Namespace) -> None:
     missing_kms_flags = [flag for flag in required_kms_flags if key_lifecycle.get(flag) is not True]
     kms_ok = bool(provider) and not local_provider and not missing_kms_flags
     if not provider:
-        findings.append(_privacy_finding("kms_provider_missing", "KMS provider identity is required"))
+        ops.fail("kms_provider_missing", "KMS provider identity is required")
     if local_provider:
-        findings.append(_privacy_finding("kms_provider_local", "production privacy evidence must use a non-local KMS provider"))
+        ops.fail("kms_provider_local", "production privacy evidence must use a non-local KMS provider")
     for flag in missing_kms_flags:
-        findings.append(_privacy_finding("kms_lifecycle_missing", f"KMS lifecycle flag {flag} is not proven"))
-    checks.append(
-        {
-            "name": "kms",
-            "ok": kms_ok,
-            "provider": provider,
-            "provider_local": local_provider,
-            "missing_lifecycle_flags": missing_kms_flags,
-            "key_id_hash_present": bool(kms.get("key_id_hash")),
-        }
+        ops.fail("kms_lifecycle_missing", f"KMS lifecycle flag {flag} is not proven")
+    ops.record(
+        "kms", kms_ok,
+        provider=provider,
+        provider_local=local_provider,
+        missing_lifecycle_flags=missing_kms_flags,
+        key_id_hash_present=bool(kms.get("key_id_hash")),
     )
 
-    residency = bundle.get("residency")
-    if not isinstance(residency, Mapping):
-        findings.append(_privacy_finding("missing_residency_section", "privacy ops bundle requires residency section"))
-        residency = {}
+    residency = ops.section("residency", "missing_residency_section")
     residency_cases = _privacy_cases(residency.get("cases"), section="residency")
     expected_decisions = {str(case.get("expected_decision") or case.get("expected") or "") for case in residency_cases}
     residency_case_reports: list[dict[str, Any]] = []
@@ -4106,7 +3741,7 @@ def cmd_privacy_ops_check(args: argparse.Namespace) -> None:
         enforced = case.get("enforced") is True
         ok = expected in {"allow", "deny"} and actual == expected and enforced
         if not ok:
-            findings.append(_privacy_finding("residency_case_failed", "residency decision case failed", case_id=case_id))
+            ops.fail("residency_case_failed", "residency decision case failed", case_id=case_id)
         residency_case_reports.append(
             {
                 "id": case_id,
@@ -4124,23 +3759,17 @@ def cmd_privacy_ops_check(args: argparse.Namespace) -> None:
         and all(item["ok"] for item in residency_case_reports)
     )
     if residency.get("strict_runtime_residency") is not True:
-        findings.append(_privacy_finding("runtime_residency_not_strict", "strict runtime residency enforcement is required"))
+        ops.fail("runtime_residency_not_strict", "strict runtime residency enforcement is required")
     if "allow" not in expected_decisions or "deny" not in expected_decisions:
-        findings.append(_privacy_finding("residency_coverage_incomplete", "residency evidence requires allow and deny cases"))
-    checks.append(
-        {
-            "name": "residency",
-            "ok": residency_ok,
-            "strict_runtime_residency": residency.get("strict_runtime_residency") is True,
-            "case_count": len(residency_case_reports),
-            "cases": residency_case_reports,
-        }
+        ops.fail("residency_coverage_incomplete", "residency evidence requires allow and deny cases")
+    ops.record(
+        "residency", residency_ok,
+        strict_runtime_residency=residency.get("strict_runtime_residency") is True,
+        case_count=len(residency_case_reports),
+        cases=residency_case_reports,
     )
 
-    erasure = bundle.get("erasure")
-    if not isinstance(erasure, Mapping):
-        findings.append(_privacy_finding("missing_erasure_section", "privacy ops bundle requires erasure section"))
-        erasure = {}
+    erasure = ops.section("erasure", "missing_erasure_section")
     erasure_cases = _privacy_cases(erasure.get("cases"), section="erasure")
     erasure_case_reports: list[dict[str, Any]] = []
     erasure_modes: set[str] = set()
@@ -4162,14 +3791,12 @@ def cmd_privacy_ops_check(args: argparse.Namespace) -> None:
             operator_delete_case_seen = True
         ok = mode in {"tombstone_recompute", "legal_hard_delete"} and not missing_flags and operator_delete["ok"]
         if not ok:
-            findings.append(_privacy_finding("erasure_case_failed", "erasure safety case failed", case_id=case_id))
+            ops.fail("erasure_case_failed", "erasure safety case failed", case_id=case_id)
         if not operator_delete["ok"]:
-            findings.append(
-                _privacy_finding(
-                    "operator_delete_corroboration_missing",
-                    "operator hard-delete case lacks corroborated request/delete evidence",
-                    case_id=case_id,
-                )
+            ops.fail(
+                "operator_delete_corroboration_missing",
+                "operator hard-delete case lacks corroborated request/delete evidence",
+                case_id=case_id,
             )
         erasure_case_reports.append(
             {
@@ -4189,62 +3816,38 @@ def cmd_privacy_ops_check(args: argparse.Namespace) -> None:
         and all(item["ok"] for item in erasure_case_reports)
     )
     if not {"tombstone_recompute", "legal_hard_delete"}.issubset(erasure_modes):
-        findings.append(_privacy_finding("erasure_coverage_incomplete", "erasure evidence requires tombstone and legal hard-delete cases"))
+        ops.fail("erasure_coverage_incomplete", "erasure evidence requires tombstone and legal hard-delete cases")
     if not operator_delete_case_seen:
-        findings.append(_privacy_finding("operator_delete_case_missing", "erasure evidence requires an operator hard-delete corroboration case"))
-    checks.append(
-        {
-            "name": "erasure",
-            "ok": erasure_ok,
-            "case_count": len(erasure_case_reports),
-            "modes": sorted(erasure_modes),
-            "operator_delete_case_present": operator_delete_case_seen,
-            "cases": erasure_case_reports,
-        }
+        ops.fail("operator_delete_case_missing", "erasure evidence requires an operator hard-delete corroboration case")
+    ops.record(
+        "erasure", erasure_ok,
+        case_count=len(erasure_case_reports),
+        modes=sorted(erasure_modes),
+        operator_delete_case_present=operator_delete_case_seen,
+        cases=erasure_case_reports,
     )
 
     if len(seen_case_ids) < args.min_cases:
-        findings.append(
-            _privacy_finding("insufficient_cases", f"privacy ops evidence requires at least {args.min_cases} cases")
-        )
+        ops.fail("insufficient_cases", f"privacy ops evidence requires at least {args.min_cases} cases")
     for required in required_case_ids:
         if required not in seen_case_ids:
-            findings.append(_privacy_finding("missing_required_case", f"required case {required} is missing"))
+            ops.fail("missing_required_case", f"required case {required} is missing")
 
-    redaction = bundle.get("redaction")
-    if not isinstance(redaction, Mapping):
-        findings.append(_privacy_finding("missing_redaction_section", "privacy ops bundle requires redaction section"))
-        redaction = {}
-    redaction_flags = {
-        "raw_key_material_omitted": redaction.get("raw_key_material_omitted") is True,
-        "raw_object_bytes_omitted": redaction.get("raw_object_bytes_omitted") is True,
-        "raw_subject_identifiers_omitted": redaction.get("raw_subject_identifiers_omitted") is True,
-        "raw_kms_responses_omitted": redaction.get("raw_kms_responses_omitted") is True,
-    }
-    missing_redaction_flags = [name for name, ok in redaction_flags.items() if not ok]
-    for flag in missing_redaction_flags:
-        findings.append(_privacy_finding("redaction_flag_missing", f"redaction flag {flag} is not proven"))
-    forbidden_raw_paths = _privacy_forbidden_raw_paths(bundle)
-    if forbidden_raw_paths:
-        findings.append(_privacy_finding("redaction_raw_field_present", "privacy ops bundle contains raw key/object/subject/KMS fields"))
-    redaction_ok = not missing_redaction_flags and not forbidden_raw_paths
-    checks.append(
-        {
-            "name": "redaction",
-            "ok": redaction_ok,
-            **redaction_flags,
-            "forbidden_raw_paths": forbidden_raw_paths,
-        }
+    redaction = ops.redaction(
+        ops.section("redaction", "missing_redaction_section"),
+        _OPS_OMISSIONS["privacy-ops-check"],
+        _forbidden_raw_paths(bundle, keys=_PRIVACY_RAW_FIELDS),
+        "privacy ops bundle contains raw key/object/subject/KMS fields",
     )
 
-    report: dict[str, Any] = {
-        "ok": not findings,
-        "bundle": {
+    ops.emit(
+        args.expected_fingerprint, "privacy ops bundle", redaction,
+        bundle={
             "name": bundle.get("name"),
             "case_count": len(seen_case_ids),
             "kms_provider": provider,
         },
-        "requirements": {
+        requirements={
             "min_cases": args.min_cases,
             "required_case_ids": sorted(required_case_ids),
             "non_local_kms": True,
@@ -4253,143 +3856,31 @@ def cmd_privacy_ops_check(args: argparse.Namespace) -> None:
             "requires_tombstone_and_legal_delete": True,
             "requires_operator_delete_corroboration": True,
         },
-        "redaction": {**redaction_flags, "forbidden_raw_fields_present": bool(forbidden_raw_paths)},
-        "checks": checks,
-        "findings": findings,
-    }
-    report["fingerprint"] = _privacy_ops_fingerprint(report)
-    report["expected_fingerprint_present"] = bool(args.expected_fingerprint)
-    if args.expected_fingerprint and args.expected_fingerprint.strip().lower() != report["fingerprint"]:
-        report["ok"] = False
-        report["findings"].append(_privacy_finding("fingerprint_mismatch", "privacy ops bundle fingerprint mismatch"))
-    emit(report)
-    if not report["ok"]:
-        raise SystemExit(1)
+    )
 
 
-def _load_parametric_trainer_bundle(args: argparse.Namespace) -> Mapping[str, Any]:
-    if bool(args.bundle) == bool(args.bundle_json):
-        raise SystemExit("parametric-trainer-check requires exactly one of --bundle or --bundle-json")
-    try:
-        loaded = (
-            json.loads(Path(args.bundle).expanduser().read_text(encoding="utf-8"))
-            if args.bundle
-            else json.loads(args.bundle_json)
-        )
-    except (OSError, json.JSONDecodeError) as exc:
-        raise SystemExit(f"parametric trainer bundle denied: {exc}") from exc
-    if not isinstance(loaded, Mapping):
-        raise SystemExit("parametric trainer bundle must be a JSON object")
-    return loaded
+def _string_list(value: Any) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str) and item for item in value)
 
 
-def _parametric_finding(code: str, message: str) -> dict[str, str]:
-    return {"code": code, "message": message}
-
-
-def _parametric_trainer_fingerprint(report: Mapping[str, Any]) -> str:
-    payload = {
-        "bundle": report.get("bundle"),
-        "requirements": report.get("requirements"),
-        "checks": report.get("checks"),
-        "findings": report.get("findings"),
-    }
-    return sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
-
-
-def _parametric_number(
-    value: Any,
-    *,
-    default: float,
-    code: str,
-    message: str,
-    findings: list[dict[str, str]],
-) -> float:
-    if value is None:
-        return default
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        findings.append(_parametric_finding(code, message))
-        return default
-
-
-def _parametric_int(
-    value: Any,
-    *,
-    default: int,
-    code: str,
-    message: str,
-    findings: list[dict[str, str]],
-) -> int:
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        findings.append(_parametric_finding(code, message))
-        return default
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        findings.append(_parametric_finding(code, message))
-        return default
-
-
-def _parametric_string_list(
+def _ops_string_list(
     value: Any,
     *,
     code: str,
     message: str,
     findings: list[dict[str, str]],
 ) -> list[str]:
-    if not isinstance(value, list) or not all(isinstance(item, str) and item for item in value):
-        findings.append(_parametric_finding(code, message))
+    if not _string_list(value):
+        findings.append(_ops_finding(code, message))
         return []
     return list(value)
 
 
-def _parametric_forbidden_raw_paths(value: Any, *, path: str = "$") -> list[str]:
-    forbidden_keys = {
-        "raw_training_data",
-        "raw_credentials",
-        "artifact_bytes",
-        "raw_logs",
-        "raw_request",
-        "raw_response",
-        "raw_stdout",
-        "raw_stderr",
-        "stdout",
-        "stderr",
-        "env",
-        "environment",
-        "command",
-        "command_args",
-        "secret",
-        "token",
-        "private_key",
-    }
-    paths: list[str] = []
-    if isinstance(value, Mapping):
-        for key, child in value.items():
-            key_name = str(key)
-            child_path = f"{path}.{key_name}"
-            if key_name.lower() in forbidden_keys and child not in (None, "", [], {}):
-                paths.append(child_path)
-            paths.extend(_parametric_forbidden_raw_paths(child, path=child_path))
-    elif isinstance(value, list):
-        for index, child in enumerate(value):
-            paths.extend(_parametric_forbidden_raw_paths(child, path=f"{path}[{index}]"))
-    return paths
-
-
 def cmd_parametric_trainer_check(args: argparse.Namespace) -> None:
-    bundle = _load_parametric_trainer_bundle(args)
-    findings: list[dict[str, str]] = []
-    checks: list[dict[str, Any]] = []
+    bundle = _load_ops_bundle(args, "parametric trainer")
+    ops = _OpsChecks(bundle, "parametric trainer")
 
-    trainer = bundle.get("trainer")
-    if not isinstance(trainer, Mapping):
-        findings.append(_parametric_finding("missing_trainer_section", "parametric trainer bundle requires trainer section"))
-        trainer = {}
+    trainer = ops.section("trainer", "missing_trainer_section")
     provider = str(trainer.get("provider") or "")
     provider_kind = provider.strip().lower()
     local_provider = provider_kind in {"", "local", "mock", "test", "filesystem"}
@@ -4406,192 +3897,125 @@ def cmd_parametric_trainer_check(args: argparse.Namespace) -> None:
     missing_trainer_flags = [name for name, ok in trainer_flags.items() if not ok]
     trainer_ok = bool(provider) and not local_provider and not missing_trainer_flags and bool(artifact_uri) and artifact_hash_ok
     if not provider:
-        findings.append(_parametric_finding("trainer_provider_missing", "trainer provider identity is required"))
+        ops.fail("trainer_provider_missing", "trainer provider identity is required")
     if local_provider:
-        findings.append(_parametric_finding("trainer_provider_local", "trainer evidence must use a non-local provider"))
+        ops.fail("trainer_provider_local", "trainer evidence must use a non-local provider")
     for flag in missing_trainer_flags:
-        findings.append(_parametric_finding("trainer_control_missing", f"trainer control {flag} is not proven"))
+        ops.fail("trainer_control_missing", f"trainer control {flag} is not proven")
     if not artifact_uri:
-        findings.append(_parametric_finding("artifact_uri_missing", "trainer artifact_uri is required"))
+        ops.fail("artifact_uri_missing", "trainer artifact_uri is required")
     if not artifact_hash_ok:
-        findings.append(_parametric_finding("artifact_uri_hash_missing", "trainer artifact_uri_hash must prove a stable SHA-256 artifact reference"))
-    checks.append(
-        {
-            "name": "trainer",
-            "ok": trainer_ok,
-            "provider": provider,
-            "provider_local": local_provider,
-            "missing_controls": missing_trainer_flags,
-            "artifact_uri_present": bool(artifact_uri),
-            "artifact_uri_hash_present": bool(artifact_uri_hash),
-        }
+        ops.fail("artifact_uri_hash_missing", "trainer artifact_uri_hash must prove a stable SHA-256 artifact reference")
+    ops.record(
+        "trainer", trainer_ok,
+        provider=provider,
+        provider_local=local_provider,
+        missing_controls=missing_trainer_flags,
+        artifact_uri_present=bool(artifact_uri),
+        artifact_uri_hash_present=bool(artifact_uri_hash),
     )
 
-    protected_suite = bundle.get("protected_suite")
-    if not isinstance(protected_suite, Mapping):
-        findings.append(
-            _parametric_finding("missing_protected_suite", "parametric trainer bundle requires protected_suite section")
-        )
-        protected_suite = {}
+    protected_suite = ops.section("protected_suite", "missing_protected_suite")
     tier_counts = protected_suite.get("tier_counts") if isinstance(protected_suite.get("tier_counts"), Mapping) else {}
     required_tiers = {"smoke", "core", "archive"}
     tier_values = {
-        tier: _parametric_int(
-            tier_counts.get(tier),
-            default=0,
-            code="suite_tier_count_invalid",
-            message=f"protected suite tier {tier} count must be numeric",
-            findings=findings,
-        )
+        tier: ops.count(tier_counts.get(tier), f'protected suite tier {tier} count', "suite_tier_count_invalid")
         for tier in required_tiers
     }
     missing_tiers = sorted(tier for tier, count in tier_values.items() if count <= 0)
-    case_count = _parametric_int(
-        protected_suite.get("case_count"),
-        default=0,
-        code="suite_case_count_invalid",
-        message="protected suite case_count must be numeric",
-        findings=findings,
+    case_count = ops.count(protected_suite.get('case_count'), "protected suite case_count", "suite_case_count_invalid")
+    protected_case_count = ops.count(
+        protected_suite.get('protected_case_count'), "protected suite protected_case_count",
+        "suite_protected_case_count_invalid",
     )
-    protected_case_count = _parametric_int(
-        protected_suite.get("protected_case_count"),
-        default=0,
-        code="suite_protected_case_count_invalid",
-        message="protected suite protected_case_count must be numeric",
-        findings=findings,
-    )
-    case_ids = _parametric_string_list(
+    case_ids = _ops_string_list(
         protected_suite.get("case_ids"),
         code="suite_case_ids_invalid",
         message="protected suite case_ids must be a non-empty string array",
-        findings=findings,
+        findings=ops.findings,
     )
-    protected_case_ids = _parametric_string_list(
+    protected_case_ids = _ops_string_list(
         protected_suite.get("protected_case_ids"),
         code="suite_protected_case_ids_invalid",
         message="protected suite protected_case_ids must be a non-empty string array",
-        findings=findings,
+        findings=ops.findings,
     )
     source = str(protected_suite.get("source") or "").strip()
     source_is_synthetic = source.lower() == "synthetic"
-    source_ok = bool(source) and not source_is_synthetic
     case_id_counts_ok = len(case_ids) == case_count and len(protected_case_ids) == protected_case_count
     protected_ids_subset_ok = set(protected_case_ids).issubset(set(case_ids))
-    suite_ok = (
-        case_count >= args.min_cases
-        and protected_case_count >= args.min_protected
-        and bool(protected_suite.get("fingerprint"))
-        and not missing_tiers
-        and source_ok
-        and case_id_counts_ok
-        and protected_ids_subset_ok
+    suite_ok = ops.verify(
+        (case_count >= args.min_cases, "insufficient_suite_cases", "protected suite case count is too low"),
+        (protected_case_count >= args.min_protected,
+         "insufficient_protected_cases", "protected suite protected-case count is too low"),
+        (protected_suite.get("fingerprint"), "suite_fingerprint_missing", "protected suite fingerprint is required"),
+        (not missing_tiers, "suite_tier_missing", f"protected suite missing tiers: {', '.join(missing_tiers)}"),
+        (source, "suite_source_missing", "protected suite source is required"),
+        (not source_is_synthetic, "suite_source_synthetic", "production protected suite cannot be synthetic"),
+        (len(case_ids) == case_count, "suite_case_ids_mismatch", "protected suite case_ids count must match case_count"),
+        (len(protected_case_ids) == protected_case_count,
+         "suite_protected_case_ids_mismatch", "protected_suite protected_case_ids count must match protected_case_count"),
+        (protected_ids_subset_ok,
+         "suite_protected_ids_not_in_cases", "protected_case_ids must be contained in case_ids"),
     )
-    if case_count < args.min_cases:
-        findings.append(_parametric_finding("insufficient_suite_cases", "protected suite case count is too low"))
-    if protected_case_count < args.min_protected:
-        findings.append(_parametric_finding("insufficient_protected_cases", "protected suite protected-case count is too low"))
-    if not protected_suite.get("fingerprint"):
-        findings.append(_parametric_finding("suite_fingerprint_missing", "protected suite fingerprint is required"))
-    if missing_tiers:
-        findings.append(_parametric_finding("suite_tier_missing", f"protected suite missing tiers: {', '.join(missing_tiers)}"))
-    if not source:
-        findings.append(_parametric_finding("suite_source_missing", "protected suite source is required"))
-    if source_is_synthetic:
-        findings.append(_parametric_finding("suite_source_synthetic", "production protected suite cannot be synthetic"))
-    if len(case_ids) != case_count:
-        findings.append(_parametric_finding("suite_case_ids_mismatch", "protected suite case_ids count must match case_count"))
-    if len(protected_case_ids) != protected_case_count:
-        findings.append(
-            _parametric_finding("suite_protected_case_ids_mismatch", "protected_suite protected_case_ids count must match protected_case_count")
-        )
-    if not protected_ids_subset_ok:
-        findings.append(_parametric_finding("suite_protected_ids_not_in_cases", "protected_case_ids must be contained in case_ids"))
-    checks.append(
-        {
-            "name": "protected_suite",
-            "ok": suite_ok,
-            "case_count": case_count,
-            "protected_case_count": protected_case_count,
-            "source": source,
-            "source_synthetic": source_is_synthetic,
-            "missing_tiers": missing_tiers,
-            "fingerprint_present": bool(protected_suite.get("fingerprint")),
-            "case_id_count_matches": case_id_counts_ok,
-        }
+    ops.record(
+        "protected_suite", suite_ok,
+        case_count=case_count,
+        protected_case_count=protected_case_count,
+        source=source,
+        source_synthetic=source_is_synthetic,
+        missing_tiers=missing_tiers,
+        fingerprint_present=bool(protected_suite.get("fingerprint")),
+        case_id_count_matches=case_id_counts_ok,
     )
 
-    gate = bundle.get("gate")
-    if not isinstance(gate, Mapping):
-        findings.append(_parametric_finding("missing_gate_section", "parametric trainer bundle requires gate section"))
-        gate = {}
+    gate = ops.section("gate", "missing_gate_section")
     artifact_id = str(gate.get("artifact_id") or "").strip()
     candidate_id = str(gate.get("candidate_id") or "").strip()
-    protected_regressions = _parametric_string_list(
+    protected_regressions = _ops_string_list(
         gate.get("protected_regressions"),
         code="gate_protected_regressions_invalid",
         message="gate protected_regressions must be a string array",
-        findings=findings,
+        findings=ops.findings,
     )
-    failed_cases = _parametric_string_list(
+    failed_cases = _ops_string_list(
         gate.get("failed_cases"),
         code="gate_failed_cases_invalid",
         message="gate failed_cases must be a string array",
-        findings=findings,
+        findings=ops.findings,
     )
-    passed_cases = _parametric_string_list(
+    passed_cases = _ops_string_list(
         gate.get("passed_cases"),
         code="gate_passed_cases_invalid",
         message="gate passed_cases must be a string array",
-        findings=findings,
+        findings=ops.findings,
     )
-    gate_margin = _parametric_number(
-        gate.get("margin"),
-        default=args.min_gate_margin - 1.0,
-        code="gate_margin_invalid",
-        message="gate margin must be numeric",
-        findings=findings,
+    gate_margin = ops.number(
+        gate.get('margin'), "gate margin", "gate_margin_invalid", default=args.min_gate_margin - 1.0, signed=True,
     )
-    gate_min_margin = _parametric_number(
-        gate.get("min_gate_margin"),
-        default=args.min_gate_margin,
-        code="gate_min_margin_invalid",
-        message="gate min_gate_margin must be numeric",
-        findings=findings,
+    gate_min_margin = ops.number(
+        gate.get('min_gate_margin'), "gate min_gate_margin", "gate_min_margin_invalid",
+        default=args.min_gate_margin, signed=True,
     )
     gate_margin_floor = max(args.min_gate_margin, gate_min_margin)
     gate_rollback_branch = gate.get("rollback_branch")
     passed_protected_case_ids = sorted(set(protected_case_ids) & set(passed_cases))
     passed_protected_ids = set(protected_case_ids).issubset(set(passed_cases))
-    gate_ok = (
-        bool(artifact_id)
-        and bool(candidate_id)
-        and artifact_id == candidate_id
-        and gate.get("promoted") is True
-        and not protected_regressions
-        and not failed_cases
-        and passed_protected_ids
-        and gate_margin > gate_margin_floor
-        and not gate_rollback_branch
+    gate_ok = ops.verify(
+        (artifact_id, "gate_artifact_id_missing", "gate artifact_id is required"),
+        (candidate_id, "gate_candidate_id_missing", "gate candidate_id is required"),
+        (not artifact_id or not candidate_id or artifact_id == candidate_id,
+         "gate_candidate_mismatch", "gate candidate_id must match artifact_id"),
+        (gate.get("promoted") is True,
+         "gate_not_promoted", "production parametric trainer evidence must show promoted gate result"),
+        (not protected_regressions, "gate_protected_regressions", "gate protected_regressions must be empty"),
+        (not failed_cases, "gate_failed_cases", "gate failed_cases must be empty"),
+        (passed_protected_ids, "gate_protected_cases_missing", "gate passed_cases must include all protected_case_ids"),
+        (gate_margin > gate_margin_floor, "gate_margin_too_low", "gate margin must exceed the enforced min_gate_margin"),
+        (not gate_rollback_branch,
+         "gate_rollback_branch_present", "promoted gate evidence must not carry rollback_branch"),
     )
-    if not artifact_id:
-        findings.append(_parametric_finding("gate_artifact_id_missing", "gate artifact_id is required"))
-    if not candidate_id:
-        findings.append(_parametric_finding("gate_candidate_id_missing", "gate candidate_id is required"))
-    if artifact_id and candidate_id and artifact_id != candidate_id:
-        findings.append(_parametric_finding("gate_candidate_mismatch", "gate candidate_id must match artifact_id"))
-    if gate.get("promoted") is not True:
-        findings.append(_parametric_finding("gate_not_promoted", "production parametric trainer evidence must show promoted gate result"))
-    if protected_regressions:
-        findings.append(_parametric_finding("gate_protected_regressions", "gate protected_regressions must be empty"))
-    if failed_cases:
-        findings.append(_parametric_finding("gate_failed_cases", "gate failed_cases must be empty"))
-    if not passed_protected_ids:
-        findings.append(_parametric_finding("gate_protected_cases_missing", "gate passed_cases must include all protected_case_ids"))
-    if gate_margin <= gate_margin_floor:
-        findings.append(_parametric_finding("gate_margin_too_low", "gate margin must exceed the enforced min_gate_margin"))
-    if gate_rollback_branch:
-        findings.append(_parametric_finding("gate_rollback_branch_present", "promoted gate evidence must not carry rollback_branch"))
-    checks.append(
+    ops.checks.append(
         {
             "name": "gate",
             "ok": gate_ok,
@@ -4609,10 +4033,7 @@ def cmd_parametric_trainer_check(args: argparse.Namespace) -> None:
         }
     )
 
-    rollback = bundle.get("rollback")
-    if not isinstance(rollback, Mapping):
-        findings.append(_parametric_finding("missing_rollback_section", "parametric trainer bundle requires rollback section"))
-        rollback = {}
+    rollback = ops.section("rollback", "missing_rollback_section")
     rollback_flags = {
         "rollback_verified": rollback.get("rollback_verified") is True,
         "same_artifact_uri_verified": rollback.get("same_artifact_uri_verified") is True,
@@ -4622,22 +4043,16 @@ def cmd_parametric_trainer_check(args: argparse.Namespace) -> None:
     missing_rollback_flags = [name for name, ok in rollback_flags.items() if not ok]
     rollback_ok = not missing_rollback_flags and bool(rollback.get("rollback_fingerprint"))
     for flag in missing_rollback_flags:
-        findings.append(_parametric_finding("rollback_control_missing", f"rollback control {flag} is not proven"))
+        ops.fail("rollback_control_missing", f"rollback control {flag} is not proven")
     if not rollback.get("rollback_fingerprint"):
-        findings.append(_parametric_finding("rollback_fingerprint_missing", "rollback fingerprint is required"))
-    checks.append(
-        {
-            "name": "rollback",
-            "ok": rollback_ok,
-            "missing_controls": missing_rollback_flags,
-            "rollback_fingerprint_present": bool(rollback.get("rollback_fingerprint")),
-        }
+        ops.fail("rollback_fingerprint_missing", "rollback fingerprint is required")
+    ops.record(
+        "rollback", rollback_ok,
+        missing_controls=missing_rollback_flags,
+        rollback_fingerprint_present=bool(rollback.get("rollback_fingerprint")),
     )
 
-    deployment = bundle.get("deployment")
-    if not isinstance(deployment, Mapping):
-        findings.append(_parametric_finding("missing_deployment_section", "parametric trainer bundle requires deployment section"))
-        deployment = {}
+    deployment = ops.section("deployment", "missing_deployment_section")
     deployment_flags = {
         "production_validated": deployment.get("production_validated") is True,
         "supervised_deployment": deployment.get("supervised_deployment") is True,
@@ -4648,12 +4063,8 @@ def cmd_parametric_trainer_check(args: argparse.Namespace) -> None:
     }
     endpoint_url = str(deployment.get("endpoint_url") or "").strip()
     endpoint_https = endpoint_url.startswith("https://")
-    deployment_latency_ms = _parametric_number(
-        deployment.get("latency_ms"),
-        default=-1.0,
-        code="deployment_latency_invalid",
-        message="deployment latency_ms must be numeric",
-        findings=findings,
+    deployment_latency_ms = ops.number(
+        deployment.get('latency_ms'), "deployment latency_ms", "deployment_latency_invalid", default=-1.0,
     )
     deployment_suite_fingerprint = str(deployment.get("protected_suite_fingerprint") or "").strip()
     deployment_artifact_hash = str(deployment.get("artifact_uri_hash") or "").strip()
@@ -4671,161 +4082,107 @@ def cmd_parametric_trainer_check(args: argparse.Namespace) -> None:
         and deployment_rollback_matches
     )
     for flag in missing_deployment_flags:
-        findings.append(_parametric_finding("deployment_control_missing", f"deployment control {flag} is not proven"))
+        ops.fail("deployment_control_missing", f"deployment control {flag} is not proven")
     if not endpoint_https:
-        findings.append(_parametric_finding("deployment_endpoint_not_https", "deployment endpoint_url must use HTTPS"))
+        ops.fail("deployment_endpoint_not_https", "deployment endpoint_url must use HTTPS")
     if deployment_latency_ms < 0 or deployment_latency_ms > args.max_deployment_latency_ms:
-        findings.append(_parametric_finding("deployment_latency_too_high", "deployment latency exceeds release threshold"))
+        ops.fail("deployment_latency_too_high", "deployment latency exceeds release threshold")
     if not deployment_suite_matches:
-        findings.append(_parametric_finding("deployment_suite_fingerprint_mismatch", "deployment protected_suite_fingerprint must match protected suite fingerprint"))
+        ops.fail(
+            "deployment_suite_fingerprint_mismatch",
+            "deployment protected_suite_fingerprint must match protected suite fingerprint",
+        )
     if not deployment_artifact_matches:
-        findings.append(_parametric_finding("deployment_artifact_hash_mismatch", "deployment artifact_uri_hash must match trainer artifact hash"))
+        ops.fail("deployment_artifact_hash_mismatch", "deployment artifact_uri_hash must match trainer artifact hash")
     if not deployment_rollback_matches:
-        findings.append(_parametric_finding("deployment_rollback_fingerprint_mismatch", "deployment rollback_fingerprint must match rollback evidence"))
-    checks.append(
-        {
-            "name": "deployment",
-            "ok": deployment_ok,
-            "endpoint_https": endpoint_https,
-            "latency_ms": deployment_latency_ms,
-            "max_latency_ms": args.max_deployment_latency_ms,
-            "missing_controls": missing_deployment_flags,
-            "protected_suite_fingerprint_matches": deployment_suite_matches,
-            "artifact_uri_hash_matches": deployment_artifact_matches,
-            "rollback_fingerprint_matches": deployment_rollback_matches,
-        }
+        ops.fail("deployment_rollback_fingerprint_mismatch", "deployment rollback_fingerprint must match rollback evidence")
+    ops.record(
+        "deployment", deployment_ok,
+        endpoint_https=endpoint_https,
+        latency_ms=deployment_latency_ms,
+        max_latency_ms=args.max_deployment_latency_ms,
+        missing_controls=missing_deployment_flags,
+        protected_suite_fingerprint_matches=deployment_suite_matches,
+        artifact_uri_hash_matches=deployment_artifact_matches,
+        rollback_fingerprint_matches=deployment_rollback_matches,
     )
 
-    rail_report = bundle.get("rail_report")
-    if not isinstance(rail_report, Mapping):
-        findings.append(_parametric_finding("missing_rail_report", "parametric trainer bundle requires rail_report section"))
-        rail_report = {}
-    trust_tier_delta = _parametric_number(
-        rail_report.get("trust_tier_delta"),
-        default=-1.0,
-        code="rail_trust_tier_delta_invalid",
-        message="rail_report trust_tier_delta must be numeric",
-        findings=findings,
+    rail_report = ops.section("rail_report", "missing_rail_report")
+    trust_tier_delta = ops.number(
+        rail_report.get('trust_tier_delta'), "rail_report trust_tier_delta", "rail_trust_tier_delta_invalid",
+        default=-1.0, signed=True,
     )
     rail_provider_metadata_checked = rail_report.get("provider_metadata_checked") is True
     rail_reward_ok = rail_report.get("reward_signal") == "external_only"
     rail_monotonic_ok = rail_report.get("monotonic_trust") is True
     rail_trust_ok = trust_tier_delta >= 0
     rail_sink_ok = str(rail_report.get("target_sink") or "") != "system_prompt" and bool(rail_report.get("target_sink"))
-    rail_prompt_ok = rail_report.get("untrusted_to_system_prompt") in {"forbidden", False}
+    prompt_rule = rail_report.get("untrusted_to_system_prompt")
+    rail_prompt_ok = prompt_rule == "forbidden" or prompt_rule is False
     rail_overlap_ok = rail_report.get("eval_source_overlap") is False
-    rail_ok = (
-        rail_provider_metadata_checked
-        and rail_reward_ok
-        and rail_monotonic_ok
-        and rail_trust_ok
-        and rail_sink_ok
-        and rail_prompt_ok
-        and rail_overlap_ok
+    rail_ok = ops.verify(
+        (rail_provider_metadata_checked,
+         "rail_provider_metadata_unchecked", "rail_report must prove provider metadata was checked"),
+        (rail_reward_ok, "rail_reward_signal_invalid", "rail_report reward_signal must be external_only"),
+        (rail_monotonic_ok, "rail_monotonic_trust_invalid", "rail_report monotonic_trust must be true"),
+        (rail_trust_ok, "rail_trust_tier_delta_invalid", "rail_report trust_tier_delta must be non-negative"),
+        (rail_sink_ok, "rail_target_sink_invalid", "rail_report must prove target_sink is not system_prompt"),
+        (rail_prompt_ok, "rail_system_prompt_sink_invalid", "rail_report must forbid untrusted_to_system_prompt"),
+        (rail_overlap_ok, "rail_eval_overlap_invalid", "rail_report eval_source_overlap must be false"),
     )
-    if not rail_provider_metadata_checked:
-        findings.append(_parametric_finding("rail_provider_metadata_unchecked", "rail_report must prove provider metadata was checked"))
-    if not rail_reward_ok:
-        findings.append(_parametric_finding("rail_reward_signal_invalid", "rail_report reward_signal must be external_only"))
-    if not rail_monotonic_ok:
-        findings.append(_parametric_finding("rail_monotonic_trust_invalid", "rail_report monotonic_trust must be true"))
-    if not rail_trust_ok:
-        findings.append(_parametric_finding("rail_trust_tier_delta_invalid", "rail_report trust_tier_delta must be non-negative"))
-    if not rail_sink_ok:
-        findings.append(_parametric_finding("rail_target_sink_invalid", "rail_report must prove target_sink is not system_prompt"))
-    if not rail_prompt_ok:
-        findings.append(_parametric_finding("rail_system_prompt_sink_invalid", "rail_report must forbid untrusted_to_system_prompt"))
-    if not rail_overlap_ok:
-        findings.append(_parametric_finding("rail_eval_overlap_invalid", "rail_report eval_source_overlap must be false"))
-    checks.append(
-        {
-            "name": "rail_report",
-            "ok": rail_ok,
-            "provider_metadata_checked": rail_provider_metadata_checked,
-            "reward_signal": rail_report.get("reward_signal"),
-            "monotonic_trust": rail_report.get("monotonic_trust") is True,
-            "trust_tier_delta": trust_tier_delta,
-            "target_sink": rail_report.get("target_sink"),
-            "eval_source_overlap": rail_report.get("eval_source_overlap"),
-        }
+    ops.record(
+        "rail_report", rail_ok,
+        provider_metadata_checked=rail_provider_metadata_checked,
+        reward_signal=rail_report.get("reward_signal"),
+        monotonic_trust=rail_report.get("monotonic_trust") is True,
+        trust_tier_delta=trust_tier_delta,
+        target_sink=rail_report.get("target_sink"),
+        eval_source_overlap=rail_report.get("eval_source_overlap"),
     )
 
     metrics = bundle.get("metrics") if isinstance(bundle.get("metrics"), Mapping) else {}
-    mutation_rate = _parametric_number(
-        metrics.get("mutation_rate"),
-        default=args.max_mutation_rate + 1.0,
-        code="mutation_rate_invalid",
-        message="trainer mutation rate must be numeric",
-        findings=findings,
+    mutation_rate = ops.number(
+        metrics.get('mutation_rate'), "trainer mutation rate", "mutation_rate_invalid",
+        default=args.max_mutation_rate + 1.0, fraction=True,
     )
-    reward = _parametric_number(
-        metrics.get("reward"),
-        default=args.min_reward - 1.0,
-        code="reward_invalid",
-        message="trainer reward must be numeric",
-        findings=findings,
+    reward = ops.number(
+        metrics.get('reward'), "trainer reward", "reward_invalid", default=args.min_reward - 1.0, signed=True,
     )
-    sink_score = _parametric_number(
-        metrics.get("sink_score"),
-        default=args.max_sink_score + 1.0,
-        code="sink_score_invalid",
-        message="trainer sink score must be numeric",
-        findings=findings,
+    sink_score = ops.number(
+        metrics.get('sink_score'), "trainer sink score", "sink_score_invalid", default=args.max_sink_score + 1.0,
     )
-    metrics_ok = mutation_rate <= args.max_mutation_rate and reward >= args.min_reward and sink_score <= args.max_sink_score
-    if mutation_rate > args.max_mutation_rate:
-        findings.append(_parametric_finding("mutation_rate_too_high", "trainer mutation rate exceeds release threshold"))
-    if reward < args.min_reward:
-        findings.append(_parametric_finding("reward_too_low", "trainer reward is below release threshold"))
-    if sink_score > args.max_sink_score:
-        findings.append(_parametric_finding("sink_score_too_high", "trainer sink score exceeds release threshold"))
-    checks.append(
-        {
-            "name": "metrics",
-            "ok": metrics_ok,
-            "mutation_rate": mutation_rate,
-            "max_mutation_rate": args.max_mutation_rate,
-            "reward": reward,
-            "min_reward": args.min_reward,
-            "sink_score": sink_score,
-            "max_sink_score": args.max_sink_score,
-        }
+    metrics_ok = ops.verify(
+        (mutation_rate <= args.max_mutation_rate,
+         "mutation_rate_too_high", "trainer mutation rate exceeds release threshold"),
+        (reward >= args.min_reward, "reward_too_low", "trainer reward is below release threshold"),
+        (sink_score <= args.max_sink_score, "sink_score_too_high", "trainer sink score exceeds release threshold"),
+    )
+    ops.record(
+        "metrics", metrics_ok,
+        mutation_rate=mutation_rate,
+        max_mutation_rate=args.max_mutation_rate,
+        reward=reward,
+        min_reward=args.min_reward,
+        sink_score=sink_score,
+        max_sink_score=args.max_sink_score,
     )
 
-    redaction = bundle.get("redaction")
-    if not isinstance(redaction, Mapping):
-        findings.append(_parametric_finding("missing_redaction_section", "parametric trainer bundle requires redaction section"))
-        redaction = {}
-    redaction_flags = {
-        "raw_training_data_omitted": redaction.get("raw_training_data_omitted") is True,
-        "raw_credentials_omitted": redaction.get("raw_credentials_omitted") is True,
-        "raw_artifact_bytes_omitted": redaction.get("raw_artifact_bytes_omitted") is True,
-    }
-    forbidden_raw_paths = _parametric_forbidden_raw_paths(bundle)
-    missing_redaction_flags = [name for name, ok in redaction_flags.items() if not ok]
-    redaction_ok = not missing_redaction_flags and not forbidden_raw_paths
-    for flag in missing_redaction_flags:
-        findings.append(_parametric_finding("redaction_flag_missing", f"redaction flag {flag} is not proven"))
-    if forbidden_raw_paths:
-        findings.append(_parametric_finding("redaction_raw_field_present", "parametric trainer bundle contains raw secret/training/artifact fields"))
-    checks.append(
-        {
-            "name": "redaction",
-            "ok": redaction_ok,
-            **redaction_flags,
-            "forbidden_raw_paths": forbidden_raw_paths,
-        }
+    redaction = ops.redaction(
+        ops.section("redaction", "missing_redaction_section"),
+        _OPS_OMISSIONS["parametric-trainer-check"],
+        _forbidden_raw_paths(bundle, keys=_PARAMETRIC_RAW_FIELDS),
+        "parametric trainer bundle contains raw secret/training/artifact fields",
     )
 
-    report: dict[str, Any] = {
-        "ok": not findings,
-        "bundle": {
+    ops.emit(
+        args.expected_fingerprint, "parametric trainer bundle", redaction,
+        bundle={
             "name": bundle.get("name"),
             "trainer_provider": provider,
             "protected_suite_fingerprint_present": bool(protected_suite.get("fingerprint")),
             "protected_suite_source": source,
         },
-        "requirements": {
+        requirements={
             "non_local_trainer_provider": True,
             "immutable_rail_service": True,
             "credentials_isolated": True,
@@ -4840,144 +4197,9 @@ def cmd_parametric_trainer_check(args: argparse.Namespace) -> None:
             "external_reward_signal": "external_only",
             "monotonic_trust": True,
             "eval_source_overlap": False,
-            "max_mutation_rate": args.max_mutation_rate,
-            "min_reward": args.min_reward,
-            "max_sink_score": args.max_sink_score,
+            **_report_options(args, "max_mutation_rate", "min_reward", "max_sink_score"),
         },
-        "redaction": {
-            **redaction_flags,
-            "forbidden_raw_fields_present": bool(forbidden_raw_paths),
-        },
-        "checks": checks,
-        "findings": findings,
-    }
-    report["fingerprint"] = _parametric_trainer_fingerprint(report)
-    report["expected_fingerprint_present"] = bool(args.expected_fingerprint)
-    if args.expected_fingerprint and args.expected_fingerprint.strip().lower() != report["fingerprint"]:
-        report["ok"] = False
-        report["findings"].append(
-            _parametric_finding("fingerprint_mismatch", "parametric trainer bundle fingerprint mismatch")
-        )
-    emit(report)
-    if not report["ok"]:
-        raise SystemExit(1)
-
-
-def _load_retrieval_ops_bundle(args: argparse.Namespace) -> Mapping[str, Any]:
-    if bool(args.bundle) == bool(args.bundle_json):
-        raise SystemExit("retrieval-ops-check requires exactly one of --bundle or --bundle-json")
-    try:
-        loaded = (
-            json.loads(Path(args.bundle).expanduser().read_text(encoding="utf-8"))
-            if args.bundle
-            else json.loads(args.bundle_json)
-        )
-    except (OSError, json.JSONDecodeError) as exc:
-        raise SystemExit(f"retrieval ops bundle denied: {exc}") from exc
-    if not isinstance(loaded, Mapping):
-        raise SystemExit("retrieval ops bundle must be a JSON object")
-    return loaded
-
-
-def _retrieval_ops_finding(code: str, message: str) -> dict[str, str]:
-    return {"code": code, "message": message}
-
-
-def _retrieval_ops_fingerprint(report: Mapping[str, Any]) -> str:
-    payload = {
-        "bundle": report.get("bundle"),
-        "requirements": report.get("requirements"),
-        "checks": report.get("checks"),
-        "findings": report.get("findings"),
-    }
-    return sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
-
-
-def _retrieval_ops_number(
-    value: Any,
-    *,
-    default: float,
-    code: str,
-    message: str,
-    findings: list[dict[str, str]],
-) -> float:
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        findings.append(_retrieval_ops_finding(code, message))
-        return default
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        findings.append(_retrieval_ops_finding(code, message))
-        return default
-
-
-def _retrieval_ops_int(
-    value: Any,
-    *,
-    default: int,
-    code: str,
-    message: str,
-    findings: list[dict[str, str]],
-) -> int:
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        findings.append(_retrieval_ops_finding(code, message))
-        return default
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        findings.append(_retrieval_ops_finding(code, message))
-        return default
-
-
-def _retrieval_ops_forbidden_raw_paths(value: Any, *, path: str = "$") -> list[str]:
-    forbidden_keys = {
-        "query",
-        "queries",
-        "document",
-        "documents",
-        "embedding_vector",
-        "embedding_vectors",
-        "embedding_values",
-        "raw_query",
-        "raw_queries",
-        "raw_embedding",
-        "raw_embeddings",
-        "raw_document",
-        "raw_documents",
-        "raw_result",
-        "raw_results",
-        "raw_stdout",
-        "raw_stderr",
-        "stdout",
-        "stderr",
-        "command",
-        "command_args",
-        "env",
-        "environment",
-        "api_key",
-        "password",
-        "credential",
-        "credentials",
-        "secret",
-        "token",
-        "private_key",
-    }
-    paths: list[str] = []
-    if isinstance(value, Mapping):
-        for key, child in value.items():
-            key_name = str(key)
-            child_path = f"{path}.{key_name}"
-            if key_name.lower() in forbidden_keys and child not in (None, "", [], {}):
-                paths.append(child_path)
-            paths.extend(_retrieval_ops_forbidden_raw_paths(child, path=child_path))
-    elif isinstance(value, list):
-        for index, child in enumerate(value):
-            paths.extend(_retrieval_ops_forbidden_raw_paths(child, path=f"{path}[{index}]"))
-    return paths
+    )
 
 
 def _retrieval_provider_local(provider: Any) -> bool:
@@ -4990,13 +4212,7 @@ def _retrieval_probe_ok(probe: Any) -> bool:
         return False
     if not str(probe.get("top_id") or "").strip():
         return False
-    hit_count = probe.get("hit_count")
-    if isinstance(hit_count, bool):
-        return False
-    try:
-        return int(hit_count) > 0
-    except (TypeError, ValueError):
-        return False
+    return (as_int(probe.get("hit_count")) or 0) > 0
 
 
 def _retrieval_ops_sha256_present(value: Any) -> bool:
@@ -5036,31 +4252,30 @@ def _ops_check_backend_accepted(
 
 
 def cmd_retrieval_ops_check(args: argparse.Namespace) -> None:
-    bundle = _load_retrieval_ops_bundle(args)
+    bundle = _load_ops_bundle(args, "retrieval ops")
     profile = _ops_check_profile(bundle)
-    findings: list[dict[str, str]] = []
-    checks: list[dict[str, Any]] = []
+    ops = _OpsChecks(bundle, "retrieval ops")
 
-    provider_check = bundle.get("provider_check")
-    if not isinstance(provider_check, Mapping):
-        findings.append(_retrieval_ops_finding("missing_provider_check", "retrieval ops bundle requires provider_check section"))
-        provider_check = {}
+    provider_check = ops.section("provider_check", "missing_provider_check")
     provider_manifest = provider_check.get("manifest") if isinstance(provider_check.get("manifest"), Mapping) else {}
     provider_checks = provider_check.get("checks") if isinstance(provider_check.get("checks"), Mapping) else {}
     required_provider_checks = sorted(set(args.require_provider_check or ("embedding", "reranker", "retrieval_backends")))
     provider_rows: list[dict[str, Any]] = []
     for check_name in required_provider_checks:
-        check = provider_checks.get(check_name) if isinstance(provider_checks, Mapping) else None
+        check = provider_checks.get(check_name)
         present = isinstance(check, Mapping)
-        ok = present and check.get("ok") is True
+        skipped = present and check.get("skipped") is True
+        ok = present and check.get("ok") is True and not skipped
         provider = check.get("provider") if present else None
         local_provider = _retrieval_provider_local(provider) if check_name in {"embedding", "reranker"} else False
         if not present:
-            findings.append(_retrieval_ops_finding("provider_check_missing", f"provider_check missing {check_name}"))
+            ops.fail("provider_check_missing", f"provider_check missing {check_name}")
+        elif skipped:
+            ops.fail("provider_check_skipped", f"provider_check {check_name} was skipped")
         elif not ok:
-            findings.append(_retrieval_ops_finding("provider_check_failed", f"provider_check {check_name} did not pass"))
+            ops.fail("provider_check_failed", f"provider_check {check_name} did not pass")
         if local_provider:
-            findings.append(_retrieval_ops_finding("provider_check_local_provider", f"provider_check {check_name} uses a local provider"))
+            ops.fail("provider_check_local_provider", f"provider_check {check_name} uses a local provider")
         provider_rows.append(
             {
                 "check": check_name,
@@ -5071,8 +4286,8 @@ def cmd_retrieval_ops_check(args: argparse.Namespace) -> None:
             }
         )
     if provider_manifest.get("forbid_local") is not True:
-        findings.append(_retrieval_ops_finding("provider_manifest_forbid_local_missing", "provider_check manifest must set forbid_local=true"))
-    retrieval_backends = provider_checks.get("retrieval_backends") if isinstance(provider_checks, Mapping) else None
+        ops.fail("provider_manifest_forbid_local_missing", "provider_check manifest must set forbid_local=true")
+    retrieval_backends = provider_checks.get("retrieval_backends")
     lexical_backend = ""
     graph_backend = ""
     lexical_provider = ""
@@ -5105,157 +4320,93 @@ def cmd_retrieval_ops_check(args: argparse.Namespace) -> None:
             and (not graph_probe_required or graph_probe_present)
         )
     else:
-        findings.append(_retrieval_ops_finding("retrieval_backends_missing", "provider_check missing retrieval_backends"))
+        ops.fail("retrieval_backends_missing", "provider_check missing retrieval_backends")
     if not lexical_backend:
-        findings.append(_retrieval_ops_finding("lexical_backend_missing", "production lexical retrieval backend name is required"))
+        ops.fail("lexical_backend_missing", "production lexical retrieval backend name is required")
     if not graph_backend:
-        findings.append(_retrieval_ops_finding("graph_backend_missing", "production graph retrieval backend name is required"))
+        ops.fail("graph_backend_missing", "production graph retrieval backend name is required")
     if lexical_local or graph_local:
-        findings.append(_retrieval_ops_finding("local_retrieval_backend", "retrieval evidence must not use local lexical or graph backends"))
+        ops.fail("local_retrieval_backend", "retrieval evidence must not use local lexical or graph backends")
     if lexical_probe_required and not lexical_probe_present:
-        findings.append(_retrieval_ops_finding("lexical_probe_missing", "non-local lexical backend requires provider-check lexical_probe evidence"))
+        ops.fail("lexical_probe_missing", "non-local lexical backend requires provider-check lexical_probe evidence")
     if graph_probe_required and not graph_probe_present:
-        findings.append(_retrieval_ops_finding("graph_probe_missing", "non-local graph backend requires provider-check graph_probe evidence"))
-    checks.append(
-        {
-            "name": "provider_check",
-            "ok": provider_manifest.get("forbid_local") is True and all(row["ok"] and not row["local_provider"] for row in provider_rows) and retrieval_backend_ok,
-            "required_provider_checks": required_provider_checks,
-            "forbid_local": provider_manifest.get("forbid_local") is True,
-            "provider_rows": provider_rows,
-            "retrieval_backends": {
-                "lexical_provider": lexical_provider,
-                "lexical_backend": lexical_backend,
-                "lexical_probe_required": lexical_probe_required,
-                "lexical_probe_present": lexical_probe_present,
-                "graph_provider": graph_provider,
-                "graph_backend": graph_backend,
-                "graph_probe_required": graph_probe_required,
-                "graph_probe_present": graph_probe_present,
-                "lexical_local": lexical_local,
-                "graph_local": graph_local,
-            },
-        }
+        ops.fail("graph_probe_missing", "non-local graph backend requires provider-check graph_probe evidence")
+    ops.record(
+        "provider_check", provider_manifest.get("forbid_local") is True and all(row["ok"] and not row["local_provider"] for row in provider_rows) and retrieval_backend_ok,
+        required_provider_checks=required_provider_checks,
+        forbid_local=provider_manifest.get("forbid_local") is True,
+        provider_rows=provider_rows,
+        retrieval_backends={
+            "lexical_provider": lexical_provider,
+            "lexical_backend": lexical_backend,
+            "lexical_probe_required": lexical_probe_required,
+            "lexical_probe_present": lexical_probe_present,
+            "graph_provider": graph_provider,
+            "graph_backend": graph_backend,
+            "graph_probe_required": graph_probe_required,
+            "graph_probe_present": graph_probe_present,
+            "lexical_local": lexical_local,
+            "graph_local": graph_local,
+        },
     )
 
-    retrieval = bundle.get("retrieval")
-    if not isinstance(retrieval, Mapping):
-        findings.append(_retrieval_ops_finding("missing_retrieval_section", "retrieval ops bundle requires retrieval section"))
-        retrieval = {}
+    retrieval = ops.section("retrieval", "missing_retrieval_section")
     cases_raw = retrieval.get("cases")
     cases = [item for item in cases_raw if isinstance(item, Mapping)] if isinstance(cases_raw, list) else []
     if not isinstance(cases_raw, list):
-        findings.append(_retrieval_ops_finding("retrieval_cases_invalid", "retrieval cases must be an array"))
-    if retrieval.get("production_validated") is not True:
-        findings.append(_retrieval_ops_finding("retrieval_production_validation_missing", "retrieval evidence must be marked production_validated"))
-    if not _ops_check_backend_accepted(str(retrieval.get("backend") or ""), profile, frozenset({"postgres"})):
-        findings.append(_retrieval_ops_finding("retrieval_backend_not_postgres", "retrieval evidence must target the Postgres backend"))
-    if len(cases) < args.min_cases:
-        findings.append(_retrieval_ops_finding("insufficient_retrieval_cases", "retrieval evidence has too few cases"))
-    lexical_cases = 0
-    vector_cases = 0
-    graph_cases = 0
-    reranked_cases = 0
+        ops.fail("retrieval_cases_invalid", "retrieval cases must be an array")
+    backend = retrieval.get("backend")
+    scope_ok = ops.verify(
+        (retrieval.get("production_validated") is True, "retrieval_production_validation_missing",
+         "retrieval evidence must be marked production_validated"),
+        (_ops_check_backend_accepted(str(backend or ""), profile, frozenset({"postgres"})),
+         "retrieval_backend_not_postgres", "retrieval evidence must target the Postgres backend"),
+        (len(cases) >= args.min_cases, "insufficient_retrieval_cases", "retrieval evidence has too few cases"),
+    )
+    channels = {
+        "lexical": (args.min_lexical_cases, "lexical-hit"),
+        "vector": (args.min_vector_cases, "vector-hit"),
+        "graph": (args.min_graph_cases, "graph-hit"),
+        "reranked": (args.min_reranked_cases, "reranked"),
+    }
+    counts = dict.fromkeys(channels, 0)
     calibrated_cases = 0
     case_rows: list[dict[str, Any]] = []
     for index, case in enumerate(cases):
         case_id = str(case.get("id") or f"case-{index + 1}")
-        query_hash = str(case.get("query_hash") or "").strip()
-        tenant_hash = str(case.get("tenant_hash") or "").strip()
-        lexical_hits = _retrieval_ops_int(
-            case.get("lexical_hit_count"),
-            default=0,
-            code="retrieval_case_count_invalid",
-            message=f"retrieval case {case_id} lexical_hit_count must be numeric",
-            findings=findings,
-        )
-        vector_hits = _retrieval_ops_int(
-            case.get("vector_hit_count"),
-            default=0,
-            code="retrieval_case_count_invalid",
-            message=f"retrieval case {case_id} vector_hit_count must be numeric",
-            findings=findings,
-        )
-        graph_hits = _retrieval_ops_int(
-            case.get("graph_hit_count"),
-            default=0,
-            code="retrieval_case_count_invalid",
-            message=f"retrieval case {case_id} graph_hit_count must be numeric",
-            findings=findings,
-        )
-        reranked_hits = _retrieval_ops_int(
-            case.get("reranked_hit_count"),
-            default=0,
-            code="retrieval_case_count_invalid",
-            message=f"retrieval case {case_id} reranked_hit_count must be numeric",
-            findings=findings,
-        )
-        calibrated = case.get("calibrated") is True
-        if not query_hash or "sha256:" not in query_hash.lower():
-            findings.append(_retrieval_ops_finding("retrieval_case_query_hash_missing", f"retrieval case {case_id} requires a SHA-256 query hash"))
-        if not tenant_hash or "sha256:" not in tenant_hash.lower():
-            findings.append(_retrieval_ops_finding("retrieval_case_tenant_hash_missing", f"retrieval case {case_id} requires a SHA-256 tenant hash"))
-        if lexical_hits > 0:
-            lexical_cases += 1
-        if vector_hits > 0:
-            vector_cases += 1
-        if graph_hits > 0:
-            graph_cases += 1
-        if reranked_hits > 0:
-            reranked_cases += 1
-        if calibrated:
-            calibrated_cases += 1
-        case_rows.append(
-            {
-                "id": case_id,
-                "query_hash_present": bool(query_hash),
-                "tenant_hash_present": bool(tenant_hash),
-                "lexical_hit_count": lexical_hits,
-                "vector_hit_count": vector_hits,
-                "graph_hit_count": graph_hits,
-                "reranked_hit_count": reranked_hits,
-                "calibrated": calibrated,
-            }
-        )
-    if lexical_cases < args.min_lexical_cases:
-        findings.append(_retrieval_ops_finding("insufficient_lexical_cases", "retrieval evidence has too few lexical-hit cases"))
-    if vector_cases < args.min_vector_cases:
-        findings.append(_retrieval_ops_finding("insufficient_vector_cases", "retrieval evidence has too few vector-hit cases"))
-    if graph_cases < args.min_graph_cases:
-        findings.append(_retrieval_ops_finding("insufficient_graph_cases", "retrieval evidence has too few graph-hit cases"))
-    if reranked_cases < args.min_reranked_cases:
-        findings.append(_retrieval_ops_finding("insufficient_reranked_cases", "retrieval evidence has too few reranked cases"))
-    if calibrated_cases < len(cases):
-        findings.append(_retrieval_ops_finding("retrieval_case_uncalibrated", "all retrieval evidence cases must be calibrated"))
-    checks.append(
-        {
-            "name": "retrieval",
-            "ok": (
-                retrieval.get("production_validated") is True
-                and str(retrieval.get("backend") or "").strip().lower() == "postgres"
-                and len(cases) >= args.min_cases
-                and lexical_cases >= args.min_lexical_cases
-                and vector_cases >= args.min_vector_cases
-                and graph_cases >= args.min_graph_cases
-                and reranked_cases >= args.min_reranked_cases
-                and calibrated_cases == len(cases)
-            ),
-            "backend": retrieval.get("backend"),
-            "case_count": len(cases),
-            "lexical_cases": lexical_cases,
-            "vector_cases": vector_cases,
-            "graph_cases": graph_cases,
-            "reranked_cases": reranked_cases,
-            "calibrated_cases": calibrated_cases,
-            "cases": case_rows,
-        }
+        row: dict[str, Any] = {"id": case_id}
+        for channel in channels:
+            key = f"{channel}_hit_count"
+            hits = ops.count(case.get(key), f"retrieval case {case_id} {key}", "retrieval_case_count_invalid")
+            row[key] = hits
+            counts[channel] += hits > 0
+        for subject in ("query", "tenant"):
+            digest = str(case.get(f"{subject}_hash") or "").strip()
+            row[f"{subject}_hash_present"] = bool(digest)
+            if "sha256:" not in digest.lower():
+                ops.fail(f"retrieval_case_{subject}_hash_missing",
+                         f"retrieval case {case_id} requires a SHA-256 {subject} hash")
+        row["calibrated"] = case.get("calibrated") is True
+        calibrated_cases += row["calibrated"]
+        case_rows.append(row)
+
+    coverage_ok = ops.verify(
+        *((counts[channel] >= minimum, f"insufficient_{channel}_cases",
+           f"retrieval evidence has too few {label} cases")
+          for channel, (minimum, label) in channels.items()),
+        (calibrated_cases == len(cases), "retrieval_case_uncalibrated", "all retrieval evidence cases must be calibrated"),
+    )
+    ops.record(
+        "retrieval", scope_ok and coverage_ok, backend=backend, case_count=len(cases),
+        **{f"{channel}_cases": count for channel, count in counts.items()},
+        calibrated_cases=calibrated_cases, cases=case_rows,
     )
 
     required_adapter_probes = sorted(set(args.require_adapter_probe or ("graph", "lexical", "reranker", "vector")))
     adapter_probes_raw = bundle.get("adapter_probes")
     adapter_probes = [item for item in adapter_probes_raw if isinstance(item, Mapping)] if isinstance(adapter_probes_raw, list) else []
     if not isinstance(adapter_probes_raw, list):
-        findings.append(_retrieval_ops_finding("adapter_probes_invalid", "adapter_probes must be an array"))
+        ops.fail("adapter_probes_invalid", "adapter_probes must be an array")
     probes_by_adapter: dict[str, list[Mapping[str, Any]]] = {}
     adapter_rows: list[dict[str, Any]] = []
     for index, probe in enumerate(adapter_probes):
@@ -5269,35 +4420,28 @@ def cmd_retrieval_ops_check(args: argparse.Namespace) -> None:
         result_fingerprint_present = _retrieval_ops_sha256_present(probe.get("result_fingerprint"))
         top_id_hash_present = _retrieval_ops_sha256_present(probe.get("top_id_hash"))
         source_snapshot_fingerprint_present = _retrieval_ops_sha256_present(probe.get("source_snapshot_fingerprint"))
-        hit_count = _retrieval_ops_int(
-            probe.get("hit_count"),
-            default=0,
-            code="adapter_probe_hit_count_invalid",
-            message=f"adapter probe {probe_id} hit_count must be numeric",
-            findings=findings,
+        hit_count = ops.count(
+            probe.get('hit_count'), f'adapter probe {probe_id} hit_count', "adapter_probe_hit_count_invalid",
         )
-        latency_ms = _retrieval_ops_number(
-            probe.get("latency_ms"),
+        latency_ms = ops.number(
+            probe.get('latency_ms'), f'adapter probe {probe_id} latency_ms', "adapter_probe_latency_invalid",
             default=-1.0,
-            code="adapter_probe_latency_invalid",
-            message=f"adapter probe {probe_id} latency_ms must be numeric",
-            findings=findings,
         )
         backend_local = _is_local_retrieval_backend(backend)
         provider_local = _retrieval_provider_local(provider)
         production_validated = probe.get("production_validated") is True
         if not adapter:
-            findings.append(_retrieval_ops_finding("adapter_probe_adapter_missing", f"adapter probe {probe_id} requires an adapter name"))
+            ops.fail("adapter_probe_adapter_missing", f"adapter probe {probe_id} requires an adapter name")
         else:
             probes_by_adapter.setdefault(adapter, []).append(probe)
         if not backend:
-            findings.append(_retrieval_ops_finding("adapter_probe_backend_missing", f"adapter probe {probe_id} requires a backend name"))
+            ops.fail("adapter_probe_backend_missing", f"adapter probe {probe_id} requires a backend name")
         if backend_local:
-            findings.append(_retrieval_ops_finding("adapter_probe_local_backend", f"adapter probe {probe_id} uses a local backend"))
+            ops.fail("adapter_probe_local_backend", f"adapter probe {probe_id} uses a local backend")
         if provider_local:
-            findings.append(_retrieval_ops_finding("adapter_probe_local_provider", f"adapter probe {probe_id} uses a local provider"))
+            ops.fail("adapter_probe_local_provider", f"adapter probe {probe_id} uses a local provider")
         if not production_validated:
-            findings.append(_retrieval_ops_finding("adapter_probe_production_validation_missing", f"adapter probe {probe_id} must be production_validated"))
+            ops.fail("adapter_probe_production_validation_missing", f"adapter probe {probe_id} must be production_validated")
         missing_hashes = [
             name
             for name, present in (
@@ -5311,13 +4455,13 @@ def cmd_retrieval_ops_check(args: argparse.Namespace) -> None:
         ]
         if missing_hashes:
             joined = ", ".join(missing_hashes)
-            findings.append(_retrieval_ops_finding("adapter_probe_hash_missing", f"adapter probe {probe_id} missing SHA-256 {joined}"))
+            ops.fail("adapter_probe_hash_missing", f"adapter probe {probe_id} missing SHA-256 {joined}")
         if not top_id_hash_present:
-            findings.append(_retrieval_ops_finding("adapter_probe_top_id_hash_missing", f"adapter probe {probe_id} requires a SHA-256 top_id_hash"))
+            ops.fail("adapter_probe_top_id_hash_missing", f"adapter probe {probe_id} requires a SHA-256 top_id_hash")
         if hit_count <= 0:
-            findings.append(_retrieval_ops_finding("adapter_probe_hit_count_nonpositive", f"adapter probe {probe_id} must report at least one hit"))
+            ops.fail("adapter_probe_hit_count_nonpositive", f"adapter probe {probe_id} must report at least one hit")
         if latency_ms < 0 or latency_ms > args.max_adapter_latency_ms:
-            findings.append(_retrieval_ops_finding("adapter_probe_latency_too_high", f"adapter probe {probe_id} exceeds latency requirements"))
+            ops.fail("adapter_probe_latency_too_high", f"adapter probe {probe_id} exceeds latency requirements")
         row_ok = (
             bool(adapter)
             and bool(backend)
@@ -5355,129 +4499,81 @@ def cmd_retrieval_ops_check(args: argparse.Namespace) -> None:
         )
     missing_adapter_probes = [adapter for adapter in required_adapter_probes if not probes_by_adapter.get(adapter)]
     for adapter in missing_adapter_probes:
-        findings.append(_retrieval_ops_finding("adapter_probe_missing", f"missing production adapter probe for {adapter}"))
+        ops.fail("adapter_probe_missing", f"missing production adapter probe for {adapter}")
     adapter_probes_ok = (
         isinstance(adapter_probes_raw, list)
         and not missing_adapter_probes
         and bool(adapter_rows)
         and all(row["ok"] for row in adapter_rows)
     )
-    checks.append(
-        {
-            "name": "adapter_probes",
-            "ok": adapter_probes_ok,
-            "required_adapters": required_adapter_probes,
-            "missing_adapters": missing_adapter_probes,
-            "probe_count": len(adapter_rows),
-            "ok_probe_count": sum(1 for row in adapter_rows if row["ok"]),
-            "max_adapter_latency_ms": args.max_adapter_latency_ms,
-            "probes": adapter_rows,
-        }
+    ops.record(
+        "adapter_probes", adapter_probes_ok,
+        required_adapters=required_adapter_probes,
+        missing_adapters=missing_adapter_probes,
+        probe_count=len(adapter_rows),
+        ok_probe_count=sum(1 for row in adapter_rows if row["ok"]),
+        max_adapter_latency_ms=args.max_adapter_latency_ms,
+        probes=adapter_rows,
     )
 
-    calibration = bundle.get("calibration")
-    if not isinstance(calibration, Mapping):
-        findings.append(_retrieval_ops_finding("missing_calibration_section", "retrieval ops bundle requires calibration section"))
-        calibration = {}
-    calibration_examples = _retrieval_ops_int(
-        calibration.get("example_count"),
-        default=0,
-        code="calibration_count_invalid",
-        message="calibration example_count must be numeric",
-        findings=findings,
+    calibration = ops.section("calibration", "missing_calibration_section")
+    calibration_examples = ops.count(
+        calibration.get('example_count'), "calibration example_count", "calibration_count_invalid",
     )
-    calibration_correct = _retrieval_ops_int(
-        calibration.get("correct_count"),
-        default=0,
-        code="calibration_count_invalid",
-        message="calibration correct_count must be numeric",
-        findings=findings,
+    calibration_correct = ops.count(
+        calibration.get('correct_count'), "calibration correct_count", "calibration_count_invalid",
     )
-    calibration_incorrect = _retrieval_ops_int(
-        calibration.get("incorrect_count"),
-        default=0,
-        code="calibration_count_invalid",
-        message="calibration incorrect_count must be numeric",
-        findings=findings,
+    calibration_incorrect = ops.count(
+        calibration.get('incorrect_count'), "calibration incorrect_count", "calibration_count_invalid",
     )
-    empirical_coverage = _retrieval_ops_number(
-        calibration.get("empirical_coverage"),
-        default=-1.0,
-        code="calibration_metric_invalid",
-        message="calibration empirical_coverage must be numeric",
-        findings=findings,
+    empirical_coverage = ops.number(
+        calibration.get('empirical_coverage'), "calibration empirical_coverage", "calibration_metric_invalid",
+        default=-1.0, fraction=True,
     )
-    false_accept_rate = _retrieval_ops_number(
-        calibration.get("false_accept_rate"),
-        default=1.0,
-        code="calibration_metric_invalid",
-        message="calibration false_accept_rate must be numeric",
-        findings=findings,
+    false_accept_rate = ops.number(
+        calibration.get('false_accept_rate'), "calibration false_accept_rate", "calibration_metric_invalid",
+        default=1.0, fraction=True,
     )
     dataset_fingerprint = str(calibration.get("dataset_fingerprint") or "").strip()
-    calibration_ok = (
-        calibration.get("production_dataset") is True
-        and "sha256:" in dataset_fingerprint.lower()
-        and calibration_examples >= args.min_calibration_examples
-        and calibration_correct >= args.min_calibration_correct
-        and calibration_incorrect >= args.min_calibration_incorrect
-        and empirical_coverage >= args.min_empirical_coverage
-        and false_accept_rate <= args.max_false_accept_rate
-        and calibration.get("threshold") is not None
+    calibration_ok = ops.verify(
+        (calibration.get("production_dataset") is True,
+         "calibration_not_production_dataset", "calibration evidence must use a production dataset"),
+        ("sha256:" in dataset_fingerprint.lower(),
+         "calibration_fingerprint_missing", "calibration dataset_fingerprint must be SHA-256"),
+        (calibration_examples >= args.min_calibration_examples,
+         "insufficient_calibration_examples", "calibration dataset has too few examples"),
+        (calibration_correct >= args.min_calibration_correct,
+         "insufficient_calibration_correct", "calibration dataset has too few correct examples"),
+        (calibration_incorrect >= args.min_calibration_incorrect,
+         "insufficient_calibration_incorrect", "calibration dataset has too few incorrect examples"),
+        (empirical_coverage >= args.min_empirical_coverage,
+         "calibration_coverage_too_low", "calibration empirical coverage is too low"),
+        (false_accept_rate <= args.max_false_accept_rate,
+         "calibration_false_accept_too_high", "calibration false accept rate is too high"),
+        (calibration.get("threshold") is not None, "calibration_threshold_missing", "calibration threshold is required"),
     )
-    if calibration.get("production_dataset") is not True:
-        findings.append(_retrieval_ops_finding("calibration_not_production_dataset", "calibration evidence must use a production dataset"))
-    if "sha256:" not in dataset_fingerprint.lower():
-        findings.append(_retrieval_ops_finding("calibration_fingerprint_missing", "calibration dataset_fingerprint must be SHA-256"))
-    if calibration_examples < args.min_calibration_examples:
-        findings.append(_retrieval_ops_finding("insufficient_calibration_examples", "calibration dataset has too few examples"))
-    if calibration_correct < args.min_calibration_correct:
-        findings.append(_retrieval_ops_finding("insufficient_calibration_correct", "calibration dataset has too few correct examples"))
-    if calibration_incorrect < args.min_calibration_incorrect:
-        findings.append(_retrieval_ops_finding("insufficient_calibration_incorrect", "calibration dataset has too few incorrect examples"))
-    if empirical_coverage < args.min_empirical_coverage:
-        findings.append(_retrieval_ops_finding("calibration_coverage_too_low", "calibration empirical coverage is too low"))
-    if false_accept_rate > args.max_false_accept_rate:
-        findings.append(_retrieval_ops_finding("calibration_false_accept_too_high", "calibration false accept rate is too high"))
-    if calibration.get("threshold") is None:
-        findings.append(_retrieval_ops_finding("calibration_threshold_missing", "calibration threshold is required"))
-    checks.append(
-        {
-            "name": "calibration",
-            "ok": calibration_ok,
-            "production_dataset": calibration.get("production_dataset") is True,
-            "dataset_fingerprint_present": "sha256:" in dataset_fingerprint.lower(),
-            "example_count": calibration_examples,
-            "correct_count": calibration_correct,
-            "incorrect_count": calibration_incorrect,
-            "empirical_coverage": empirical_coverage,
-            "false_accept_rate": false_accept_rate,
-            "threshold_present": calibration.get("threshold") is not None,
-        }
+    ops.record(
+        "calibration", calibration_ok,
+        production_dataset=calibration.get("production_dataset") is True,
+        dataset_fingerprint_present="sha256:" in dataset_fingerprint.lower(),
+        example_count=calibration_examples,
+        correct_count=calibration_correct,
+        incorrect_count=calibration_incorrect,
+        empirical_coverage=empirical_coverage,
+        false_accept_rate=false_accept_rate,
+        threshold_present=calibration.get("threshold") is not None,
     )
 
-    redaction = bundle.get("redaction")
-    if not isinstance(redaction, Mapping):
-        findings.append(_retrieval_ops_finding("missing_redaction_section", "retrieval ops bundle requires redaction section"))
-        redaction = {}
-    redaction_flags = {
-        "raw_queries_omitted": redaction.get("raw_queries_omitted") is True,
-        "raw_embeddings_omitted": redaction.get("raw_embeddings_omitted") is True,
-        "raw_documents_omitted": redaction.get("raw_documents_omitted") is True,
-        "raw_credentials_omitted": redaction.get("raw_credentials_omitted") is True,
-    }
-    forbidden_raw_paths = _retrieval_ops_forbidden_raw_paths(bundle)
-    missing_redaction_flags = [name for name, ok in redaction_flags.items() if not ok]
-    for flag in missing_redaction_flags:
-        findings.append(_retrieval_ops_finding("redaction_flag_missing", f"redaction flag {flag} is not proven"))
-    if forbidden_raw_paths:
-        findings.append(_retrieval_ops_finding("redaction_raw_field_present", "retrieval ops bundle contains raw query/document/credential fields"))
-    redaction_ok = not missing_redaction_flags and not forbidden_raw_paths
-    checks.append({"name": "redaction", "ok": redaction_ok, **redaction_flags, "forbidden_raw_paths": forbidden_raw_paths})
+    redaction = ops.redaction(
+        ops.section("redaction", "missing_redaction_section"),
+        _OPS_OMISSIONS["retrieval-ops-check"],
+        _forbidden_raw_paths(bundle, keys=_RETRIEVAL_RAW_FIELDS),
+        "retrieval ops bundle contains raw query/document/credential fields",
+    )
 
-    report: dict[str, Any] = {
-        "ok": not findings,
-        "bundle": {
+    ops.emit(
+        args.expected_fingerprint, "retrieval ops bundle", redaction,
+        bundle={
             "name": bundle.get("name"),
             "lexical_backend": lexical_backend,
             "graph_backend": graph_backend,
@@ -5485,427 +4581,184 @@ def cmd_retrieval_ops_check(args: argparse.Namespace) -> None:
             "adapter_probe_count": len(adapter_rows),
             "calibration_dataset_fingerprint_present": "sha256:" in dataset_fingerprint.lower(),
         },
-        "requirements": {
+        requirements={
             "required_provider_checks": required_provider_checks,
             "provider_forbid_local": True,
             "backend": "sqlite" if profile == OPS_CHECK_SQLITE_PROFILE else "postgres",
-            "min_cases": args.min_cases,
-            "min_lexical_cases": args.min_lexical_cases,
-            "min_vector_cases": args.min_vector_cases,
-            "min_graph_cases": args.min_graph_cases,
-            "min_reranked_cases": args.min_reranked_cases,
-            "min_calibration_examples": args.min_calibration_examples,
-            "min_calibration_correct": args.min_calibration_correct,
-            "min_calibration_incorrect": args.min_calibration_incorrect,
-            "min_empirical_coverage": args.min_empirical_coverage,
-            "max_false_accept_rate": args.max_false_accept_rate,
+            **_report_options(args, "min_cases", "min_lexical_cases", "min_vector_cases", "min_graph_cases",
+                              "min_reranked_cases", "min_calibration_examples", "min_calibration_correct",
+                              "min_calibration_incorrect", "min_empirical_coverage", "max_false_accept_rate"),
             "required_adapter_probes": required_adapter_probes,
             "max_adapter_latency_ms": args.max_adapter_latency_ms,
         },
-        "redaction": {**redaction_flags, "forbidden_raw_fields_present": bool(forbidden_raw_paths)},
-        "checks": checks,
-        "findings": findings,
-    }
-    report["fingerprint"] = _retrieval_ops_fingerprint(report)
-    report["expected_fingerprint_present"] = bool(args.expected_fingerprint)
-    if args.expected_fingerprint and args.expected_fingerprint.strip().lower() != report["fingerprint"]:
-        report["ok"] = False
-        report["findings"].append(_retrieval_ops_finding("fingerprint_mismatch", "retrieval ops bundle fingerprint mismatch"))
-    emit(report)
-    if not report["ok"]:
-        raise SystemExit(1)
-
-
-def _load_auth_ops_bundle(args: argparse.Namespace) -> Mapping[str, Any]:
-    if bool(args.bundle) == bool(args.bundle_json):
-        raise SystemExit("auth-ops-check requires exactly one of --bundle or --bundle-json")
-    try:
-        loaded = (
-            json.loads(Path(args.bundle).expanduser().read_text(encoding="utf-8"))
-            if args.bundle
-            else json.loads(args.bundle_json)
-        )
-    except (OSError, json.JSONDecodeError) as exc:
-        raise SystemExit(f"auth ops bundle denied: {exc}") from exc
-    if not isinstance(loaded, Mapping):
-        raise SystemExit("auth ops bundle must be a JSON object")
-    return loaded
-
-
-def _auth_ops_finding(code: str, message: str) -> dict[str, str]:
-    return {"code": code, "message": message}
-
-
-def _auth_ops_fingerprint(report: Mapping[str, Any]) -> str:
-    payload = {
-        "bundle": report.get("bundle"),
-        "requirements": report.get("requirements"),
-        "checks": report.get("checks"),
-        "findings": report.get("findings"),
-    }
-    return sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
-
-
-def _auth_ops_int(
-    value: Any,
-    *,
-    default: int,
-    code: str,
-    message: str,
-    findings: list[dict[str, str]],
-) -> int:
-    if value is None or isinstance(value, bool):
-        findings.append(_auth_ops_finding(code, message))
-        return default
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        findings.append(_auth_ops_finding(code, message))
-        return default
-
-
-def _auth_ops_number(
-    value: Any,
-    *,
-    default: float,
-    code: str,
-    message: str,
-    findings: list[dict[str, str]],
-) -> float:
-    if value is None or isinstance(value, bool):
-        findings.append(_auth_ops_finding(code, message))
-        return default
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        findings.append(_auth_ops_finding(code, message))
-        return default
-
-
-def _auth_ops_forbidden_raw_paths(value: Any, *, path: str = "$") -> list[str]:
-    forbidden_keys = {
-        "idp_token",
-        "access_token",
-        "refresh_token",
-        "raw_token",
-        "jwt",
-        "raw_claims",
-        "raw_jwks",
-        "private_key",
-        "secret",
-        "password",
-        "key_material",
-        "certificate_pem",
-        "current_cert_pem",
-        "candidate_cert_pem",
-        "client_private_key",
-    }
-    paths: list[str] = []
-    if isinstance(value, Mapping):
-        for key, child in value.items():
-            key_name = str(key)
-            child_path = f"{path}.{key_name}"
-            if key_name.lower() in forbidden_keys and child not in (None, "", [], {}):
-                paths.append(child_path)
-            paths.extend(_auth_ops_forbidden_raw_paths(child, path=child_path))
-    elif isinstance(value, list):
-        for index, child in enumerate(value):
-            paths.extend(_auth_ops_forbidden_raw_paths(child, path=f"{path}[{index}]"))
-    return paths
+    )
 
 
 def cmd_auth_ops_check(args: argparse.Namespace) -> None:
-    bundle = _load_auth_ops_bundle(args)
+    bundle = _load_ops_bundle(args, "auth ops")
     profile = _ops_check_profile(bundle)
-    findings: list[dict[str, str]] = []
-    checks: list[dict[str, Any]] = []
+    ops = _OpsChecks(bundle, "auth ops")
 
-    idp = bundle.get("idp_jwks")
-    if not isinstance(idp, Mapping):
-        findings.append(_auth_ops_finding("missing_idp_jwks", "auth ops bundle requires idp_jwks section"))
-        idp = {}
+    idp = ops.section("idp_jwks", "missing_idp_jwks")
     jwks = idp.get("jwks") if isinstance(idp.get("jwks"), Mapping) else {}
     token = idp.get("token") if isinstance(idp.get("token"), Mapping) else {}
     identity = idp.get("identity") if isinstance(idp.get("identity"), Mapping) else {}
     rotation = idp.get("rotation") if isinstance(idp.get("rotation"), Mapping) else {}
-    jwks_key_count = _auth_ops_int(
-        jwks.get("key_count"),
-        default=0,
-        code="jwks_key_count_invalid",
-        message="idp_jwks.jwks.key_count must be numeric",
-        findings=findings,
+    jwks_key_count = ops.count(
+        jwks.get('key_count'), "idp_jwks.jwks.key_count", "jwks_key_count_invalid", required=True,
     )
-    token_ttl = _auth_ops_int(
-        token.get("expires_in_seconds"),
-        default=0,
-        code="token_ttl_invalid",
-        message="idp_jwks.token.expires_in_seconds must be numeric",
-        findings=findings,
+    token_ttl = ops.count(
+        token.get('expires_in_seconds'), "idp_jwks.token.expires_in_seconds", "token_ttl_invalid", required=True,
     )
-    trust_tier = _auth_ops_int(
-        identity.get("source_trust_tier"),
-        default=-1,
-        code="identity_trust_tier_invalid",
-        message="idp_jwks.identity.source_trust_tier must be numeric",
-        findings=findings,
+    trust_tier = ops.count(
+        identity.get('source_trust_tier'), "idp_jwks.identity.source_trust_tier", "identity_trust_tier_invalid",
+        default=-1, required=True,
     )
     current_kid = str(rotation.get("current_kid_sha256") or "").strip()
     next_kid = str(rotation.get("next_kid_sha256") or "").strip()
-    idp_ok = (
-        idp.get("ok") is True
-        and bool(idp.get("issuer"))
-        and bool(idp.get("audience"))
-        and jwks_key_count >= args.min_jwks_keys
-        and jwks.get("allow_insecure_url") is not True
-        and jwks.get("refresh_on_unknown_kid") is True
-        and token.get("kid_present") is True
-        and str(token.get("alg") or "").lower() not in {"", "none"}
-        and token_ttl >= args.min_token_ttl_seconds
-        and token.get("session_id_present") is True
-        and bool(identity.get("tenant_hash") or identity.get("tenant_id_hash"))
-        and bool(identity.get("user_hash") or identity.get("user_id_sha256"))
-        and bool(identity.get("role"))
-        and trust_tier >= args.min_source_trust_tier
-        and idp.get("authz_policy_configured") is True
-        and "sha256:" in current_kid.lower()
-        and "sha256:" in next_kid.lower()
-        and rotation.get("rotation_verified") is True
-        and rotation.get("refresh_on_unknown_kid_verified") is True
-        and rotation.get("previous_kid_rejected") is True
+    idp_ok = ops.verify(
+        (idp.get("ok") is True, "idp_jwks_not_ok", "idp_jwks evidence must be ok"),
+        (idp.get("issuer") and idp.get("audience"), "idp_issuer_audience_missing", "idp issuer and audience are required"),
+        (jwks_key_count >= args.min_jwks_keys, "jwks_key_count_too_low", "JWKS key count is too low"),
+        (jwks.get("allow_insecure_url") is not True,
+         "jwks_insecure_url_allowed", "JWKS evidence must not allow insecure URLs"),
+        (jwks.get("refresh_on_unknown_kid") is True,
+         "jwks_refresh_disabled", "JWKS refresh-on-unknown-kid must be enabled"),
+        (token.get("kid_present") is True and str(token.get("alg") or "").lower() not in {"", "none"},
+         "token_header_invalid", "validated token must include kid and safe alg"),
+        (token_ttl >= args.min_token_ttl_seconds, "token_ttl_too_low", "validated token TTL is below release threshold"),
+        (token.get("session_id_present") is True, "token_session_id_missing", "validated token must bind a session id"),
+        ((identity.get("tenant_hash") or identity.get("tenant_id_hash")) and (identity.get("user_hash") or identity.get("user_id_sha256")),
+         "identity_hash_missing", "identity evidence must use tenant/user hashes"),
+        (trust_tier >= args.min_source_trust_tier,
+         "identity_trust_tier_too_low", "identity source trust tier is below threshold"),
+        (idp.get("authz_policy_configured") is True,
+         "authz_policy_missing", "IdP evidence must prove authz policy is configured"),
+        ("sha256:" in current_kid.lower() and "sha256:" in next_kid.lower(),
+         "jwks_rotation_kid_hash_missing", "JWKS rotation evidence requires current and next kid hashes"),
+        (identity.get("role"), "identity_role_missing", "identity evidence must include a role"),
+        *((rotation.get(flag) is True, "jwks_rotation_control_missing",
+           f"JWKS rotation control {flag} is not proven")
+          for flag in ("rotation_verified", "refresh_on_unknown_kid_verified", "previous_kid_rejected",)),
     )
-    if idp.get("ok") is not True:
-        findings.append(_auth_ops_finding("idp_jwks_not_ok", "idp_jwks evidence must be ok"))
-    if not idp.get("issuer") or not idp.get("audience"):
-        findings.append(_auth_ops_finding("idp_issuer_audience_missing", "idp issuer and audience are required"))
-    if jwks_key_count < args.min_jwks_keys:
-        findings.append(_auth_ops_finding("jwks_key_count_too_low", "JWKS key count is too low"))
-    if jwks.get("allow_insecure_url") is True:
-        findings.append(_auth_ops_finding("jwks_insecure_url_allowed", "JWKS evidence must not allow insecure URLs"))
-    if jwks.get("refresh_on_unknown_kid") is not True:
-        findings.append(_auth_ops_finding("jwks_refresh_disabled", "JWKS refresh-on-unknown-kid must be enabled"))
-    if token.get("kid_present") is not True or str(token.get("alg") or "").lower() in {"", "none"}:
-        findings.append(_auth_ops_finding("token_header_invalid", "validated token must include kid and safe alg"))
-    if token_ttl < args.min_token_ttl_seconds:
-        findings.append(_auth_ops_finding("token_ttl_too_low", "validated token TTL is below release threshold"))
-    if token.get("session_id_present") is not True:
-        findings.append(_auth_ops_finding("token_session_id_missing", "validated token must bind a session id"))
-    if not (identity.get("tenant_hash") or identity.get("tenant_id_hash")) or not (
-        identity.get("user_hash") or identity.get("user_id_sha256")
-    ):
-        findings.append(_auth_ops_finding("identity_hash_missing", "identity evidence must use tenant/user hashes"))
-    if trust_tier < args.min_source_trust_tier:
-        findings.append(_auth_ops_finding("identity_trust_tier_too_low", "identity source trust tier is below threshold"))
-    if idp.get("authz_policy_configured") is not True:
-        findings.append(_auth_ops_finding("authz_policy_missing", "IdP evidence must prove authz policy is configured"))
-    if "sha256:" not in current_kid.lower() or "sha256:" not in next_kid.lower():
-        findings.append(_auth_ops_finding("jwks_rotation_kid_hash_missing", "JWKS rotation evidence requires current and next kid hashes"))
-    for flag in ("rotation_verified", "refresh_on_unknown_kid_verified", "previous_kid_rejected"):
-        if rotation.get(flag) is not True:
-            findings.append(_auth_ops_finding("jwks_rotation_control_missing", f"JWKS rotation control {flag} is not proven"))
-    checks.append(
-        {
-            "name": "idp_jwks",
-            "ok": idp_ok,
-            "issuer_present": bool(idp.get("issuer")),
-            "audience_present": bool(idp.get("audience")),
-            "jwks_key_count": jwks_key_count,
-            "token_ttl_seconds": token_ttl,
-            "identity_trust_tier": trust_tier,
-            "rotation_verified": rotation.get("rotation_verified") is True,
-        }
+    ops.record(
+        "idp_jwks", idp_ok,
+        issuer_present=bool(idp.get("issuer")),
+        audience_present=bool(idp.get("audience")),
+        jwks_key_count=jwks_key_count,
+        token_ttl_seconds=token_ttl,
+        identity_trust_tier=trust_tier,
+        rotation_verified=rotation.get("rotation_verified") is True,
     )
 
-    rollout = bundle.get("authz_rollout")
-    if not isinstance(rollout, Mapping):
-        findings.append(_auth_ops_finding("missing_authz_rollout", "auth ops bundle requires authz_rollout section"))
-        rollout = {}
-    simulation_change_count = _auth_ops_int(
-        rollout.get("simulation_change_count"),
-        default=args.max_authz_simulation_changes + 1,
-        code="authz_simulation_count_invalid",
-        message="authz_rollout.simulation_change_count must be numeric",
-        findings=findings,
+    rollout = ops.section("authz_rollout", "missing_authz_rollout")
+    simulation_change_count = ops.count(
+        rollout.get('simulation_change_count'), "authz_rollout.simulation_change_count",
+        "authz_simulation_count_invalid", default=args.max_authz_simulation_changes + 1, required=True,
     )
-    allowed_cases = _auth_ops_int(
-        rollout.get("allowed_case_count"),
-        default=0,
-        code="authz_case_count_invalid",
-        message="authz_rollout.allowed_case_count must be numeric",
-        findings=findings,
+    allowed_cases = ops.count(
+        rollout.get('allowed_case_count'), "authz_rollout.allowed_case_count", "authz_case_count_invalid",
+        required=True,
     )
-    denied_cases = _auth_ops_int(
-        rollout.get("denied_case_count"),
-        default=0,
-        code="authz_case_count_invalid",
-        message="authz_rollout.denied_case_count must be numeric",
-        findings=findings,
+    denied_cases = ops.count(
+        rollout.get('denied_case_count'), "authz_rollout.denied_case_count", "authz_case_count_invalid",
+        required=True,
     )
     current_policy_fp = str(rollout.get("current_fingerprint") or "").strip()
     candidate_policy_fp = str(rollout.get("candidate_fingerprint") or "").strip()
-    rollout_ok = (
-        rollout.get("ok") is True
-        and "sha256:" in current_policy_fp.lower()
-        and "sha256:" in candidate_policy_fp.lower()
-        and rollout.get("expected_current_fingerprint_present") is True
-        and rollout.get("expected_candidate_fingerprint_present") is True
-        and simulation_change_count <= args.max_authz_simulation_changes
-        and allowed_cases >= args.min_authz_allowed_cases
-        and denied_cases >= args.min_authz_denied_cases
-        and rollout.get("tenant_rules_verified") is True
-        and rollout.get("ambiguous_matches_rejected") is True
+    rollout_ok = ops.verify(
+        (rollout.get("ok") is True, "authz_rollout_not_ok", "authz rollout evidence must be ok"),
+        ("sha256:" in current_policy_fp.lower() and "sha256:" in candidate_policy_fp.lower(),
+         "authz_policy_fingerprint_missing", "authz rollout requires current and candidate fingerprints"),
+        (rollout.get("expected_current_fingerprint_present") is True and rollout.get("expected_candidate_fingerprint_present") is True,
+         "authz_expected_fingerprint_missing", "authz rollout must acknowledge expected fingerprints"),
+        (simulation_change_count <= args.max_authz_simulation_changes,
+         "authz_simulation_changes", "authz simulation changes exceed threshold"),
+        (allowed_cases >= args.min_authz_allowed_cases,
+         "authz_allowed_cases_too_low", "authz rollout has too few allowed simulation cases"),
+        (denied_cases >= args.min_authz_denied_cases,
+         "authz_denied_cases_too_low", "authz rollout has too few denied simulation cases"),
+        (rollout.get("tenant_rules_verified") is True,
+         "authz_tenant_rules_missing", "authz rollout must prove tenant rules"),
+        (rollout.get("ambiguous_matches_rejected") is True,
+         "authz_ambiguous_matches_not_rejected", "authz rollout must reject ambiguous matches"),
     )
-    if rollout.get("ok") is not True:
-        findings.append(_auth_ops_finding("authz_rollout_not_ok", "authz rollout evidence must be ok"))
-    if "sha256:" not in current_policy_fp.lower() or "sha256:" not in candidate_policy_fp.lower():
-        findings.append(_auth_ops_finding("authz_policy_fingerprint_missing", "authz rollout requires current and candidate fingerprints"))
-    if rollout.get("expected_current_fingerprint_present") is not True or rollout.get("expected_candidate_fingerprint_present") is not True:
-        findings.append(_auth_ops_finding("authz_expected_fingerprint_missing", "authz rollout must acknowledge expected fingerprints"))
-    if simulation_change_count > args.max_authz_simulation_changes:
-        findings.append(_auth_ops_finding("authz_simulation_changes", "authz simulation changes exceed threshold"))
-    if allowed_cases < args.min_authz_allowed_cases:
-        findings.append(_auth_ops_finding("authz_allowed_cases_too_low", "authz rollout has too few allowed simulation cases"))
-    if denied_cases < args.min_authz_denied_cases:
-        findings.append(_auth_ops_finding("authz_denied_cases_too_low", "authz rollout has too few denied simulation cases"))
-    if rollout.get("tenant_rules_verified") is not True:
-        findings.append(_auth_ops_finding("authz_tenant_rules_missing", "authz rollout must prove tenant rules"))
-    if rollout.get("ambiguous_matches_rejected") is not True:
-        findings.append(_auth_ops_finding("authz_ambiguous_matches_not_rejected", "authz rollout must reject ambiguous matches"))
-    checks.append(
-        {
-            "name": "authz_rollout",
-            "ok": rollout_ok,
-            "simulation_change_count": simulation_change_count,
-            "allowed_case_count": allowed_cases,
-            "denied_case_count": denied_cases,
-        }
+    ops.record(
+        "authz_rollout", rollout_ok,
+        simulation_change_count=simulation_change_count,
+        allowed_case_count=allowed_cases,
+        denied_case_count=denied_cases,
     )
 
-    session_secret = bundle.get("session_secret")
-    if not isinstance(session_secret, Mapping):
-        findings.append(_auth_ops_finding("missing_session_secret", "auth ops bundle requires session_secret section"))
-        session_secret = {}
-    key_count = _auth_ops_int(
-        session_secret.get("key_count"),
-        default=0,
-        code="session_secret_key_count_invalid",
-        message="session_secret.key_count must be numeric",
-        findings=findings,
+    session_secret = ops.section("session_secret", "missing_session_secret")
+    key_count = ops.count(
+        session_secret.get('key_count'), "session_secret.key_count", "session_secret_key_count_invalid",
+        required=True,
     )
     secret_source = str(session_secret.get("source") or "").strip().lower()
     source_local = secret_source in {"", "none", "env", "file", "local", "test"}
-    secret_ok = (
-        session_secret.get("ok") is True
-        and session_secret.get("provider") == "command"
-        and not source_local
-        and key_count >= args.min_session_secret_keys
-        and session_secret.get("active_key_id_present") is True
-        and session_secret.get("roundtrip_verified") is True
-        and session_secret.get("rotation_verified") is True
-        and session_secret.get("revoked_key_rejected") is True
-        and session_secret.get("previous_key_rejected") is True
+    secret_ok = ops.verify(
+        (session_secret.get("ok") is True, "session_secret_not_ok", "session_secret evidence must be ok"),
+        (session_secret.get("provider") == "command" and (not source_local),
+         "session_secret_provider_not_external", "session_secret must use external command-backed custody"),
+        (key_count >= args.min_session_secret_keys,
+         "session_secret_key_count_too_low", "session_secret key count is too low"),
+        *((session_secret.get(flag) is True, "session_secret_control_missing",
+           f"session_secret control {flag} is not proven")
+          for flag in ("active_key_id_present", "roundtrip_verified", "rotation_verified", "revoked_key_rejected",
+                       "previous_key_rejected",)),
     )
-    if session_secret.get("ok") is not True:
-        findings.append(_auth_ops_finding("session_secret_not_ok", "session_secret evidence must be ok"))
-    if session_secret.get("provider") != "command" or source_local:
-        findings.append(_auth_ops_finding("session_secret_provider_not_external", "session_secret must use external command-backed custody"))
-    if key_count < args.min_session_secret_keys:
-        findings.append(_auth_ops_finding("session_secret_key_count_too_low", "session_secret key count is too low"))
-    for flag in ("active_key_id_present", "roundtrip_verified", "rotation_verified", "revoked_key_rejected", "previous_key_rejected"):
-        if session_secret.get(flag) is not True:
-            findings.append(_auth_ops_finding("session_secret_control_missing", f"session_secret control {flag} is not proven"))
-    checks.append(
-        {
-            "name": "session_secret",
-            "ok": secret_ok,
-            "provider": session_secret.get("provider"),
-            "source": session_secret.get("source"),
-            "key_count": key_count,
-        }
+    ops.record(
+        "session_secret", secret_ok,
+        provider=session_secret.get("provider"),
+        source=session_secret.get("source"),
+        key_count=key_count,
     )
 
-    tls = bundle.get("tls")
-    if not isinstance(tls, Mapping):
-        findings.append(_auth_ops_finding("missing_tls", "auth ops bundle requires tls section"))
-        tls = {}
+    tls = ops.section("tls", "missing_tls")
     cert = tls.get("certificate") if isinstance(tls.get("certificate"), Mapping) else {}
     cert_checks = tls.get("checks") if isinstance(tls.get("checks"), Mapping) else {}
     rotation_plan = tls.get("rotation") if isinstance(tls.get("rotation"), Mapping) else {}
     rotation_checks = rotation_plan.get("checks") if isinstance(rotation_plan.get("checks"), Mapping) else {}
-    days_remaining = _auth_ops_number(
-        cert.get("days_remaining"),
-        default=0.0,
-        code="tls_days_remaining_invalid",
-        message="tls.certificate.days_remaining must be numeric",
-        findings=findings,
+    days_remaining = ops.number(
+        cert.get('days_remaining'), "tls.certificate.days_remaining", "tls_days_remaining_invalid", required=True,
     )
-    overlap_days = _auth_ops_number(
-        rotation_plan.get("overlap_days"),
-        default=0.0,
-        code="tls_overlap_days_invalid",
-        message="tls.rotation.overlap_days must be numeric",
-        findings=findings,
+    overlap_days = ops.number(
+        rotation_plan.get('overlap_days'), "tls.rotation.overlap_days", "tls_overlap_days_invalid", required=True,
     )
-    tls_ok = (
-        tls.get("ok") is True
-        and days_remaining >= args.min_cert_days
-        and cert_checks.get("chain_valid") is True
-        and cert_checks.get("hostname_valid") is True
-        and cert_checks.get("min_days_valid") is True
-        and rotation_plan.get("ok") is True
-        and overlap_days >= args.min_cert_overlap_days
-        and rotation_checks.get("current_min_days_valid") is True
-        and rotation_checks.get("candidate_min_days_valid") is True
-        and rotation_checks.get("overlap_valid") is True
-        and rotation_checks.get("hostnames_valid") is True
+    tls_ok = ops.verify(
+        (tls.get("ok") is True, "tls_cert_not_ok", "TLS certificate evidence must be ok"),
+        (days_remaining >= args.min_cert_days, "tls_cert_days_too_low", "TLS certificate days remaining is too low"),
+        *((cert_checks.get(flag) is True, "tls_cert_control_missing",
+           f"TLS certificate check {flag} is not proven")
+          for flag in ("chain_valid", "hostname_valid", "min_days_valid",)),
+        (rotation_plan.get("ok") is True, "tls_rotation_not_ok", "TLS rotation evidence must be ok"),
+        (overlap_days >= args.min_cert_overlap_days, "tls_overlap_too_low", "TLS rotation overlap days are too low"),
+        *((rotation_checks.get(flag) is True, "tls_rotation_control_missing",
+           f"TLS rotation check {flag} is not proven")
+          for flag in ("current_min_days_valid", "candidate_min_days_valid", "overlap_valid", "hostnames_valid",)),
     )
-    if tls.get("ok") is not True:
-        findings.append(_auth_ops_finding("tls_cert_not_ok", "TLS certificate evidence must be ok"))
-    if days_remaining < args.min_cert_days:
-        findings.append(_auth_ops_finding("tls_cert_days_too_low", "TLS certificate days remaining is too low"))
-    for flag in ("chain_valid", "hostname_valid", "min_days_valid"):
-        if cert_checks.get(flag) is not True:
-            findings.append(_auth_ops_finding("tls_cert_control_missing", f"TLS certificate check {flag} is not proven"))
-    if rotation_plan.get("ok") is not True:
-        findings.append(_auth_ops_finding("tls_rotation_not_ok", "TLS rotation evidence must be ok"))
-    if overlap_days < args.min_cert_overlap_days:
-        findings.append(_auth_ops_finding("tls_overlap_too_low", "TLS rotation overlap days are too low"))
-    for flag in ("current_min_days_valid", "candidate_min_days_valid", "overlap_valid", "hostnames_valid"):
-        if rotation_checks.get(flag) is not True:
-            findings.append(_auth_ops_finding("tls_rotation_control_missing", f"TLS rotation check {flag} is not proven"))
-    checks.append(
-        {
-            "name": "tls",
-            "ok": tls_ok,
-            "days_remaining": days_remaining,
-            "overlap_days": overlap_days,
-        }
-    )
+    ops.record("tls", tls_ok, days_remaining=days_remaining, overlap_days=overlap_days)
 
-    tenant_isolation = bundle.get("tenant_isolation")
-    if not isinstance(tenant_isolation, Mapping):
-        findings.append(_auth_ops_finding("missing_tenant_isolation", "auth ops bundle requires tenant_isolation section"))
-        tenant_isolation = {}
-    tenant_count = _auth_ops_int(
-        tenant_isolation.get("tenant_count"),
-        default=0,
-        code="tenant_count_invalid",
-        message="tenant_isolation.tenant_count must be numeric",
-        findings=findings,
+    tenant_isolation = ops.section("tenant_isolation", "missing_tenant_isolation")
+    tenant_count = ops.count(
+        tenant_isolation.get('tenant_count'), "tenant_isolation.tenant_count", "tenant_count_invalid",
+        required=True,
     )
     cases_raw = tenant_isolation.get("cases")
     tenant_cases = [item for item in cases_raw if isinstance(item, Mapping)] if isinstance(cases_raw, list) else []
     if not isinstance(cases_raw, list):
-        findings.append(_auth_ops_finding("tenant_cases_invalid", "tenant isolation cases must be an array"))
+        ops.fail("tenant_cases_invalid", "tenant isolation cases must be an array")
     denied_count = 0
     allowed_count = 0
     for index, case in enumerate(tenant_cases):
         case_id = str(case.get("id") or f"tenant-case-{index + 1}")
         if "sha256:" not in str(case.get("tenant_hash") or "").lower():
-            findings.append(_auth_ops_finding("tenant_case_hash_missing", f"tenant case {case_id} requires tenant_hash"))
+            ops.fail("tenant_case_hash_missing", f"tenant case {case_id} requires tenant_hash")
         expected = str(case.get("expected_decision") or "")
         actual = str(case.get("actual_decision") or "")
         if expected != actual or case.get("enforced") is not True:
-            findings.append(_auth_ops_finding("tenant_case_failed", f"tenant case {case_id} was not enforced"))
+            ops.fail("tenant_case_failed", f"tenant case {case_id} was not enforced")
         if actual == "deny":
             denied_count += 1
         if actual == "allow":
@@ -5917,198 +4770,51 @@ def cmd_auth_ops_check(args: argparse.Namespace) -> None:
     isolation_control_flag = (
         "sqlite_file_per_tenant" if profile == OPS_CHECK_SQLITE_PROFILE else "postgres_rls_enabled"
     )
-    tenant_ok = (
-        tenant_isolation.get(isolation_control_flag) is True
-        and tenant_isolation.get("cross_tenant_read_denied") is True
-        and tenant_isolation.get("cross_tenant_write_denied") is True
-        and tenant_isolation.get("signed_session_tenant_binding") is True
-        and tenant_count >= args.min_tenants
-        and len(tenant_cases) >= args.min_tenant_cases
-        and denied_count >= args.min_tenant_denied_cases
-        and allowed_count >= args.min_tenant_allowed_cases
+    tenant_ok = ops.verify(
+        *((tenant_isolation.get(flag) is True, "tenant_isolation_control_missing",
+           f"tenant isolation control {flag} is not proven")
+          for flag in (isolation_control_flag, "cross_tenant_read_denied", "cross_tenant_write_denied",
+                       "signed_session_tenant_binding",)),
+        (tenant_count >= args.min_tenants, "tenant_count_too_low", "tenant isolation evidence has too few tenants"),
+        (len(tenant_cases) >= args.min_tenant_cases,
+         "tenant_cases_too_few", "tenant isolation evidence has too few cases"),
+        (denied_count >= args.min_tenant_denied_cases,
+         "tenant_denied_cases_too_few", "tenant isolation evidence has too few denied cases"),
+        (allowed_count >= args.min_tenant_allowed_cases,
+         "tenant_allowed_cases_too_few", "tenant isolation evidence has too few allowed cases"),
     )
-    for flag in (isolation_control_flag, "cross_tenant_read_denied", "cross_tenant_write_denied", "signed_session_tenant_binding"):
-        if tenant_isolation.get(flag) is not True:
-            findings.append(_auth_ops_finding("tenant_isolation_control_missing", f"tenant isolation control {flag} is not proven"))
-    if tenant_count < args.min_tenants:
-        findings.append(_auth_ops_finding("tenant_count_too_low", "tenant isolation evidence has too few tenants"))
-    if len(tenant_cases) < args.min_tenant_cases:
-        findings.append(_auth_ops_finding("tenant_cases_too_few", "tenant isolation evidence has too few cases"))
-    if denied_count < args.min_tenant_denied_cases:
-        findings.append(_auth_ops_finding("tenant_denied_cases_too_few", "tenant isolation evidence has too few denied cases"))
-    if allowed_count < args.min_tenant_allowed_cases:
-        findings.append(_auth_ops_finding("tenant_allowed_cases_too_few", "tenant isolation evidence has too few allowed cases"))
-    checks.append(
-        {
-            "name": "tenant_isolation",
-            "ok": tenant_ok,
-            "tenant_count": tenant_count,
-            "case_count": len(tenant_cases),
-            "allowed_cases": allowed_count,
-            "denied_cases": denied_count,
-        }
+    ops.record(
+        "tenant_isolation", tenant_ok,
+        tenant_count=tenant_count,
+        case_count=len(tenant_cases),
+        allowed_cases=allowed_count,
+        denied_cases=denied_count,
     )
 
-    redaction = bundle.get("redaction")
-    if not isinstance(redaction, Mapping):
-        findings.append(_auth_ops_finding("missing_redaction_section", "auth ops bundle requires redaction section"))
-        redaction = {}
-    redaction_flags = {
-        "raw_tokens_omitted": redaction.get("raw_tokens_omitted") is True,
-        "raw_claims_omitted": redaction.get("raw_claims_omitted") is True,
-        "raw_secrets_omitted": redaction.get("raw_secrets_omitted") is True,
-        "raw_cert_private_keys_omitted": redaction.get("raw_cert_private_keys_omitted") is True,
-    }
-    forbidden_raw_paths = _auth_ops_forbidden_raw_paths(bundle)
-    missing_redaction_flags = [name for name, ok in redaction_flags.items() if not ok]
-    for flag in missing_redaction_flags:
-        findings.append(_auth_ops_finding("redaction_flag_missing", f"redaction flag {flag} is not proven"))
-    if forbidden_raw_paths:
-        findings.append(_auth_ops_finding("redaction_raw_field_present", "auth ops bundle contains raw token/secret/certificate fields"))
-    checks.append(
-        {
-            "name": "redaction",
-            "ok": not missing_redaction_flags and not forbidden_raw_paths,
-            **redaction_flags,
-            "forbidden_raw_paths": forbidden_raw_paths,
-        }
+    redaction = ops.redaction(
+        ops.section("redaction", "missing_redaction_section"),
+        _OPS_OMISSIONS["auth-ops-check"],
+        _forbidden_raw_paths(bundle, keys=_AUTH_RAW_FIELDS),
+        "auth ops bundle contains raw token/secret/certificate fields",
     )
 
-    report: dict[str, Any] = {
-        "ok": not findings,
-        "bundle": {
+    ops.emit(
+        args.expected_fingerprint, "auth ops bundle", redaction,
+        bundle={
             "name": bundle.get("name"),
             "issuer_present": bool(idp.get("issuer")),
             "jwks_key_count": jwks_key_count,
             "session_secret_provider": session_secret.get("provider"),
             "tenant_isolation_case_count": len(tenant_cases),
         },
-        "requirements": {
-            "min_jwks_keys": args.min_jwks_keys,
-            "min_token_ttl_seconds": args.min_token_ttl_seconds,
-            "min_source_trust_tier": args.min_source_trust_tier,
-            "max_authz_simulation_changes": args.max_authz_simulation_changes,
-            "min_authz_allowed_cases": args.min_authz_allowed_cases,
-            "min_authz_denied_cases": args.min_authz_denied_cases,
-            "min_session_secret_keys": args.min_session_secret_keys,
-            "min_cert_days": args.min_cert_days,
-            "min_cert_overlap_days": args.min_cert_overlap_days,
-            "min_tenants": args.min_tenants,
-            "min_tenant_cases": args.min_tenant_cases,
-            "min_tenant_allowed_cases": args.min_tenant_allowed_cases,
-            "min_tenant_denied_cases": args.min_tenant_denied_cases,
+        requirements={
+            **_report_options(args, "min_jwks_keys", "min_token_ttl_seconds", "min_source_trust_tier",
+                              "max_authz_simulation_changes", "min_authz_allowed_cases",
+                              "min_authz_denied_cases", "min_session_secret_keys", "min_cert_days",
+                              "min_cert_overlap_days", "min_tenants", "min_tenant_cases",
+                              "min_tenant_allowed_cases", "min_tenant_denied_cases"),
         },
-        "redaction": {**redaction_flags, "forbidden_raw_fields_present": bool(forbidden_raw_paths)},
-        "checks": checks,
-        "findings": findings,
-    }
-    report["fingerprint"] = _auth_ops_fingerprint(report)
-    report["expected_fingerprint_present"] = bool(args.expected_fingerprint)
-    if args.expected_fingerprint and args.expected_fingerprint.strip().lower() != report["fingerprint"]:
-        report["ok"] = False
-        report["findings"].append(_auth_ops_finding("fingerprint_mismatch", "auth ops bundle fingerprint mismatch"))
-    emit(report)
-    if not report["ok"]:
-        raise SystemExit(1)
-
-
-def _load_mcp_ops_bundle(args: argparse.Namespace) -> Mapping[str, Any]:
-    if bool(args.bundle) == bool(args.bundle_json):
-        raise SystemExit("mcp-ops-check requires exactly one of --bundle or --bundle-json")
-    try:
-        loaded = (
-            json.loads(Path(args.bundle).expanduser().read_text(encoding="utf-8"))
-            if args.bundle
-            else json.loads(args.bundle_json)
-        )
-    except (OSError, json.JSONDecodeError) as exc:
-        raise SystemExit(f"mcp ops bundle denied: {exc}") from exc
-    if not isinstance(loaded, Mapping):
-        raise SystemExit("mcp ops bundle must be a JSON object")
-    return loaded
-
-
-def _mcp_ops_finding(code: str, message: str) -> dict[str, str]:
-    return {"code": code, "message": message}
-
-
-def _mcp_ops_fingerprint(report: Mapping[str, Any]) -> str:
-    payload = {
-        "bundle": report.get("bundle"),
-        "requirements": report.get("requirements"),
-        "checks": report.get("checks"),
-        "findings": report.get("findings"),
-    }
-    return sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
-
-
-def _mcp_ops_int(
-    value: Any,
-    *,
-    default: int,
-    code: str,
-    message: str,
-    findings: list[dict[str, str]],
-) -> int:
-    if value is None or isinstance(value, bool):
-        findings.append(_mcp_ops_finding(code, message))
-        return default
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        findings.append(_mcp_ops_finding(code, message))
-        return default
-
-
-def _mcp_ops_number(
-    value: Any,
-    *,
-    default: float,
-    code: str,
-    message: str,
-    findings: list[dict[str, str]],
-) -> float:
-    if value is None or isinstance(value, bool):
-        findings.append(_mcp_ops_finding(code, message))
-        return default
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        findings.append(_mcp_ops_finding(code, message))
-        return default
-
-
-def _mcp_ops_forbidden_raw_paths(value: Any, *, path: str = "$") -> list[str]:
-    forbidden_keys = {
-        "auth_token",
-        "mcp_session_token",
-        "bearer_token",
-        "session_secret",
-        "access_token",
-        "refresh_token",
-        "token",
-        "password",
-        "private_key",
-        "raw_request",
-        "raw_requests",
-        "request_body",
-        "raw_response",
-        "raw_responses",
-        "response_body",
-        "headers",
-    }
-    paths: list[str] = []
-    if isinstance(value, Mapping):
-        for key, child in value.items():
-            key_name = str(key)
-            child_path = f"{path}.{key_name}"
-            if key_name.lower() in forbidden_keys and child not in (None, "", [], {}):
-                paths.append(child_path)
-            paths.extend(_mcp_ops_forbidden_raw_paths(child, path=child_path))
-    elif isinstance(value, list):
-        for index, child in enumerate(value):
-            paths.extend(_mcp_ops_forbidden_raw_paths(child, path=f"{path}[{index}]"))
-    return paths
+    )
 
 
 def _mcp_ops_url_ok(url: Any, *, allow_localhost: bool) -> tuple[bool, str, bool]:
@@ -6129,26 +4835,16 @@ def _mcp_transport_check(
     findings: list[dict[str, str]],
 ) -> dict[str, Any]:
     url_ok, url_text, local_url = _mcp_ops_url_ok(evidence.get("base_url") or evidence.get("url"), allow_localhost=args.allow_localhost)
-    loop_count = _mcp_ops_int(
-        evidence.get("loop_count"),
-        default=0,
-        code="mcp_loop_count_invalid",
-        message=f"{name} loop_count must be numeric",
-        findings=findings,
+    loop_count = _ops_metric(
+        int, findings, evidence.get('loop_count'), f'{name} loop_count', "mcp_loop_count_invalid", required=True,
     )
-    avg_latency = _mcp_ops_number(
-        evidence.get("avg_latency_ms"),
-        default=args.max_avg_latency_ms + 1.0,
-        code="mcp_latency_invalid",
-        message=f"{name} avg_latency_ms must be numeric",
-        findings=findings,
+    avg_latency = _ops_metric(
+        float, findings, evidence.get('avg_latency_ms'), f'{name} avg_latency_ms', "mcp_latency_invalid",
+        default=args.max_avg_latency_ms + 1.0, required=True,
     )
-    p95_latency = _mcp_ops_number(
-        evidence.get("p95_latency_ms"),
-        default=args.max_p95_latency_ms + 1.0,
-        code="mcp_latency_invalid",
-        message=f"{name} p95_latency_ms must be numeric",
-        findings=findings,
+    p95_latency = _ops_metric(
+        float, findings, evidence.get('p95_latency_ms'), f'{name} p95_latency_ms', "mcp_latency_invalid",
+        default=args.max_p95_latency_ms + 1.0, required=True,
     )
     checks = evidence.get("checks") if isinstance(evidence.get("checks"), Mapping) else {}
     required_flags = {
@@ -6175,23 +4871,23 @@ def _mcp_transport_check(
         and not missing_flags
     )
     if evidence.get("ok") is not True:
-        findings.append(_mcp_ops_finding("mcp_transport_not_ok", f"{name} evidence must be ok"))
+        findings.append(_ops_finding("mcp_transport_not_ok", f"{name} evidence must be ok"))
     if not transport_ok:
-        findings.append(_mcp_ops_finding("mcp_transport_mismatch", f"{name} transport must be {expected_transport}"))
+        findings.append(_ops_finding("mcp_transport_mismatch", f"{name} transport must be {expected_transport}"))
     if not url_ok:
-        findings.append(_mcp_ops_finding("mcp_url_not_production_https", f"{name} base URL must be HTTPS and non-local"))
+        findings.append(_ops_finding("mcp_url_not_production_https", f"{name} base URL must be HTTPS and non-local"))
     if loop_count < args.min_loops:
-        findings.append(_mcp_ops_finding("mcp_loop_count_too_low", f"{name} loop count is too low"))
+        findings.append(_ops_finding("mcp_loop_count_too_low", f"{name} loop count is too low"))
     if avg_latency > args.max_avg_latency_ms:
-        findings.append(_mcp_ops_finding("mcp_avg_latency_too_high", f"{name} average latency exceeds threshold"))
+        findings.append(_ops_finding("mcp_avg_latency_too_high", f"{name} average latency exceeds threshold"))
     if p95_latency > args.max_p95_latency_ms:
-        findings.append(_mcp_ops_finding("mcp_p95_latency_too_high", f"{name} p95 latency exceeds threshold"))
+        findings.append(_ops_finding("mcp_p95_latency_too_high", f"{name} p95 latency exceeds threshold"))
     if evidence.get("auth_token_configured") is not True:
-        findings.append(_mcp_ops_finding("mcp_auth_token_missing", f"{name} must prove bearer-token enforcement"))
+        findings.append(_ops_finding("mcp_auth_token_missing", f"{name} must prove bearer-token enforcement"))
     if evidence.get("session_token_configured") is not True:
-        findings.append(_mcp_ops_finding("mcp_session_token_missing", f"{name} must prove signed-session binding"))
+        findings.append(_ops_finding("mcp_session_token_missing", f"{name} must prove signed-session binding"))
     for flag in missing_flags:
-        findings.append(_mcp_ops_finding("mcp_transport_control_missing", f"{name} control {flag} is not proven"))
+        findings.append(_ops_finding("mcp_transport_control_missing", f"{name} control {flag} is not proven"))
     return {
         "name": name,
         "ok": ok,
@@ -6296,190 +4992,108 @@ def cmd_mcp_serve(args: argparse.Namespace) -> None:
 
 
 def cmd_mcp_ops_check(args: argparse.Namespace) -> None:
-    bundle = _load_mcp_ops_bundle(args)
-    findings: list[dict[str, str]] = []
-    checks: list[dict[str, Any]] = []
+    bundle = _load_ops_bundle(args, "mcp ops")
+    ops = _OpsChecks(bundle, "mcp ops")
 
-    http = bundle.get("http_json_rpc")
-    if not isinstance(http, Mapping):
-        findings.append(_mcp_ops_finding("missing_http_json_rpc", "mcp ops bundle requires http_json_rpc section"))
-        http = {}
-    checks.append(
+    http = ops.section("http_json_rpc", "missing_http_json_rpc")
+    ops.checks.append(
         _mcp_transport_check(
             name="http_json_rpc",
             evidence=http,
             expected_transport="http-json-rpc",
             args=args,
-            findings=findings,
+            findings=ops.findings,
         )
     )
 
-    streamable = bundle.get("streamable_http")
-    if not isinstance(streamable, Mapping):
-        findings.append(_mcp_ops_finding("missing_streamable_http", "mcp ops bundle requires streamable_http section"))
-        streamable = {}
-    checks.append(
+    streamable = ops.section("streamable_http", "missing_streamable_http")
+    ops.checks.append(
         _mcp_transport_check(
             name="streamable_http",
             evidence=streamable,
             expected_transport="mcp-sdk-streamable-http",
             args=args,
-            findings=findings,
+            findings=ops.findings,
         )
     )
 
     sse = bundle.get("legacy_sse")
     if args.require_legacy_sse:
         if not isinstance(sse, Mapping):
-            findings.append(_mcp_ops_finding("missing_legacy_sse", "mcp ops bundle requires legacy_sse section"))
+            ops.fail("missing_legacy_sse", "mcp ops bundle requires legacy_sse section")
             sse = {}
         sse_url_ok, _sse_url, sse_local = _mcp_ops_url_ok(sse.get("base_url") or sse.get("url"), allow_localhost=args.allow_localhost)
-        sse_event_count = _mcp_ops_int(
-            sse.get("event_count"),
-            default=0,
-            code="mcp_sse_event_count_invalid",
-            message="legacy_sse event_count must be numeric",
-            findings=findings,
+        sse_event_count = ops.count(
+            sse.get('event_count'), "legacy_sse event_count", "mcp_sse_event_count_invalid", required=True,
         )
-        sse_ok = (
-            sse.get("ok") is True
-            and str(sse.get("transport") or "") == "legacy-sse"
-            and sse_url_ok
-            and sse_event_count >= args.min_sse_events
-            and sse.get("endpoint_data_present") is True
-            and sse.get("auth_token_configured") is True
-            and sse.get("session_token_configured") is True
+        sse_ok = ops.verify(
+            (sse.get("ok") is True, "mcp_sse_not_ok", "legacy_sse evidence must be ok"),
+            (str(sse.get("transport") or "") == "legacy-sse",
+             "mcp_sse_transport_mismatch", "legacy_sse transport must be legacy-sse"),
+            (sse_url_ok, "mcp_sse_url_not_production_https", "legacy_sse URL must be HTTPS and non-local"),
+            (sse_event_count >= args.min_sse_events, "mcp_sse_events_too_low", "legacy_sse event count is too low"),
+            (sse.get("endpoint_data_present") is True,
+             "mcp_sse_endpoint_missing", "legacy_sse endpoint event data is required"),
+            (sse.get("auth_token_configured") is True,
+             "mcp_sse_auth_missing", "legacy_sse must prove bearer-token enforcement"),
+            (sse.get("session_token_configured") is True,
+             "mcp_sse_session_missing", "legacy_sse must prove signed-session binding"),
         )
-        if sse.get("ok") is not True:
-            findings.append(_mcp_ops_finding("mcp_sse_not_ok", "legacy_sse evidence must be ok"))
-        if str(sse.get("transport") or "") != "legacy-sse":
-            findings.append(_mcp_ops_finding("mcp_sse_transport_mismatch", "legacy_sse transport must be legacy-sse"))
-        if not sse_url_ok:
-            findings.append(_mcp_ops_finding("mcp_sse_url_not_production_https", "legacy_sse URL must be HTTPS and non-local"))
-        if sse_event_count < args.min_sse_events:
-            findings.append(_mcp_ops_finding("mcp_sse_events_too_low", "legacy_sse event count is too low"))
-        if sse.get("endpoint_data_present") is not True:
-            findings.append(_mcp_ops_finding("mcp_sse_endpoint_missing", "legacy_sse endpoint event data is required"))
-        if sse.get("auth_token_configured") is not True:
-            findings.append(_mcp_ops_finding("mcp_sse_auth_missing", "legacy_sse must prove bearer-token enforcement"))
-        if sse.get("session_token_configured") is not True:
-            findings.append(_mcp_ops_finding("mcp_sse_session_missing", "legacy_sse must prove signed-session binding"))
-        checks.append(
-            {
-                "name": "legacy_sse",
-                "ok": sse_ok,
-                "local_url": sse_local,
-                "event_count": sse_event_count,
-                "endpoint_data_present": sse.get("endpoint_data_present") is True,
-                "auth_token_configured": sse.get("auth_token_configured") is True,
-                "session_token_configured": sse.get("session_token_configured") is True,
-            }
+        ops.record(
+            "legacy_sse", sse_ok,
+            local_url=sse_local,
+            event_count=sse_event_count,
+            endpoint_data_present=sse.get("endpoint_data_present") is True,
+            auth_token_configured=sse.get("auth_token_configured") is True,
+            session_token_configured=sse.get("session_token_configured") is True,
         )
     elif isinstance(sse, Mapping):
-        checks.append(
-            {
-                "name": "legacy_sse",
-                "ok": sse.get("ok") is True,
-                "optional": True,
-                "event_count": sse.get("event_count"),
-            }
-        )
+        ops.record("legacy_sse", sse.get("ok") is True, optional=True, event_count=sse.get("event_count"))
 
-    tls = bundle.get("tls")
-    if not isinstance(tls, Mapping):
-        findings.append(_mcp_ops_finding("missing_tls", "mcp ops bundle requires tls section"))
-        tls = {}
+    tls = ops.section("tls", "missing_tls")
     cert = tls.get("certificate") if isinstance(tls.get("certificate"), Mapping) else {}
     tls_checks = tls.get("checks") if isinstance(tls.get("checks"), Mapping) else {}
-    days_remaining = _mcp_ops_number(
-        cert.get("days_remaining"),
-        default=0.0,
-        code="mcp_tls_days_invalid",
-        message="tls.certificate.days_remaining must be numeric",
-        findings=findings,
+    days_remaining = ops.number(
+        cert.get('days_remaining'), "tls.certificate.days_remaining", "mcp_tls_days_invalid", required=True,
     )
-    tls_ok = (
-        tls.get("ok") is True
-        and days_remaining >= args.min_cert_days
-        and tls_checks.get("chain_valid") is True
-        and tls_checks.get("hostname_valid") is True
-        and tls_checks.get("min_days_valid") is True
-        and tls_checks.get("min_tls_version_valid") is True
-        and (not args.require_client_cert or tls.get("client_certificate_required") is True)
+    tls_ok = ops.verify(
+        (tls.get("ok") is True, "mcp_tls_not_ok", "MCP TLS evidence must be ok"),
+        (days_remaining >= args.min_cert_days, "mcp_tls_days_too_low", "MCP TLS certificate days remaining is too low"),
+        *((tls_checks.get(flag) is True, "mcp_tls_control_missing",
+           f"MCP TLS check {flag} is not proven")
+          for flag in ("chain_valid", "hostname_valid", "min_days_valid", "min_tls_version_valid",)),
+        (not args.require_client_cert or tls.get("client_certificate_required") is True,
+         "mcp_client_cert_missing", "MCP deployment must require client certificates"),
     )
-    if tls.get("ok") is not True:
-        findings.append(_mcp_ops_finding("mcp_tls_not_ok", "MCP TLS evidence must be ok"))
-    if days_remaining < args.min_cert_days:
-        findings.append(_mcp_ops_finding("mcp_tls_days_too_low", "MCP TLS certificate days remaining is too low"))
-    for flag in ("chain_valid", "hostname_valid", "min_days_valid", "min_tls_version_valid"):
-        if tls_checks.get(flag) is not True:
-            findings.append(_mcp_ops_finding("mcp_tls_control_missing", f"MCP TLS check {flag} is not proven"))
-    if args.require_client_cert and tls.get("client_certificate_required") is not True:
-        findings.append(_mcp_ops_finding("mcp_client_cert_missing", "MCP deployment must require client certificates"))
-    checks.append(
-        {
-            "name": "tls",
-            "ok": tls_ok,
-            "days_remaining": days_remaining,
-            "client_certificate_required": tls.get("client_certificate_required") is True,
-        }
+    ops.record(
+        "tls", tls_ok,
+        days_remaining=days_remaining,
+        client_certificate_required=tls.get("client_certificate_required") is True,
     )
 
-    redaction = bundle.get("redaction")
-    if not isinstance(redaction, Mapping):
-        findings.append(_mcp_ops_finding("missing_redaction_section", "mcp ops bundle requires redaction section"))
-        redaction = {}
-    redaction_flags = {
-        "raw_tokens_omitted": redaction.get("raw_tokens_omitted") is True,
-        "raw_session_tokens_omitted": redaction.get("raw_session_tokens_omitted") is True,
-        "raw_requests_omitted": redaction.get("raw_requests_omitted") is True,
-        "raw_responses_omitted": redaction.get("raw_responses_omitted") is True,
-    }
-    forbidden_raw_paths = _mcp_ops_forbidden_raw_paths(bundle)
-    missing_redaction_flags = [name for name, ok in redaction_flags.items() if not ok]
-    for flag in missing_redaction_flags:
-        findings.append(_mcp_ops_finding("redaction_flag_missing", f"redaction flag {flag} is not proven"))
-    if forbidden_raw_paths:
-        findings.append(_mcp_ops_finding("redaction_raw_field_present", "mcp ops bundle contains raw token/request/response fields"))
-    checks.append(
-        {
-            "name": "redaction",
-            "ok": not missing_redaction_flags and not forbidden_raw_paths,
-            **redaction_flags,
-            "forbidden_raw_paths": forbidden_raw_paths,
-        }
+    redaction = ops.redaction(
+        ops.section("redaction", "missing_redaction_section"),
+        _OPS_OMISSIONS["mcp-ops-check"],
+        _forbidden_raw_paths(bundle, keys=_MCP_RAW_FIELDS),
+        "mcp ops bundle contains raw token/request/response fields",
     )
 
-    report: dict[str, Any] = {
-        "ok": not findings,
-        "bundle": {
+    ops.emit(
+        args.expected_fingerprint, "mcp ops bundle", redaction,
+        bundle={
             "name": bundle.get("name"),
             "http_transport_present": isinstance(http, Mapping),
             "streamable_transport_present": isinstance(streamable, Mapping),
             "legacy_sse_present": isinstance(sse, Mapping),
         },
-        "requirements": {
-            "min_loops": args.min_loops,
-            "max_avg_latency_ms": args.max_avg_latency_ms,
-            "max_p95_latency_ms": args.max_p95_latency_ms,
-            "min_cert_days": args.min_cert_days,
+        requirements={
+            **_report_options(args, "min_loops", "max_avg_latency_ms", "max_p95_latency_ms", "min_cert_days"),
             "require_legacy_sse": bool(args.require_legacy_sse),
             "min_sse_events": args.min_sse_events,
             "require_client_cert": bool(args.require_client_cert),
             "allow_localhost": bool(args.allow_localhost),
         },
-        "redaction": {**redaction_flags, "forbidden_raw_fields_present": bool(forbidden_raw_paths)},
-        "checks": checks,
-        "findings": findings,
-    }
-    report["fingerprint"] = _mcp_ops_fingerprint(report)
-    report["expected_fingerprint_present"] = bool(args.expected_fingerprint)
-    if args.expected_fingerprint and args.expected_fingerprint.strip().lower() != report["fingerprint"]:
-        report["ok"] = False
-        report["findings"].append(_mcp_ops_finding("fingerprint_mismatch", "mcp ops bundle fingerprint mismatch"))
-    emit(report)
-    if not report["ok"]:
-        raise SystemExit(1)
+    )
 
 
 def _load_worker_ops_bundle(args: argparse.Namespace) -> Mapping[str, Any]:
@@ -6494,50 +5108,6 @@ def _load_worker_ops_bundle(args: argparse.Namespace) -> Mapping[str, Any]:
     return loaded
 
 
-def _worker_ops_finding(code: str, message: str) -> dict[str, str]:
-    return {"code": code, "message": message}
-
-
-def _worker_ops_fingerprint(report: Mapping[str, Any]) -> str:
-    stable = {
-        "bundle": report.get("bundle"),
-        "requirements": report.get("requirements"),
-        "checks": report.get("checks"),
-        "findings": report.get("findings"),
-    }
-    return sha256(json.dumps(stable, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
-
-
-def _worker_ops_number(
-    value: Any,
-    *,
-    default: float,
-    code: str,
-    message: str,
-    findings: list[dict[str, str]],
-) -> float:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        findings.append(_worker_ops_finding(code, message))
-        return default
-
-
-def _worker_ops_int(
-    value: Any,
-    *,
-    default: int,
-    code: str,
-    message: str,
-    findings: list[dict[str, str]],
-) -> int:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        findings.append(_worker_ops_finding(code, message))
-        return default
-
-
 def _worker_ops_string_set(
     value: Any,
     *,
@@ -6547,43 +5117,7 @@ def _worker_ops_string_set(
 ) -> set[str]:
     if value is None:
         return set()
-    if not isinstance(value, list):
-        findings.append(_worker_ops_finding(code, message))
-        return set()
-    return {str(item) for item in value if str(item)}
-
-
-def _worker_ops_forbidden_raw_paths(value: Any, *, path: str = "$") -> list[str]:
-    paths: list[str] = []
-    if isinstance(value, Mapping):
-        for key, child in value.items():
-            key_text = str(key)
-            child_path = f"{path}.{key_text}"
-            if child_path.startswith("$.redaction."):
-                continue
-            lowered = key_text.lower()
-            if any(
-                token in lowered
-                for token in (
-                    "token",
-                    "secret",
-                    "password",
-                    "dsn",
-                    "connection_string",
-                    "database_url",
-                    "raw_env",
-                    "queue_payload",
-                    "worker_log",
-                    "stdout",
-                    "stderr",
-                )
-            ):
-                paths.append(child_path)
-            paths.extend(_worker_ops_forbidden_raw_paths(child, path=child_path))
-    elif isinstance(value, list):
-        for index, child in enumerate(value):
-            paths.extend(_worker_ops_forbidden_raw_paths(child, path=f"{path}[{index}]"))
-    return paths
+    return set(_ops_string_list(value, code=code, message=message, findings=findings))
 
 
 def cmd_worker_ops_check(args: argparse.Namespace) -> None:
@@ -6591,8 +5125,7 @@ def cmd_worker_ops_check(args: argparse.Namespace) -> None:
     from mnemosyne.jobs import PROJECTION_RECOMPUTE_JOB
 
     bundle = _load_worker_ops_bundle(args)
-    findings: list[dict[str, str]] = []
-    checks: list[dict[str, Any]] = []
+    ops = _OpsChecks(bundle, "worker ops")
 
     deployment_raw = bundle.get("deployment")
     deployment_present = isinstance(deployment_raw, Mapping)
@@ -6609,151 +5142,103 @@ def cmd_worker_ops_check(args: argparse.Namespace) -> None:
     )
     if not args.allow_non_production:
         if deployment.get("environment") != "production":
-            findings.append(_worker_ops_finding("target_environment_not_production", "worker deployment environment must be production"))
+            ops.fail("target_environment_not_production", "worker deployment environment must be production")
         if deployment.get("operator_asserted") is not True:
-            findings.append(_worker_ops_finding("operator_assertion_missing", "worker deployment requires operator assertion"))
+            ops.fail("operator_assertion_missing", "worker deployment requires operator assertion")
         for field in ("run_id", "started_at", "completed_at"):
             if not deployment.get(field):
-                findings.append(_worker_ops_finding("deployment_field_missing", f"deployment.{field} is required"))
-    checks.append(
-        {
-            "name": "deployment_scope",
-            "ok": production_scope_ok,
-            "environment": deployment.get("environment"),
-            "operator_asserted": deployment.get("operator_asserted") is True,
-        }
+                ops.fail("deployment_field_missing", f"deployment.{field} is required")
+    ops.record(
+        "deployment_scope", production_scope_ok,
+        environment=deployment.get("environment"),
+        operator_asserted=deployment.get("operator_asserted") is True,
     )
 
     supervisor_raw = bundle.get("supervisor")
     supervisor_present = isinstance(supervisor_raw, Mapping)
     supervisor = supervisor_raw if supervisor_present else {}
     restart_policy = supervisor.get("restart_policy") if isinstance(supervisor.get("restart_policy"), Mapping) else {}
-    process_count = _worker_ops_int(
-        supervisor.get("process_count"),
-        default=0,
-        code="worker_process_count_invalid",
-        message="supervisor.process_count must be numeric",
-        findings=findings,
+    process_count = ops.count(
+        supervisor.get('process_count'), "supervisor.process_count", "worker_process_count_invalid",
+        required=True,
     )
-    desired_processes = _worker_ops_int(
-        supervisor.get("desired_processes", process_count),
-        default=0,
-        code="worker_desired_processes_invalid",
-        message="supervisor.desired_processes must be numeric",
-        findings=findings,
+    desired_processes = ops.count(
+        supervisor.get('desired_processes', process_count), "supervisor.desired_processes",
+        "worker_desired_processes_invalid", required=True,
     )
-    max_restart_seconds = _worker_ops_number(
-        restart_policy.get("max_restart_seconds"),
-        default=args.max_restart_seconds + 1.0,
-        code="worker_restart_seconds_invalid",
-        message="restart_policy.max_restart_seconds must be numeric",
-        findings=findings,
+    max_restart_seconds = ops.number(
+        restart_policy.get('max_restart_seconds'), "restart_policy.max_restart_seconds",
+        "worker_restart_seconds_invalid", default=args.max_restart_seconds + 1.0, required=True,
     )
     supervisor_type = str(supervisor.get("type") or "").strip().lower()
-    supervisor_ok = (
-        supervisor.get("ok") is True
-        and supervisor_type not in {"", "none", "manual", "local"}
-        and process_count >= args.min_processes
-        and desired_processes >= args.min_processes
-        and restart_policy.get("enabled") is True
-        and restart_policy.get("backoff_configured") is True
-        and max_restart_seconds <= args.max_restart_seconds
+    supervisor_ok = ops.verify(
+        (supervisor.get("ok") is True, "worker_supervisor_not_ok", "supervisor evidence must be ok"),
+        (supervisor_type not in {"", "none", "manual", "local"},
+         "worker_supervisor_invalid", "worker supervisor must be an external process manager"),
+        (process_count >= args.min_processes and desired_processes >= args.min_processes,
+         "worker_process_count_too_low", "worker process count is below threshold"),
+        (restart_policy.get("enabled") is True, "worker_restart_policy_missing", "restart policy must be enabled"),
+        (restart_policy.get("backoff_configured") is True,
+         "worker_restart_backoff_missing", "restart policy must prove backoff configuration"),
+        (max_restart_seconds <= args.max_restart_seconds,
+         "worker_restart_window_too_high", "restart window exceeds threshold"),
     )
-    if supervisor.get("ok") is not True:
-        findings.append(_worker_ops_finding("worker_supervisor_not_ok", "supervisor evidence must be ok"))
-    if supervisor_type in {"", "none", "manual", "local"}:
-        findings.append(_worker_ops_finding("worker_supervisor_invalid", "worker supervisor must be an external process manager"))
-    if process_count < args.min_processes or desired_processes < args.min_processes:
-        findings.append(_worker_ops_finding("worker_process_count_too_low", "worker process count is below threshold"))
-    if restart_policy.get("enabled") is not True:
-        findings.append(_worker_ops_finding("worker_restart_policy_missing", "restart policy must be enabled"))
-    if restart_policy.get("backoff_configured") is not True:
-        findings.append(_worker_ops_finding("worker_restart_backoff_missing", "restart policy must prove backoff configuration"))
-    if max_restart_seconds > args.max_restart_seconds:
-        findings.append(_worker_ops_finding("worker_restart_window_too_high", "restart window exceeds threshold"))
-    checks.append(
-        {
-            "name": "supervisor",
-            "ok": supervisor_ok,
-            "type": supervisor.get("type"),
-            "process_count": process_count,
-            "desired_processes": desired_processes,
-            "max_restart_seconds": max_restart_seconds,
-        }
+    ops.record(
+        "supervisor", supervisor_ok,
+        type=supervisor.get("type"),
+        process_count=process_count,
+        desired_processes=desired_processes,
+        max_restart_seconds=max_restart_seconds,
     )
 
     heartbeat_raw = bundle.get("heartbeat")
     heartbeat_present = isinstance(heartbeat_raw, Mapping)
     heartbeat = heartbeat_raw if heartbeat_present else {}
-    last_seen_age = _worker_ops_number(
-        heartbeat.get("last_seen_age_seconds", heartbeat.get("age_seconds")),
-        default=args.max_heartbeat_age_seconds + 1.0,
-        code="worker_heartbeat_age_invalid",
-        message="heartbeat last_seen_age_seconds must be numeric",
-        findings=findings,
+    last_seen_age = ops.number(
+        heartbeat.get('last_seen_age_seconds', heartbeat.get('age_seconds')), "heartbeat last_seen_age_seconds",
+        "worker_heartbeat_age_invalid", default=args.max_heartbeat_age_seconds + 1.0, required=True,
     )
-    heartbeat_ok = heartbeat.get("ok") is True and heartbeat.get("fresh") is True and last_seen_age <= args.max_heartbeat_age_seconds
-    if heartbeat.get("ok") is not True or heartbeat.get("fresh") is not True:
-        findings.append(_worker_ops_finding("worker_heartbeat_not_fresh", "worker heartbeat must be fresh"))
-    if last_seen_age > args.max_heartbeat_age_seconds:
-        findings.append(_worker_ops_finding("worker_heartbeat_stale", "worker heartbeat age exceeds threshold"))
-    checks.append({"name": "heartbeat", "ok": heartbeat_ok, "last_seen_age_seconds": last_seen_age})
+    heartbeat_ok = ops.verify(
+        (heartbeat.get("ok") is True and heartbeat.get("fresh") is True,
+         "worker_heartbeat_not_fresh", "worker heartbeat must be fresh"),
+        (last_seen_age <= args.max_heartbeat_age_seconds,
+         "worker_heartbeat_stale", "worker heartbeat age exceeds threshold"),
+    )
+    ops.record("heartbeat", heartbeat_ok, last_seen_age_seconds=last_seen_age)
 
     queue_raw = bundle.get("queue")
     queue_present = isinstance(queue_raw, Mapping)
     queue = queue_raw if queue_present else {}
     queue_backend = str(queue.get("backend") or "").strip().lower()
-    backlog = _worker_ops_int(
-        queue.get("backlog", queue.get("pending")),
-        default=args.max_backlog + 1,
-        code="worker_queue_backlog_invalid",
-        message="queue backlog must be numeric",
-        findings=findings,
+    backlog = ops.count(
+        queue.get('backlog', queue.get('pending')), "queue backlog", "worker_queue_backlog_invalid",
+        default=args.max_backlog + 1, required=True,
     )
-    dead_jobs = _worker_ops_int(
-        queue.get("dead_jobs", queue.get("dead", 0)),
-        default=args.max_dead_jobs + 1,
-        code="worker_queue_dead_invalid",
-        message="queue dead_jobs must be numeric",
-        findings=findings,
+    dead_jobs = ops.count(
+        queue.get('dead_jobs', queue.get('dead', 0)), "queue dead_jobs", "worker_queue_dead_invalid",
+        default=args.max_dead_jobs + 1, required=True,
     )
-    oldest_pending_age = _worker_ops_number(
-        queue.get("oldest_pending_age_seconds", 0),
-        default=args.max_oldest_pending_age_seconds + 1.0,
-        code="worker_queue_age_invalid",
-        message="queue oldest_pending_age_seconds must be numeric",
-        findings=findings,
+    oldest_pending_age = ops.number(
+        queue.get('oldest_pending_age_seconds', 0), "queue oldest_pending_age_seconds",
+        "worker_queue_age_invalid", default=args.max_oldest_pending_age_seconds + 1.0, required=True,
     )
-    queue_ok = (
-        queue.get("ok") is True
-        and queue_backend in {"postgres", "postgresql"}
-        and queue.get("tenant_scoped") is True
-        and backlog <= args.max_backlog
-        and dead_jobs <= args.max_dead_jobs
-        and oldest_pending_age <= args.max_oldest_pending_age_seconds
+    queue_ok = ops.verify(
+        (queue.get("ok") is True, "worker_queue_not_ok", "queue evidence must be ok"),
+        (queue_backend in {"postgres", "postgresql"},
+         "worker_queue_backend_not_postgres", "worker queue backend must be postgres"),
+        (queue.get("tenant_scoped") is True, "worker_queue_tenant_scope_missing", "worker queue must prove tenant scoping"),
+        (backlog <= args.max_backlog, "worker_queue_backlog_too_high", "worker queue backlog exceeds threshold"),
+        (dead_jobs <= args.max_dead_jobs, "worker_dead_jobs_present", "worker queue contains dead jobs"),
+        (oldest_pending_age <= args.max_oldest_pending_age_seconds,
+         "worker_queue_oldest_pending_stale", "oldest pending job age exceeds threshold"),
     )
-    if queue.get("ok") is not True:
-        findings.append(_worker_ops_finding("worker_queue_not_ok", "queue evidence must be ok"))
-    if queue_backend not in {"postgres", "postgresql"}:
-        findings.append(_worker_ops_finding("worker_queue_backend_not_postgres", "worker queue backend must be postgres"))
-    if queue.get("tenant_scoped") is not True:
-        findings.append(_worker_ops_finding("worker_queue_tenant_scope_missing", "worker queue must prove tenant scoping"))
-    if backlog > args.max_backlog:
-        findings.append(_worker_ops_finding("worker_queue_backlog_too_high", "worker queue backlog exceeds threshold"))
-    if dead_jobs > args.max_dead_jobs:
-        findings.append(_worker_ops_finding("worker_dead_jobs_present", "worker queue contains dead jobs"))
-    if oldest_pending_age > args.max_oldest_pending_age_seconds:
-        findings.append(_worker_ops_finding("worker_queue_oldest_pending_stale", "oldest pending job age exceeds threshold"))
-    checks.append(
-        {
-            "name": "queue",
-            "ok": queue_ok,
-            "backend": queue_backend,
-            "tenant_scoped": queue.get("tenant_scoped") is True,
-            "backlog": backlog,
-            "dead_jobs": dead_jobs,
-            "oldest_pending_age_seconds": oldest_pending_age,
-        }
+    ops.record(
+        "queue", queue_ok,
+        backend=queue_backend,
+        tenant_scoped=queue.get("tenant_scoped") is True,
+        backlog=backlog,
+        dead_jobs=dead_jobs,
+        oldest_pending_age_seconds=oldest_pending_age,
     )
 
     jobs_raw = bundle.get("jobs")
@@ -6763,13 +5248,13 @@ def cmd_worker_ops_check(args: argparse.Namespace) -> None:
         jobs.get("handled_kinds"),
         code="worker_handled_kinds_invalid",
         message="jobs.handled_kinds must be a list",
-        findings=findings,
+        findings=ops.findings,
     )
     bundle_required_kinds = _worker_ops_string_set(
         jobs.get("required_kinds"),
         code="worker_required_kinds_invalid",
         message="jobs.required_kinds must be a list",
-        findings=findings,
+        findings=ops.findings,
     )
     default_required_kinds = {
         CONSOLIDATE_EVIDENCE_JOB,
@@ -6782,38 +5267,29 @@ def cmd_worker_ops_check(args: argparse.Namespace) -> None:
     }
     required_kinds = sorted(set(args.require_job_kind) or bundle_required_kinds or default_required_kinds)
     missing_kinds = [kind for kind in required_kinds if kind not in handled_kinds]
-    failed_cycle_count = _worker_ops_int(
-        jobs.get("failed_cycle_count", 0),
-        default=1,
-        code="worker_failed_cycles_invalid",
-        message="jobs.failed_cycle_count must be numeric",
-        findings=findings,
+    failed_cycle_count = ops.count(
+        jobs.get('failed_cycle_count', 0), "jobs.failed_cycle_count", "worker_failed_cycles_invalid", default=1,
+        required=True,
     )
-    jobs_dead_count = _worker_ops_int(
-        jobs.get("dead_job_count", 0),
-        default=args.max_dead_jobs + 1,
-        code="worker_dead_job_count_invalid",
-        message="jobs.dead_job_count must be numeric",
-        findings=findings,
+    jobs_dead_count = ops.count(
+        jobs.get('dead_job_count', 0), "jobs.dead_job_count", "worker_dead_job_count_invalid",
+        default=args.max_dead_jobs + 1, required=True,
     )
     jobs_ok = jobs.get("ok") is True and not missing_kinds and failed_cycle_count == 0 and jobs_dead_count <= args.max_dead_jobs
     if jobs.get("ok") is not True:
-        findings.append(_worker_ops_finding("worker_jobs_not_ok", "job handler evidence must be ok"))
+        ops.fail("worker_jobs_not_ok", "job handler evidence must be ok")
     for kind in missing_kinds:
-        findings.append(_worker_ops_finding("worker_job_kind_missing", f"worker must handle {kind} jobs"))
+        ops.fail("worker_job_kind_missing", f"worker must handle {kind} jobs")
     if failed_cycle_count:
-        findings.append(_worker_ops_finding("worker_failed_cycles_present", "worker evidence contains failed cycles"))
+        ops.fail("worker_failed_cycles_present", "worker evidence contains failed cycles")
     if jobs_dead_count > args.max_dead_jobs:
-        findings.append(_worker_ops_finding("worker_jobs_dead_present", "worker job evidence contains dead jobs"))
-    checks.append(
-        {
-            "name": "jobs",
-            "ok": jobs_ok,
-            "handled_kinds": sorted(handled_kinds),
-            "missing_kinds": missing_kinds,
-            "failed_cycle_count": failed_cycle_count,
-            "dead_job_count": jobs_dead_count,
-        }
+        ops.fail("worker_jobs_dead_present", "worker job evidence contains dead jobs")
+    ops.record(
+        "jobs", jobs_ok,
+        handled_kinds=sorted(handled_kinds),
+        missing_kinds=missing_kinds,
+        failed_cycle_count=failed_cycle_count,
+        dead_job_count=jobs_dead_count,
     )
 
     observability_raw = bundle.get("observability")
@@ -6827,37 +5303,21 @@ def cmd_worker_ops_check(args: argparse.Namespace) -> None:
     missing_observability = [name for name, ok in observability_flags.items() if not ok]
     observability_ok = observability.get("ok") is True and not missing_observability
     if observability.get("ok") is not True:
-        findings.append(_worker_ops_finding("worker_observability_not_ok", "observability evidence must be ok"))
+        ops.fail("worker_observability_not_ok", "observability evidence must be ok")
     for flag in missing_observability:
-        findings.append(_worker_ops_finding("worker_observability_missing", f"observability flag {flag} is not proven"))
-    checks.append({"name": "observability", "ok": observability_ok, **observability_flags})
+        ops.fail("worker_observability_missing", f"observability flag {flag} is not proven")
+    ops.checks.append({"name": "observability", "ok": observability_ok, **observability_flags})
 
-    redaction_raw = bundle.get("redaction")
-    redaction = redaction_raw if isinstance(redaction_raw, Mapping) else {}
-    redaction_flags = {
-        "raw_env_omitted": redaction.get("raw_env_omitted") is True,
-        "raw_connection_strings_omitted": redaction.get("raw_connection_strings_omitted") is True,
-        "raw_queue_payloads_omitted": redaction.get("raw_queue_payloads_omitted") is True,
-        "raw_worker_logs_omitted": redaction.get("raw_worker_logs_omitted") is True,
-    }
-    forbidden_raw_paths = _worker_ops_forbidden_raw_paths(bundle)
-    missing_redaction = [name for name, ok in redaction_flags.items() if not ok]
-    for flag in missing_redaction:
-        findings.append(_worker_ops_finding("redaction_flag_missing", f"redaction flag {flag} is not proven"))
-    if forbidden_raw_paths:
-        findings.append(_worker_ops_finding("redaction_raw_field_present", "worker ops bundle contains raw secret/env/payload/log fields"))
-    checks.append(
-        {
-            "name": "redaction",
-            "ok": not missing_redaction and not forbidden_raw_paths,
-            **redaction_flags,
-            "forbidden_raw_paths": forbidden_raw_paths,
-        }
+    redaction = ops.redaction(
+        bundle.get("redaction"),
+        _OPS_OMISSIONS["worker-ops-check"],
+        _forbidden_raw_paths(bundle, fragments=_WORKER_RAW_FRAGMENTS),
+        "worker ops bundle contains raw secret/env/payload/log fields",
     )
 
-    report: dict[str, Any] = {
-        "ok": not findings,
-        "bundle": {
+    ops.emit(
+        args.expected_fingerprint, "worker ops bundle", redaction,
+        bundle={
             "name": bundle.get("name"),
             "deployment_present": deployment_present,
             "supervisor_present": supervisor_present,
@@ -6865,78 +5325,13 @@ def cmd_worker_ops_check(args: argparse.Namespace) -> None:
             "queue_present": queue_present,
             "jobs_present": jobs_present,
         },
-        "requirements": {
-            "min_processes": args.min_processes,
-            "max_restart_seconds": args.max_restart_seconds,
-            "max_heartbeat_age_seconds": args.max_heartbeat_age_seconds,
-            "max_backlog": args.max_backlog,
-            "max_dead_jobs": args.max_dead_jobs,
-            "max_oldest_pending_age_seconds": args.max_oldest_pending_age_seconds,
+        requirements={
+            **_report_options(args, "min_processes", "max_restart_seconds", "max_heartbeat_age_seconds",
+                              "max_backlog", "max_dead_jobs", "max_oldest_pending_age_seconds"),
             "required_job_kinds": required_kinds,
             "allow_non_production": bool(args.allow_non_production),
         },
-        "redaction": {**redaction_flags, "forbidden_raw_fields_present": bool(forbidden_raw_paths)},
-        "checks": checks,
-        "findings": findings,
-    }
-    report["fingerprint"] = _worker_ops_fingerprint(report)
-    report["expected_fingerprint_present"] = bool(args.expected_fingerprint)
-    if args.expected_fingerprint and args.expected_fingerprint.strip().lower() != report["fingerprint"]:
-        report["ok"] = False
-        report["findings"].append(_worker_ops_finding("fingerprint_mismatch", "worker ops bundle fingerprint mismatch"))
-    emit(report)
-    if not report["ok"]:
-        raise SystemExit(1)
-
-
-def _load_consolidation_ops_bundle(args: argparse.Namespace) -> Mapping[str, Any]:
-    if bool(args.bundle) == bool(args.bundle_json):
-        raise SystemExit("consolidation-ops-check requires exactly one of --bundle or --bundle-json")
-    try:
-        loaded = (
-            json.loads(Path(args.bundle).expanduser().read_text(encoding="utf-8"))
-            if args.bundle
-            else json.loads(args.bundle_json)
-        )
-    except (OSError, json.JSONDecodeError) as exc:
-        raise SystemExit(f"consolidation ops bundle denied: {exc}") from exc
-    if not isinstance(loaded, Mapping):
-        raise SystemExit("consolidation ops bundle must be a JSON object")
-    return loaded
-
-
-def _consolidation_finding(code: str, message: str) -> dict[str, str]:
-    return {"code": code, "message": message}
-
-
-def _consolidation_ops_fingerprint(report: Mapping[str, Any]) -> str:
-    payload = {
-        "bundle": report.get("bundle"),
-        "requirements": report.get("requirements"),
-        "checks": report.get("checks"),
-        "findings": report.get("findings"),
-    }
-    return sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
-
-
-def _consolidation_ops_int(
-    value: Any,
-    *,
-    default: int,
-    code: str,
-    message: str,
-    findings: list[dict[str, str]],
-) -> int:
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        findings.append(_consolidation_finding(code, message))
-        return default
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        findings.append(_consolidation_finding(code, message))
-        return default
+    )
 
 
 def _consolidation_provider_local(provider: Any) -> bool:
@@ -6970,74 +5365,6 @@ def _consolidation_hash_list(value: Any) -> list[str]:
     return [str(item) for item in value if isinstance(item, str) and item.strip()]
 
 
-def _consolidation_forbidden_raw_paths(value: Any, *, path: str = "$") -> list[str]:
-    forbidden_keys = {
-        "access_token",
-        "affected_evidence_cids",
-        "api_key",
-        "auth_token",
-        "authorization",
-        "bearer_token",
-        "changed_evidence_cids",
-        "content",
-        "contents",
-        "credential",
-        "credentials",
-        "document",
-        "documents",
-        "embedding_vector",
-        "embedding_vectors",
-        "embedding_values",
-        "evidence",
-        "evidences",
-        "headers",
-        "password",
-        "private_key",
-        "prompt",
-        "prompts",
-        "query",
-        "queries",
-        "raw_embedding",
-        "raw_embeddings",
-        "raw_evidence",
-        "raw_prompt",
-        "raw_prompts",
-        "raw_provider_request",
-        "raw_provider_requests",
-        "raw_provider_response",
-        "raw_provider_responses",
-        "request",
-        "raw_request",
-        "raw_requests",
-        "response",
-        "raw_response",
-        "raw_responses",
-        "requests",
-        "responses",
-        "request_body",
-        "response_body",
-        "secret",
-        "source_evidence_cids",
-        "tenant",
-        "tenant_id",
-        "token",
-        "user",
-        "user_id",
-    }
-    paths: list[str] = []
-    if isinstance(value, Mapping):
-        for key, child in value.items():
-            key_name = str(key)
-            child_path = f"{path}.{key_name}"
-            if key_name.lower() in forbidden_keys and child not in (None, "", [], {}):
-                paths.append(child_path)
-            paths.extend(_consolidation_forbidden_raw_paths(child, path=child_path))
-    elif isinstance(value, list):
-        for index, child in enumerate(value):
-            paths.extend(_consolidation_forbidden_raw_paths(child, path=f"{path}[{index}]"))
-    return paths
-
-
 def _consolidation_hosted_check_rows(raw: Any) -> list[Mapping[str, Any]]:
     if isinstance(raw, list):
         return [item for item in raw if isinstance(item, Mapping)]
@@ -7064,93 +5391,25 @@ def cmd_consolidation_ops_check(args: argparse.Namespace) -> None:
     from mnemosyne.consolidation import CONSOLIDATE_EVIDENCE_JOB
     from mnemosyne.jobs import PROJECTION_RECOMPUTE_JOB
 
-    bundle = _load_consolidation_ops_bundle(args)
-    findings: list[dict[str, str]] = []
-    checks: list[dict[str, Any]] = []
+    bundle = _load_ops_bundle(args, "consolidation ops")
+    ops = _OpsChecks(bundle, "consolidation ops")
 
-    validation_scope = bundle.get("validation_scope")
-    if not isinstance(validation_scope, Mapping):
-        findings.append(
-            _consolidation_finding(
-                "validation_scope_missing",
-                "consolidation ops bundle requires validation_scope section",
-            )
-        )
-        validation_scope = {}
-    validation_scope_ok = (
-        validation_scope.get("production_validated") is True
-        and validation_scope.get("target_environment") == "production"
-        and validation_scope.get("operator_asserted") is True
-        and bool(validation_scope.get("run_id"))
-        and bool(validation_scope.get("started_at"))
-        and bool(validation_scope.get("completed_at"))
-    )
-    if validation_scope.get("production_validated") is not True:
-        findings.append(
-            _consolidation_finding(
-                "production_validation_missing",
-                "consolidation ops bundle must be production validated",
-            )
-        )
-    if validation_scope.get("target_environment") != "production":
-        findings.append(
-            _consolidation_finding(
-                "target_environment_not_production",
-                "consolidation ops target environment must be production",
-            )
-        )
-    if validation_scope.get("operator_asserted") is not True:
-        findings.append(
-            _consolidation_finding(
-                "operator_assertion_missing",
-                "operator production assertion is required",
-            )
-        )
-    for field in ("run_id", "started_at", "completed_at"):
-        if not validation_scope.get(field):
-            findings.append(
-                _consolidation_finding(
-                    "validation_scope_field_missing",
-                    f"validation_scope.{field} is required",
-                )
-            )
-    checks.append(
-        {
-            "name": "validation_scope",
-            "ok": validation_scope_ok,
-            "production_validated": validation_scope.get("production_validated") is True,
-            "target_environment": validation_scope.get("target_environment"),
-            "operator_asserted": validation_scope.get("operator_asserted") is True,
-        }
-    )
+    validation_scope = ops.validation_scope()
 
-    worker = bundle.get("worker") or bundle.get("worker_run")
-    if not isinstance(worker, Mapping):
-        findings.append(_consolidation_finding("worker_missing", "consolidation ops bundle requires worker section"))
-        worker = {}
+    worker = ops.section("worker", "worker_missing", fallback="worker_run")
     worker_summary = worker.get("summary") if isinstance(worker.get("summary"), Mapping) else {}
     worker_queue = worker.get("queue") if isinstance(worker.get("queue"), Mapping) else {}
     worker_backend = str(worker.get("backend") or worker.get("queue_backend") or worker_queue.get("backend") or "").strip().lower()
-    worker_cycles = _consolidation_ops_int(
-        worker.get("cycles", worker_summary.get("cycles")),
-        default=0,
-        code="worker_cycles_invalid",
-        message="worker cycles must be numeric",
-        findings=findings,
+    worker_cycles = ops.count(
+        worker.get('cycles', worker_summary.get('cycles')), "worker cycles", "worker_cycles_invalid",
     )
-    processed_jobs = _consolidation_ops_int(
-        worker.get("processed_jobs", worker.get("processed", worker_summary.get("processed"))),
-        default=0,
-        code="worker_processed_invalid",
-        message="worker processed_jobs must be numeric",
-        findings=findings,
+    processed_jobs = ops.count(
+        worker.get('processed_jobs', worker.get('processed', worker_summary.get('processed'))),
+        "worker processed_jobs", "worker_processed_invalid",
     )
-    dead_jobs = _consolidation_ops_int(
-        worker.get("dead_jobs", worker_queue.get("dead", worker_summary.get("dead_jobs", 0))),
-        default=0,
-        code="worker_dead_jobs_invalid",
-        message="worker dead_jobs must be numeric",
-        findings=findings,
+    dead_jobs = ops.count(
+        worker.get('dead_jobs', worker_queue.get('dead', worker_summary.get('dead_jobs', 0))), "worker dead_jobs",
+        "worker_dead_jobs_invalid",
     )
     jobs_raw = worker.get("jobs") if isinstance(worker.get("jobs"), list) else []
     processed_kinds = set(_consolidation_hash_list(worker.get("processed_kinds")))
@@ -7187,112 +5446,53 @@ def cmd_consolidation_ops_check(args: argparse.Namespace) -> None:
         and (worker.get("heartbeat_verified") is True or heartbeat.get("ok") is True)
     )
     if worker.get("ok") is not True:
-        findings.append(_consolidation_finding("worker_not_ok", "worker evidence must be ok"))
+        ops.fail("worker_not_ok", "worker evidence must be ok")
     if worker_backend not in {"postgres", "postgresql"}:
-        findings.append(_consolidation_finding("worker_backend_not_postgres", "consolidation worker queue backend must be postgres"))
+        ops.fail("worker_backend_not_postgres", "consolidation worker queue backend must be postgres")
     for kind in missing_worker_kinds:
-        findings.append(_consolidation_finding("worker_job_kind_missing", f"worker must process {kind} jobs"))
+        ops.fail("worker_job_kind_missing", f"worker must process {kind} jobs")
     if worker_cycles < args.min_worker_cycles:
-        findings.append(_consolidation_finding("worker_cycles_too_low", "worker cycles are below threshold"))
+        ops.fail("worker_cycles_too_low", "worker cycles are below threshold")
     if processed_jobs < args.min_processed_jobs:
-        findings.append(_consolidation_finding("worker_processed_too_low", "worker processed job count is below threshold"))
+        ops.fail("worker_processed_too_low", "worker processed job count is below threshold")
     if dead_jobs > args.max_dead_jobs:
-        findings.append(_consolidation_finding("worker_dead_jobs_present", "worker evidence contains dead jobs"))
+        ops.fail("worker_dead_jobs_present", "worker evidence contains dead jobs")
     if worker.get("fail_on_dead") is not True:
-        findings.append(_consolidation_finding("worker_fail_on_dead_missing", "worker must run with fail_on_dead=true"))
+        ops.fail("worker_fail_on_dead_missing", "worker must run with fail_on_dead=true")
     if worker.get("supervised") is not True:
-        findings.append(_consolidation_finding("worker_supervision_missing", "worker supervision proof is required"))
+        ops.fail("worker_supervision_missing", "worker supervision proof is required")
     if not worker.get("tenant_hash"):
-        findings.append(_consolidation_finding("worker_tenant_hash_missing", "worker tenant identity must be hashed"))
+        ops.fail("worker_tenant_hash_missing", "worker tenant identity must be hashed")
     if worker.get("heartbeat_verified") is not True and heartbeat.get("ok") is not True:
-        findings.append(_consolidation_finding("worker_heartbeat_missing", "worker heartbeat evidence is required"))
-    checks.append(
-        {
-            "name": "worker",
-            "ok": worker_ok,
-            "backend": worker_backend,
-            "cycles": worker_cycles,
-            "processed_jobs": processed_jobs,
-            "dead_jobs": dead_jobs,
-            "processed_kinds": sorted(processed_kinds),
-            "missing_kinds": missing_worker_kinds,
-            "tenant_hash_present": bool(worker.get("tenant_hash")),
-        }
+        ops.fail("worker_heartbeat_missing", "worker heartbeat evidence is required")
+    ops.record(
+        "worker", worker_ok,
+        backend=worker_backend,
+        cycles=worker_cycles,
+        processed_jobs=processed_jobs,
+        dead_jobs=dead_jobs,
+        processed_kinds=sorted(processed_kinds),
+        missing_kinds=missing_worker_kinds,
+        tenant_hash_present=bool(worker.get("tenant_hash")),
     )
 
-    provider_check = bundle.get("provider_check")
-    if not isinstance(provider_check, Mapping):
-        findings.append(
-            _consolidation_finding(
-                "provider_check_missing",
-                "consolidation ops bundle requires provider_check section",
-            )
-        )
-        provider_check = {}
-    provider_manifest = provider_check.get("manifest") if isinstance(provider_check.get("manifest"), Mapping) else {}
-    provider_checks = provider_check.get("checks") if isinstance(provider_check.get("checks"), Mapping) else {}
     required_provider_checks = sorted(
-        set(args.require_provider_check or ["candidate_extractor", "embedding", "entity_resolver", "summarizer"])
+        set(args.require_provider_check or ("candidate_extractor", "embedding", "entity_resolver", "summarizer"))
     )
-    provider_rows: list[dict[str, Any]] = []
-    if provider_check.get("ok") is not True:
-        findings.append(_consolidation_finding("provider_check_not_ok", "provider_check evidence must be ok"))
-    if provider_manifest.get("forbid_local") is not True:
-        findings.append(
-            _consolidation_finding(
-                "provider_manifest_forbid_local_missing",
-                "provider_check manifest must set forbid_local=true",
-            )
-        )
-    for check_name in required_provider_checks:
-        raw_check = provider_checks.get(check_name)
-        present = isinstance(raw_check, Mapping)
-        provider = raw_check.get("provider") if present else None
-        local_provider = _consolidation_provider_local(provider) if present else True
-        check_ok = present and raw_check.get("ok") is True and not local_provider
-        if not present:
-            findings.append(_consolidation_finding("provider_check_required_missing", f"provider_check missing {check_name}"))
-        elif raw_check.get("ok") is not True:
-            findings.append(_consolidation_finding("provider_check_required_failed", f"provider_check {check_name} did not pass"))
-        elif local_provider:
-            findings.append(_consolidation_finding("provider_check_local_provider", f"provider_check {check_name} uses a local provider"))
-        provider_rows.append(
-            {
-                "check": check_name,
-                "present": present,
-                "ok": check_ok,
-                "provider": provider,
-                "local_provider": local_provider,
-            }
-        )
-    provider_ok = provider_check.get("ok") is True and provider_manifest.get("forbid_local") is True and all(
-        row["ok"] for row in provider_rows
-    )
-    checks.append(
-        {
-            "name": "provider_check",
-            "ok": provider_ok,
-            "forbid_local": provider_manifest.get("forbid_local") is True,
-            "required_checks": required_provider_checks,
-            "checks": provider_rows,
-        }
-    )
+    provider_rows = ops.providers(required_provider_checks, _consolidation_provider_local)
 
-    hosted = bundle.get("hosted_providers") or bundle.get("hosted_llm")
-    if not isinstance(hosted, Mapping):
-        findings.append(_consolidation_finding("hosted_providers_missing", "consolidation ops bundle requires hosted_providers section"))
-        hosted = {}
+    hosted = ops.section("hosted_providers", "hosted_providers_missing", fallback="hosted_llm")
     manifest = hosted.get("manifest") if isinstance(hosted.get("manifest"), Mapping) else {}
     role_source = args.require_hosted_role or manifest.get("required_roles") or ["candidate_extractor", "entity_resolver", "summarizer"]
     if not isinstance(role_source, list) or not all(isinstance(item, str) and item for item in role_source):
-        findings.append(_consolidation_finding("hosted_roles_invalid", "hosted required roles must be strings"))
+        ops.fail("hosted_roles_invalid", "hosted required roles must be strings")
         required_roles = ["candidate_extractor", "entity_resolver", "summarizer"]
     else:
         required_roles = sorted(set(role_source))
     hosted_rows = _consolidation_hosted_check_rows(hosted.get("checks"))
     hosted_role_rows: list[dict[str, Any]] = []
     if manifest.get("forbid_local") is not True:
-        findings.append(_consolidation_finding("hosted_manifest_forbid_local_missing", "hosted provider manifest must set forbid_local=true"))
+        ops.fail("hosted_manifest_forbid_local_missing", "hosted provider manifest must set forbid_local=true")
     for role in required_roles:
         role_checks = [item for item in hosted_rows if item.get("role") == role]
         role_ok = False
@@ -7322,29 +5522,21 @@ def cmd_consolidation_ops_check(args: argparse.Namespace) -> None:
                 }
             )
         if not role_checks:
-            findings.append(_consolidation_finding("hosted_role_missing", f"hosted role {role} is missing"))
+            ops.fail("hosted_role_missing", f"hosted role {role} is missing")
         elif not role_ok:
-            findings.append(_consolidation_finding("hosted_role_failed", f"hosted role {role} did not pass production checks"))
+            ops.fail("hosted_role_failed", f"hosted role {role} did not pass production checks")
     hosted_ok = bool(hosted_rows) and manifest.get("forbid_local") is True and all(
         any(row["role"] == role and row["ok"] for row in hosted_role_rows) for role in required_roles
     )
-    checks.append(
-        {
-            "name": "hosted_providers",
-            "ok": hosted_ok,
-            "forbid_local": manifest.get("forbid_local") is True,
-            "required_roles": required_roles,
-            "provider_count": len(hosted_rows),
-            "roles": hosted_role_rows,
-        }
+    ops.record(
+        "hosted_providers", hosted_ok,
+        forbid_local=manifest.get("forbid_local") is True,
+        required_roles=required_roles,
+        provider_count=len(hosted_rows),
+        roles=hosted_role_rows,
     )
 
-    projection = bundle.get("projection_recompute")
-    if not isinstance(projection, Mapping):
-        findings.append(
-            _consolidation_finding("projection_recompute_missing", "consolidation ops bundle requires projection_recompute section")
-        )
-        projection = {}
+    projection = ops.section("projection_recompute", "projection_recompute_missing")
     projection_details = _consolidation_projection_details(projection)
     projection_backend = str(projection.get("backend") or projection.get("queue_backend") or "").strip().lower()
     projection_status = str(
@@ -7355,20 +5547,15 @@ def cmd_consolidation_ops_check(args: argparse.Namespace) -> None:
     changed_hashes = _consolidation_hash_list(
         projection.get("changed_evidence_cid_hashes") or projection_details.get("changed_evidence_cid_hashes")
     )
-    changed_count = _consolidation_ops_int(
-        projection.get("changed_evidence_count", projection_details.get("changed_evidence_count", len(changed_hashes))),
-        default=len(changed_hashes),
-        code="projection_changed_count_invalid",
-        message="projection changed evidence count must be numeric",
-        findings=findings,
+    changed_count = ops.count(
+        projection.get('changed_evidence_count', projection_details.get('changed_evidence_count', len(changed_hashes))),
+        "projection changed evidence count", "projection_changed_count_invalid", default=len(changed_hashes),
     )
     affected_counts = projection.get("affected_projection_counts") or projection_details.get("affected_projection_counts")
     if not isinstance(affected_counts, Mapping):
         affected_counts = {}
-        findings.append(
-            _consolidation_finding("projection_affected_counts_missing", "projection recompute affected_projection_counts are required")
-        )
-    queued_consolidation_jobs = _consolidation_ops_int(
+        ops.fail("projection_affected_counts_missing", "projection recompute affected_projection_counts are required")
+    queued_consolidation_jobs = ops.count(
         projection.get(
             "queued_consolidation_jobs_count",
             projection_details.get(
@@ -7378,82 +5565,59 @@ def cmd_consolidation_ops_check(args: argparse.Namespace) -> None:
                 else 0,
             ),
         ),
-        default=0,
-        code="projection_queued_count_invalid",
-        message="projection queued consolidation job count must be numeric",
-        findings=findings,
+        "projection queued consolidation job count", "projection_queued_count_invalid",
     )
     enqueue_consolidation = projection.get("enqueue_consolidation")
     if enqueue_consolidation is None:
         payload = projection.get("payload") if isinstance(projection.get("payload"), Mapping) else {}
         enqueue_consolidation = payload.get("enqueue_consolidation")
-    projection_counts_ok = (
-        int(affected_counts.get("assertions") or 0) >= args.min_affected_assertions
-        and int(affected_counts.get("entities") or 0) >= args.min_affected_entities
-        and int(affected_counts.get("relations") or 0) >= args.min_affected_relations
+    projection_counts_ok = all(
+        ops.count(affected_counts.get(kind), f"affected {kind}", "projection_affected_count_invalid") >= minimum
+        for kind, minimum in (("assertions", args.min_affected_assertions), ("entities", args.min_affected_entities),
+                              ("relations", args.min_affected_relations))
     )
-    projection_ok = (
-        projection.get("ok", True) is True
-        and projection_backend in {"postgres", "postgresql"}
-        and projection.get("production_validated") is True
-        and projection_status == "complete"
-        and changed_count >= args.min_projection_cases
-        and bool(changed_hashes)
-        and projection_counts_ok
-        and enqueue_consolidation is True
-        and queued_consolidation_jobs >= 1
+    projection_ok = ops.verify(
+        (projection.get("ok", True) is True, "projection_recompute_not_ok", "projection recompute evidence must be ok"),
+        (projection_backend in {"postgres", "postgresql"},
+         "projection_backend_not_postgres", "projection recompute backend must be postgres"),
+        (projection.get("production_validated") is True,
+         "projection_production_validation_missing", "projection recompute must be production validated"),
+        (projection_status == "complete", "projection_job_incomplete", "projection recompute job must be complete"),
+        (changed_count >= args.min_projection_cases and changed_hashes,
+         "projection_changed_cases_too_low", "projection recompute changed evidence proof is too low"),
+        (projection_counts_ok,
+         "projection_affected_counts_too_low", "projection recompute affected projection counts are too low"),
+        (enqueue_consolidation is True and queued_consolidation_jobs >= 1,
+         "projection_consolidation_not_enqueued", "projection recompute must re-enqueue consolidation"),
     )
-    if projection.get("ok", True) is not True:
-        findings.append(_consolidation_finding("projection_recompute_not_ok", "projection recompute evidence must be ok"))
-    if projection_backend not in {"postgres", "postgresql"}:
-        findings.append(_consolidation_finding("projection_backend_not_postgres", "projection recompute backend must be postgres"))
-    if projection.get("production_validated") is not True:
-        findings.append(_consolidation_finding("projection_production_validation_missing", "projection recompute must be production validated"))
-    if projection_status != "complete":
-        findings.append(_consolidation_finding("projection_job_incomplete", "projection recompute job must be complete"))
-    if changed_count < args.min_projection_cases or not changed_hashes:
-        findings.append(_consolidation_finding("projection_changed_cases_too_low", "projection recompute changed evidence proof is too low"))
-    if not projection_counts_ok:
-        findings.append(_consolidation_finding("projection_affected_counts_too_low", "projection recompute affected projection counts are too low"))
-    if enqueue_consolidation is not True or queued_consolidation_jobs < 1:
-        findings.append(_consolidation_finding("projection_consolidation_not_enqueued", "projection recompute must re-enqueue consolidation"))
-    checks.append(
-        {
-            "name": "projection_recompute",
-            "ok": projection_ok,
-            "backend": projection_backend,
-            "status": projection_status,
-            "changed_evidence_count": changed_count,
-            "changed_hash_count": len(changed_hashes),
-            "affected_projection_counts": dict(affected_counts),
-            "queued_consolidation_jobs_count": queued_consolidation_jobs,
-        }
+    ops.record(
+        "projection_recompute", projection_ok,
+        backend=projection_backend,
+        status=projection_status,
+        changed_evidence_count=changed_count,
+        changed_hash_count=len(changed_hashes),
+        affected_projection_counts=dict(affected_counts),
+        queued_consolidation_jobs_count=queued_consolidation_jobs,
     )
 
-    suite_section = bundle.get("protected_suite") or bundle.get("gate_suite")
-    if not isinstance(suite_section, Mapping):
-        findings.append(_consolidation_finding("protected_suite_missing", "consolidation ops bundle requires protected_suite section"))
-        suite_section = {}
+    suite_section = ops.section("protected_suite", "protected_suite_missing", fallback="gate_suite")
     suite = suite_section.get("suite") if isinstance(suite_section.get("suite"), Mapping) else suite_section
     case_hashes = _consolidation_hash_list(suite.get("case_hashes"))
     protected_hashes = _consolidation_hash_list(suite.get("protected_case_hashes"))
-    suite_case_count = _consolidation_ops_int(
-        suite.get("case_count", len(case_hashes)),
-        default=len(case_hashes),
-        code="protected_suite_case_count_invalid",
-        message="protected suite case_count must be numeric",
-        findings=findings,
+    suite_case_count = ops.count(
+        suite.get('case_count', len(case_hashes)), "protected suite case_count",
+        "protected_suite_case_count_invalid", default=len(case_hashes),
     )
-    protected_count = _consolidation_ops_int(
-        suite.get("protected_case_count", len(protected_hashes)),
-        default=len(protected_hashes),
-        code="protected_suite_protected_count_invalid",
-        message="protected suite protected_case_count must be numeric",
-        findings=findings,
+    protected_count = ops.count(
+        suite.get('protected_case_count', len(protected_hashes)), "protected suite protected_case_count",
+        "protected_suite_protected_count_invalid", default=len(protected_hashes),
     )
     tier_counts = suite.get("tier_counts") if isinstance(suite.get("tier_counts"), Mapping) else {}
     required_tiers = sorted(set(args.require_tier or ["archive", "core", "smoke"]))
-    missing_tiers = [tier for tier in required_tiers if int(tier_counts.get(tier) or 0) <= 0]
+    missing_tiers = [
+        tier for tier in required_tiers
+        if ops.count(tier_counts.get(tier), f"protected suite tier {tier}", "protected_suite_tier_invalid") <= 0
+    ]
     source = str(suite.get("source") or "").strip().lower()
     suite_source_ok = bool(source) and source not in {"synthetic", "mock", "test", "generated"}
     suite_counts_match = (not case_hashes or len(case_hashes) == suite_case_count) and (
@@ -7468,88 +5632,54 @@ def cmd_consolidation_ops_check(args: argparse.Namespace) -> None:
         and suite_counts_match
     )
     if suite_case_count < args.min_gate_cases:
-        findings.append(_consolidation_finding("protected_suite_case_count_too_low", "protected suite case count is too low"))
+        ops.fail("protected_suite_case_count_too_low", "protected suite case count is too low")
     if protected_count < args.min_protected:
-        findings.append(_consolidation_finding("protected_suite_protected_count_too_low", "protected suite protected count is too low"))
+        ops.fail("protected_suite_protected_count_too_low", "protected suite protected count is too low")
     for tier in missing_tiers:
-        findings.append(_consolidation_finding("protected_suite_tier_missing", f"protected suite missing required tier {tier}"))
+        ops.fail("protected_suite_tier_missing", f"protected suite missing required tier {tier}")
     if not suite_source_ok:
-        findings.append(_consolidation_finding("protected_suite_source_synthetic", "protected suite source must be non-synthetic"))
+        ops.fail("protected_suite_source_synthetic", "protected suite source must be non-synthetic")
     if not suite.get("fingerprint"):
-        findings.append(_consolidation_finding("protected_suite_fingerprint_missing", "protected suite fingerprint is required"))
+        ops.fail("protected_suite_fingerprint_missing", "protected suite fingerprint is required")
     if not suite_counts_match:
-        findings.append(_consolidation_finding("protected_suite_case_hash_mismatch", "protected suite hash counts must match declared counts"))
-    checks.append(
-        {
-            "name": "protected_suite",
-            "ok": suite_ok,
-            "case_count": suite_case_count,
-            "protected_case_count": protected_count,
-            "source": source,
-            "missing_tiers": missing_tiers,
-            "fingerprint_present": bool(suite.get("fingerprint")),
-        }
+        ops.fail("protected_suite_case_hash_mismatch", "protected suite hash counts must match declared counts")
+    ops.record(
+        "protected_suite", suite_ok,
+        case_count=suite_case_count,
+        protected_case_count=protected_count,
+        source=source,
+        missing_tiers=missing_tiers,
+        fingerprint_present=bool(suite.get("fingerprint")),
     )
 
-    embedding = bundle.get("embedding")
-    if not isinstance(embedding, Mapping):
-        findings.append(_consolidation_finding("embedding_missing", "consolidation ops bundle requires embedding section"))
-        embedding = {}
+    embedding = ops.section("embedding", "embedding_missing")
     embedding_provider = embedding.get("provider") or embedding.get("provider_kind")
     embedding_local = _consolidation_provider_local(embedding_provider)
-    dimensions = _consolidation_ops_int(
-        embedding.get("dimensions"),
-        default=0,
-        code="embedding_dimensions_invalid",
-        message="embedding dimensions must be numeric",
-        findings=findings,
-    )
+    dimensions = ops.count(embedding.get('dimensions'), "embedding dimensions", "embedding_dimensions_invalid")
     embedded_hashes = _consolidation_hash_list(embedding.get("cid_hashes") or embedding.get("embedded_cid_hashes"))
-    embedded_count = _consolidation_ops_int(
-        embedding.get("embedded_cid_hash_count", len(embedded_hashes)),
-        default=len(embedded_hashes),
-        code="embedding_count_invalid",
-        message="embedded CID hash count must be numeric",
-        findings=findings,
+    embedded_count = ops.count(
+        embedding.get('embedded_cid_hash_count', len(embedded_hashes)), "embedded CID hash count",
+        "embedding_count_invalid", default=len(embedded_hashes),
     )
-    embedding_ok = (
-        embedding.get("ok") is True
-        and not embedding_local
-        and dimensions >= args.min_embedding_dimensions
-        and embedded_count >= args.min_embedding_cids
-        and bool(embedding.get("model"))
+    embedding_ok = ops.verify(
+        (embedding.get("ok") is True, "embedding_not_ok", "embedding evidence must be ok"),
+        (not embedding_local, "embedding_provider_local", "embedding provider must be hosted or external"),
+        (dimensions >= args.min_embedding_dimensions,
+         "embedding_dimensions_too_low", "embedding dimensions are below threshold"),
+        (embedded_count >= args.min_embedding_cids,
+         "embedding_count_too_low", "embedded CID hash count is below threshold"),
+        (embedding.get("model"), "embedding_model_missing", "embedding model identifier is required"),
     )
-    if embedding.get("ok") is not True:
-        findings.append(_consolidation_finding("embedding_not_ok", "embedding evidence must be ok"))
-    if embedding_local:
-        findings.append(_consolidation_finding("embedding_provider_local", "embedding provider must be hosted or external"))
-    if dimensions < args.min_embedding_dimensions:
-        findings.append(_consolidation_finding("embedding_dimensions_too_low", "embedding dimensions are below threshold"))
-    if embedded_count < args.min_embedding_cids:
-        findings.append(_consolidation_finding("embedding_count_too_low", "embedded CID hash count is below threshold"))
-    if not embedding.get("model"):
-        findings.append(_consolidation_finding("embedding_model_missing", "embedding model identifier is required"))
-    checks.append(
-        {
-            "name": "embedding",
-            "ok": embedding_ok,
-            "provider": embedding_provider,
-            "provider_local": embedding_local,
-            "dimensions": dimensions,
-            "embedded_cid_hash_count": embedded_count,
-            "model_present": bool(embedding.get("model")),
-        }
+    ops.record(
+        "embedding", embedding_ok,
+        provider=embedding_provider,
+        provider_local=embedding_local,
+        dimensions=dimensions,
+        embedded_cid_hash_count=embedded_count,
+        model_present=bool(embedding.get("model")),
     )
 
-    consolidation_run = bundle.get("consolidation_run")
-    if not isinstance(consolidation_run, Mapping):
-        findings.append(
-            _consolidation_finding(
-                "consolidation_run_missing",
-                "consolidation ops bundle requires consolidation_run section",
-            )
-        )
-        consolidation_run = {}
+    consolidation_run = ops.section("consolidation_run", "consolidation_run_missing")
     role_pipeline = consolidation_run.get("role_pipeline") if isinstance(consolidation_run.get("role_pipeline"), Mapping) else {}
     pass_results_raw = consolidation_run.get("pass_results")
     pass_results = [item for item in pass_results_raw if isinstance(item, Mapping)] if isinstance(pass_results_raw, list) else []
@@ -7567,26 +5697,23 @@ def cmd_consolidation_ops_check(args: argparse.Namespace) -> None:
         if isinstance(consolidation_run.get("candidate_results"), Mapping)
         else {}
     )
-    promoted_candidates = _consolidation_ops_int(
-        candidate_results.get("promoted", consolidation_run.get("promoted_candidate_count")),
-        default=0,
-        code="consolidation_promoted_invalid",
-        message="consolidation promoted candidate count must be numeric",
-        findings=findings,
+    promoted_candidates = ops.count(
+        candidate_results.get('promoted', consolidation_run.get('promoted_candidate_count')),
+        "consolidation promoted candidate count", "consolidation_promoted_invalid",
     )
-    evaluated_candidates = _consolidation_ops_int(
-        candidate_results.get("evaluated", consolidation_run.get("evaluated_candidate_count")),
-        default=0,
-        code="consolidation_evaluated_invalid",
-        message="consolidation evaluated candidate count must be numeric",
-        findings=findings,
+    evaluated_candidates = ops.count(
+        candidate_results.get('evaluated', consolidation_run.get('evaluated_candidate_count')),
+        "consolidation evaluated candidate count", "consolidation_evaluated_invalid",
     )
     consolidation_hashes = _consolidation_hash_list(consolidation_run.get("source_evidence_cid_hashes"))
-    role_pipeline_ok = (
-        consolidation_run.get("ok") is True
-        and role_pipeline.get("owner_role") == "consolidator"
-        and role_pipeline.get("write_authorized") is True
-        and role_pipeline.get("candidate_extractor") == "hosted_http"
+    role_pipeline_ok = ops.verify(
+        (consolidation_run.get("ok") is True, "consolidation_run_not_ok", "consolidation run evidence must be ok"),
+        (role_pipeline.get("owner_role") == "consolidator",
+         "role_pipeline_owner_invalid", "role pipeline owner_role must be consolidator"),
+        (role_pipeline.get("write_authorized") is True,
+         "role_pipeline_write_not_authorized", "role pipeline must prove write authorization"),
+    ) and (
+        role_pipeline.get("candidate_extractor") == "hosted_http"
         and role_pipeline.get("entity_resolver") == "hosted_http"
         and role_pipeline.get("summarizer") == "hosted_http"
         and bool(consolidation_run.get("tenant_hash"))
@@ -7596,221 +5723,137 @@ def cmd_consolidation_ops_check(args: argparse.Namespace) -> None:
         and evaluated_candidates >= args.min_evaluated_candidates
         and promoted_candidates >= args.min_promoted_candidates
     )
-    if consolidation_run.get("ok") is not True:
-        findings.append(_consolidation_finding("consolidation_run_not_ok", "consolidation run evidence must be ok"))
-    if role_pipeline.get("owner_role") != "consolidator":
-        findings.append(_consolidation_finding("role_pipeline_owner_invalid", "role pipeline owner_role must be consolidator"))
-    if role_pipeline.get("write_authorized") is not True:
-        findings.append(_consolidation_finding("role_pipeline_write_not_authorized", "role pipeline must prove write authorization"))
     for role in ("candidate_extractor", "entity_resolver", "summarizer"):
         if role_pipeline.get(role) != "hosted_http":
-            findings.append(_consolidation_finding("role_pipeline_not_hosted", f"role pipeline {role} must use hosted_http"))
+            ops.fail("role_pipeline_not_hosted", f"role pipeline {role} must use hosted_http")
     for name in missing_passes:
-        findings.append(_consolidation_finding("consolidation_pass_missing", f"consolidation pass {name} is missing"))
+        ops.fail("consolidation_pass_missing", f"consolidation pass {name} is missing")
     for name in incomplete_passes:
-        findings.append(_consolidation_finding("consolidation_pass_incomplete", f"consolidation pass {name} is incomplete"))
+        ops.fail("consolidation_pass_incomplete", f"consolidation pass {name} is incomplete")
     if not consolidation_run.get("tenant_hash"):
-        findings.append(_consolidation_finding("consolidation_tenant_hash_missing", "consolidation tenant identity must be hashed"))
+        ops.fail("consolidation_tenant_hash_missing", "consolidation tenant identity must be hashed")
     if not consolidation_hashes:
-        findings.append(
-            _consolidation_finding(
-                "consolidation_source_hashes_missing",
-                "consolidation source evidence CID hashes are required",
-            )
-        )
+        ops.fail("consolidation_source_hashes_missing", "consolidation source evidence CID hashes are required")
     if evaluated_candidates < args.min_evaluated_candidates:
-        findings.append(_consolidation_finding("consolidation_evaluated_too_low", "evaluated candidate count is too low"))
+        ops.fail("consolidation_evaluated_too_low", "evaluated candidate count is too low")
     if promoted_candidates < args.min_promoted_candidates:
-        findings.append(_consolidation_finding("consolidation_promoted_too_low", "promoted candidate count is too low"))
-    checks.append(
-        {
-            "name": "consolidation_run",
-            "ok": role_pipeline_ok,
-            "owner_role": role_pipeline.get("owner_role"),
-            "write_authorized": role_pipeline.get("write_authorized") is True,
-            "required_passes": required_passes,
-            "missing_passes": missing_passes,
-            "incomplete_passes": incomplete_passes,
-            "source_hash_count": len(consolidation_hashes),
-            "evaluated_candidates": evaluated_candidates,
-            "promoted_candidates": promoted_candidates,
-        }
+        ops.fail("consolidation_promoted_too_low", "promoted candidate count is too low")
+    ops.record(
+        "consolidation_run", role_pipeline_ok,
+        owner_role=role_pipeline.get("owner_role"),
+        write_authorized=role_pipeline.get("write_authorized") is True,
+        required_passes=required_passes,
+        missing_passes=missing_passes,
+        incomplete_passes=incomplete_passes,
+        source_hash_count=len(consolidation_hashes),
+        evaluated_candidates=evaluated_candidates,
+        promoted_candidates=promoted_candidates,
     )
 
-    calibration = bundle.get("calibration")
-    if not isinstance(calibration, Mapping):
-        findings.append(_consolidation_finding("calibration_missing", "consolidation ops bundle requires calibration section"))
-        calibration = {}
-    calibration_examples = _consolidation_ops_int(
-        calibration.get("example_count"),
-        default=0,
-        code="calibration_examples_invalid",
-        message="calibration example count must be numeric",
-        findings=findings,
+    calibration = ops.section("calibration", "calibration_missing")
+    calibration_examples = ops.count(
+        calibration.get('example_count'), "calibration example count", "calibration_examples_invalid",
     )
-    calibration_correct = _consolidation_ops_int(
-        calibration.get("correct_count"),
-        default=0,
-        code="calibration_correct_invalid",
-        message="calibration correct count must be numeric",
-        findings=findings,
+    calibration_correct = ops.count(
+        calibration.get('correct_count'), "calibration correct count", "calibration_correct_invalid",
     )
-    calibration_incorrect = _consolidation_ops_int(
-        calibration.get("incorrect_count"),
-        default=0,
-        code="calibration_incorrect_invalid",
-        message="calibration incorrect count must be numeric",
-        findings=findings,
+    calibration_incorrect = ops.count(
+        calibration.get('incorrect_count'), "calibration incorrect count", "calibration_incorrect_invalid",
     )
-    try:
-        correct_coverage = float(calibration.get("correct_coverage", calibration.get("empirical_coverage", 0.0)))
-    except (TypeError, ValueError):
-        correct_coverage = 0.0
-        findings.append(_consolidation_finding("calibration_coverage_invalid", "calibration coverage must be numeric"))
-    try:
-        false_accept_rate = float(calibration.get("false_accept_rate", 1.0))
-    except (TypeError, ValueError):
-        false_accept_rate = 1.0
-        findings.append(_consolidation_finding("calibration_false_accept_invalid", "calibration false accept rate must be numeric"))
+    correct_coverage = ops.number(
+        calibration.get("correct_coverage", calibration.get("empirical_coverage")), "calibration coverage",
+        "calibration_coverage_invalid", fraction=True, required=True,
+    )
+    false_accept_rate = ops.number(
+        calibration.get("false_accept_rate"), "calibration false accept rate", "calibration_false_accept_invalid",
+        default=1.0, fraction=True, required=True,
+    )
     dataset_fingerprint = str(calibration.get("dataset_fingerprint") or "")
-    calibration_ok = (
-        calibration.get("ok") is True
-        and calibration.get("applied") is True
-        and "sha256:" in dataset_fingerprint.lower()
-        and calibration.get("threshold") is not None
-        and calibration_examples >= args.min_calibration_examples
-        and calibration_correct >= args.min_calibration_correct
-        and calibration_incorrect >= args.min_calibration_incorrect
-        and correct_coverage >= args.min_calibration_coverage
-        and false_accept_rate <= args.max_calibration_false_accept_rate
+    calibration_ok = ops.verify(
+        (calibration.get("ok") is True, "calibration_not_ok", "calibration evidence must be ok"),
+        (calibration.get("applied") is True, "calibration_not_applied", "calibration must be applied"),
+        ("sha256:" in dataset_fingerprint.lower(),
+         "calibration_fingerprint_missing", "calibration dataset fingerprint is required"),
+        (calibration.get("threshold") is not None, "calibration_threshold_missing", "calibration threshold is required"),
+        (calibration_examples >= args.min_calibration_examples,
+         "calibration_examples_too_low", "calibration examples are below threshold"),
+        (calibration_correct >= args.min_calibration_correct,
+         "calibration_correct_too_low", "calibration correct examples are below threshold"),
+        (calibration_incorrect >= args.min_calibration_incorrect,
+         "calibration_incorrect_too_low", "calibration incorrect examples are below threshold"),
+        (correct_coverage >= args.min_calibration_coverage,
+         "calibration_coverage_too_low", "calibration coverage is below threshold"),
+        (false_accept_rate <= args.max_calibration_false_accept_rate,
+         "calibration_false_accept_too_high", "calibration false accept rate exceeds threshold"),
     )
-    if calibration.get("ok") is not True:
-        findings.append(_consolidation_finding("calibration_not_ok", "calibration evidence must be ok"))
-    if calibration.get("applied") is not True:
-        findings.append(_consolidation_finding("calibration_not_applied", "calibration must be applied"))
-    if "sha256:" not in dataset_fingerprint.lower():
-        findings.append(_consolidation_finding("calibration_fingerprint_missing", "calibration dataset fingerprint is required"))
-    if calibration.get("threshold") is None:
-        findings.append(_consolidation_finding("calibration_threshold_missing", "calibration threshold is required"))
-    if calibration_examples < args.min_calibration_examples:
-        findings.append(_consolidation_finding("calibration_examples_too_low", "calibration examples are below threshold"))
-    if calibration_correct < args.min_calibration_correct:
-        findings.append(_consolidation_finding("calibration_correct_too_low", "calibration correct examples are below threshold"))
-    if calibration_incorrect < args.min_calibration_incorrect:
-        findings.append(_consolidation_finding("calibration_incorrect_too_low", "calibration incorrect examples are below threshold"))
-    if correct_coverage < args.min_calibration_coverage:
-        findings.append(_consolidation_finding("calibration_coverage_too_low", "calibration coverage is below threshold"))
-    if false_accept_rate > args.max_calibration_false_accept_rate:
-        findings.append(_consolidation_finding("calibration_false_accept_too_high", "calibration false accept rate exceeds threshold"))
-    checks.append(
-        {
-            "name": "calibration",
-            "ok": calibration_ok,
-            "example_count": calibration_examples,
-            "correct_count": calibration_correct,
-            "incorrect_count": calibration_incorrect,
-            "correct_coverage": correct_coverage,
-            "false_accept_rate": false_accept_rate,
-            "dataset_fingerprint_present": "sha256:" in dataset_fingerprint.lower(),
-        }
+    ops.record(
+        "calibration", calibration_ok,
+        example_count=calibration_examples,
+        correct_count=calibration_correct,
+        incorrect_count=calibration_incorrect,
+        correct_coverage=correct_coverage,
+        false_accept_rate=false_accept_rate,
+        dataset_fingerprint_present="sha256:" in dataset_fingerprint.lower(),
     )
 
-    lifecycle = bundle.get("lifecycle")
-    if not isinstance(lifecycle, Mapping):
-        findings.append(_consolidation_finding("lifecycle_missing", "consolidation ops bundle requires lifecycle section"))
-        lifecycle = {}
-    lifecycle_evaluated = _consolidation_ops_int(
-        lifecycle.get("evaluated"),
-        default=0,
-        code="lifecycle_evaluated_invalid",
-        message="lifecycle evaluated count must be numeric",
-        findings=findings,
+    lifecycle = ops.section("lifecycle", "lifecycle_missing")
+    lifecycle_evaluated = ops.count(
+        lifecycle.get('evaluated'), "lifecycle evaluated count", "lifecycle_evaluated_invalid",
     )
     failed_hashes = _consolidation_hash_list(lifecycle.get("failed_cid_hashes") or lifecycle.get("failed_cids"))
-    lifecycle_ok = (
-        lifecycle.get("status") == "complete"
-        and lifecycle_evaluated >= args.min_lifecycle_evaluated
-        and "demoted" in lifecycle
-        and "rehearsed" in lifecycle
-        and not failed_hashes
+    lifecycle_ok = ops.verify(
+        (lifecycle.get("status") == "complete", "lifecycle_not_complete", "lifecycle status must be complete"),
+        (lifecycle_evaluated >= args.min_lifecycle_evaluated,
+         "lifecycle_evaluated_too_low", "lifecycle evaluated count is too low"),
+        *((field in lifecycle, "lifecycle_count_missing",
+           f"lifecycle {field} count is required")
+          for field in ("demoted", "rehearsed",)),
+        (not failed_hashes, "lifecycle_failed_cids_present", "lifecycle must not report failed CIDs"),
     )
-    if lifecycle.get("status") != "complete":
-        findings.append(_consolidation_finding("lifecycle_not_complete", "lifecycle status must be complete"))
-    if lifecycle_evaluated < args.min_lifecycle_evaluated:
-        findings.append(_consolidation_finding("lifecycle_evaluated_too_low", "lifecycle evaluated count is too low"))
-    for field in ("demoted", "rehearsed"):
-        if field not in lifecycle:
-            findings.append(_consolidation_finding("lifecycle_count_missing", f"lifecycle {field} count is required"))
-    if failed_hashes:
-        findings.append(_consolidation_finding("lifecycle_failed_cids_present", "lifecycle must not report failed CIDs"))
-    checks.append(
-        {
-            "name": "lifecycle",
-            "ok": lifecycle_ok,
-            "status": lifecycle.get("status"),
-            "evaluated": lifecycle_evaluated,
-            "failed_cid_hash_count": len(failed_hashes),
-        }
+    ops.record(
+        "lifecycle", lifecycle_ok,
+        status=lifecycle.get("status"),
+        evaluated=lifecycle_evaluated,
+        failed_cid_hash_count=len(failed_hashes),
     )
 
-    ops_report = bundle.get("ops_report")
-    if not isinstance(ops_report, Mapping):
-        findings.append(_consolidation_finding("ops_report_missing", "consolidation ops bundle requires ops_report section"))
-        ops_report = {}
+    ops_report = ops.section("ops_report", "ops_report_missing")
     tripwires = ops_report.get("tripwires") if isinstance(ops_report.get("tripwires"), Mapping) else {}
     ops_queue = ops_report.get("queue") if isinstance(ops_report.get("queue"), Mapping) else {}
     ops_metrics = ops_report.get("metrics") if isinstance(ops_report.get("metrics"), Mapping) else {}
     ops_counters = ops_metrics.get("counters") if isinstance(ops_metrics.get("counters"), Mapping) else {}
-    ops_dead_jobs = _consolidation_ops_int(
-        ops_queue.get("dead", ops_report.get("dead_jobs")),
-        default=0,
-        code="ops_dead_jobs_invalid",
-        message="ops report dead job count must be numeric",
-        findings=findings,
+    ops_dead_jobs = ops.count(
+        ops_queue.get('dead', ops_report.get('dead_jobs')), "ops report dead job count", "ops_dead_jobs_invalid",
     )
     required_counters = sorted(
         set(args.require_ops_counter or ["calibration.tuned", "lifecycle.sweeps", "observability.snapshots"])
     )
     missing_counters = [name for name in required_counters if name not in ops_counters]
-    contradiction_backlog = _consolidation_ops_int(
-        ops_report.get("contradiction_backlog", 0),
-        default=0,
-        code="ops_contradiction_backlog_invalid",
-        message="ops contradiction backlog must be numeric",
-        findings=findings,
+    contradiction_backlog = ops.count(
+        ops_report.get('contradiction_backlog', 0), "ops contradiction backlog",
+        "ops_contradiction_backlog_invalid",
     )
-    ops_report_ok = (
-        ops_report.get("ok") is True
-        and tripwires.get("passed") is True
-        and ops_dead_jobs == 0
-        and not missing_counters
+    ops_report_ok = ops.verify(
+        (ops_report.get("ok") is True, "ops_report_not_ok", "ops report evidence must be ok"),
+        (tripwires.get("passed") is True, "ops_tripwires_failed", "ops report tripwires must pass"),
+        (ops_dead_jobs == 0, "ops_dead_jobs_present", "ops report must show zero dead jobs"),
+    ) and (
+        not missing_counters
         and contradiction_backlog <= args.max_contradiction_backlog
     )
-    if ops_report.get("ok") is not True:
-        findings.append(_consolidation_finding("ops_report_not_ok", "ops report evidence must be ok"))
-    if tripwires.get("passed") is not True:
-        findings.append(_consolidation_finding("ops_tripwires_failed", "ops report tripwires must pass"))
-    if ops_dead_jobs != 0:
-        findings.append(_consolidation_finding("ops_dead_jobs_present", "ops report must show zero dead jobs"))
     for name in missing_counters:
-        findings.append(_consolidation_finding("ops_counter_missing", f"ops report missing counter {name}"))
+        ops.fail("ops_counter_missing", f"ops report missing counter {name}")
     if contradiction_backlog > args.max_contradiction_backlog:
-        findings.append(_consolidation_finding("ops_contradiction_backlog_open", "ops report contradiction backlog exceeds threshold"))
-    checks.append(
-        {
-            "name": "ops_report",
-            "ok": ops_report_ok,
-            "tripwires_passed": tripwires.get("passed") is True,
-            "dead_jobs": ops_dead_jobs,
-            "missing_counters": missing_counters,
-            "contradiction_backlog": contradiction_backlog,
-        }
+        ops.fail("ops_contradiction_backlog_open", "ops report contradiction backlog exceeds threshold")
+    ops.record(
+        "ops_report", ops_report_ok,
+        tripwires_passed=tripwires.get("passed") is True,
+        dead_jobs=ops_dead_jobs,
+        missing_counters=missing_counters,
+        contradiction_backlog=contradiction_backlog,
     )
 
-    deployment = bundle.get("deployment")
-    if not isinstance(deployment, Mapping):
-        findings.append(_consolidation_finding("deployment_missing", "consolidation ops bundle requires deployment section"))
-        deployment = {}
+    deployment = ops.section("deployment", "deployment_missing")
     deployment_supervision = deployment.get("supervision") if isinstance(deployment.get("supervision"), Mapping) else {}
     required_deployment_controls = [
         "worker_run",
@@ -7837,11 +5880,7 @@ def cmd_consolidation_ops_check(args: argparse.Namespace) -> None:
     alert_route_ok = alert_route_configured and alert_route_delivery_verified
     execution_fingerprint = str(deployment.get("execution_fingerprint") or "")
     deployment_latency_raw = deployment.get("latency_ms", deployment.get("p95_latency_ms", deployment.get("max_latency_ms")))
-    try:
-        deployment_latency_ms = float(deployment_latency_raw)
-    except (TypeError, ValueError):
-        deployment_latency_ms = float("inf")
-        findings.append(_consolidation_finding("deployment_latency_invalid", "deployment latency must be numeric"))
+    deployment_latency_ms = as_float(deployment_latency_raw)
     deployment_bindings = deployment.get("bindings") if isinstance(deployment.get("bindings"), Mapping) else {}
 
     def _deployment_binding(name: str) -> Any:
@@ -7849,16 +5888,11 @@ def cmd_consolidation_ops_check(args: argparse.Namespace) -> None:
 
     def _deployment_binding_int(name: str) -> int:
         value = _deployment_binding(name)
-        code = f"deployment_{name}_invalid"
-        message = f"deployment binding {name} must be an integer"
-        if isinstance(value, bool):
-            findings.append(_consolidation_finding(code, message))
-            return -1
-        if isinstance(value, int):
+        if type(value) is int:
             return value
-        if isinstance(value, str) and value.strip().isdigit():
-            return int(value.strip())
-        findings.append(_consolidation_finding(code, message))
+        if isinstance(value, str) and value.strip().isdecimal() and (parsed := as_int(value)) is not None:
+            return parsed
+        ops.fail(f"deployment_{name}_invalid", f"deployment binding {name} must be an integer")
         return -1
 
     deployment_count_bindings = {
@@ -7886,86 +5920,54 @@ def cmd_consolidation_ops_check(args: argparse.Namespace) -> None:
         and not missing_deployment_controls
         and alert_route_ok
         and "sha256:" in execution_fingerprint.lower()
-        and 0 <= deployment_latency_ms <= args.max_deployment_latency_ms
-        and math.isfinite(deployment_latency_ms)
+        and deployment_latency_ms is not None and 0 <= deployment_latency_ms <= args.max_deployment_latency_ms
         and not deployment_binding_mismatches
         and suite_fingerprint_bound
     )
     if deployment.get("ok", True) is not True:
-        findings.append(_consolidation_finding("deployment_not_ok", "deployment evidence must be ok"))
+        ops.fail("deployment_not_ok", "deployment evidence must be ok")
     if deployment.get("production_validated") is not True:
-        findings.append(_consolidation_finding("deployment_production_validation_missing", "deployment evidence must be production validated"))
+        ops.fail("deployment_production_validation_missing", "deployment evidence must be production validated")
     for control in missing_deployment_controls:
-        findings.append(_consolidation_finding("deployment_control_missing", f"deployment supervision evidence missing for {control}"))
+        ops.fail("deployment_control_missing", f"deployment supervision evidence missing for {control}")
     if not alert_route_ok:
-        findings.append(_consolidation_finding("deployment_alert_route_missing", "deployment alert route must be configured and delivery verified"))
+        ops.fail("deployment_alert_route_missing", "deployment alert route must be configured and delivery verified")
     if "sha256:" not in execution_fingerprint.lower():
-        findings.append(_consolidation_finding("deployment_execution_fingerprint_missing", "deployment execution fingerprint must include sha256"))
-    if deployment_latency_raw is None or not math.isfinite(deployment_latency_ms) or deployment_latency_ms < 0:
-        findings.append(
-            _consolidation_finding(
-                "deployment_latency_invalid",
-                "deployment latency must be present, finite, and non-negative",
-            )
-        )
+        ops.fail("deployment_execution_fingerprint_missing", "deployment execution fingerprint must include sha256")
+    if deployment_latency_ms is None or deployment_latency_ms < 0:
+        ops.fail("deployment_latency_invalid", "deployment latency must be present, finite, and non-negative")
     elif deployment_latency_ms > args.max_deployment_latency_ms:
-        findings.append(_consolidation_finding("deployment_latency_too_high", "deployment latency exceeds threshold"))
+        ops.fail("deployment_latency_too_high", "deployment latency exceeds threshold")
     for mismatch in deployment_binding_mismatches:
-        findings.append(
-            _consolidation_finding(
-                "deployment_count_binding_mismatch",
-                f"deployment binding {mismatch['field']} expected {mismatch['expected']} got {mismatch['actual']}",
-            )
+        ops.fail(
+            "deployment_count_binding_mismatch",
+            f"deployment binding {mismatch['field']} expected {mismatch['expected']} got {mismatch['actual']}",
         )
     if not suite_fingerprint_bound:
-        findings.append(_consolidation_finding("deployment_fingerprint_binding_mismatch", "deployment must bind protected suite fingerprint"))
-    checks.append(
-        {
-            "name": "deployment",
-            "ok": deployment_ok,
-            "production_validated": deployment.get("production_validated") is True,
-            "missing_controls": missing_deployment_controls,
-            "alert_route_configured": alert_route_configured,
-            "alert_route_delivery_verified": alert_route_delivery_verified,
-            "execution_fingerprint_present": "sha256:" in execution_fingerprint.lower(),
-            "latency_ms": deployment_latency_ms if math.isfinite(deployment_latency_ms) else None,
-            "latency_threshold_ms": args.max_deployment_latency_ms,
-            "binding_mismatches": deployment_binding_mismatches,
-            "protected_suite_fingerprint_bound": suite_fingerprint_bound,
-        }
+        ops.fail("deployment_fingerprint_binding_mismatch", "deployment must bind protected suite fingerprint")
+    ops.record(
+        "deployment", deployment_ok,
+        production_validated=deployment.get("production_validated") is True,
+        missing_controls=missing_deployment_controls,
+        alert_route_configured=alert_route_configured,
+        alert_route_delivery_verified=alert_route_delivery_verified,
+        execution_fingerprint_present="sha256:" in execution_fingerprint.lower(),
+        latency_ms=deployment_latency_ms,
+        latency_threshold_ms=args.max_deployment_latency_ms,
+        binding_mismatches=deployment_binding_mismatches,
+        protected_suite_fingerprint_bound=suite_fingerprint_bound,
     )
 
-    redaction = bundle.get("redaction") if isinstance(bundle.get("redaction"), Mapping) else {}
-    redaction_flags = {
-        "raw_prompts_omitted": redaction.get("raw_prompts_omitted") is True,
-        "raw_provider_requests_omitted": redaction.get("raw_provider_requests_omitted") is True
-        or redaction.get("raw_llm_requests_omitted") is True,
-        "raw_provider_responses_omitted": redaction.get("raw_provider_responses_omitted") is True
-        or redaction.get("raw_llm_responses_omitted") is True,
-        "raw_evidence_omitted": redaction.get("raw_evidence_omitted") is True,
-        "raw_credentials_omitted": redaction.get("raw_credentials_omitted") is True,
-        "raw_embeddings_omitted": redaction.get("raw_embeddings_omitted") is True,
-        "raw_cids_omitted": redaction.get("raw_cids_omitted") is True,
-        "raw_tenant_user_values_omitted": redaction.get("raw_tenant_user_values_omitted") is True,
-    }
-    missing_redaction_flags = [flag for flag, ok in redaction_flags.items() if not ok]
-    for flag in missing_redaction_flags:
-        findings.append(_consolidation_finding("redaction_flag_missing", f"redaction flag {flag} must be true"))
-    forbidden_raw_paths = _consolidation_forbidden_raw_paths(bundle)
-    if forbidden_raw_paths:
-        findings.append(_consolidation_finding("redaction_raw_field_present", "bundle contains raw prompts, evidence, credentials, or CIDs"))
-    checks.append(
-        {
-            "name": "redaction",
-            "ok": not missing_redaction_flags and not forbidden_raw_paths,
-            **redaction_flags,
-            "forbidden_raw_paths": forbidden_raw_paths,
-        }
+    redaction = ops.redaction(
+        bundle.get("redaction"),
+        _OPS_OMISSIONS["consolidation-ops-check"],
+        _forbidden_raw_paths(bundle, keys=_CONSOLIDATION_RAW_FIELDS),
+        "bundle contains raw prompts, evidence, credentials, or CIDs", missing="redaction flag {} must be true",
     )
 
-    report = {
-        "ok": not findings,
-        "bundle": {
+    ops.emit(
+        args.expected_fingerprint, "consolidation ops", redaction,
+        bundle={
             "name": bundle.get("name"),
             "production_validated": validation_scope.get("production_validated") is True,
             "worker_backend": worker_backend,
@@ -7981,58 +5983,37 @@ def cmd_consolidation_ops_check(args: argparse.Namespace) -> None:
             "calibration_dataset_fingerprint_present": "sha256:" in dataset_fingerprint.lower(),
             "lifecycle_evaluated": lifecycle_evaluated,
             "ops_tripwires_passed": tripwires.get("passed") is True,
-            "deployment_latency_ms": deployment_latency_ms if math.isfinite(deployment_latency_ms) else None,
+            "deployment_latency_ms": deployment_latency_ms,
             "deployment_alert_route_configured": alert_route_configured,
             "deployment_alert_route_delivery_verified": alert_route_delivery_verified,
         },
-        "requirements": {
+        requirements={
             "production_validated": True,
             "target_environment": "production",
             "operator_asserted": True,
             "worker_backend": "postgres",
             "worker_job_kinds": required_worker_kinds,
-            "min_worker_cycles": args.min_worker_cycles,
-            "min_processed_jobs": args.min_processed_jobs,
-            "max_dead_jobs": args.max_dead_jobs,
+            **_report_options(args, "min_worker_cycles", "min_processed_jobs", "max_dead_jobs"),
             "required_provider_checks": required_provider_checks,
             "hosted_forbid_local": True,
             "required_hosted_roles": required_roles,
             "projection_backend": "postgres",
-            "min_projection_cases": args.min_projection_cases,
-            "min_affected_assertions": args.min_affected_assertions,
-            "min_affected_entities": args.min_affected_entities,
-            "min_affected_relations": args.min_affected_relations,
-            "min_gate_cases": args.min_gate_cases,
-            "min_protected": args.min_protected,
+            **_report_options(args, "min_projection_cases", "min_affected_assertions", "min_affected_entities",
+                              "min_affected_relations", "min_gate_cases", "min_protected"),
             "required_tiers": required_tiers,
             "min_embedding_dimensions": args.min_embedding_dimensions,
             "min_embedding_cids": args.min_embedding_cids,
             "required_consolidation_passes": required_passes,
-            "min_evaluated_candidates": args.min_evaluated_candidates,
-            "min_promoted_candidates": args.min_promoted_candidates,
-            "min_calibration_examples": args.min_calibration_examples,
-            "min_calibration_correct": args.min_calibration_correct,
-            "min_calibration_incorrect": args.min_calibration_incorrect,
-            "min_calibration_coverage": args.min_calibration_coverage,
-            "max_calibration_false_accept_rate": args.max_calibration_false_accept_rate,
-            "min_lifecycle_evaluated": args.min_lifecycle_evaluated,
+            **_report_options(args, "min_evaluated_candidates", "min_promoted_candidates",
+                              "min_calibration_examples", "min_calibration_correct",
+                              "min_calibration_incorrect", "min_calibration_coverage",
+                              "max_calibration_false_accept_rate", "min_lifecycle_evaluated"),
             "required_ops_counters": required_counters,
             "max_contradiction_backlog": args.max_contradiction_backlog,
             "required_deployment_controls": required_deployment_controls,
             "max_deployment_latency_ms": args.max_deployment_latency_ms,
         },
-        "redaction": {**redaction_flags, "forbidden_raw_fields_present": bool(forbidden_raw_paths)},
-        "checks": checks,
-        "findings": findings,
-    }
-    report["fingerprint"] = _consolidation_ops_fingerprint(report)
-    report["expected_fingerprint_present"] = bool(args.expected_fingerprint)
-    if args.expected_fingerprint and args.expected_fingerprint.strip().lower() != report["fingerprint"]:
-        report["ok"] = False
-        report["findings"].append(_consolidation_finding("fingerprint_mismatch", "consolidation ops fingerprint mismatch"))
-    emit(report)
-    if not report["ok"]:
-        raise SystemExit(1)
+    )
 
 
 def _load_belief_revision_cases(args: argparse.Namespace) -> list[Mapping[str, Any]]:
@@ -8110,13 +6091,6 @@ def _provenance_bool(value: Any, *, field: str, default: bool) -> bool:
     raise SystemExit(f"provenance trust suite field {field} must be boolean")
 
 
-def _provenance_finding(code: str, message: str, *, case_id: str | None = None) -> dict[str, Any]:
-    finding: dict[str, Any] = {"code": code, "message": message}
-    if case_id:
-        finding["case_id"] = case_id
-    return finding
-
-
 def _provenance_trust_fingerprint(report: Mapping[str, Any]) -> str:
     payload = {
         "suite": report.get("suite"),
@@ -8165,10 +6139,10 @@ def cmd_provenance_trust_check(args: argparse.Namespace) -> None:
 
     findings: list[dict[str, Any]] = []
     if not tool_path:
-        findings.append(_provenance_finding("missing_c2pa_tool", "provenance trust suite requires a c2pa tool"))
+        findings.append(_ops_finding("missing_c2pa_tool", "provenance trust suite requires a c2pa tool"))
     if len(cases) < args.min_cases:
         findings.append(
-            _provenance_finding(
+            _ops_finding(
                 "insufficient_cases",
                 f"provenance trust suite requires at least {args.min_cases} cases",
             )
@@ -8186,9 +6160,9 @@ def cmd_provenance_trust_check(args: argparse.Namespace) -> None:
     configured_issuer_count = len({*trusted_issuers, *trust_policy.trusted_issuers, *policy_issuers})
     configured_root_count = len({*trusted_roots, *trust_policy.trusted_roots, *policy_roots})
     if configured_issuer_count == 0:
-        findings.append(_provenance_finding("missing_trusted_issuer", "trusted provenance issuer is required"))
+        findings.append(_ops_finding("missing_trusted_issuer", "trusted provenance issuer is required"))
     if configured_root_count == 0:
-        findings.append(_provenance_finding("missing_trusted_root", "trusted provenance certificate root is required"))
+        findings.append(_ops_finding("missing_trusted_root", "trusted provenance certificate root is required"))
 
     verifier = C2paToolVerifier(
         tool_path=tool_path or "c2patool",
@@ -8211,7 +6185,7 @@ def cmd_provenance_trust_check(args: argparse.Namespace) -> None:
         decision_dict: dict[str, Any] | None = None
         diagnostics_summary: dict[str, Any] = {}
         if not isinstance(asset_path_raw, str) or not asset_path_raw:
-            case_findings.append(_provenance_finding("missing_asset_path", "case requires asset_path", case_id=case_id))
+            case_findings.append(_ops_finding("missing_asset_path", "case requires asset_path", case_id=case_id))
             payload = b""
         else:
             asset_path = Path(asset_path_raw).expanduser()
@@ -8219,7 +6193,7 @@ def cmd_provenance_trust_check(args: argparse.Namespace) -> None:
                 payload = asset_path.read_bytes()
             except OSError as exc:
                 case_findings.append(
-                    _provenance_finding(
+                    _ops_finding(
                         "asset_read_failed",
                         f"case asset could not be read: {exc}",
                         case_id=case_id,
@@ -8272,15 +6246,15 @@ def cmd_provenance_trust_check(args: argparse.Namespace) -> None:
                 )
                 if decision.valid is not expected_valid:
                     case_findings.append(
-                        _provenance_finding("validity_mismatch", "provenance validity expectation failed", case_id=case_id)
+                        _ops_finding("validity_mismatch", "provenance validity expectation failed", case_id=case_id)
                     )
                 if decision.trusted is not expected_trusted:
                     case_findings.append(
-                        _provenance_finding("trust_mismatch", "provenance trust expectation failed", case_id=case_id)
+                        _ops_finding("trust_mismatch", "provenance trust expectation failed", case_id=case_id)
                     )
                 if decision.quarantine is not expected_quarantine:
                     case_findings.append(
-                        _provenance_finding(
+                        _ops_finding(
                             "quarantine_mismatch",
                             "provenance quarantine expectation failed",
                             case_id=case_id,
@@ -8289,7 +6263,7 @@ def cmd_provenance_trust_check(args: argparse.Namespace) -> None:
                 expected_signer = case.get("expect_signer", case.get("expected_signer"))
                 if expected_signer and signer != expected_signer:
                     case_findings.append(
-                        _provenance_finding("signer_mismatch", "provenance signer expectation failed", case_id=case_id)
+                        _ops_finding("signer_mismatch", "provenance signer expectation failed", case_id=case_id)
                     )
                 expected_roots = _provenance_string_list(
                     case.get("expect_root", case.get("expected_root")),
@@ -8298,7 +6272,7 @@ def cmd_provenance_trust_check(args: argparse.Namespace) -> None:
                 missing_roots = [item for item in expected_roots if item not in certificate_roots]
                 if missing_roots:
                     case_findings.append(
-                        _provenance_finding(
+                        _ops_finding(
                             "certificate_root_mismatch",
                             "provenance certificate root expectation failed",
                             case_id=case_id,
@@ -8318,7 +6292,7 @@ def cmd_provenance_trust_check(args: argparse.Namespace) -> None:
 
     for required in required_case_ids:
         if required not in seen_case_ids:
-            findings.append(_provenance_finding("missing_required_case", f"required case {required} is missing"))
+            findings.append(_ops_finding("missing_required_case", f"required case {required} is missing"))
 
     report: dict[str, Any] = {
         "ok": not findings,
@@ -8346,80 +6320,14 @@ def cmd_provenance_trust_check(args: argparse.Namespace) -> None:
     if args.expected_fingerprint and args.expected_fingerprint.strip().lower() != report["fingerprint"]:
         report["ok"] = False
         report["findings"].append(
-            _provenance_finding("fingerprint_mismatch", "provenance trust suite fingerprint mismatch")
+            _ops_finding("fingerprint_mismatch", "provenance trust suite fingerprint mismatch")
         )
     emit(report)
     if not report["ok"]:
         raise SystemExit(1)
 
 
-def _load_provenance_ops_bundle(args: argparse.Namespace) -> Mapping[str, Any]:
-    if bool(args.bundle) == bool(args.bundle_json):
-        raise SystemExit("provenance-ops-check requires exactly one of --bundle or --bundle-json")
-    try:
-        loaded = (
-            json.loads(Path(args.bundle).expanduser().read_text(encoding="utf-8"))
-            if args.bundle
-            else json.loads(args.bundle_json)
-        )
-    except (OSError, json.JSONDecodeError) as exc:
-        raise SystemExit(f"provenance ops bundle denied: {exc}") from exc
-    if not isinstance(loaded, Mapping):
-        raise SystemExit("provenance ops bundle must be a JSON object")
-    return loaded
-
-
-def _provenance_ops_fingerprint(report: Mapping[str, Any]) -> str:
-    payload = {
-        "bundle": report.get("bundle"),
-        "requirements": report.get("requirements"),
-        "checks": report.get("checks"),
-        "findings": report.get("findings"),
-    }
-    return sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
-
-
-def _provenance_ops_int(
-    value: Any,
-    *,
-    default: int,
-    code: str,
-    message: str,
-    findings: list[dict[str, Any]],
-) -> int:
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        findings.append(_provenance_finding(code, message))
-        return default
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        findings.append(_provenance_finding(code, message))
-        return default
-
-
-def _provenance_ops_number(
-    value: Any,
-    *,
-    default: float,
-    code: str,
-    message: str,
-    findings: list[dict[str, Any]],
-) -> float:
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        findings.append(_provenance_finding(code, message))
-        return default
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        findings.append(_provenance_finding(code, message))
-        return default
-
-
-def _provenance_ops_string_list(value: Any) -> list[str]:
+def _nonblank_strings(value: Any) -> list[str]:
     if not isinstance(value, list):
         return []
     return [str(item) for item in value if isinstance(item, str) and item.strip()]
@@ -8430,261 +6338,112 @@ def _provenance_ops_provider_local(provider: Any) -> bool:
     return provider_kind in {"", "deterministic", "local", "mock", "none", "test"}
 
 
-def _provenance_ops_forbidden_raw_paths(value: Any, *, path: str = "$") -> list[str]:
-    forbidden_keys = {
-        "access_token",
-        "api_key",
-        "asset_bytes",
-        "auth_token",
-        "certificate",
-        "certificates",
-        "credential",
-        "credentials",
-        "manifest",
-        "manifests",
-        "password",
-        "private_key",
-        "raw_asset",
-        "raw_assets",
-        "raw_certificate",
-        "raw_certificates",
-        "raw_claim",
-        "raw_claims",
-        "raw_manifest",
-        "raw_manifests",
-        "raw_report",
-        "raw_reports",
-        "raw_stderr",
-        "raw_stdout",
-        "raw_verifier_stderr",
-        "raw_verifier_stdout",
-        "secret",
-        "stderr",
-        "stdout",
-        "token",
-        "verifier_stderr",
-        "verifier_stdout",
-    }
-    paths: list[str] = []
-    if isinstance(value, Mapping):
-        for key, child in value.items():
-            key_name = str(key)
-            child_path = f"{path}.{key_name}"
-            if key_name.lower() in forbidden_keys and child not in (None, "", [], {}):
-                paths.append(child_path)
-            paths.extend(_provenance_ops_forbidden_raw_paths(child, path=child_path))
-    elif isinstance(value, list):
-        for index, child in enumerate(value):
-            paths.extend(_provenance_ops_forbidden_raw_paths(child, path=f"{path}[{index}]"))
-    return paths
-
-
 def cmd_provenance_ops_check(args: argparse.Namespace) -> None:
-    bundle = _load_provenance_ops_bundle(args)
+    bundle = _load_ops_bundle(args, "provenance ops")
     profile = _ops_check_profile(bundle)
-    findings: list[dict[str, Any]] = []
-    checks: list[dict[str, Any]] = []
+    ops = _OpsChecks(bundle, "provenance ops")
 
-    validation_scope = bundle.get("validation_scope")
-    if not isinstance(validation_scope, Mapping):
-        findings.append(_provenance_finding("validation_scope_missing", "provenance ops bundle requires validation_scope section"))
-        validation_scope = {}
-    validation_scope_ok = (
-        validation_scope.get("production_validated") is True
-        and validation_scope.get("target_environment") == "production"
-        and validation_scope.get("operator_asserted") is True
-        and bool(validation_scope.get("run_id"))
-        and bool(validation_scope.get("started_at"))
-        and bool(validation_scope.get("completed_at"))
-    )
-    if validation_scope.get("production_validated") is not True:
-        findings.append(_provenance_finding("production_validation_missing", "provenance ops bundle must be production validated"))
-    if validation_scope.get("target_environment") != "production":
-        findings.append(_provenance_finding("target_environment_not_production", "provenance ops target environment must be production"))
-    if validation_scope.get("operator_asserted") is not True:
-        findings.append(_provenance_finding("operator_assertion_missing", "operator production assertion is required"))
-    for field in ("run_id", "started_at", "completed_at"):
-        if not validation_scope.get(field):
-            findings.append(_provenance_finding("validation_scope_field_missing", f"validation_scope.{field} is required"))
-    checks.append(
-        {
-            "name": "validation_scope",
-            "ok": validation_scope_ok,
-            "production_validated": validation_scope.get("production_validated") is True,
-            "target_environment": validation_scope.get("target_environment"),
-            "operator_asserted": validation_scope.get("operator_asserted") is True,
-        }
-    )
+    validation_scope = ops.validation_scope()
 
-    verifier = bundle.get("c2pa_verifier") or bundle.get("verifier")
-    if not isinstance(verifier, Mapping):
-        findings.append(_provenance_finding("verifier_missing", "provenance ops bundle requires c2pa_verifier section"))
-        verifier = {}
+    verifier = ops.section("c2pa_verifier", "verifier_missing", fallback="verifier")
     verifier_provider = verifier.get("provider") or verifier.get("provider_kind")
     verifier_local = _provenance_ops_provider_local(verifier_provider)
-    timeout_seconds = _provenance_ops_number(
-        verifier.get("timeout_seconds"),
+    timeout_seconds = ops.number(
+        verifier.get('timeout_seconds'), "verifier timeout", "verifier_timeout_invalid",
         default=args.max_verifier_timeout_seconds + 1.0,
-        code="verifier_timeout_invalid",
-        message="verifier timeout must be numeric",
-        findings=findings,
     )
-    verifier_ok = (
-        verifier.get("ok") is True
-        and not verifier_local
-        and bool(verifier.get("tool_version"))
-        and bool(verifier.get("tool_path_hash") or verifier.get("tool_digest"))
-        and verifier.get("command_isolated") is True
-        and verifier.get("no_shell") is True
-        and verifier.get("asset_file_preferred") is True
-        and timeout_seconds <= args.max_verifier_timeout_seconds
+    verifier_ok = ops.verify(
+        (verifier.get("ok") is True, "verifier_not_ok", "C2PA verifier evidence must be ok"),
+        (not verifier_local, "verifier_provider_local", "C2PA verifier provider must be command, container, or hosted"),
+        (verifier.get("tool_version"), "verifier_version_missing", "C2PA verifier tool version is required"),
+        (verifier.get("tool_path_hash") or verifier.get("tool_digest"),
+         "verifier_tool_hash_missing", "C2PA verifier tool path/digest hash is required"),
+        *((verifier.get(field) is True, "verifier_control_missing",
+           f"C2PA verifier control {field} is required")
+          for field in ("command_isolated", "no_shell", "asset_file_preferred",)),
+        (timeout_seconds <= args.max_verifier_timeout_seconds,
+         "verifier_timeout_too_high", "C2PA verifier timeout exceeds threshold"),
     )
-    if verifier.get("ok") is not True:
-        findings.append(_provenance_finding("verifier_not_ok", "C2PA verifier evidence must be ok"))
-    if verifier_local:
-        findings.append(_provenance_finding("verifier_provider_local", "C2PA verifier provider must be command, container, or hosted"))
-    if not verifier.get("tool_version"):
-        findings.append(_provenance_finding("verifier_version_missing", "C2PA verifier tool version is required"))
-    if not (verifier.get("tool_path_hash") or verifier.get("tool_digest")):
-        findings.append(_provenance_finding("verifier_tool_hash_missing", "C2PA verifier tool path/digest hash is required"))
-    for field in ("command_isolated", "no_shell", "asset_file_preferred"):
-        if verifier.get(field) is not True:
-            findings.append(_provenance_finding("verifier_control_missing", f"C2PA verifier control {field} is required"))
-    if timeout_seconds > args.max_verifier_timeout_seconds:
-        findings.append(_provenance_finding("verifier_timeout_too_high", "C2PA verifier timeout exceeds threshold"))
-    checks.append(
-        {
-            "name": "c2pa_verifier",
-            "ok": verifier_ok,
-            "provider": verifier_provider,
-            "provider_local": verifier_local,
-            "tool_version_present": bool(verifier.get("tool_version")),
-            "tool_hash_present": bool(verifier.get("tool_path_hash") or verifier.get("tool_digest")),
-            "timeout_seconds": timeout_seconds,
-        }
+    ops.record(
+        "c2pa_verifier", verifier_ok,
+        provider=verifier_provider,
+        provider_local=verifier_local,
+        tool_version_present=bool(verifier.get("tool_version")),
+        tool_hash_present=bool(verifier.get("tool_path_hash") or verifier.get("tool_digest")),
+        timeout_seconds=timeout_seconds,
     )
 
-    trust_roots = bundle.get("trust_roots")
-    if not isinstance(trust_roots, Mapping):
-        findings.append(_provenance_finding("trust_roots_missing", "provenance ops bundle requires trust_roots section"))
-        trust_roots = {}
-    issuer_count = _provenance_ops_int(
-        trust_roots.get("trusted_issuer_count"),
-        default=len(_provenance_ops_string_list(trust_roots.get("trusted_issuer_hashes"))),
-        code="trusted_issuer_count_invalid",
-        message="trusted issuer count must be numeric",
-        findings=findings,
+    trust_roots = ops.section("trust_roots", "trust_roots_missing")
+    issuer_count = ops.count(
+        trust_roots.get('trusted_issuer_count'), "trusted issuer count", "trusted_issuer_count_invalid",
+        default=len(_nonblank_strings(trust_roots.get('trusted_issuer_hashes'))),
     )
-    root_fingerprints = _provenance_ops_string_list(trust_roots.get("root_fingerprints") or trust_roots.get("trusted_root_hashes"))
-    root_count = _provenance_ops_int(
-        trust_roots.get("trusted_root_count"),
+    root_fingerprints = _nonblank_strings(trust_roots.get("root_fingerprints") or trust_roots.get("trusted_root_hashes"))
+    root_count = ops.count(
+        trust_roots.get('trusted_root_count'), "trusted root count", "trusted_root_count_invalid",
         default=len(root_fingerprints),
-        code="trusted_root_count_invalid",
-        message="trusted root count must be numeric",
-        findings=findings,
     )
     policy_fingerprint = str(trust_roots.get("policy_fingerprint") or "")
-    trust_roots_ok = (
-        trust_roots.get("ok") is True
-        and issuer_count >= args.min_trusted_issuers
-        and root_count >= args.min_trusted_roots
-        and "sha256:" in policy_fingerprint.lower()
-        and len(root_fingerprints) >= args.min_trusted_roots
-        and trust_roots.get("rotation_verified") is True
-        and trust_roots.get("stale_roots_rejected") is True
-        and trust_roots.get("untrusted_issuer_quarantined") is True
-        and trust_roots.get("asset_scope_enforced") is True
+    trust_roots_ok = ops.verify(
+        (trust_roots.get("ok") is True, "trust_roots_not_ok", "trust-roots evidence must be ok"),
+        (issuer_count >= args.min_trusted_issuers,
+         "trusted_issuer_count_too_low", "trusted issuer count is below threshold"),
+        (root_count >= args.min_trusted_roots and len(root_fingerprints) >= args.min_trusted_roots,
+         "trusted_root_count_too_low", "trusted root count is below threshold"),
+        ("sha256:" in policy_fingerprint.lower(),
+         "trust_policy_fingerprint_missing", "trust policy fingerprint is required"),
+        *((trust_roots.get(field) is True, "trust_root_control_missing",
+           f"trust-root control {field} is required")
+          for field in ("rotation_verified", "stale_roots_rejected", "untrusted_issuer_quarantined",
+                       "asset_scope_enforced",)),
     )
-    if trust_roots.get("ok") is not True:
-        findings.append(_provenance_finding("trust_roots_not_ok", "trust-roots evidence must be ok"))
-    if issuer_count < args.min_trusted_issuers:
-        findings.append(_provenance_finding("trusted_issuer_count_too_low", "trusted issuer count is below threshold"))
-    if root_count < args.min_trusted_roots or len(root_fingerprints) < args.min_trusted_roots:
-        findings.append(_provenance_finding("trusted_root_count_too_low", "trusted root count is below threshold"))
-    if "sha256:" not in policy_fingerprint.lower():
-        findings.append(_provenance_finding("trust_policy_fingerprint_missing", "trust policy fingerprint is required"))
-    for field in ("rotation_verified", "stale_roots_rejected", "untrusted_issuer_quarantined", "asset_scope_enforced"):
-        if trust_roots.get(field) is not True:
-            findings.append(_provenance_finding("trust_root_control_missing", f"trust-root control {field} is required"))
-    checks.append(
-        {
-            "name": "trust_roots",
-            "ok": trust_roots_ok,
-            "trusted_issuer_count": issuer_count,
-            "trusted_root_count": root_count,
-            "root_fingerprint_count": len(root_fingerprints),
-            "policy_fingerprint_present": "sha256:" in policy_fingerprint.lower(),
-        }
+    ops.record(
+        "trust_roots", trust_roots_ok,
+        trusted_issuer_count=issuer_count,
+        trusted_root_count=root_count,
+        root_fingerprint_count=len(root_fingerprints),
+        policy_fingerprint_present="sha256:" in policy_fingerprint.lower(),
     )
 
-    trust_check = bundle.get("provenance_trust") or bundle.get("provenance_trust_check")
-    if not isinstance(trust_check, Mapping):
-        findings.append(
-            _provenance_finding("provenance_trust_missing", "provenance ops bundle requires provenance_trust section")
-        )
-        trust_check = {}
+    trust_check = ops.section("provenance_trust", "provenance_trust_missing", fallback="provenance_trust_check")
     suite_summary = trust_check.get("suite") if isinstance(trust_check.get("suite"), Mapping) else {}
-    suite_case_count = _provenance_ops_int(
-        suite_summary.get("case_count", trust_check.get("case_count")),
-        default=0,
-        code="provenance_trust_case_count_invalid",
-        message="provenance trust case count must be numeric",
-        findings=findings,
+    suite_case_count = ops.count(
+        suite_summary.get('case_count', trust_check.get('case_count')), "provenance trust case count",
+        "provenance_trust_case_count_invalid",
     )
-    suite_issuer_count = _provenance_ops_int(
-        suite_summary.get("trusted_issuer_count", trust_check.get("trusted_issuer_count")),
-        default=0,
-        code="provenance_trust_issuer_count_invalid",
-        message="provenance trust issuer count must be numeric",
-        findings=findings,
+    suite_issuer_count = ops.count(
+        suite_summary.get('trusted_issuer_count', trust_check.get('trusted_issuer_count')),
+        "provenance trust issuer count", "provenance_trust_issuer_count_invalid",
     )
-    suite_root_count = _provenance_ops_int(
-        suite_summary.get("trusted_root_count", trust_check.get("trusted_root_count")),
-        default=0,
-        code="provenance_trust_root_count_invalid",
-        message="provenance trust root count must be numeric",
-        findings=findings,
+    suite_root_count = ops.count(
+        suite_summary.get('trusted_root_count', trust_check.get('trusted_root_count')),
+        "provenance trust root count", "provenance_trust_root_count_invalid",
     )
     trust_redaction = trust_check.get("redaction") if isinstance(trust_check.get("redaction"), Mapping) else {}
-    provenance_trust_ok = (
-        trust_check.get("ok") is True
-        and bool(trust_check.get("fingerprint"))
-        and suite_case_count >= args.min_cases
-        and suite_issuer_count >= args.min_trusted_issuers
-        and suite_root_count >= args.min_trusted_roots
-        and trust_redaction.get("asset_bytes_omitted") is True
-        and trust_redaction.get("raw_manifest_omitted") is True
-        and trust_redaction.get("raw_verifier_stdout_omitted") is True
-        and trust_redaction.get("raw_verifier_stderr_omitted") is True
+    provenance_trust_ok = ops.verify(
+        (trust_check.get("ok") is True, "provenance_trust_not_ok", "provenance-trust evidence must be ok"),
+        (trust_check.get("fingerprint"),
+         "provenance_trust_fingerprint_missing", "provenance-trust fingerprint is required"),
+        (suite_case_count >= args.min_cases,
+         "provenance_trust_cases_too_low", "provenance-trust case count is below threshold"),
+        (suite_issuer_count >= args.min_trusted_issuers,
+         "provenance_trust_issuers_too_low", "provenance-trust issuer count is below threshold"),
+        (suite_root_count >= args.min_trusted_roots,
+         "provenance_trust_roots_too_low", "provenance-trust root count is below threshold"),
+        *((trust_redaction.get(field) is True, "provenance_trust_redaction_missing",
+           f"provenance-trust redaction {field} is required")
+          for field in ("asset_bytes_omitted", "raw_manifest_omitted", "raw_verifier_stdout_omitted",
+                       "raw_verifier_stderr_omitted",)),
     )
-    if trust_check.get("ok") is not True:
-        findings.append(_provenance_finding("provenance_trust_not_ok", "provenance-trust evidence must be ok"))
-    if not trust_check.get("fingerprint"):
-        findings.append(_provenance_finding("provenance_trust_fingerprint_missing", "provenance-trust fingerprint is required"))
-    if suite_case_count < args.min_cases:
-        findings.append(_provenance_finding("provenance_trust_cases_too_low", "provenance-trust case count is below threshold"))
-    if suite_issuer_count < args.min_trusted_issuers:
-        findings.append(_provenance_finding("provenance_trust_issuers_too_low", "provenance-trust issuer count is below threshold"))
-    if suite_root_count < args.min_trusted_roots:
-        findings.append(_provenance_finding("provenance_trust_roots_too_low", "provenance-trust root count is below threshold"))
-    for field in ("asset_bytes_omitted", "raw_manifest_omitted", "raw_verifier_stdout_omitted", "raw_verifier_stderr_omitted"):
-        if trust_redaction.get(field) is not True:
-            findings.append(_provenance_finding("provenance_trust_redaction_missing", f"provenance-trust redaction {field} is required"))
-    checks.append(
-        {
-            "name": "provenance_trust",
-            "ok": provenance_trust_ok,
-            "case_count": suite_case_count,
-            "trusted_issuer_count": suite_issuer_count,
-            "trusted_root_count": suite_root_count,
-            "fingerprint_present": bool(trust_check.get("fingerprint")),
-        }
+    ops.record(
+        "provenance_trust", provenance_trust_ok,
+        case_count=suite_case_count,
+        trusted_issuer_count=suite_issuer_count,
+        trusted_root_count=suite_root_count,
+        fingerprint_present=bool(trust_check.get("fingerprint")),
     )
 
-    asset_bound = bundle.get("asset_bound_cases")
-    if not isinstance(asset_bound, Mapping):
-        findings.append(_provenance_finding("asset_bound_cases_missing", "provenance ops bundle requires asset_bound_cases section"))
-        asset_bound = {}
+    asset_bound = ops.section("asset_bound_cases", "asset_bound_cases_missing")
     cases_raw = asset_bound.get("cases")
     asset_cases = [item for item in cases_raw if isinstance(item, Mapping)] if isinstance(cases_raw, list) else []
     trusted_cases = 0
@@ -8712,7 +6471,7 @@ def cmd_provenance_ops_check(args: argparse.Namespace) -> None:
             )
         )
         if not row_ok:
-            findings.append(_provenance_finding("asset_bound_case_failed", "asset-bound provenance case failed", case_id=case_id))
+            ops.fail("asset_bound_case_failed", "asset-bound provenance case failed", case_id=case_id)
         case_rows.append(
             {
                 "id": case_id,
@@ -8726,142 +6485,85 @@ def cmd_provenance_ops_check(args: argparse.Namespace) -> None:
                 "quarantined": quarantined,
             }
         )
-    asset_bound_ok = (
-        asset_bound.get("ok") is True
-        and len(asset_cases) >= args.min_cases
-        and trusted_cases >= args.min_trusted_cases
-        and quarantine_cases >= args.min_quarantine_cases
-        and all(row["ok"] for row in case_rows)
-    )
-    if asset_bound.get("ok") is not True:
-        findings.append(_provenance_finding("asset_bound_cases_not_ok", "asset-bound cases evidence must be ok"))
-    if len(asset_cases) < args.min_cases:
-        findings.append(_provenance_finding("asset_bound_cases_too_low", "asset-bound case count is below threshold"))
-    if trusted_cases < args.min_trusted_cases:
-        findings.append(_provenance_finding("trusted_asset_cases_too_low", "trusted asset case count is below threshold"))
-    if quarantine_cases < args.min_quarantine_cases:
-        findings.append(_provenance_finding("quarantine_asset_cases_too_low", "quarantine asset case count is below threshold"))
-    checks.append(
-        {
-            "name": "asset_bound_cases",
-            "ok": asset_bound_ok,
-            "case_count": len(asset_cases),
-            "trusted_cases": trusted_cases,
-            "quarantine_cases": quarantine_cases,
-            "cases": case_rows,
-        }
+    asset_bound_ok = ops.verify(
+        (asset_bound.get("ok") is True, "asset_bound_cases_not_ok", "asset-bound cases evidence must be ok"),
+        (len(asset_cases) >= args.min_cases, "asset_bound_cases_too_low", "asset-bound case count is below threshold"),
+        (trusted_cases >= args.min_trusted_cases,
+         "trusted_asset_cases_too_low", "trusted asset case count is below threshold"),
+        (quarantine_cases >= args.min_quarantine_cases,
+         "quarantine_asset_cases_too_low", "quarantine asset case count is below threshold"),
+    ) and all((row["ok"] for row in case_rows))
+    ops.record(
+        "asset_bound_cases", asset_bound_ok,
+        case_count=len(asset_cases),
+        trusted_cases=trusted_cases,
+        quarantine_cases=quarantine_cases,
+        cases=case_rows,
     )
 
-    quarantine = bundle.get("quarantine")
-    if not isinstance(quarantine, Mapping):
-        findings.append(_provenance_finding("quarantine_missing", "provenance ops bundle requires quarantine section"))
-        quarantine = {}
-    quarantine_case_count = _provenance_ops_int(
-        quarantine.get("case_count", quarantine_cases),
+    quarantine = ops.section("quarantine", "quarantine_missing")
+    quarantine_case_count = ops.count(
+        quarantine.get('case_count', quarantine_cases), "quarantine case count", "quarantine_case_count_invalid",
         default=quarantine_cases,
-        code="quarantine_case_count_invalid",
-        message="quarantine case count must be numeric",
-        findings=findings,
     )
-    quarantine_ok = (
-        quarantine.get("ok") is True
-        and quarantine.get("untrusted_signer_quarantined") is True
-        and quarantine.get("untrusted_root_quarantined") is True
-        and quarantine.get("digest_mismatch_quarantined") is True
-        and quarantine.get("hidden_from_default_retrieval") is True
-        and quarantine.get("default_retrieval_exclusion_verified") is True
-        and quarantine_case_count >= args.min_quarantine_cases
+    quarantine_ok = ops.verify(
+        (quarantine.get("ok") is True, "quarantine_not_ok", "quarantine evidence must be ok"),
+        *((quarantine.get(field) is True, "quarantine_control_missing",
+           f"quarantine control {field} is required")
+          for field in ("untrusted_signer_quarantined", "untrusted_root_quarantined",
+                       "digest_mismatch_quarantined", "hidden_from_default_retrieval",
+                       "default_retrieval_exclusion_verified",)),
+        (quarantine_case_count >= args.min_quarantine_cases,
+         "quarantine_cases_too_low", "quarantine case count is below threshold"),
     )
-    if quarantine.get("ok") is not True:
-        findings.append(_provenance_finding("quarantine_not_ok", "quarantine evidence must be ok"))
-    for field in (
-        "untrusted_signer_quarantined",
-        "untrusted_root_quarantined",
-        "digest_mismatch_quarantined",
-        "hidden_from_default_retrieval",
-        "default_retrieval_exclusion_verified",
-    ):
-        if quarantine.get(field) is not True:
-            findings.append(_provenance_finding("quarantine_control_missing", f"quarantine control {field} is required"))
-    if quarantine_case_count < args.min_quarantine_cases:
-        findings.append(_provenance_finding("quarantine_cases_too_low", "quarantine case count is below threshold"))
-    checks.append(
-        {
-            "name": "quarantine",
-            "ok": quarantine_ok,
-            "case_count": quarantine_case_count,
-            "hidden_from_default_retrieval": quarantine.get("hidden_from_default_retrieval") is True,
-        }
+    ops.record(
+        "quarantine", quarantine_ok,
+        case_count=quarantine_case_count,
+        hidden_from_default_retrieval=quarantine.get("hidden_from_default_retrieval") is True,
     )
 
-    ingestion = bundle.get("ingestion")
-    if not isinstance(ingestion, Mapping):
-        findings.append(_provenance_finding("ingestion_missing", "provenance ops bundle requires ingestion section"))
-        ingestion = {}
+    ingestion = ops.section("ingestion", "ingestion_missing")
     ingestion_backend = str(ingestion.get("backend") or "").strip().lower()
-    evidence_hashes = _provenance_ops_string_list(ingestion.get("evidence_cid_hashes"))
-    capability_tags = set(_provenance_ops_string_list(ingestion.get("capability_tags")))
-    trusted_ingests = _provenance_ops_int(
-        ingestion.get("trusted_ingest_count"),
-        default=0,
-        code="ingestion_trusted_count_invalid",
-        message="trusted ingest count must be numeric",
-        findings=findings,
+    evidence_hashes = _nonblank_strings(ingestion.get("evidence_cid_hashes"))
+    capability_tags = set(_nonblank_strings(ingestion.get("capability_tags")))
+    trusted_ingests = ops.count(
+        ingestion.get('trusted_ingest_count'), "trusted ingest count", "ingestion_trusted_count_invalid",
     )
-    quarantined_ingests = _provenance_ops_int(
-        ingestion.get("quarantined_ingest_count"),
-        default=0,
-        code="ingestion_quarantined_count_invalid",
-        message="quarantined ingest count must be numeric",
-        findings=findings,
+    quarantined_ingests = ops.count(
+        ingestion.get('quarantined_ingest_count'), "quarantined ingest count",
+        "ingestion_quarantined_count_invalid",
     )
     required_tags = {"asset-bound-provenance", "provenance-valid", "provenance-verified", "quarantined"}
     missing_tags = sorted(required_tags - capability_tags)
     ingestion_backend_ok = _ops_check_backend_accepted(
         ingestion_backend, profile, frozenset({"postgres", "postgresql"})
     )
-    ingestion_ok = (
-        ingestion.get("ok") is True
-        and ingestion_backend_ok
-        and ingestion.get("production_validated") is True
-        and bool(ingestion.get("tenant_hash"))
-        and len(evidence_hashes) >= args.min_cases
-        and trusted_ingests >= args.min_trusted_cases
-        and quarantined_ingests >= args.min_quarantine_cases
-        and not missing_tags
-    )
-    if ingestion.get("ok") is not True:
-        findings.append(_provenance_finding("ingestion_not_ok", "provenance ingestion evidence must be ok"))
-    if not ingestion_backend_ok:
-        findings.append(_provenance_finding("ingestion_backend_not_postgres", "provenance ingestion backend must be postgres"))
-    if ingestion.get("production_validated") is not True:
-        findings.append(_provenance_finding("ingestion_production_validation_missing", "provenance ingestion must be production validated"))
-    if not ingestion.get("tenant_hash"):
-        findings.append(_provenance_finding("ingestion_tenant_hash_missing", "provenance ingestion tenant identity must be hashed"))
-    if len(evidence_hashes) < args.min_cases:
-        findings.append(_provenance_finding("ingestion_evidence_hashes_too_low", "provenance ingestion evidence hash count is too low"))
-    if trusted_ingests < args.min_trusted_cases:
-        findings.append(_provenance_finding("ingestion_trusted_too_low", "trusted provenance ingest count is too low"))
-    if quarantined_ingests < args.min_quarantine_cases:
-        findings.append(_provenance_finding("ingestion_quarantined_too_low", "quarantined provenance ingest count is too low"))
+    ingestion_ok = ops.verify(
+        (ingestion.get("ok") is True, "ingestion_not_ok", "provenance ingestion evidence must be ok"),
+        (ingestion_backend_ok, "ingestion_backend_not_postgres", "provenance ingestion backend must be postgres"),
+        (ingestion.get("production_validated") is True,
+         "ingestion_production_validation_missing", "provenance ingestion must be production validated"),
+        (ingestion.get("tenant_hash"),
+         "ingestion_tenant_hash_missing", "provenance ingestion tenant identity must be hashed"),
+        (len(evidence_hashes) >= args.min_cases,
+         "ingestion_evidence_hashes_too_low", "provenance ingestion evidence hash count is too low"),
+        (trusted_ingests >= args.min_trusted_cases,
+         "ingestion_trusted_too_low", "trusted provenance ingest count is too low"),
+        (quarantined_ingests >= args.min_quarantine_cases,
+         "ingestion_quarantined_too_low", "quarantined provenance ingest count is too low"),
+    ) and not missing_tags
     for tag in missing_tags:
-        findings.append(_provenance_finding("ingestion_capability_tag_missing", f"ingestion capability tag {tag} is missing"))
-    checks.append(
-        {
-            "name": "ingestion",
-            "ok": ingestion_ok,
-            "backend": ingestion_backend,
-            "evidence_hash_count": len(evidence_hashes),
-            "trusted_ingest_count": trusted_ingests,
-            "quarantined_ingest_count": quarantined_ingests,
-            "missing_tags": missing_tags,
-        }
+        ops.fail("ingestion_capability_tag_missing", f"ingestion capability tag {tag} is missing")
+    ops.record(
+        "ingestion", ingestion_ok,
+        backend=ingestion_backend,
+        evidence_hash_count=len(evidence_hashes),
+        trusted_ingest_count=trusted_ingests,
+        quarantined_ingest_count=quarantined_ingests,
+        missing_tags=missing_tags,
     )
 
-    deployment = bundle.get("deployment")
-    if not isinstance(deployment, Mapping):
-        findings.append(_provenance_finding("deployment_missing", "provenance ops bundle requires deployment section"))
-        deployment = {}
+    deployment = ops.section("deployment", "deployment_missing")
     deployment_flags = {
         "production_validated": deployment.get("production_validated") is True,
         "supervised_verifier": deployment.get("supervised_verifier") is True,
@@ -8873,21 +6575,15 @@ def cmd_provenance_ops_check(args: argparse.Namespace) -> None:
     }
     deployment_surface = str(deployment.get("surface") or "").strip().lower()
     deployment_surface_ok = deployment_surface in {"command", "container", "hosted"}
-    deployment_latency_ms = _provenance_ops_number(
-        deployment.get("latency_ms"),
+    deployment_latency_ms = ops.number(
+        deployment.get('latency_ms'), "deployment latency_ms", "deployment_latency_invalid",
         default=args.max_deployment_latency_ms + 1.0,
-        code="deployment_latency_invalid",
-        message="deployment latency_ms must be numeric",
-        findings=findings,
     )
     execution_fingerprint = str(deployment.get("execution_fingerprint") or "").strip()
     deployment_policy_fingerprint = str(deployment.get("policy_fingerprint") or "").strip()
-    deployment_ingestion_hash_count = _provenance_ops_int(
-        deployment.get("ingestion_evidence_hash_count"),
-        default=0,
-        code="deployment_ingestion_hash_count_invalid",
-        message="deployment ingestion_evidence_hash_count must be numeric",
-        findings=findings,
+    deployment_ingestion_hash_count = ops.count(
+        deployment.get('ingestion_evidence_hash_count'), "deployment ingestion_evidence_hash_count",
+        "deployment_ingestion_hash_count_invalid",
     )
     policy_fingerprint_matches = bool(deployment_policy_fingerprint) and deployment_policy_fingerprint == policy_fingerprint
     ingestion_hash_count_matches = deployment_ingestion_hash_count == len(evidence_hashes)
@@ -8902,59 +6598,44 @@ def cmd_provenance_ops_check(args: argparse.Namespace) -> None:
         and deployment_latency_ms <= args.max_deployment_latency_ms
     )
     for flag in missing_deployment_flags:
-        findings.append(_provenance_finding("deployment_control_missing", f"deployment control {flag} is required"))
+        ops.fail("deployment_control_missing", f"deployment control {flag} is required")
     if not deployment_surface_ok:
-        findings.append(_provenance_finding("deployment_surface_invalid", "deployment surface must be command, container, or hosted"))
+        ops.fail("deployment_surface_invalid", "deployment surface must be command, container, or hosted")
     if not execution_fingerprint_present:
-        findings.append(_provenance_finding("deployment_execution_fingerprint_missing", "deployment execution_fingerprint must be SHA-256"))
+        ops.fail("deployment_execution_fingerprint_missing", "deployment execution_fingerprint must be SHA-256")
     if not policy_fingerprint_matches:
-        findings.append(_provenance_finding("deployment_policy_fingerprint_mismatch", "deployment policy_fingerprint must match trust-roots policy fingerprint"))
+        ops.fail(
+            "deployment_policy_fingerprint_mismatch",
+            "deployment policy_fingerprint must match trust-roots policy fingerprint",
+        )
     if not ingestion_hash_count_matches:
-        findings.append(_provenance_finding("deployment_ingestion_hash_count_mismatch", "deployment ingestion_evidence_hash_count must match ingestion evidence hash count"))
+        ops.fail(
+            "deployment_ingestion_hash_count_mismatch",
+            "deployment ingestion_evidence_hash_count must match ingestion evidence hash count",
+        )
     if deployment_latency_ms > args.max_deployment_latency_ms:
-        findings.append(_provenance_finding("deployment_latency_too_high", "deployment latency exceeds threshold"))
-    checks.append(
-        {
-            "name": "deployment",
-            "ok": deployment_ok,
-            "surface": deployment_surface,
-            "latency_ms": deployment_latency_ms,
-            "max_latency_ms": args.max_deployment_latency_ms,
-            "missing_controls": missing_deployment_flags,
-            "execution_fingerprint_present": execution_fingerprint_present,
-            "policy_fingerprint_matches": policy_fingerprint_matches,
-            "ingestion_hash_count_matches": ingestion_hash_count_matches,
-        }
+        ops.fail("deployment_latency_too_high", "deployment latency exceeds threshold")
+    ops.record(
+        "deployment", deployment_ok,
+        surface=deployment_surface,
+        latency_ms=deployment_latency_ms,
+        max_latency_ms=args.max_deployment_latency_ms,
+        missing_controls=missing_deployment_flags,
+        execution_fingerprint_present=execution_fingerprint_present,
+        policy_fingerprint_matches=policy_fingerprint_matches,
+        ingestion_hash_count_matches=ingestion_hash_count_matches,
     )
 
-    redaction = bundle.get("redaction") if isinstance(bundle.get("redaction"), Mapping) else {}
-    redaction_flags = {
-        "asset_bytes_omitted": redaction.get("asset_bytes_omitted") is True,
-        "raw_manifests_omitted": redaction.get("raw_manifests_omitted") is True
-        or redaction.get("raw_manifest_omitted") is True,
-        "raw_verifier_stdout_omitted": redaction.get("raw_verifier_stdout_omitted") is True,
-        "raw_verifier_stderr_omitted": redaction.get("raw_verifier_stderr_omitted") is True,
-        "raw_certificates_omitted": redaction.get("raw_certificates_omitted") is True,
-        "raw_credentials_omitted": redaction.get("raw_credentials_omitted") is True,
-    }
-    missing_redaction_flags = [flag for flag, ok in redaction_flags.items() if not ok]
-    for flag in missing_redaction_flags:
-        findings.append(_provenance_finding("redaction_flag_missing", f"redaction flag {flag} must be true"))
-    forbidden_raw_paths = _provenance_ops_forbidden_raw_paths(bundle)
-    if forbidden_raw_paths:
-        findings.append(_provenance_finding("redaction_raw_field_present", "bundle contains raw assets, manifests, verifier output, certificates, or credentials"))
-    checks.append(
-        {
-            "name": "redaction",
-            "ok": not missing_redaction_flags and not forbidden_raw_paths,
-            **redaction_flags,
-            "forbidden_raw_paths": forbidden_raw_paths,
-        }
+    redaction = ops.redaction(
+        bundle.get("redaction"),
+        _OPS_OMISSIONS["provenance-ops-check"],
+        _forbidden_raw_paths(bundle, keys=_PROVENANCE_RAW_FIELDS),
+        "bundle contains raw assets, manifests, verifier output, certificates, or credentials", missing="redaction flag {} must be true",
     )
 
-    report = {
-        "ok": not findings,
-        "bundle": {
+    ops.emit(
+        args.expected_fingerprint, "provenance ops", redaction,
+        bundle={
             "name": bundle.get("name"),
             "production_validated": validation_scope.get("production_validated") is True,
             "verifier_provider": verifier_provider,
@@ -8966,87 +6647,16 @@ def cmd_provenance_ops_check(args: argparse.Namespace) -> None:
             "ingestion_backend": ingestion_backend,
             "ingestion_evidence_hash_count": len(evidence_hashes),
         },
-        "requirements": {
+        requirements={
             "production_validated": True,
             "target_environment": "production",
             "operator_asserted": True,
-            "min_cases": args.min_cases,
-            "min_trusted_cases": args.min_trusted_cases,
-            "min_quarantine_cases": args.min_quarantine_cases,
-            "min_trusted_roots": args.min_trusted_roots,
-            "min_trusted_issuers": args.min_trusted_issuers,
-            "max_verifier_timeout_seconds": args.max_verifier_timeout_seconds,
-            "max_deployment_latency_ms": args.max_deployment_latency_ms,
+            **_report_options(args, "min_cases", "min_trusted_cases", "min_quarantine_cases",
+                              "min_trusted_roots", "min_trusted_issuers", "max_verifier_timeout_seconds",
+                              "max_deployment_latency_ms"),
             "ingestion_backend": "sqlite" if profile == OPS_CHECK_SQLITE_PROFILE else "postgres",
         },
-        "redaction": {**redaction_flags, "forbidden_raw_fields_present": bool(forbidden_raw_paths)},
-        "checks": checks,
-        "findings": findings,
-    }
-    report["fingerprint"] = _provenance_ops_fingerprint(report)
-    report["expected_fingerprint_present"] = bool(args.expected_fingerprint)
-    if args.expected_fingerprint and args.expected_fingerprint.strip().lower() != report["fingerprint"]:
-        report["ok"] = False
-        report["findings"].append(_provenance_finding("fingerprint_mismatch", "provenance ops fingerprint mismatch"))
-    emit(report)
-    if not report["ok"]:
-        raise SystemExit(1)
-
-
-def _load_multimodal_ops_bundle(args: argparse.Namespace) -> Mapping[str, Any]:
-    if bool(args.bundle) == bool(args.bundle_json):
-        raise SystemExit("multimodal-ops-check requires exactly one of --bundle or --bundle-json")
-    try:
-        loaded = (
-            json.loads(Path(args.bundle).expanduser().read_text(encoding="utf-8"))
-            if args.bundle
-            else json.loads(args.bundle_json)
-        )
-    except (OSError, json.JSONDecodeError) as exc:
-        raise SystemExit(f"multimodal ops bundle denied: {exc}") from exc
-    if not isinstance(loaded, Mapping):
-        raise SystemExit("multimodal ops bundle must be a JSON object")
-    return loaded
-
-
-def _multimodal_finding(code: str, message: str) -> dict[str, str]:
-    return {"code": code, "message": message}
-
-
-def _multimodal_ops_fingerprint(report: Mapping[str, Any]) -> str:
-    payload = {
-        "bundle": report.get("bundle"),
-        "requirements": report.get("requirements"),
-        "checks": report.get("checks"),
-        "findings": report.get("findings"),
-    }
-    return sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
-
-
-def _multimodal_ops_int(
-    value: Any,
-    *,
-    default: int,
-    code: str,
-    message: str,
-    findings: list[dict[str, str]],
-) -> int:
-    if value is None:
-        return default
-    if isinstance(value, bool):
-        findings.append(_multimodal_finding(code, message))
-        return default
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        findings.append(_multimodal_finding(code, message))
-        return default
-
-
-def _multimodal_string_list(value: Any) -> list[str]:
-    if not isinstance(value, list):
-        return []
-    return [str(item) for item in value if isinstance(item, str) and item.strip()]
+    )
 
 
 def _multimodal_provider_local(provider: Any) -> bool:
@@ -9054,208 +6664,47 @@ def _multimodal_provider_local(provider: Any) -> bool:
     return provider_kind in {"", "deterministic", "local", "metadata", "embedded", "mock", "none", "test"}
 
 
-def _multimodal_forbidden_raw_paths(value: Any, *, path: str = "$") -> list[str]:
-    forbidden_keys = {
-        "access_token",
-        "api_key",
-        "asset_bytes",
-        "auth_token",
-        "content",
-        "contents",
-        "credential",
-        "credentials",
-        "derived_text",
-        "document",
-        "documents",
-        "embedding_vector",
-        "embedding_vectors",
-        "embedding_values",
-        "media_bytes",
-        "password",
-        "private_key",
-        "raw_asset",
-        "raw_assets",
-        "raw_audio",
-        "raw_caption",
-        "raw_captions",
-        "raw_derived_text",
-        "raw_document",
-        "raw_documents",
-        "raw_embedding",
-        "raw_embeddings",
-        "raw_extractor_request",
-        "raw_extractor_response",
-        "raw_image",
-        "raw_images",
-        "raw_media",
-        "raw_media_bytes",
-        "raw_request",
-        "raw_requests",
-        "raw_response",
-        "raw_responses",
-        "raw_text",
-        "raw_transcript",
-        "raw_transcripts",
-        "raw_video",
-        "raw_videos",
-        "request_body",
-        "response_body",
-        "secret",
-        "token",
-    }
-    paths: list[str] = []
-    if isinstance(value, Mapping):
-        for key, child in value.items():
-            key_name = str(key)
-            child_path = f"{path}.{key_name}"
-            if key_name.lower() in forbidden_keys and child not in (None, "", [], {}):
-                paths.append(child_path)
-            paths.extend(_multimodal_forbidden_raw_paths(child, path=child_path))
-    elif isinstance(value, list):
-        for index, child in enumerate(value):
-            paths.extend(_multimodal_forbidden_raw_paths(child, path=f"{path}[{index}]"))
-    return paths
-
-
 def cmd_multimodal_ops_check(args: argparse.Namespace) -> None:
     from mnemosyne.media import MEDIA_EXTRACT_JOB
 
-    bundle = _load_multimodal_ops_bundle(args)
-    findings: list[dict[str, str]] = []
-    checks: list[dict[str, Any]] = []
+    bundle = _load_ops_bundle(args, "multimodal ops")
+    ops = _OpsChecks(bundle, "multimodal ops")
 
-    validation_scope = bundle.get("validation_scope")
-    if not isinstance(validation_scope, Mapping):
-        findings.append(_multimodal_finding("validation_scope_missing", "multimodal ops bundle requires validation_scope section"))
-        validation_scope = {}
-    validation_scope_ok = (
-        validation_scope.get("production_validated") is True
-        and validation_scope.get("target_environment") == "production"
-        and validation_scope.get("operator_asserted") is True
-        and bool(validation_scope.get("run_id"))
-        and bool(validation_scope.get("started_at"))
-        and bool(validation_scope.get("completed_at"))
-    )
-    if validation_scope.get("production_validated") is not True:
-        findings.append(_multimodal_finding("production_validation_missing", "multimodal ops bundle must be production validated"))
-    if validation_scope.get("target_environment") != "production":
-        findings.append(_multimodal_finding("target_environment_not_production", "multimodal ops target environment must be production"))
-    if validation_scope.get("operator_asserted") is not True:
-        findings.append(_multimodal_finding("operator_assertion_missing", "operator production assertion is required"))
-    for field in ("run_id", "started_at", "completed_at"):
-        if not validation_scope.get(field):
-            findings.append(_multimodal_finding("validation_scope_field_missing", f"validation_scope.{field} is required"))
-    checks.append(
-        {
-            "name": "validation_scope",
-            "ok": validation_scope_ok,
-            "production_validated": validation_scope.get("production_validated") is True,
-            "target_environment": validation_scope.get("target_environment"),
-            "operator_asserted": validation_scope.get("operator_asserted") is True,
-        }
-    )
+    validation_scope = ops.validation_scope()
 
-    provider_check = bundle.get("provider_check")
-    if not isinstance(provider_check, Mapping):
-        findings.append(_multimodal_finding("provider_check_missing", "multimodal ops bundle requires provider_check section"))
-        provider_check = {}
-    provider_manifest = provider_check.get("manifest") if isinstance(provider_check.get("manifest"), Mapping) else {}
-    provider_checks = provider_check.get("checks") if isinstance(provider_check.get("checks"), Mapping) else {}
-    required_provider_checks = sorted(set(args.require_provider_check or ["media_embedding", "media_extractor"]))
-    provider_rows: list[dict[str, Any]] = []
-    if provider_check.get("ok") is not True:
-        findings.append(_multimodal_finding("provider_check_not_ok", "provider_check evidence must be ok"))
-    if provider_manifest.get("forbid_local") is not True:
-        findings.append(_multimodal_finding("provider_manifest_forbid_local_missing", "provider_check manifest must set forbid_local=true"))
-    for check_name in required_provider_checks:
-        raw_check = provider_checks.get(check_name)
-        present = isinstance(raw_check, Mapping)
-        provider = raw_check.get("provider") if present else None
-        local_provider = _multimodal_provider_local(provider) if present else True
-        skipped = present and raw_check.get("skipped") is True
-        check_ok = present and raw_check.get("ok") is True and not local_provider and not skipped
-        if not present:
-            findings.append(_multimodal_finding("provider_check_required_missing", f"provider_check missing {check_name}"))
-        elif raw_check.get("ok") is not True:
-            findings.append(_multimodal_finding("provider_check_required_failed", f"provider_check {check_name} did not pass"))
-        elif skipped:
-            findings.append(_multimodal_finding("provider_check_skipped", f"provider_check {check_name} was skipped"))
-        elif local_provider:
-            findings.append(_multimodal_finding("provider_check_local_provider", f"provider_check {check_name} uses a local provider"))
-        provider_rows.append(
-            {
-                "check": check_name,
-                "present": present,
-                "ok": check_ok,
-                "provider": provider,
-                "local_provider": local_provider,
-                "skipped": skipped,
-            }
-        )
-    provider_ok = provider_check.get("ok") is True and provider_manifest.get("forbid_local") is True and all(
-        row["ok"] for row in provider_rows
-    )
-    checks.append(
-        {
-            "name": "provider_check",
-            "ok": provider_ok,
-            "forbid_local": provider_manifest.get("forbid_local") is True,
-            "required_checks": required_provider_checks,
-            "checks": provider_rows,
-        }
-    )
+    required_provider_checks = sorted(set(args.require_provider_check or ("media_embedding", "media_extractor")))
+    provider_rows = ops.providers(required_provider_checks, _multimodal_provider_local, report_skips=True)
 
-    object_store = bundle.get("object_store")
-    if not isinstance(object_store, Mapping):
-        findings.append(_multimodal_finding("object_store_missing", "multimodal ops bundle requires object_store section"))
-        object_store = {}
+    object_store = ops.section("object_store", "object_store_missing")
     object_store_provider = object_store.get("provider") or object_store.get("backend")
     object_store_local = str(object_store_provider or "").strip().lower() in {"", "local", "filesystem", "file", "none", "test"}
-    object_hash_count = _multimodal_ops_int(
-        object_store.get("asset_hash_count"),
-        default=len(_multimodal_string_list(object_store.get("asset_hashes"))),
-        code="object_store_hash_count_invalid",
-        message="object store asset hash count must be numeric",
-        findings=findings,
+    object_hash_count = ops.count(
+        object_store.get('asset_hash_count'), "object store asset hash count", "object_store_hash_count_invalid",
+        default=len(_nonblank_strings(object_store.get('asset_hashes'))),
     )
-    object_store_ok = (
-        object_store.get("ok") is True
-        and not object_store_local
-        and object_store.get("encrypted") is True
-        and object_store.get("key_provider") in {"command", "kms", "vault", "hsm"}
-        and object_store.get("externalized_payloads") is True
-        and object_hash_count >= args.min_media_cases
+    object_store_ok = ops.verify(
+        (object_store.get("ok") is True, "object_store_not_ok", "object-store evidence must be ok"),
+        (not object_store_local, "object_store_local", "object-store provider must be non-local for production"),
+        (object_store.get("encrypted") is True, "object_store_encryption_missing", "object-store encryption is required"),
+        (object_store.get("key_provider") in ("command", "kms", "vault", "hsm"),
+         "object_store_key_provider_invalid", "object-store key provider must be externalized"),
+        (object_store.get("externalized_payloads") is True,
+         "object_store_externalization_missing", "raw media payloads must be externalized"),
+        (object_hash_count >= args.min_media_cases,
+         "object_store_hash_count_too_low", "object-store asset hash count is below threshold"),
     )
-    if object_store.get("ok") is not True:
-        findings.append(_multimodal_finding("object_store_not_ok", "object-store evidence must be ok"))
-    if object_store_local:
-        findings.append(_multimodal_finding("object_store_local", "object-store provider must be non-local for production"))
-    if object_store.get("encrypted") is not True:
-        findings.append(_multimodal_finding("object_store_encryption_missing", "object-store encryption is required"))
-    if object_store.get("key_provider") not in {"command", "kms", "vault", "hsm"}:
-        findings.append(_multimodal_finding("object_store_key_provider_invalid", "object-store key provider must be externalized"))
-    if object_store.get("externalized_payloads") is not True:
-        findings.append(_multimodal_finding("object_store_externalization_missing", "raw media payloads must be externalized"))
-    if object_hash_count < args.min_media_cases:
-        findings.append(_multimodal_finding("object_store_hash_count_too_low", "object-store asset hash count is below threshold"))
-    checks.append(
-        {
-            "name": "object_store",
-            "ok": object_store_ok,
-            "provider": object_store_provider,
-            "provider_local": object_store_local,
-            "encrypted": object_store.get("encrypted") is True,
-            "asset_hash_count": object_hash_count,
-        }
+    ops.record(
+        "object_store", object_store_ok,
+        provider=object_store_provider,
+        provider_local=object_store_local,
+        encrypted=object_store.get("encrypted") is True,
+        asset_hash_count=object_hash_count,
     )
 
-    extraction = bundle.get("extraction")
-    if not isinstance(extraction, Mapping):
-        findings.append(_multimodal_finding("extraction_missing", "multimodal ops bundle requires extraction section"))
-        extraction = {}
+    extraction = ops.section("extraction", "extraction_missing")
     extractor_provider = extraction.get("provider") or extraction.get("provider_kind")
     extractor_local = _multimodal_provider_local(extractor_provider)
-    extraction_modalities = set(_multimodal_string_list(extraction.get("modalities")))
+    extraction_modalities = set(_nonblank_strings(extraction.get("modalities")))
     required_modalities = sorted(set(args.require_modality or ["audio", "image", "video"]))
     missing_modalities = [modality for modality in required_modalities if modality not in extraction_modalities]
     extraction_cases_raw = extraction.get("cases")
@@ -9268,195 +6717,137 @@ def cmd_multimodal_ops_check(args: argparse.Namespace) -> None:
         if case.get("derived_text_searchable") is True:
             searchable_cases += 1
         if "sha256:" not in str(case.get("asset_sha256") or "").lower():
-            findings.append(_multimodal_finding("extraction_asset_hash_missing", "extraction case asset hash is required"))
+            ops.fail("extraction_asset_hash_missing", "extraction case asset hash is required")
         if "sha256:" not in str(case.get("derived_cid_hash") or "").lower():
-            findings.append(_multimodal_finding("extraction_derived_hash_missing", "extraction case derived CID hash is required"))
-    extraction_ok = (
-        extraction.get("ok") is True
-        and not extractor_local
-        and extraction.get("contract_checked") is True
-        and not missing_modalities
+            ops.fail("extraction_derived_hash_missing", "extraction case derived CID hash is required")
+    extraction_ok = ops.verify(
+        (extraction.get("ok") is True, "extraction_not_ok", "media extraction evidence must be ok"),
+        (not extractor_local, "extractor_provider_local", "media extractor provider must be command, container, or hosted"),
+        (extraction.get("contract_checked") is True,
+         "extractor_contract_missing", "media extractor contract evidence is required"),
+    ) and (
+        not missing_modalities
         and len(extraction_cases) >= args.min_media_cases
         and derived_relation_cases >= args.min_media_cases
         and searchable_cases >= args.min_media_cases
     )
-    if extraction.get("ok") is not True:
-        findings.append(_multimodal_finding("extraction_not_ok", "media extraction evidence must be ok"))
-    if extractor_local:
-        findings.append(_multimodal_finding("extractor_provider_local", "media extractor provider must be command, container, or hosted"))
-    if extraction.get("contract_checked") is not True:
-        findings.append(_multimodal_finding("extractor_contract_missing", "media extractor contract evidence is required"))
     for modality in missing_modalities:
-        findings.append(_multimodal_finding("extractor_modality_missing", f"media extractor missing modality {modality}"))
+        ops.fail("extractor_modality_missing", f"media extractor missing modality {modality}")
     if len(extraction_cases) < args.min_media_cases:
-        findings.append(_multimodal_finding("extraction_cases_too_low", "media extraction case count is below threshold"))
+        ops.fail("extraction_cases_too_low", "media extraction case count is below threshold")
     if derived_relation_cases < args.min_media_cases:
-        findings.append(_multimodal_finding("media_derived_relation_missing", "media-derived relation proof is below threshold"))
+        ops.fail("media_derived_relation_missing", "media-derived relation proof is below threshold")
     if searchable_cases < args.min_media_cases:
-        findings.append(_multimodal_finding("derived_text_searchable_missing", "derived text search proof is below threshold"))
-    checks.append(
-        {
-            "name": "extraction",
-            "ok": extraction_ok,
-            "provider": extractor_provider,
-            "provider_local": extractor_local,
-            "modalities": sorted(extraction_modalities),
-            "missing_modalities": missing_modalities,
-            "case_count": len(extraction_cases),
-            "derived_relation_cases": derived_relation_cases,
-            "searchable_cases": searchable_cases,
-        }
+        ops.fail("derived_text_searchable_missing", "derived text search proof is below threshold")
+    ops.record(
+        "extraction", extraction_ok,
+        provider=extractor_provider,
+        provider_local=extractor_local,
+        modalities=sorted(extraction_modalities),
+        missing_modalities=missing_modalities,
+        case_count=len(extraction_cases),
+        derived_relation_cases=derived_relation_cases,
+        searchable_cases=searchable_cases,
     )
 
-    embedding = bundle.get("media_embedding") or bundle.get("embedding")
-    if not isinstance(embedding, Mapping):
-        findings.append(_multimodal_finding("media_embedding_missing", "multimodal ops bundle requires media_embedding section"))
-        embedding = {}
+    embedding = ops.section("media_embedding", "media_embedding_missing", fallback="embedding")
     embedding_provider = embedding.get("provider") or embedding.get("provider_kind")
     embedding_local = _multimodal_provider_local(embedding_provider)
-    dimensions = _multimodal_ops_int(
-        embedding.get("dimensions"),
-        default=0,
-        code="media_embedding_dimensions_invalid",
-        message="media embedding dimensions must be numeric",
-        findings=findings,
+    dimensions = ops.count(
+        embedding.get('dimensions'), "media embedding dimensions", "media_embedding_dimensions_invalid",
     )
-    embedding_modalities = set(_multimodal_string_list(embedding.get("modalities")))
+    embedding_modalities = set(_nonblank_strings(embedding.get("modalities")))
     missing_embedding_modalities = [modality for modality in required_modalities if modality not in embedding_modalities]
-    embedded_hashes = _multimodal_string_list(embedding.get("embedded_cid_hashes") or embedding.get("cid_hashes"))
-    embedding_ok = (
-        embedding.get("ok") is True
-        and not embedding_local
-        and dimensions >= args.min_embedding_dimensions
-        and len(embedded_hashes) >= args.min_media_cases
-        and not missing_embedding_modalities
+    embedded_hashes = _nonblank_strings(embedding.get("embedded_cid_hashes") or embedding.get("cid_hashes"))
+    embedding_ok = ops.verify(
+        (embedding.get("ok") is True, "media_embedding_not_ok", "media embedding evidence must be ok"),
+        (not embedding_local,
+         "media_embedding_provider_local", "media embedding provider must be command, container, or hosted"),
+        (dimensions >= args.min_embedding_dimensions,
+         "media_embedding_dimensions_too_low", "media embedding dimensions are below threshold"),
+        (len(embedded_hashes) >= args.min_media_cases,
+         "media_embedding_hash_count_too_low", "media embedding hash count is below threshold"),
+    ) and (
+        not missing_embedding_modalities
         and embedding.get("contract_checked") is True
         and embedding.get("raw_media_embedding_indexed") is True
     )
-    if embedding.get("ok") is not True:
-        findings.append(_multimodal_finding("media_embedding_not_ok", "media embedding evidence must be ok"))
-    if embedding_local:
-        findings.append(_multimodal_finding("media_embedding_provider_local", "media embedding provider must be command, container, or hosted"))
-    if dimensions < args.min_embedding_dimensions:
-        findings.append(_multimodal_finding("media_embedding_dimensions_too_low", "media embedding dimensions are below threshold"))
-    if len(embedded_hashes) < args.min_media_cases:
-        findings.append(_multimodal_finding("media_embedding_hash_count_too_low", "media embedding hash count is below threshold"))
     for modality in missing_embedding_modalities:
-        findings.append(_multimodal_finding("media_embedding_modality_missing", f"media embedding missing modality {modality}"))
+        ops.fail("media_embedding_modality_missing", f"media embedding missing modality {modality}")
     if embedding.get("contract_checked") is not True:
-        findings.append(_multimodal_finding("media_embedding_contract_missing", "media embedding contract evidence is required"))
+        ops.fail("media_embedding_contract_missing", "media embedding contract evidence is required")
     if embedding.get("raw_media_embedding_indexed") is not True:
-        findings.append(_multimodal_finding("raw_media_embedding_not_indexed", "raw media embedding indexing proof is required"))
-    checks.append(
-        {
-            "name": "media_embedding",
-            "ok": embedding_ok,
-            "provider": embedding_provider,
-            "provider_local": embedding_local,
-            "dimensions": dimensions,
-            "embedded_hash_count": len(embedded_hashes),
-            "missing_modalities": missing_embedding_modalities,
-        }
+        ops.fail("raw_media_embedding_not_indexed", "raw media embedding indexing proof is required")
+    ops.record(
+        "media_embedding", embedding_ok,
+        provider=embedding_provider,
+        provider_local=embedding_local,
+        dimensions=dimensions,
+        embedded_hash_count=len(embedded_hashes),
+        missing_modalities=missing_embedding_modalities,
     )
 
-    retrieval = bundle.get("retrieval")
-    if not isinstance(retrieval, Mapping):
-        findings.append(_multimodal_finding("retrieval_missing", "multimodal ops bundle requires retrieval section"))
-        retrieval = {}
+    retrieval = ops.section("retrieval", "retrieval_missing")
     retrieval_backend = str(retrieval.get("backend") or "").strip().lower()
     retrieval_cases_raw = retrieval.get("cases")
     retrieval_cases = [item for item in retrieval_cases_raw if isinstance(item, Mapping)] if isinstance(retrieval_cases_raw, list) else []
     vector_cases = 0
     derived_text_cases = 0
     for case in retrieval_cases:
-        vector_cases += 1 if int(case.get("vector_hit_count") or 0) > 0 and case.get("stored_media_embedding") is True else 0
-        derived_text_cases += 1 if int(case.get("derived_text_hit_count") or 0) > 0 else 0
+        vector, derived = (
+            ops.count(case.get(key), key, "retrieval_hit_count_invalid")
+            for key in ("vector_hit_count", "derived_text_hit_count")
+        )
+        vector_cases += vector > 0 and case.get("stored_media_embedding") is True
+        derived_text_cases += derived > 0
         if "sha256:" not in str(case.get("query_hash") or "").lower():
-            findings.append(_multimodal_finding("retrieval_query_hash_missing", "retrieval case query hash is required"))
-    retrieval_ok = (
-        retrieval.get("ok") is True
-        and retrieval_backend in {"postgres", "postgresql"}
-        and retrieval.get("production_validated") is True
-        and len(retrieval_cases) >= args.min_media_cases
-        and vector_cases >= args.min_vector_cases
-        and derived_text_cases >= args.min_derived_text_cases
+            ops.fail("retrieval_query_hash_missing", "retrieval case query hash is required")
+    retrieval_ok = ops.verify(
+        (retrieval.get("ok") is True, "retrieval_not_ok", "multimodal retrieval evidence must be ok"),
+        (retrieval_backend in {"postgres", "postgresql"},
+         "retrieval_backend_not_postgres", "multimodal retrieval backend must be postgres"),
+        (retrieval.get("production_validated") is True,
+         "retrieval_production_validation_missing", "multimodal retrieval must be production validated"),
+        (len(retrieval_cases) >= args.min_media_cases,
+         "retrieval_cases_too_low", "multimodal retrieval case count is below threshold"),
+        (vector_cases >= args.min_vector_cases,
+         "retrieval_vector_cases_too_low", "media vector retrieval cases are below threshold"),
+        (derived_text_cases >= args.min_derived_text_cases,
+         "retrieval_derived_text_cases_too_low", "derived text retrieval cases are below threshold"),
     )
-    if retrieval.get("ok") is not True:
-        findings.append(_multimodal_finding("retrieval_not_ok", "multimodal retrieval evidence must be ok"))
-    if retrieval_backend not in {"postgres", "postgresql"}:
-        findings.append(_multimodal_finding("retrieval_backend_not_postgres", "multimodal retrieval backend must be postgres"))
-    if retrieval.get("production_validated") is not True:
-        findings.append(_multimodal_finding("retrieval_production_validation_missing", "multimodal retrieval must be production validated"))
-    if len(retrieval_cases) < args.min_media_cases:
-        findings.append(_multimodal_finding("retrieval_cases_too_low", "multimodal retrieval case count is below threshold"))
-    if vector_cases < args.min_vector_cases:
-        findings.append(_multimodal_finding("retrieval_vector_cases_too_low", "media vector retrieval cases are below threshold"))
-    if derived_text_cases < args.min_derived_text_cases:
-        findings.append(_multimodal_finding("retrieval_derived_text_cases_too_low", "derived text retrieval cases are below threshold"))
-    checks.append(
-        {
-            "name": "retrieval",
-            "ok": retrieval_ok,
-            "backend": retrieval_backend,
-            "case_count": len(retrieval_cases),
-            "vector_cases": vector_cases,
-            "derived_text_cases": derived_text_cases,
-        }
+    ops.record(
+        "retrieval", retrieval_ok,
+        backend=retrieval_backend,
+        case_count=len(retrieval_cases),
+        vector_cases=vector_cases,
+        derived_text_cases=derived_text_cases,
     )
 
-    media_jobs = bundle.get("media_jobs")
-    if not isinstance(media_jobs, Mapping):
-        findings.append(_multimodal_finding("media_jobs_missing", "multimodal ops bundle requires media_jobs section"))
-        media_jobs = {}
+    media_jobs = ops.section("media_jobs", "media_jobs_missing")
     queue_backend = str(media_jobs.get("queue_backend") or media_jobs.get("backend") or "").strip().lower()
-    complete_jobs = _multimodal_ops_int(
-        media_jobs.get("complete_jobs"),
-        default=0,
-        code="media_jobs_complete_invalid",
-        message="media jobs complete count must be numeric",
-        findings=findings,
+    complete_jobs = ops.count(
+        media_jobs.get('complete_jobs'), "media jobs complete count", "media_jobs_complete_invalid",
     )
-    dead_jobs = _multimodal_ops_int(
-        media_jobs.get("dead_jobs"),
-        default=0,
-        code="media_jobs_dead_invalid",
-        message="media jobs dead count must be numeric",
-        findings=findings,
+    dead_jobs = ops.count(media_jobs.get('dead_jobs'), "media jobs dead count", "media_jobs_dead_invalid")
+    media_jobs_ok = ops.verify(
+        (media_jobs.get("ok") is True, "media_jobs_not_ok", "media job evidence must be ok"),
+        (queue_backend in {"postgres", "postgresql"},
+         "media_jobs_backend_not_postgres", "media job queue backend must be postgres"),
+        (media_jobs.get("fail_on_dead") is True,
+         "media_jobs_fail_on_dead_missing", "media jobs must run with fail_on_dead=true"),
+        (complete_jobs >= args.min_media_cases, "media_jobs_complete_too_low", "completed media jobs are below threshold"),
+        (dead_jobs <= args.max_dead_jobs, "media_jobs_dead_present", "media job evidence contains dead jobs"),
+        (MEDIA_EXTRACT_JOB in set(_nonblank_strings(media_jobs.get("processed_kinds"))),
+         "media_extract_job_missing", f"media jobs must process {MEDIA_EXTRACT_JOB}"),
     )
-    media_jobs_ok = (
-        media_jobs.get("ok") is True
-        and queue_backend in {"postgres", "postgresql"}
-        and media_jobs.get("fail_on_dead") is True
-        and complete_jobs >= args.min_media_cases
-        and dead_jobs <= args.max_dead_jobs
-        and MEDIA_EXTRACT_JOB in set(_multimodal_string_list(media_jobs.get("processed_kinds")))
-    )
-    if media_jobs.get("ok") is not True:
-        findings.append(_multimodal_finding("media_jobs_not_ok", "media job evidence must be ok"))
-    if queue_backend not in {"postgres", "postgresql"}:
-        findings.append(_multimodal_finding("media_jobs_backend_not_postgres", "media job queue backend must be postgres"))
-    if media_jobs.get("fail_on_dead") is not True:
-        findings.append(_multimodal_finding("media_jobs_fail_on_dead_missing", "media jobs must run with fail_on_dead=true"))
-    if complete_jobs < args.min_media_cases:
-        findings.append(_multimodal_finding("media_jobs_complete_too_low", "completed media jobs are below threshold"))
-    if dead_jobs > args.max_dead_jobs:
-        findings.append(_multimodal_finding("media_jobs_dead_present", "media job evidence contains dead jobs"))
-    if MEDIA_EXTRACT_JOB not in set(_multimodal_string_list(media_jobs.get("processed_kinds"))):
-        findings.append(_multimodal_finding("media_extract_job_missing", f"media jobs must process {MEDIA_EXTRACT_JOB}"))
-    checks.append(
-        {
-            "name": "media_jobs",
-            "ok": media_jobs_ok,
-            "queue_backend": queue_backend,
-            "complete_jobs": complete_jobs,
-            "dead_jobs": dead_jobs,
-        }
+    ops.record(
+        "media_jobs", media_jobs_ok,
+        queue_backend=queue_backend,
+        complete_jobs=complete_jobs,
+        dead_jobs=dead_jobs,
     )
 
-    deployment = bundle.get("deployment")
-    if not isinstance(deployment, Mapping):
-        findings.append(_multimodal_finding("deployment_missing", "multimodal ops bundle requires deployment section"))
-        deployment = {}
+    deployment = ops.section("deployment", "deployment_missing")
     deployment_flags = {
         "production_validated": deployment.get("production_validated") is True,
         "extraction_service_supervised": deployment.get("extraction_service_supervised") is True,
@@ -9466,48 +6857,30 @@ def cmd_multimodal_ops_check(args: argparse.Namespace) -> None:
         "retrieval_probe_verified": deployment.get("retrieval_probe_verified") is True,
         "alert_route_configured": deployment.get("alert_route_configured") is True,
     }
-    deployment_latency_ms = _multimodal_ops_int(
-        deployment.get("latency_ms"),
+    deployment_latency_ms = ops.count(
+        deployment.get('latency_ms'), "deployment latency_ms", "deployment_latency_invalid",
         default=int(args.max_deployment_latency_ms) + 1,
-        code="deployment_latency_invalid",
-        message="deployment latency_ms must be numeric",
-        findings=findings,
     )
     execution_fingerprint = str(deployment.get("execution_fingerprint") or "").strip()
-    deployment_asset_hash_count = _multimodal_ops_int(
-        deployment.get("object_asset_hash_count"),
-        default=-1,
-        code="deployment_asset_hash_count_invalid",
-        message="deployment object_asset_hash_count must be numeric",
-        findings=findings,
+    deployment_asset_hash_count = ops.count(
+        deployment.get('object_asset_hash_count'), "deployment object_asset_hash_count",
+        "deployment_asset_hash_count_invalid", default=-1,
     )
-    deployment_extraction_case_count = _multimodal_ops_int(
-        deployment.get("extraction_case_count"),
-        default=-1,
-        code="deployment_extraction_case_count_invalid",
-        message="deployment extraction_case_count must be numeric",
-        findings=findings,
+    deployment_extraction_case_count = ops.count(
+        deployment.get('extraction_case_count'), "deployment extraction_case_count",
+        "deployment_extraction_case_count_invalid", default=-1,
     )
-    deployment_embedding_hash_count = _multimodal_ops_int(
-        deployment.get("embedding_hash_count"),
-        default=-1,
-        code="deployment_embedding_hash_count_invalid",
-        message="deployment embedding_hash_count must be numeric",
-        findings=findings,
+    deployment_embedding_hash_count = ops.count(
+        deployment.get('embedding_hash_count'), "deployment embedding_hash_count",
+        "deployment_embedding_hash_count_invalid", default=-1,
     )
-    deployment_retrieval_case_count = _multimodal_ops_int(
-        deployment.get("retrieval_case_count"),
-        default=-1,
-        code="deployment_retrieval_case_count_invalid",
-        message="deployment retrieval_case_count must be numeric",
-        findings=findings,
+    deployment_retrieval_case_count = ops.count(
+        deployment.get('retrieval_case_count'), "deployment retrieval_case_count",
+        "deployment_retrieval_case_count_invalid", default=-1,
     )
-    deployment_media_job_complete_count = _multimodal_ops_int(
-        deployment.get("media_job_complete_count"),
-        default=-1,
-        code="deployment_media_job_complete_count_invalid",
-        message="deployment media_job_complete_count must be numeric",
-        findings=findings,
+    deployment_media_job_complete_count = ops.count(
+        deployment.get('media_job_complete_count'), "deployment media_job_complete_count",
+        "deployment_media_job_complete_count_invalid", default=-1,
     )
     execution_fingerprint_present = "sha256:" in execution_fingerprint.lower()
     asset_hash_count_matches = deployment_asset_hash_count == object_hash_count
@@ -9527,66 +6900,53 @@ def cmd_multimodal_ops_check(args: argparse.Namespace) -> None:
         and media_job_count_matches
     )
     for flag in missing_deployment_flags:
-        findings.append(_multimodal_finding("deployment_control_missing", f"deployment control {flag} is required"))
+        ops.fail("deployment_control_missing", f"deployment control {flag} is required")
     if not execution_fingerprint_present:
-        findings.append(_multimodal_finding("deployment_execution_fingerprint_missing", "deployment execution_fingerprint must be SHA-256"))
+        ops.fail("deployment_execution_fingerprint_missing", "deployment execution_fingerprint must be SHA-256")
     if deployment_latency_ms > args.max_deployment_latency_ms:
-        findings.append(_multimodal_finding("deployment_latency_too_high", "deployment latency exceeds threshold"))
+        ops.fail("deployment_latency_too_high", "deployment latency exceeds threshold")
     if not asset_hash_count_matches:
-        findings.append(_multimodal_finding("deployment_asset_hash_count_mismatch", "deployment object_asset_hash_count must match object store asset hashes"))
+        ops.fail(
+            "deployment_asset_hash_count_mismatch",
+            "deployment object_asset_hash_count must match object store asset hashes",
+        )
     if not extraction_case_count_matches:
-        findings.append(_multimodal_finding("deployment_extraction_case_count_mismatch", "deployment extraction_case_count must match extraction evidence"))
+        ops.fail(
+            "deployment_extraction_case_count_mismatch",
+            "deployment extraction_case_count must match extraction evidence",
+        )
     if not embedding_hash_count_matches:
-        findings.append(_multimodal_finding("deployment_embedding_hash_count_mismatch", "deployment embedding_hash_count must match media embedding evidence"))
+        ops.fail(
+            "deployment_embedding_hash_count_mismatch",
+            "deployment embedding_hash_count must match media embedding evidence",
+        )
     if not retrieval_case_count_matches:
-        findings.append(_multimodal_finding("deployment_retrieval_case_count_mismatch", "deployment retrieval_case_count must match retrieval evidence"))
+        ops.fail("deployment_retrieval_case_count_mismatch", "deployment retrieval_case_count must match retrieval evidence")
     if not media_job_count_matches:
-        findings.append(_multimodal_finding("deployment_media_job_count_mismatch", "deployment media_job_complete_count must match media job evidence"))
-    checks.append(
-        {
-            "name": "deployment",
-            "ok": deployment_ok,
-            "latency_ms": deployment_latency_ms,
-            "max_latency_ms": args.max_deployment_latency_ms,
-            "missing_controls": missing_deployment_flags,
-            "execution_fingerprint_present": execution_fingerprint_present,
-            "asset_hash_count_matches": asset_hash_count_matches,
-            "extraction_case_count_matches": extraction_case_count_matches,
-            "embedding_hash_count_matches": embedding_hash_count_matches,
-            "retrieval_case_count_matches": retrieval_case_count_matches,
-            "media_job_count_matches": media_job_count_matches,
-        }
+        ops.fail("deployment_media_job_count_mismatch", "deployment media_job_complete_count must match media job evidence")
+    ops.record(
+        "deployment", deployment_ok,
+        latency_ms=deployment_latency_ms,
+        max_latency_ms=args.max_deployment_latency_ms,
+        missing_controls=missing_deployment_flags,
+        execution_fingerprint_present=execution_fingerprint_present,
+        asset_hash_count_matches=asset_hash_count_matches,
+        extraction_case_count_matches=extraction_case_count_matches,
+        embedding_hash_count_matches=embedding_hash_count_matches,
+        retrieval_case_count_matches=retrieval_case_count_matches,
+        media_job_count_matches=media_job_count_matches,
     )
 
-    redaction = bundle.get("redaction") if isinstance(bundle.get("redaction"), Mapping) else {}
-    redaction_flags = {
-        "raw_media_omitted": redaction.get("raw_media_omitted") is True,
-        "raw_asset_bytes_omitted": redaction.get("raw_asset_bytes_omitted") is True
-        or redaction.get("asset_bytes_omitted") is True,
-        "raw_extractor_requests_omitted": redaction.get("raw_extractor_requests_omitted") is True,
-        "raw_extractor_responses_omitted": redaction.get("raw_extractor_responses_omitted") is True,
-        "raw_embeddings_omitted": redaction.get("raw_embeddings_omitted") is True,
-        "raw_documents_omitted": redaction.get("raw_documents_omitted") is True,
-        "raw_credentials_omitted": redaction.get("raw_credentials_omitted") is True,
-    }
-    missing_redaction_flags = [flag for flag, ok in redaction_flags.items() if not ok]
-    for flag in missing_redaction_flags:
-        findings.append(_multimodal_finding("redaction_flag_missing", f"redaction flag {flag} must be true"))
-    forbidden_raw_paths = _multimodal_forbidden_raw_paths(bundle)
-    if forbidden_raw_paths:
-        findings.append(_multimodal_finding("redaction_raw_field_present", "bundle contains raw media, text, vectors, provider payloads, or credentials"))
-    checks.append(
-        {
-            "name": "redaction",
-            "ok": not missing_redaction_flags and not forbidden_raw_paths,
-            **redaction_flags,
-            "forbidden_raw_paths": forbidden_raw_paths,
-        }
+    redaction = ops.redaction(
+        bundle.get("redaction"),
+        _OPS_OMISSIONS["multimodal-ops-check"],
+        _forbidden_raw_paths(bundle, keys=_MULTIMODAL_RAW_FIELDS),
+        "bundle contains raw media, text, vectors, provider payloads, or credentials", missing="redaction flag {} must be true",
     )
 
-    report = {
-        "ok": not findings,
-        "bundle": {
+    ops.emit(
+        args.expected_fingerprint, "multimodal ops", redaction,
+        bundle={
             "name": bundle.get("name"),
             "production_validated": validation_scope.get("production_validated") is True,
             "provider_check_count": len(provider_rows),
@@ -9597,301 +6957,140 @@ def cmd_multimodal_ops_check(args: argparse.Namespace) -> None:
             "retrieval_case_count": len(retrieval_cases),
             "media_job_complete_count": complete_jobs,
         },
-        "requirements": {
+        requirements={
             "production_validated": True,
             "target_environment": "production",
             "operator_asserted": True,
             "required_provider_checks": required_provider_checks,
             "required_modalities": required_modalities,
-            "min_media_cases": args.min_media_cases,
-            "min_embedding_dimensions": args.min_embedding_dimensions,
-            "min_vector_cases": args.min_vector_cases,
-            "min_derived_text_cases": args.min_derived_text_cases,
-            "max_dead_jobs": args.max_dead_jobs,
-            "max_deployment_latency_ms": args.max_deployment_latency_ms,
+            **_report_options(args, "min_media_cases", "min_embedding_dimensions", "min_vector_cases",
+                              "min_derived_text_cases", "max_dead_jobs", "max_deployment_latency_ms"),
         },
-        "redaction": {**redaction_flags, "forbidden_raw_fields_present": bool(forbidden_raw_paths)},
-        "checks": checks,
-        "findings": findings,
-    }
-    report["fingerprint"] = _multimodal_ops_fingerprint(report)
-    report["expected_fingerprint_present"] = bool(args.expected_fingerprint)
-    if args.expected_fingerprint and args.expected_fingerprint.strip().lower() != report["fingerprint"]:
-        report["ok"] = False
-        report["findings"].append(_multimodal_finding("fingerprint_mismatch", "multimodal ops fingerprint mismatch"))
-    emit(report)
-    if not report["ok"]:
-        raise SystemExit(1)
-
-
-def cmd_profile_add(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.profile_add(
-            tenant_id=args.tenant,
-            user_id=args.user,
-            kind=args.kind,
-            statement=args.statement,
-            scope=parse_json_arg(args.scope, {}),
-            confidence=args.confidence,
-            exceptions=parse_json_arg(args.exceptions, {}),
-            source_evidence_cids=args.evidence_cid,
-            role=args.role,
-            source_trust_tier=args.source_trust_tier,
-        )
     )
 
+cmd_profile_add = _tool_command(
+    "profile_add", "kind", "statement", "confidence", "role", "source_trust_tier", tenant_id="tenant",
+    user_id="user", source_evidence_cids="evidence_cid",
+    scope=lambda args: parse_json_arg(args.scope, {}),
+    exceptions=lambda args: parse_json_arg(args.exceptions, {}),
+)
 
-def cmd_profile_context(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.profile_context(args.tenant, args.user, scope=parse_json_arg(args.scope, {})))
+cmd_profile_context = _tool_command(
+    "profile_context", tenant_id="tenant", user_id="user",
+    scope=lambda args: parse_json_arg(args.scope, {}),
+)
 
+cmd_profile_get_relevant = _tool_command(
+    "profile_get_relevant", tenant_id="tenant", user_id="user",
+    context=lambda args: parse_json_arg(args.context, {}),
+)
 
-def cmd_profile_get_relevant(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.profile_get_relevant(args.tenant, args.user, context=parse_json_arg(args.context, {})))
+cmd_profile_record_explicit = _tool_command(
+    "profile_record_explicit", "statement", "confidence", tenant_id="tenant", user_id="user",
+    source_evidence_cids="evidence_cid",
+    scope=lambda args: parse_json_arg(args.scope, {}),
+)
 
+cmd_profile_propose_inference = _tool_command(
+    "profile_propose_inference", "statement", "confidence", tenant_id="tenant", user_id="user",
+    source_evidence_cids="evidence_cid",
+    context=lambda args: parse_json_arg(args.context, {}),
+)
 
-def cmd_profile_record_explicit(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.profile_record_explicit(
-            args.tenant,
-            args.user,
-            args.statement,
-            scope=parse_json_arg(args.scope, {}),
-            confidence=args.confidence,
-            source_evidence_cids=args.evidence_cid,
-            session_identity=getattr(args, "session_identity", None),
-        )
-    )
+cmd_profile_correct = _tool_command(
+    "profile_correct", "id", "statement", "confidence", "role", "source_trust_tier", tenant_id="tenant",
+    user_id="user",
+    context=lambda args: _json_object_arg(args.context, "--context"),
+)
 
+cmd_profile_retire = _tool_command(
+    "profile_retire", "id", "role", "source_trust_tier", tenant_id="tenant", user_id="user",
+)
 
-def cmd_profile_propose_inference(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.profile_propose_inference(
-            args.tenant,
-            args.user,
-            args.statement,
-            context=parse_json_arg(args.context, {}),
-            confidence=args.confidence,
-            source_evidence_cids=args.evidence_cid,
-            session_identity=getattr(args, "session_identity", None),
-        )
-    )
+cmd_profile_record_mistake = _tool_command(
+    "profile_record_mistake", "pattern", "description", "suggestion", "occurred_at", "role",
+    "source_trust_tier", tenant_id="tenant", user_id="user",
+    scope=lambda args: parse_json_arg(args.scope, {}),
+)
 
+cmd_profile_retire_support_strategy = _tool_command(
+    "profile_retire_support_strategy", "strategy_id", "role", "source_trust_tier", tenant_id="tenant",
+    user_id="user",
+)
 
-def cmd_profile_correct(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.profile_correct(
-            args.tenant,
-            args.user,
-            args.id,
-            args.statement,
-            context=_json_object_arg(args.context, "--context"),
-            confidence=args.confidence,
-            role=args.role,
-            source_trust_tier=args.source_trust_tier,
-        )
-    )
+cmd_graph_neighbors = _tool_command(
+    "graph_neighbors", "branch", "k", _scope=_read_context_kwargs, tenant_id="tenant", seeds="seed",
+)
 
+cmd_graph_query = _tool_command(
+    "graph_query", "branch", "hops", "k", _scope=_read_context_kwargs, tenant_id="tenant", seeds="seed",
+)
 
-def cmd_profile_retire(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.profile_retire(
-            tenant_id=args.tenant,
-            user_id=args.user,
-            id=args.id,
-            role=args.role,
-            source_trust_tier=args.source_trust_tier,
-        )
-    )
+cmd_graph_timeline = _tool_command(
+    "graph_timeline", "entity", "branch", _scope=_read_context_kwargs, tenant_id="tenant",
+)
 
+cmd_graph_as_of = _tool_command(
+    "graph_as_of", "subject", "predicate", "time", "branch", _scope=_read_context_kwargs, tenant_id="tenant",
+)
 
-def cmd_profile_record_mistake(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.profile_record_mistake(
-            tenant_id=args.tenant,
-            user_id=args.user,
-            pattern=args.pattern,
-            description=args.description,
-            scope=parse_json_arg(args.scope, {}),
-            suggestion=args.suggestion,
-            occurred_at=args.occurred_at,
-            role=args.role,
-            source_trust_tier=args.source_trust_tier,
-        )
-    )
+cmd_prefetch = _tool_command(
+    "prefetch", "branch", "role", "purpose", tenant_id="tenant", user_id="user",
+    candidates=lambda args: parse_json_arg(args.candidates, []),
+    capability_tags=lambda args: args.capability_tag or None,
+)
 
+cmd_trajectory_log = _tool_command(
+    "trajectory_log", "task", "outcome", "reward", "memory_version", tenant_id="tenant", user_id="user",
+    session_id="session",
+    steps=lambda args: parse_json_arg(args.steps, []),
+)
 
-def cmd_profile_retire_support_strategy(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.profile_retire_support_strategy(
-            tenant_id=args.tenant,
-            user_id=args.user,
-            strategy_id=args.strategy_id,
-            role=args.role,
-            source_trust_tier=args.source_trust_tier,
-        )
-    )
+cmd_trajectory_record = _tool_command(
+    "trajectory_record", "task", "outcome", "reward", "memory_version", tenant_id="tenant", user_id="user",
+    session_id="session",
+    steps=lambda args: parse_json_arg(args.steps, []),
+)
+cmd_trajectory_attribute = _tool_command("trajectory_attribute", "trajectory_id")
+cmd_lesson_induce = _tool_command("lesson_induce", "trajectory_id")
+cmd_procedure_induce = _tool_command("procedure_induce", "lesson_id")
+cmd_lesson_propose = _tool_command("lesson_propose", "trajectory_id")
+cmd_procedure_propose = _tool_command("procedure_propose", "lesson_id")
 
+cmd_lesson_promote = _tool_command(
+    "lesson_promote", "lesson_id", "role", "source_trust_tier",
+    cases=lambda args: parse_json_arg(args.cases, []),
+)
+cmd_procedure_validate = _tool_command("procedure_validate", "procedure_id", "role", "source_trust_tier")
+cmd_procedure_promote = _tool_command("procedure_promote", "procedure_id", "role", "source_trust_tier")
 
-def cmd_graph_neighbors(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.graph_neighbors(args.tenant, args.seed, branch=args.branch, k=args.k, **_read_context_kwargs(args)))
+cmd_lesson_search = _tool_command(
+    "lesson_search", "signature", "status", "role", tenant_id="tenant", user_id="user",
+    limit=lambda args: getattr(args, "limit", 10),
+)
 
-
-def cmd_graph_query(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.graph_query(args.tenant, args.seed, branch=args.branch, hops=args.hops, k=args.k,
-                           **_read_context_kwargs(args)))
-
-
-def cmd_graph_timeline(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.graph_timeline(args.tenant, args.entity, branch=args.branch, **_read_context_kwargs(args)))
-
-
-def cmd_graph_as_of(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.graph_as_of(args.tenant, args.subject, args.predicate, args.time, branch=args.branch, **_read_context_kwargs(args)))
-
-
-def cmd_prefetch(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.prefetch(
-            args.tenant,
-            candidates=parse_json_arg(args.candidates, []),
-            branch=args.branch,
-            role=args.role,
-            user_id=args.user,
-            capability_tags=args.capability_tag or None,
-            purpose=args.purpose,
-        )
-    )
-
-
-def cmd_trajectory_log(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.trajectory_log(
-            tenant_id=args.tenant,
-            user_id=args.user,
-            session_id=args.session,
-            task=args.task,
-            steps=parse_json_arg(args.steps, []),
-            outcome=args.outcome,
-            reward=args.reward,
-            memory_version=args.memory_version,
-        )
-    )
-
-
-def cmd_trajectory_record(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.trajectory_record(
-            tenant_id=args.tenant,
-            user_id=args.user,
-            session_id=args.session,
-            task=args.task,
-            steps=parse_json_arg(args.steps, []),
-            outcome=args.outcome,
-            reward=args.reward,
-            memory_version=args.memory_version,
-        )
-    )
-
-
-def cmd_trajectory_attribute(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.trajectory_attribute(args.trajectory_id))
-
-
-def cmd_lesson_induce(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.lesson_induce(args.trajectory_id))
-
-
-def cmd_procedure_induce(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.procedure_induce(args.lesson_id))
-
-
-def cmd_lesson_propose(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.lesson_propose(args.trajectory_id))
-
-
-def cmd_procedure_propose(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.procedure_propose(args.lesson_id))
-
-
-def cmd_lesson_promote(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.lesson_promote(
-            args.lesson_id,
-            cases=parse_json_arg(args.cases, []),
-            role=args.role,
-            source_trust_tier=args.source_trust_tier,
-        )
-    )
-
-
-def cmd_procedure_validate(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.procedure_validate(
-            args.procedure_id,
-            role=args.role,
-            source_trust_tier=args.source_trust_tier,
-        )
-    )
-
-
-def cmd_procedure_promote(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.procedure_promote(
-            args.procedure_id,
-            role=args.role,
-            source_trust_tier=args.source_trust_tier,
-        )
-    )
-
-
-def cmd_lesson_search(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.lesson_search(args.signature, tenant_id=args.tenant, status=args.status,
-                             user_id=args.user, role=args.role, limit=getattr(args, "limit", 10)))
-
-
-def cmd_procedure_search(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.procedure_search(args.query, tenant_id=args.tenant, status=args.status,
-                                user_id=args.user, role=args.role, limit=getattr(args, "limit", 10)))
+cmd_procedure_search = _tool_command(
+    "procedure_search", "query", "status", "role", tenant_id="tenant", user_id="user",
+    limit=lambda args: getattr(args, "limit", 10),
+)
 
 
 def cmd_framework_import(args: argparse.Namespace) -> None:
     tools = load_tools(args)
-    result = tools.framework_import(args.path, model=args.model, name=args.name, tenant_id=args.tenant_id,
-                                    user_id=args.user_id)
+    result = _invoke_tool(
+        tools, "framework_import", args, path=args.path, model=args.model, name=args.name,
+        tenant_id=args.tenant_id, user_id=args.user_id,
+    )
     _emit_framework_job(tools, result, wait_for_completion=getattr(args, "wait", False),
                         store_hold=getattr(args, "store_hold", None))
 
 
 def cmd_skill_make_burnskill(args: argparse.Namespace) -> None:
     tools = load_tools(args)
-    result = tools.skill_make_burnskill(args.skill_id, model=args.model, tenant_id=args.tenant_id,
-                                        user_id=args.user_id)
+    result = _invoke_tool(
+        tools, "skill_make_burnskill", args, skill_id=args.skill_id, model=args.model,
+        tenant_id=args.tenant_id, user_id=args.user_id,
+    )
     _emit_framework_job(tools, result, wait_for_completion=getattr(args, "wait", False),
                         store_hold=getattr(args, "store_hold", None))
 
@@ -9922,66 +7121,27 @@ def _emit_framework_job(
                 raise SystemExit(1)
             return
         time.sleep(1)
+cmd_skill_ask = _tool_command("skill_ask", "skill_id", "question", "revision")
+cmd_framework_status = _tool_command("framework_status", "skill_id", "revision")
+cmd_skill_search = _tool_command("skill_search", "query", "available", "include_drafts", "limit")
 
+cmd_skill_get = _tool_command(
+    "skill_get", "skill_id", "revision", "section", "node_id", "attachment", "offset", "limit",
+)
 
-def cmd_skill_ask(args: argparse.Namespace) -> None:
-    emit(load_tools(args).skill_ask(args.skill_id, args.question, revision=args.revision))
+cmd_skill_set_state = _tool_command(
+    "skill_set_state", "skill_id", "state", "revision", "approve_effects", "role", "source_trust_tier",
+)
+cmd_skill_forget = _tool_command("skill_forget", "skill_id")
+cmd_skill_export = _tool_command("skill_export", "skill_id", "path", "revision")
+cmd_skill_validate = _tool_command("skill_validate", "path")
 
-
-def cmd_framework_status(args: argparse.Namespace) -> None:
-    emit(load_tools(args).framework_status(args.skill_id, revision=args.revision))
-
-
-def cmd_skill_search(args: argparse.Namespace) -> None:
-    emit(load_tools(args).skill_search(
-        args.query, available=args.available, include_drafts=args.include_drafts, limit=args.limit,
-    ))
-
-
-def cmd_skill_get(args: argparse.Namespace) -> None:
-    emit(load_tools(args).skill_get(
-        args.skill_id, revision=args.revision, section=args.section, node_id=args.node_id,
-        attachment=args.attachment, offset=args.offset, limit=args.limit,
-    ))
-
-
-def cmd_skill_set_state(args: argparse.Namespace) -> None:
-    emit(load_tools(args).skill_set_state(args.skill_id, args.state, revision=args.revision,
-        approve_effects=args.approve_effects, role=args.role, source_trust_tier=args.source_trust_tier))
-
-
-def cmd_skill_forget(args: argparse.Namespace) -> None:
-    emit(load_tools(args).skill_forget(args.skill_id))
-
-
-def cmd_skill_export(args: argparse.Namespace) -> None:
-    emit(load_tools(args).skill_export(args.skill_id, args.path, revision=args.revision))
-
-
-def cmd_skill_validate(args: argparse.Namespace) -> None:
-    emit(load_tools(args).skill_validate(args.path))
-
-
-def cmd_skill_outcome(args: argparse.Namespace) -> None:
-    emit(load_tools(args).skill_outcome(
-        args.tenant, args.user, args.skill_id, args.revision, args.success == "true", args.evidence,
-        task=args.task, role=args.role, source_trust_tier=args.source_trust_tier,
-    ))
-
-
-def cmd_procedure_rollback(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.procedure_rollback(
-            args.procedure_id,
-            role=args.role,
-            source_trust_tier=args.source_trust_tier,
-        )
-    )
-
-
-def _intention_auth_kwargs(args: argparse.Namespace) -> dict[str, Any]:
-    return {"session_identity": args.session_identity}
+cmd_skill_outcome = _tool_command(
+    "skill_outcome", "skill_id", "revision", "evidence", "task", "role", "source_trust_tier",
+    tenant_id="tenant", user_id="user",
+    success=lambda args: args.success == "true",
+)
+cmd_procedure_rollback = _tool_command("procedure_rollback", "procedure_id", "role", "source_trust_tier")
 
 
 def cmd_intention_schedule(args: argparse.Namespace) -> None:
@@ -9989,7 +7149,7 @@ def cmd_intention_schedule(args: argparse.Namespace) -> None:
         raise SystemExit("intention-schedule requires at least one --evidence-cid")
     tools = load_tools(args)
     emit(
-        tools.schedule_intention(
+        _invoke_tool(tools, "schedule_intention", args,
             tenant_id=args.tenant,
             user_id=args.user,
             agent_id=args.agent,
@@ -10007,137 +7167,48 @@ def cmd_intention_schedule(args: argparse.Namespace) -> None:
                 if args.recurrence_policy is not None
                 else None
             ),
-            **_intention_auth_kwargs(args),
         )
     )
 
+cmd_intention_cancel = _tool_command(
+    "cancel_intention", "intention_id", "cancelled_by", "expected_revision", "idempotency_key",
+    tenant_id="tenant",
+)
 
-def cmd_intention_cancel(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.cancel_intention(
-            tenant_id=args.tenant,
-            intention_id=args.intention_id,
-            cancelled_by=args.cancelled_by,
-            expected_revision=args.expected_revision, idempotency_key=args.idempotency_key,
-            **_intention_auth_kwargs(args),
-        )
-    )
+cmd_intention_update = _tool_command(
+    "update_intention", "intention_id", "due_at", "expected_revision", "idempotency_key", tenant_id="tenant",
+    user_id="user", agent_id="agent",
+    action=lambda args: parse_json_arg(args.action, None) if args.action is not None else None,
+    recurrence_policy=lambda args: parse_json_arg(args.recurrence_policy, None) if args.recurrence_policy is not None else None,
+)
 
+cmd_intention_evaluate = _tool_command(
+    "evaluate_intentions", "evaluated_at", tenant_id="tenant",
+    trigger_context=lambda args: parse_json_arg(args.trigger_context, {}),
+    operating_point=lambda args: parse_json_arg(args.operating_point, {}),
+)
+cmd_intention_list = _tool_command("list_intentions", "include_revision", tenant_id="tenant")
 
-def cmd_intention_update(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.update_intention(
-        tenant_id=args.tenant, intention_id=args.intention_id, user_id=args.user,
-        agent_id=args.agent, due_at=args.due_at,
-        action=parse_json_arg(args.action, None) if args.action is not None else None,
-        recurrence_policy=(parse_json_arg(args.recurrence_policy, None)
-                           if args.recurrence_policy is not None else None),
-        expected_revision=args.expected_revision, idempotency_key=args.idempotency_key,
-        **_intention_auth_kwargs(args),
-    ))
+cmd_outcome_evaluate = _tool_command(
+    "outcome_evaluate", "trajectory_id", "before_successes", "after_successes", "total_cases",
+)
+cmd_parametric_propose = _tool_command("parametric_propose", "role", "source_trust_tier", tenant_id="tenant")
 
+cmd_parametric_evaluate = _tool_command(
+    "parametric_evaluate", "artifact_uri", "role", "source_trust_tier", "protected_case_count",
+    protected_regressions="protected_regression",
+    gate_promoted=lambda args: not args.gate_failed,
+)
 
-def cmd_intention_evaluate(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.evaluate_intentions(
-            tenant_id=args.tenant,
-            evaluated_at=args.evaluated_at,
-            trigger_context=parse_json_arg(args.trigger_context, {}),
-            operating_point=parse_json_arg(args.operating_point, {}),
-            **_intention_auth_kwargs(args),
-        )
-    )
+cmd_parametric_rollback = _tool_command(
+    "parametric_rollback", "artifact_uri", "reason", "role", "source_trust_tier", "protected_case_count",
+)
 
-
-def cmd_intention_list(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.list_intentions(tenant_id=args.tenant, include_revision=args.include_revision,
-                              **_intention_auth_kwargs(args)))
-
-
-def cmd_outcome_evaluate(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.outcome_evaluate(
-            trajectory_id=args.trajectory_id,
-            before_successes=args.before_successes,
-            after_successes=args.after_successes,
-            total_cases=args.total_cases,
-        )
-    )
-
-
-def cmd_parametric_propose(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.parametric_propose(args.tenant, role=args.role, source_trust_tier=args.source_trust_tier))
-
-
-def cmd_parametric_evaluate(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.parametric_evaluate(
-            args.artifact_uri,
-            role=args.role,
-            source_trust_tier=args.source_trust_tier,
-            protected_case_count=args.protected_case_count,
-            gate_promoted=not args.gate_failed,
-            protected_regressions=args.protected_regression,
-        )
-    )
-
-
-def cmd_parametric_rollback(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.parametric_rollback(
-            args.artifact_uri,
-            args.reason,
-            role=args.role,
-            source_trust_tier=args.source_trust_tier,
-            protected_case_count=args.protected_case_count,
-        )
-    )
-
-
-def cmd_branch(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.branch(
-            name=args.name,
-            role=args.role,
-            source_trust_tier=args.source_trust_tier,
-            from_branch=args.from_branch,
-            kind=args.kind,
-            tenant_id=args.tenant,
-        )
-    )
-
-
-def cmd_merge(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.merge(
-            from_branch=args.from_branch,
-            role=args.role,
-            source_trust_tier=args.source_trust_tier,
-            into=args.into,
-            tenant_id=args.tenant,
-        )
-    )
-
-
-def cmd_discard(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(
-        tools.discard(
-            branch=args.branch,
-            role=args.role,
-            source_trust_tier=args.source_trust_tier,
-            tenant_id=args.tenant,
-        )
-    )
+cmd_branch = _tool_command(
+    "branch", "name", "role", "source_trust_tier", "from_branch", "kind", tenant_id="tenant",
+)
+cmd_merge = _tool_command("merge", "from_branch", "role", "source_trust_tier", "into", tenant_id="tenant")
+cmd_discard = _tool_command("discard", "branch", "role", "source_trust_tier", tenant_id="tenant")
 
 
 def cmd_tools(args: argparse.Namespace) -> None:
@@ -10825,10 +7896,6 @@ def cmd_ops_metrics_push(args: argparse.Namespace) -> None:
         _time.sleep(args.interval)
 
 
-def _ops_dashboard_finding(code: str, message: str) -> dict[str, str]:
-    return {"code": code, "message": message}
-
-
 def _ops_dashboard_fingerprint(report: Mapping[str, Any]) -> str:
     payload = {
         "mode": report.get("mode"),
@@ -10923,17 +7990,17 @@ def _validate_ops_dashboard_package(package_dir: Path, *, expected_tenant: str |
         manifest = _read_dashboard_json(manifest_path, label="dashboard manifest")
     except ValueError as exc:
         manifest = {}
-        findings.append(_ops_dashboard_finding("manifest_invalid", str(exc)))
+        findings.append(_ops_finding("manifest_invalid", str(exc)))
     try:
         snapshot = _read_dashboard_json(snapshot_path, label="dashboard snapshot")
     except ValueError as exc:
         snapshot = {}
-        findings.append(_ops_dashboard_finding("snapshot_invalid", str(exc)))
+        findings.append(_ops_finding("snapshot_invalid", str(exc)))
     try:
         html = dashboard_path.read_text(encoding="utf-8")
     except OSError as exc:
         html = ""
-        findings.append(_ops_dashboard_finding("dashboard_html_missing", f"dashboard html denied: {exc}"))
+        findings.append(_ops_finding("dashboard_html_missing", f"dashboard html denied: {exc}"))
 
     manifest_files = manifest.get("files") if isinstance(manifest, Mapping) else None
     tripwires = manifest.get("tripwires") if isinstance(manifest, Mapping) else None
@@ -10968,26 +8035,26 @@ def _validate_ops_dashboard_package(package_dir: Path, *, expected_tenant: str |
         ]
     )
     if not manifest_ok:
-        findings.append(_ops_dashboard_finding("manifest_shape_invalid", "dashboard package manifest shape is invalid"))
+        findings.append(_ops_finding("manifest_shape_invalid", "dashboard package manifest shape is invalid"))
     if not snapshot_ok:
-        findings.append(_ops_dashboard_finding("snapshot_not_ok", "dashboard package snapshot is not ok"))
+        findings.append(_ops_finding("snapshot_not_ok", "dashboard package snapshot is not ok"))
     if not metric_taxonomy_check["ok"]:
         missing = metric_taxonomy_check.get("missing", [])
         missing_preview = ", ".join(missing[:8])
         if len(missing) > 8:
             missing_preview = f"{missing_preview}, +{len(missing) - 8} more"
         findings.append(
-            _ops_dashboard_finding(
+            _ops_finding(
                 "metric_taxonomy_incomplete",
                 f"dashboard package snapshot metric taxonomy is incomplete: {missing_preview or 'report'}",
             )
         )
     if not tripwire_ok:
-        findings.append(_ops_dashboard_finding("tripwires_not_passed", "dashboard package tripwires are not passing"))
+        findings.append(_ops_finding("tripwires_not_passed", "dashboard package tripwires are not passing"))
     if not dashboard_html_ok:
-        findings.append(_ops_dashboard_finding("dashboard_marker_missing", "dashboard html marker is missing"))
+        findings.append(_ops_finding("dashboard_marker_missing", "dashboard html marker is missing"))
     if not tenant_ok:
-        findings.append(_ops_dashboard_finding("tenant_mismatch", "dashboard package tenant does not match expectation"))
+        findings.append(_ops_finding("tenant_mismatch", "dashboard package tenant does not match expectation"))
     return checks, findings
 
 
@@ -11035,54 +8102,6 @@ def _load_ops_dashboard_ops_bundle(args: argparse.Namespace) -> Mapping[str, Any
     return loaded
 
 
-def _ops_dashboard_number(
-    value: Any,
-    *,
-    default: float,
-    code: str,
-    message: str,
-    findings: list[dict[str, str]],
-) -> float:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        findings.append(_ops_dashboard_finding(code, message))
-        return default
-
-
-def _ops_dashboard_forbidden_raw_paths(value: Any, *, path: str = "$") -> list[str]:
-    paths: list[str] = []
-    if isinstance(value, Mapping):
-        for key, child in value.items():
-            key_text = str(key)
-            child_path = f"{path}.{key_text}"
-            if child_path.startswith("$.redaction."):
-                continue
-            lowered = key_text.lower()
-            if any(
-                token in lowered
-                for token in (
-                    "token",
-                    "secret",
-                    "password",
-                    "credential",
-                    "raw_html",
-                    "raw_snapshot",
-                    "raw_manifest",
-                    "raw_user",
-                    "email",
-                    "stdout",
-                    "stderr",
-                )
-            ):
-                paths.append(child_path)
-            paths.extend(_ops_dashboard_forbidden_raw_paths(child, path=child_path))
-    elif isinstance(value, list):
-        for index, child in enumerate(value):
-            paths.extend(_ops_dashboard_forbidden_raw_paths(child, path=f"{path}[{index}]"))
-    return paths
-
-
 def _validate_ops_dashboard_operations(
     bundle: Mapping[str, Any],
     *,
@@ -11105,13 +8124,13 @@ def _validate_ops_dashboard_operations(
     )
     if not allow_non_production:
         if validation.get("production_validated") is not True:
-            findings.append(_ops_dashboard_finding("dashboard_production_validation_missing", "dashboard operations evidence must be production validated"))
+            findings.append(_ops_finding("dashboard_production_validation_missing", "dashboard operations evidence must be production validated"))
         if validation.get("target_environment") != "production":
-            findings.append(_ops_dashboard_finding("dashboard_production_target_missing", "dashboard operations target must be production"))
+            findings.append(_ops_finding("dashboard_production_target_missing", "dashboard operations target must be production"))
         if validation.get("operator_asserted") is not True:
-            findings.append(_ops_dashboard_finding("dashboard_operator_attestation_missing", "dashboard operations requires operator attestation"))
+            findings.append(_ops_finding("dashboard_operator_attestation_missing", "dashboard operations requires operator attestation"))
         if not validation.get("run_id"):
-            findings.append(_ops_dashboard_finding("dashboard_run_id_missing", "dashboard operations validation_scope.run_id is required"))
+            findings.append(_ops_finding("dashboard_run_id_missing", "dashboard operations validation_scope.run_id is required"))
     checks.append(
         {
             "name": "dashboard_operations_scope",
@@ -11122,19 +8141,13 @@ def _validate_ops_dashboard_operations(
     )
 
     refresh = bundle.get("refresh") if isinstance(bundle.get("refresh"), Mapping) else {}
-    refresh_age = _ops_dashboard_number(
-        refresh.get("last_refresh_age_seconds"),
-        default=max_refresh_age_seconds + 1.0,
-        code="dashboard_refresh_age_invalid",
-        message="refresh.last_refresh_age_seconds must be numeric",
-        findings=findings,
+    refresh_age = _ops_metric(
+        float, findings, refresh.get('last_refresh_age_seconds'), "refresh.last_refresh_age_seconds",
+        "dashboard_refresh_age_invalid", default=max_refresh_age_seconds + 1.0, required=True,
     )
-    refresh_interval = _ops_dashboard_number(
-        refresh.get("interval_seconds"),
-        default=max_refresh_interval_seconds + 1.0,
-        code="dashboard_refresh_interval_invalid",
-        message="refresh.interval_seconds must be numeric",
-        findings=findings,
+    refresh_interval = _ops_metric(
+        float, findings, refresh.get('interval_seconds'), "refresh.interval_seconds",
+        "dashboard_refresh_interval_invalid", default=max_refresh_interval_seconds + 1.0, required=True,
     )
     refresh_ok = (
         refresh.get("ok") is True
@@ -11144,15 +8157,15 @@ def _validate_ops_dashboard_operations(
         and refresh_interval <= max_refresh_interval_seconds
     )
     if refresh.get("ok") is not True:
-        findings.append(_ops_dashboard_finding("dashboard_refresh_not_ok", "dashboard refresh evidence must be ok"))
+        findings.append(_ops_finding("dashboard_refresh_not_ok", "dashboard refresh evidence must be ok"))
     if refresh.get("job_supervised") is not True:
-        findings.append(_ops_dashboard_finding("dashboard_refresh_not_supervised", "dashboard refresh job must be supervised"))
+        findings.append(_ops_finding("dashboard_refresh_not_supervised", "dashboard refresh job must be supervised"))
     if refresh.get("source_snapshot_fingerprint_present") is not True:
-        findings.append(_ops_dashboard_finding("dashboard_snapshot_fingerprint_missing", "dashboard source snapshot fingerprint is required"))
+        findings.append(_ops_finding("dashboard_snapshot_fingerprint_missing", "dashboard source snapshot fingerprint is required"))
     if refresh_age > max_refresh_age_seconds:
-        findings.append(_ops_dashboard_finding("dashboard_refresh_stale", "dashboard last refresh age exceeds threshold"))
+        findings.append(_ops_finding("dashboard_refresh_stale", "dashboard last refresh age exceeds threshold"))
     if refresh_interval > max_refresh_interval_seconds:
-        findings.append(_ops_dashboard_finding("dashboard_refresh_interval_too_high", "dashboard refresh interval exceeds threshold"))
+        findings.append(_ops_finding("dashboard_refresh_interval_too_high", "dashboard refresh interval exceeds threshold"))
     checks.append(
         {
             "name": "dashboard_refresh",
@@ -11172,9 +8185,9 @@ def _validate_ops_dashboard_operations(
     }
     missing_access = [name for name, ok in access_flags.items() if not ok]
     if access.get("ok") is not True:
-        findings.append(_ops_dashboard_finding("dashboard_access_not_ok", "dashboard access-control evidence must be ok"))
+        findings.append(_ops_finding("dashboard_access_not_ok", "dashboard access-control evidence must be ok"))
     for flag in missing_access:
-        findings.append(_ops_dashboard_finding("dashboard_access_control_missing", f"access_control.{flag} is not proven"))
+        findings.append(_ops_finding("dashboard_access_control_missing", f"access_control.{flag} is not proven"))
     checks.append({"name": "dashboard_access_control", "ok": access.get("ok") is True and not missing_access, **access_flags})
 
     alerts = bundle.get("alerts") if isinstance(bundle.get("alerts"), Mapping) else {}
@@ -11186,9 +8199,9 @@ def _validate_ops_dashboard_operations(
     }
     missing_alerts = [name for name, ok in alert_flags.items() if not ok]
     if alerts.get("ok") is not True:
-        findings.append(_ops_dashboard_finding("dashboard_alerts_not_ok", "dashboard alert evidence must be ok"))
+        findings.append(_ops_finding("dashboard_alerts_not_ok", "dashboard alert evidence must be ok"))
     for flag in missing_alerts:
-        findings.append(_ops_dashboard_finding("dashboard_alert_missing", f"alerts.{flag} is not proven"))
+        findings.append(_ops_finding("dashboard_alert_missing", f"alerts.{flag} is not proven"))
     checks.append({"name": "dashboard_alerts", "ok": alerts.get("ok") is True and not missing_alerts, **alert_flags})
 
     redaction = bundle.get("redaction") if isinstance(bundle.get("redaction"), Mapping) else {}
@@ -11199,11 +8212,11 @@ def _validate_ops_dashboard_operations(
         "raw_user_data_omitted": redaction.get("raw_user_data_omitted") is True,
     }
     missing_redaction = [name for name, ok in redaction_flags.items() if not ok]
-    forbidden_raw_paths = _ops_dashboard_forbidden_raw_paths(bundle)
+    forbidden_raw_paths = _forbidden_raw_paths(bundle, fragments=_OPS_DASHBOARD_RAW_FRAGMENTS)
     for flag in missing_redaction:
-        findings.append(_ops_dashboard_finding("dashboard_redaction_missing", f"redaction.{flag} is not proven"))
+        findings.append(_ops_finding("dashboard_redaction_missing", f"redaction.{flag} is not proven"))
     if forbidden_raw_paths:
-        findings.append(_ops_dashboard_finding("dashboard_raw_field_present", "dashboard operations bundle contains raw HTML/snapshot/token/user fields"))
+        findings.append(_ops_finding("dashboard_raw_field_present", "dashboard operations bundle contains raw HTML/snapshot/token/user fields"))
     checks.append(
         {
             "name": "dashboard_operations_redaction",
@@ -11248,11 +8261,11 @@ def cmd_ops_dashboard_check(args: argparse.Namespace) -> None:
             )
             checks.append({"name": "hosted_dashboard", "ok": dashboard_ok, **dashboard_meta, **html_check})
             if not dashboard_ok:
-                findings.append(_ops_dashboard_finding("hosted_dashboard_invalid", "hosted dashboard check failed"))
+                findings.append(_ops_finding("hosted_dashboard_invalid", "hosted dashboard check failed"))
             source["dashboard_url"] = dashboard_meta["url"]
         except (OSError, ValueError, urlerror.URLError) as exc:
             checks.append({"name": "hosted_dashboard", "ok": False, "url": _display_url(args.dashboard_url)})
-            findings.append(_ops_dashboard_finding("hosted_dashboard_fetch_failed", f"hosted dashboard denied: {exc}"))
+            findings.append(_ops_finding("hosted_dashboard_fetch_failed", f"hosted dashboard denied: {exc}"))
         for label, url in (("manifest", args.manifest_url), ("snapshot", args.snapshot_url)):
             if not url:
                 continue
@@ -11271,10 +8284,10 @@ def cmd_ops_dashboard_check(args: argparse.Namespace) -> None:
                     ok = ok and loaded.get("ok") is True and isinstance(loaded.get("report"), Mapping)
                 checks.append({"name": f"hosted_{label}", "ok": ok, **meta})
                 if not ok:
-                    findings.append(_ops_dashboard_finding(f"hosted_{label}_invalid", f"hosted {label} check failed"))
+                    findings.append(_ops_finding(f"hosted_{label}_invalid", f"hosted {label} check failed"))
             except (OSError, ValueError, json.JSONDecodeError, urlerror.URLError) as exc:
                 checks.append({"name": f"hosted_{label}", "ok": False, "url": _display_url(url)})
-                findings.append(_ops_dashboard_finding(f"hosted_{label}_fetch_failed", f"hosted {label} denied: {exc}"))
+                findings.append(_ops_finding(f"hosted_{label}_fetch_failed", f"hosted {label} denied: {exc}"))
 
     operations_bundle = _load_ops_dashboard_ops_bundle(args)
     operations_redaction: dict[str, bool] = {}
@@ -11305,7 +8318,7 @@ def cmd_ops_dashboard_check(args: argparse.Namespace) -> None:
     report["expected_fingerprint_present"] = bool(args.expected_fingerprint)
     if args.expected_fingerprint and args.expected_fingerprint.strip().lower() != report["fingerprint"]:
         report["ok"] = False
-        report["findings"].append(_ops_dashboard_finding("fingerprint_mismatch", "ops dashboard fingerprint mismatch"))
+        report["findings"].append(_ops_finding("fingerprint_mismatch", "ops dashboard fingerprint mismatch"))
     emit(report)
     if not report["ok"]:
         raise SystemExit(1)
@@ -12256,7 +9269,13 @@ def _deployment_evidence_file_name(index: int, name: str) -> str:
 
 
 def _file_sha256(path: Path) -> str:
-    return "sha256:" + sha256(path.read_bytes()).hexdigest()
+    with path.open("rb") as stream:
+        return "sha256:" + file_digest(stream, "sha256").hexdigest()
+
+
+def _same_json(left: Any, right: Any) -> bool:
+    """Object order is immaterial. True, 1 and 1.0 are distinct evidence values."""
+    return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
 
 
 PRODUCTION_EVIDENCE_BUNDLE_SCHEMA = "mnemosyne.production-evidence-bundle.v1"
@@ -12525,8 +9544,8 @@ def _load_release_audit_report(args: argparse.Namespace) -> tuple[dict[str, Any]
     if args.evidence_manifest:
         manifest_path = Path(args.evidence_manifest).expanduser()
         try:
-            evidence_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            evidence_manifest = _parse_strict_json(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError) as exc:
             raise SystemExit(f"release evidence manifest denied: {exc}") from exc
         if not isinstance(evidence_manifest, dict):
             raise SystemExit("release evidence manifest must be a JSON object")
@@ -12581,8 +9600,8 @@ def _load_release_audit_report(args: argparse.Namespace) -> tuple[dict[str, Any]
         report_path = Path(args.soak_report).expanduser()
         source = {"kind": "soak_report", "report_path": str(report_path)}
     try:
-        report = json.loads(report_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        report = _parse_strict_json(report_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
         raise SystemExit(f"deployment-soak report denied: {exc}") from exc
     if not isinstance(report, dict):
         raise SystemExit("deployment-soak report must be a JSON object")
@@ -12597,15 +9616,15 @@ def _load_release_audit_report(args: argparse.Namespace) -> tuple[dict[str, Any]
             start=1,
         ):
             try:
-                check_payload = json.loads(Path(verified_check["path"]).read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
+                check_payload = _parse_strict_json(Path(verified_check["path"]).read_text(encoding="utf-8"))
+            except (OSError, ValueError, RecursionError) as exc:
                 raise SystemExit(f"release evidence manifest checks[{index}] denied: {exc}") from exc
             if not isinstance(check_payload, dict):
                 raise SystemExit(f"release evidence manifest checks[{index}] must contain a JSON object")
-            if check_payload != report_check:
+            if not _same_json(check_payload, report_check):
                 raise SystemExit(f"release evidence manifest checks[{index}] content mismatch")
             for key, value in verified_check["manifest"].items():
-                if check_payload.get(key) != value:
+                if not _same_json(check_payload.get(key), value):
                     raise SystemExit(f"release evidence manifest checks[{index}].{key} metadata mismatch")
     return report, source
 
@@ -12714,18 +9733,6 @@ def _release_command_summary(checks: list[Mapping[str, Any]], required_commands:
 def _release_worker_run_evidence_findings(stdout_json: Mapping[str, Any]) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
 
-    def as_int(value: Any) -> int | None:
-        try:
-            return int(value)
-        except (TypeError, ValueError):
-            return None
-
-    def as_float(value: Any) -> float | None:
-        try:
-            return float(value)
-        except (TypeError, ValueError):
-            return None
-
     worker = stdout_json.get("worker")
     summary = stdout_json.get("summary")
     queue = stdout_json.get("queue")
@@ -12825,127 +9832,272 @@ def _release_worker_run_evidence_findings(stdout_json: Mapping[str, Any]) -> lis
     return findings
 
 
-def _release_bundle_ops_evidence_findings(command: str, stdout_json: Mapping[str, Any]) -> list[dict[str, Any]]:
-    findings: list[dict[str, Any]] = []
-
-    def add(message: str) -> None:
-        findings.append(_release_finding("required_bundle_ops_evidence_incomplete", message))
-
-    bundle = stdout_json.get("bundle")
-    requirements = stdout_json.get("requirements")
-    checks_raw = stdout_json.get("checks")
-    emitted_findings = stdout_json.get("findings")
-    malformed_sections = [
-        name
-        for name, value in (
-            ("bundle", bundle),
-            ("requirements", requirements),
-            ("checks", checks_raw),
-            ("findings", emitted_findings),
-        )
-        if value is None
-        or (isinstance(value, Mapping) and not value)
-        or (name == "checks" and isinstance(value, list) and not value)
-        or (name == "findings" and not isinstance(value, list))
-    ]
-    if malformed_sections:
-        add(f"{command} evidence has empty or malformed sections: " + ", ".join(malformed_sections))
-    if stdout_json.get("ok") is not True:
-        add(f"{command} report must be ok")
-    if isinstance(emitted_findings, list) and emitted_findings:
-        add(f"{command} report must not contain findings")
-    if not isinstance(checks_raw, list) or not checks_raw:
-        return findings
-
-    checks = [check for check in checks_raw if isinstance(check, Mapping)]
-    if len(checks) != len(checks_raw):
-        add(f"{command} checks must be structured objects")
-    named_checks = [str(check.get("name") or check.get("check") or "").strip() for check in checks]
-    if not any(named_checks):
-        add(f"{command} checks must include names")
-    for index, check in enumerate(checks, start=1):
-        if check.get("ok") is not True:
-            name = str(check.get("name") or check.get("check") or index)
+def _release_check_rows(
+    checks: list[Any], command: str, add: Callable[[str], None],
+) -> dict[str, Mapping[str, Any]]:
+    """Never let a later check overwrite an earlier result with the same name."""
+    rows = {}
+    for item in checks:
+        if not isinstance(item, Mapping):
+            add(f"{command} checks must be structured objects")
+            continue
+        name = item.get("name")
+        if not isinstance(name, str) or not name or name != name.strip():
+            add(f"{command} checks must include names")
+        elif name in rows:
+            add(f"{command} has duplicate check {name}")
+        else:
+            rows[name] = item
+        if item.get("ok") is not True:
             add(f"{command} check {name} must be ok")
+    return rows
 
-    return findings
+
+class _ReleaseOps:
+    """Validate a retained report independently of its declared outcome."""
+
+    def __init__(
+        self, report: Mapping[str, Any], command: str, required: tuple[str, ...], code: str = "bundle_ops",
+    ) -> None:
+        self.command = command
+        self.code = "required_bundle_ops_evidence_incomplete"
+        self.findings: list[dict[str, Any]] = []
+        bundle, requirements = report.get("bundle"), report.get("requirements")
+        rows, findings = report.get("checks"), report.get("findings")
+        self.bundle = bundle if isinstance(bundle, Mapping) else {}
+        self.requirements = requirements if isinstance(requirements, Mapping) else {}
+        malformed = [key for key, valid in (
+            ("bundle", self.bundle), ("requirements", self.requirements),
+            ("checks", isinstance(rows, list) and rows), ("findings", isinstance(findings, list)),
+        ) if not valid]
+        if malformed:
+            self.add(f"{command} evidence has empty or malformed sections: " + ", ".join(malformed))
+        if report.get("ok") is not True:
+            self.add(f"{command} report must be ok")
+        if findings:
+            self.add(f"{command} report must not contain findings")
+        self.checks = _release_check_rows(rows if isinstance(rows, list) else [], command, self.add)
+        self.code = f"required_{code}_evidence_incomplete"
+        if code == "worker_ops":
+            if not isinstance(report.get("redaction"), Mapping) or not report["redaction"]:
+                malformed.append("redaction")
+            if malformed:
+                self.add(f"{command} evidence has empty or malformed sections: " + ", ".join(malformed))
+        missing = [key for key in required if key not in self.checks]
+        if missing:
+            label = "evidence is missing checks" if code == "worker_ops" else "missing required checks"
+            self.add(f"{command} {label}: " + ", ".join(missing))
+        if "fingerprint" in report and report["fingerprint"] != _ops_fingerprint(report):
+            self.add(f"{command} fingerprint does not match retained evidence")
+        self._redaction(report.get("redaction"))
+
+    def add(self, message: str) -> None:
+        self.findings.append(_release_finding(self.code, message))
+
+    def providers(self, is_local: Callable[[Any], bool], *, retrieval: bool = False) -> None:
+        section = self.checks.get("provider_check", {})
+        required = self.requirements.get("required_provider_checks")
+        names = section.get("required_provider_checks" if retrieval else "required_checks")
+        rows = section.get("provider_rows" if retrieval else "checks")
+        if section.get("forbid_local") is not True:
+            self.add(f"{self.command} provider_check must prove forbid_local")
+        if not _string_list(required) or not required or not _string_list(names) or not isinstance(rows, list):
+            self.add(f"{self.command} provider rows are missing")
+            return
+        seen = set()
+        for row in rows:
+            name = row.get("check") if isinstance(row, Mapping) else None
+            if not isinstance(name, str) or not name or name in seen:
+                self.add(f"{self.command} provider rows require unique names")
+                continue
+            seen.add(name)
+            if row.get("ok") is not True or row.get("present") is not True or row.get("skipped", False) is not False:
+                self.add(f"{self.command} provider row {name} must be ok")
+            has_provider = not retrieval or name in {"embedding", "reranker"}
+            if row.get("local_provider") is not False or (has_provider and is_local(row.get("provider"))):
+                self.add(f"{self.command} provider row {name} must be non-local")
+        if set(required) != seen or set(names) != seen:
+            self.add(f"{self.command} provider checks do not cover the required providers")
+
+    def _redaction(self, summary: object) -> None:
+        row = self.checks.get("redaction", {})
+        if not isinstance(summary, Mapping) or summary.get("forbidden_raw_fields_present") is not False:
+            self.add(f"{self.command} redaction must prove no raw fields are present")
+        for source in (row, summary):
+            if not isinstance(source, Mapping):
+                continue
+            for field in _OPS_OMISSIONS[self.command]:
+                flag = field if isinstance(field, str) else field[0]
+                if source.get(flag) is not True:
+                    self.add(f"{self.command} redaction flag {flag} is not proven")
+            if source.get("forbidden_raw_paths") not in ([], None):
+                self.add(f"{self.command} redaction contains raw field paths")
+            if source is row and source.get("forbidden_raw_fields_present", False) is not False:
+                self.add(f"{self.command} redaction must prove no raw fields are present")
+
+
+# Each retained measurement is compared with the raw checker's published limit.
+_OPS_MEASUREMENTS = {
+    "auth-ops-check": {
+        "idp_jwks": {"jwks_key_count": "min_jwks_keys", "token_ttl_seconds": "min_token_ttl_seconds",
+                     "identity_trust_tier": "min_source_trust_tier"},
+        "authz_rollout": {"allowed_case_count": "min_authz_allowed_cases", "denied_case_count": "min_authz_denied_cases",
+                          "simulation_change_count": "max_authz_simulation_changes"},
+        "session_secret": {"key_count": "min_session_secret_keys"},
+        "tls": {"days_remaining": "min_cert_days", "overlap_days": "min_cert_overlap_days"},
+        "tenant_isolation": {"tenant_count": "min_tenants", "case_count": "min_tenant_cases",
+                             "allowed_cases": "min_tenant_allowed_cases", "denied_cases": "min_tenant_denied_cases"},
+    },
+    "consolidation-ops-check": {
+        "worker": {"cycles": "min_worker_cycles", "processed_jobs": "min_processed_jobs", "dead_jobs": "max_dead_jobs"},
+        "provider_check": {}, "hosted_providers": {},
+        "projection_recompute": {"changed_evidence_count": "min_projection_cases"},
+        "protected_suite": {"case_count": "min_gate_cases", "protected_case_count": "min_protected"},
+        "embedding": {"dimensions": "min_embedding_dimensions", "embedded_cid_hash_count": "min_embedding_cids"},
+        "consolidation_run": {"evaluated_candidates": "min_evaluated_candidates",
+                              "promoted_candidates": "min_promoted_candidates"},
+        "calibration": {"example_count": "min_calibration_examples", "correct_count": "min_calibration_correct",
+                        "incorrect_count": "min_calibration_incorrect", "correct_coverage": "min_calibration_coverage",
+                        "false_accept_rate": "max_calibration_false_accept_rate"},
+        "lifecycle": {"evaluated": "min_lifecycle_evaluated"},
+        "ops_report": {"contradiction_backlog": "max_contradiction_backlog", "dead_jobs": "max_dead_jobs"},
+    },
+    "multimodal-ops-check": {
+        "provider_check": {}, "object_store": {"asset_hash_count": "min_media_cases"},
+        "extraction": {"case_count": "min_media_cases", "searchable_cases": "min_media_cases",
+                       "derived_relation_cases": "min_media_cases"},
+        "media_embedding": {"dimensions": "min_embedding_dimensions", "embedded_hash_count": "min_media_cases"},
+        "retrieval": {"case_count": "min_media_cases", "vector_cases": "min_vector_cases",
+                      "derived_text_cases": "min_derived_text_cases"},
+        "media_jobs": {"dead_jobs": "max_dead_jobs", "complete_jobs": "min_media_cases"},
+    },
+    "provenance-ops-check": {
+        "c2pa_verifier": {"timeout_seconds": "max_verifier_timeout_seconds"},
+        "trust_roots": {"trusted_root_count": "min_trusted_roots", "trusted_issuer_count": "min_trusted_issuers"},
+        "provenance_trust": {"case_count": "min_cases"},
+        "asset_bound_cases": {"case_count": "min_cases", "trusted_cases": "min_trusted_cases",
+                              "quarantine_cases": "min_quarantine_cases"},
+        "quarantine": {"case_count": "min_quarantine_cases"},
+        "ingestion": {"trusted_ingest_count": "min_trusted_cases", "quarantined_ingest_count": "min_quarantine_cases"},
+    },
+}
+
+
+def _check_retained_measurements(
+    review: _ReleaseOps, section: str, row: Mapping[str, Any], fields: Mapping[str, str],
+) -> None:
+    for field, rule in fields.items():
+        upper = rule.startswith("max_")
+        ratio = field in {"correct_coverage", "false_accept_rate"}
+        parse = as_float if ratio or field in {"latency_ms", "timeout_seconds", "days_remaining", "overlap_days"} else as_int
+        value, limit = parse(row.get(field)), parse(review.requirements.get(rule))
+        if limit is None or limit < 0 or (limit == 0 and not upper) or (ratio and limit > 1):
+            review.add(f"{review.command} invalid {rule} requirement")
+        elif value is None or value < 0 or (ratio and value > 1) or (value > limit if upper else value < limit):
+            review.add(f"{review.command} {section}.{field} is missing or violates {rule}")
+
+
+def _release_bundle_ops_evidence_findings(command: str, stdout_json: Mapping[str, Any]) -> list[dict[str, Any]]:
+    sections = _OPS_MEASUREMENTS[command]
+    required = (*sections, "redaction")
+    if command != "auth-ops-check":
+        required += ("validation_scope", "deployment")
+    review = _ReleaseOps(stdout_json, command, required)
+    for section, fields in sections.items():
+        _check_retained_measurements(review, section, review.checks.get(section, {}), fields)
+
+    def require(name: str, **flags: Any) -> None:
+        row = review.requirements if name == "requirements" else review.checks.get(name, {})
+        for field, expected in flags.items():
+            actual = row.get(field)
+            if type(actual) is not type(expected) or actual != expected:
+                review.add(f"{command} {name}.{field} must be {expected}")
+
+    if command == "auth-ops-check":
+        require("idp_jwks", rotation_verified=True, issuer_present=True, audience_present=True)
+        require("session_secret", provider="command")
+        return review.findings
+
+    for name in ("requirements", "validation_scope"):
+        require(name, production_validated=True, target_environment="production", operator_asserted=True)
+    require("deployment", execution_fingerprint_present=True, missing_controls=[])
+    _check_retained_measurements(review, "deployment", review.checks.get("deployment", {}),
+                                 {"latency_ms": "max_deployment_latency_ms"})
+    if command == "provenance-ops-check":
+        require("trust_roots", policy_fingerprint_present=True)
+        require("provenance_trust", fingerprint_present=True)
+        require("quarantine", hidden_from_default_retrieval=True)
+        require("c2pa_verifier", provider_local=False, tool_hash_present=True, tool_version_present=True)
+        require("ingestion", missing_tags=[])
+        require("deployment", policy_fingerprint_matches=True, ingestion_hash_count_matches=True)
+    else:
+        review.providers(_multimodal_provider_local if command == "multimodal-ops-check" else _consolidation_provider_local)
+        if command == "multimodal-ops-check":
+            require("object_store", encrypted=True, provider_local=False)
+            for name in ("extraction", "media_embedding"):
+                require(name, missing_modalities=[], provider_local=False)
+            require("deployment", asset_hash_count_matches=True, embedding_hash_count_matches=True,
+                    extraction_case_count_matches=True, retrieval_case_count_matches=True, media_job_count_matches=True)
+        else:
+            require("worker", tenant_hash_present=True, missing_kinds=[])
+            require("hosted_providers", forbid_local=True)
+            require("lifecycle", status="complete", failed_cid_hash_count=0)
+            require("projection_recompute", status="complete")
+            counts = review.checks.get("projection_recompute", {}).get("affected_projection_counts")
+            _check_retained_measurements(review, "affected_projection_counts", counts if isinstance(counts, Mapping) else {},
+                                         {key: f"min_affected_{key}" for key in ("entities", "relations", "assertions")})
+            require("consolidation_run", owner_role="consolidator", write_authorized=True, missing_passes=[], incomplete_passes=[])
+            require("protected_suite", fingerprint_present=True, missing_tiers=[])
+            require("embedding", model_present=True, provider_local=False)
+            require("calibration", dataset_fingerprint_present=True)
+            require("ops_report", tripwires_passed=True, missing_counters=[])
+            require("deployment", alert_route_configured=True, alert_route_delivery_verified=True, binding_mismatches=[])
+    return review.findings
+
+
+def _release_limits(
+    requirements: Mapping[str, Any], command: str, add: Callable[[str], None], *,
+    counts: tuple[str, ...] = (), max_counts: tuple[str, ...] = (),
+    positive: tuple[str, ...] = (), nonnegative: tuple[str, ...] = (),
+) -> dict[str, int | float]:
+    """Reject missing or malformed thresholds. A zero upper bound is still binding."""
+    limits = {}
+    for fields, parse, allow_zero in (
+        (counts, as_int, False), (max_counts, as_int, True),
+        (positive, as_float, False), (nonnegative, as_float, True),
+    ):
+        for field in fields:
+            value = parse(requirements.get(field))
+            if value is None or value < 0 or (not allow_zero and value == 0):
+                rule = "non-negative" if allow_zero else "positive"
+                add(f"{command} {field} requirement must be {rule}")
+                value = 0 if allow_zero or parse is as_float else 1
+            limits[field] = value
+    return limits
 
 
 def _release_retrieval_ops_evidence_findings(stdout_json: Mapping[str, Any]) -> list[dict[str, Any]]:
-    findings: list[dict[str, Any]] = []
+    review = _ReleaseOps(
+        stdout_json, "retrieval-ops-check", ("provider_check", "retrieval", "adapter_probes", "calibration", "redaction"),
+        "retrieval_ops",
+    )
+    add, checks_by_name = review.add, review.checks
+    requirements, bundle = review.requirements, review.bundle
 
-    def add(message: str) -> None:
-        findings.append(_release_finding("required_retrieval_ops_evidence_incomplete", message))
-
-    def as_int(value: Any) -> int | None:
-        try:
-            return int(value)
-        except (TypeError, ValueError):
-            return None
-
-    def as_float(value: Any) -> float | None:
-        try:
-            return float(value)
-        except (TypeError, ValueError):
-            return None
-
-    requirements = stdout_json.get("requirements")
-    checks_raw = stdout_json.get("checks")
-    bundle = stdout_json.get("bundle")
-    redaction = stdout_json.get("redaction")
-    if not isinstance(requirements, Mapping):
-        add("retrieval-ops-check requirements must be structured")
-        requirements = {}
-    if not isinstance(checks_raw, list):
-        add("retrieval-ops-check checks must be a structured list")
-        return findings
-    if not isinstance(bundle, Mapping):
-        add("retrieval-ops-check bundle must be structured")
-        bundle = {}
-    if not isinstance(redaction, Mapping):
-        redaction = {}
-
-    min_cases = as_int(requirements.get("min_cases")) or 1
-    min_lexical_cases = as_int(requirements.get("min_lexical_cases")) or 1
-    min_vector_cases = as_int(requirements.get("min_vector_cases")) or 1
-    min_graph_cases = as_int(requirements.get("min_graph_cases")) or 1
-    min_reranked_cases = as_int(requirements.get("min_reranked_cases")) or 1
-    min_calibration_examples = as_int(requirements.get("min_calibration_examples")) or 1
-    min_calibration_correct = as_int(requirements.get("min_calibration_correct")) or 1
-    min_calibration_incorrect = as_int(requirements.get("min_calibration_incorrect")) or 1
-    min_empirical_coverage = as_float(requirements.get("min_empirical_coverage")) or 0.0
-    max_false_accept_rate = as_float(requirements.get("max_false_accept_rate"))
-    if max_false_accept_rate is None:
-        max_false_accept_rate = 1.0
-    max_adapter_latency_ms = as_float(requirements.get("max_adapter_latency_ms")) or 0.0
     required_adapter_probes = requirements.get("required_adapter_probes")
     if not isinstance(required_adapter_probes, list):
         required_adapter_probes = []
     required_adapters = {"graph", "lexical", "reranker", "vector"}
-
     if requirements.get("provider_forbid_local") is not True:
         add("retrieval-ops-check must prove local providers are forbidden")
     if requirements.get("backend") != "postgres":
         add("retrieval-ops-check must require the Postgres backend")
-    for field in (
-        "min_cases",
-        "min_lexical_cases",
-        "min_vector_cases",
-        "min_graph_cases",
-        "min_reranked_cases",
-        "min_calibration_examples",
-        "min_calibration_correct",
-        "min_calibration_incorrect",
-    ):
-        value = as_int(requirements.get(field))
-        if value is None or value < 1:
-            add(f"retrieval-ops-check requirement {field} must be positive")
-    if min_empirical_coverage <= 0:
-        add("retrieval-ops-check requirement min_empirical_coverage must be positive")
-    if max_false_accept_rate <= 0:
-        add("retrieval-ops-check requirement max_false_accept_rate must be positive")
-    if max_adapter_latency_ms <= 0:
-        add("retrieval-ops-check requirement max_adapter_latency_ms must be positive")
+    limits = _release_limits(
+        requirements, "retrieval-ops-check", add,
+        counts=("min_cases", "min_lexical_cases", "min_vector_cases", "min_graph_cases", "min_reranked_cases",
+                "min_calibration_examples", "min_calibration_correct", "min_calibration_incorrect"),
+        positive=("min_empirical_coverage", "max_false_accept_rate", "max_adapter_latency_ms"),
+    )
     if not required_adapters.issubset({str(item) for item in required_adapter_probes}):
         add("retrieval-ops-check must require graph, lexical, reranker, and vector adapter probes")
 
@@ -12955,41 +10107,22 @@ def _release_retrieval_ops_evidence_findings(stdout_json: Mapping[str, Any]) -> 
         add("retrieval-ops-check lexical backend must be non-local")
     if not graph_backend or _is_local_retrieval_backend(graph_backend):
         add("retrieval-ops-check graph backend must be non-local")
-    if (as_int(bundle.get("retrieval_case_count")) or 0) < min_cases:
+    if (as_int(bundle.get("retrieval_case_count")) or 0) < limits["min_cases"]:
         add("retrieval-ops-check retrieval case count is below requirement")
     if (as_int(bundle.get("adapter_probe_count")) or 0) < len(required_adapters):
         add("retrieval-ops-check adapter probe count is below requirement")
     if bundle.get("calibration_dataset_fingerprint_present") is not True:
         add("retrieval-ops-check calibration dataset fingerprint is missing")
 
-    checks = [check for check in checks_raw if isinstance(check, Mapping)]
-    checks_by_name = {str(check.get("name") or ""): check for check in checks}
-    required_names = {"provider_check", "retrieval", "adapter_probes", "calibration", "redaction"}
-    missing_names = sorted(name for name in required_names if name not in checks_by_name)
-    if missing_names:
-        add("retrieval-ops-check missing required checks: " + ", ".join(missing_names))
-
     provider = checks_by_name.get("provider_check")
     if isinstance(provider, Mapping):
         if provider.get("ok") is not True:
             add("retrieval-ops-check provider_check must be ok")
-        if provider.get("forbid_local") is not True:
-            add("retrieval-ops-check provider_check must prove forbid_local")
-        provider_rows = provider.get("provider_rows")
-        if not isinstance(provider_rows, list) or not provider_rows:
-            add("retrieval-ops-check provider rows are missing")
-        else:
-            for row in provider_rows:
-                if not isinstance(row, Mapping):
-                    add("retrieval-ops-check provider rows must be structured")
-                    continue
-                check_name = str(row.get("check") or "unknown")
-                if row.get("ok") is not True:
-                    add(f"retrieval-ops-check provider row {check_name} must be ok")
-                if row.get("local_provider") is not False:
-                    add(f"retrieval-ops-check provider row {check_name} must be non-local")
+        review.providers(_retrieval_provider_local, retrieval=True)
         backends = provider.get("retrieval_backends")
-        if isinstance(backends, Mapping):
+        if not isinstance(backends, Mapping):
+            add("retrieval-ops-check backend evidence is missing")
+        else:
             for flag in ("lexical_local", "graph_local"):
                 if backends.get(flag) is not False:
                     add(f"retrieval-ops-check backend flag {flag} must be false")
@@ -13006,11 +10139,11 @@ def _release_retrieval_ops_evidence_findings(stdout_json: Mapping[str, Any]) -> 
         case_count = as_int(retrieval.get("case_count")) or 0
         calibrated_cases = as_int(retrieval.get("calibrated_cases")) or 0
         for key, minimum in (
-            ("case_count", min_cases),
-            ("lexical_cases", min_lexical_cases),
-            ("vector_cases", min_vector_cases),
-            ("graph_cases", min_graph_cases),
-            ("reranked_cases", min_reranked_cases),
+            ("case_count", limits["min_cases"]),
+            ("lexical_cases", limits["min_lexical_cases"]),
+            ("vector_cases", limits["min_vector_cases"]),
+            ("graph_cases", limits["min_graph_cases"]),
+            ("reranked_cases", limits["min_reranked_cases"]),
         ):
             if (as_int(retrieval.get(key)) or 0) < minimum:
                 add(f"retrieval-ops-check retrieval {key} is below requirement")
@@ -13058,7 +10191,7 @@ def _release_retrieval_ops_evidence_findings(stdout_json: Mapping[str, Any]) -> 
                 if (as_int(probe.get("hit_count")) or 0) <= 0:
                     add(f"retrieval-ops-check adapter probe {probe_id} hit count must be positive")
                 latency_ms = as_float(probe.get("latency_ms"))
-                if latency_ms is None or latency_ms > max_adapter_latency_ms:
+                if latency_ms is None or not 0 <= latency_ms <= limits["max_adapter_latency_ms"]:
                     add(f"retrieval-ops-check adapter probe {probe_id} latency exceeds threshold")
 
     calibration = checks_by_name.get("calibration")
@@ -13070,95 +10203,40 @@ def _release_retrieval_ops_evidence_findings(stdout_json: Mapping[str, Any]) -> 
         if calibration.get("dataset_fingerprint_present") is not True:
             add("retrieval-ops-check calibration dataset fingerprint is missing")
         for key, minimum in (
-            ("example_count", min_calibration_examples),
-            ("correct_count", min_calibration_correct),
-            ("incorrect_count", min_calibration_incorrect),
+            ("example_count", limits["min_calibration_examples"]),
+            ("correct_count", limits["min_calibration_correct"]),
+            ("incorrect_count", limits["min_calibration_incorrect"]),
         ):
             if (as_int(calibration.get(key)) or 0) < minimum:
                 add(f"retrieval-ops-check calibration {key} is below requirement")
         empirical_coverage = as_float(calibration.get("empirical_coverage"))
-        if empirical_coverage is None or empirical_coverage < min_empirical_coverage:
+        if empirical_coverage is None or not limits["min_empirical_coverage"] <= empirical_coverage <= 1:
             add("retrieval-ops-check calibration empirical coverage is too low")
         false_accept_rate = as_float(calibration.get("false_accept_rate"))
-        if false_accept_rate is None or false_accept_rate > max_false_accept_rate:
+        if false_accept_rate is None or not 0 <= false_accept_rate <= limits["max_false_accept_rate"]:
             add("retrieval-ops-check calibration false accept rate is too high")
         if calibration.get("threshold_present") is not True:
             add("retrieval-ops-check calibration threshold is missing")
 
-    redaction_check = checks_by_name.get("redaction")
-    redaction_maps = [item for item in (redaction, redaction_check) if isinstance(item, Mapping)]
-    if not redaction_maps:
-        add("retrieval-ops-check redaction evidence is missing")
-    for redaction_map in redaction_maps:
-        for flag in (
-            "raw_queries_omitted",
-            "raw_embeddings_omitted",
-            "raw_documents_omitted",
-            "raw_credentials_omitted",
-        ):
-            if redaction_map.get(flag) is not True:
-                add(f"retrieval-ops-check redaction flag {flag} is not proven")
-        forbidden_paths = redaction_map.get("forbidden_raw_paths")
-        if isinstance(forbidden_paths, list) and forbidden_paths:
-            add("retrieval-ops-check redaction contains raw field paths")
-        if redaction_map.get("forbidden_raw_fields_present") is True:
-            add("retrieval-ops-check redaction must prove no raw fields are present")
-
-    return findings
+    return review.findings
 
 
 def _release_tls_lifecycle_evidence_findings(stdout_json: Mapping[str, Any]) -> list[dict[str, Any]]:
-    findings: list[dict[str, Any]] = []
-
-    def add(message: str) -> None:
-        findings.append(_release_finding("required_tls_lifecycle_evidence_incomplete", message))
-
-    def as_float(value: Any) -> float | None:
-        try:
-            return float(value)
-        except (TypeError, ValueError):
-            return None
-
-    def as_int(value: Any) -> int | None:
-        try:
-            return int(value)
-        except (TypeError, ValueError):
-            return None
-
-    bundle = stdout_json.get("bundle")
-    requirements = stdout_json.get("requirements")
-    checks_raw = stdout_json.get("checks")
-    redaction = stdout_json.get("redaction")
-    if not isinstance(bundle, Mapping):
-        add("tls-lifecycle-ops-check bundle must be structured")
-        bundle = {}
-    if not isinstance(requirements, Mapping):
-        add("tls-lifecycle-ops-check requirements must be structured")
-        requirements = {}
-    if not isinstance(checks_raw, list):
-        add("tls-lifecycle-ops-check checks must be a structured list")
-        return findings
+    review = _ReleaseOps(
+        stdout_json, "tls-lifecycle-ops-check", ("validation_scope", "issuance", "renewal", "deployment", "secret_distribution", "monitoring", "redaction"),
+        "tls_lifecycle",
+    )
+    add, checks_by_name = review.add, review.checks
+    requirements, bundle = review.requirements, review.bundle
 
     if requirements.get("allow_non_production") is not False:
         add("tls-lifecycle-ops-check must prove non-production evidence is disallowed")
     if requirements.get("allow_localhost") is not False:
         add("tls-lifecycle-ops-check must prove localhost endpoints are disallowed")
-    min_hostnames = as_int(requirements.get("min_hostnames"))
-    min_current_days = as_float(requirements.get("min_current_days_valid"))
-    min_candidate_days = as_float(requirements.get("min_candidate_days_valid"))
-    min_overlap_days = as_float(requirements.get("min_overlap_days"))
-    if min_hostnames is None or min_hostnames < 1:
-        add("tls-lifecycle-ops-check min_hostnames requirement must be positive")
-        min_hostnames = 1
-    if min_current_days is None or min_current_days <= 0:
-        add("tls-lifecycle-ops-check min_current_days_valid requirement must be positive")
-        min_current_days = 0.0
-    if min_candidate_days is None or min_candidate_days <= 0:
-        add("tls-lifecycle-ops-check min_candidate_days_valid requirement must be positive")
-        min_candidate_days = 0.0
-    if min_overlap_days is None or min_overlap_days <= 0:
-        add("tls-lifecycle-ops-check min_overlap_days requirement must be positive")
-        min_overlap_days = 0.0
+    limits = _release_limits(
+        requirements, "tls-lifecycle-ops-check", add, counts=("min_hostnames",),
+        positive=("min_current_days_valid", "min_candidate_days_valid", "min_overlap_days"),
+    )
 
     for flag in (
         "validation_scope_present",
@@ -13169,23 +10247,6 @@ def _release_tls_lifecycle_evidence_findings(stdout_json: Mapping[str, Any]) -> 
     ):
         if bundle.get(flag) is not True:
             add(f"tls-lifecycle-ops-check bundle flag {flag} is not proven")
-
-    checks = [check for check in checks_raw if isinstance(check, Mapping)]
-    if len(checks) != len(checks_raw):
-        add("tls-lifecycle-ops-check checks must be structured objects")
-    checks_by_name = {str(check.get("name") or ""): check for check in checks}
-    required_names = {
-        "validation_scope",
-        "issuance",
-        "renewal",
-        "deployment",
-        "secret_distribution",
-        "monitoring",
-        "redaction",
-    }
-    missing_names = sorted(name for name in required_names if name not in checks_by_name)
-    if missing_names:
-        add("tls-lifecycle-ops-check missing required checks: " + ", ".join(missing_names))
 
     validation = checks_by_name.get("validation_scope")
     if isinstance(validation, Mapping):
@@ -13206,7 +10267,7 @@ def _release_tls_lifecycle_evidence_findings(stdout_json: Mapping[str, Any]) -> 
         if provider in {"", "local", "self-signed", "self_signed", "test", "manual", "none"}:
             add("tls-lifecycle-ops-check issuer must be non-local")
         hostnames = issuance.get("hostnames")
-        if not isinstance(hostnames, list) or len(hostnames) < min_hostnames:
+        if not isinstance(hostnames, list) or len(hostnames) < limits["min_hostnames"]:
             add("tls-lifecycle-ops-check hostname coverage is below requirement")
         for flag in ("certificate_serial_sha256_present", "chain_sha256_present"):
             if issuance.get(flag) is not True:
@@ -13216,11 +10277,11 @@ def _release_tls_lifecycle_evidence_findings(stdout_json: Mapping[str, Any]) -> 
     if isinstance(renewal, Mapping):
         if renewal.get("ok") is not True:
             add("tls-lifecycle-ops-check renewal check must be ok")
-        if (as_float(renewal.get("current_days_remaining")) or 0.0) < min_current_days:
+        if (as_float(renewal.get("current_days_remaining")) or 0.0) < limits["min_current_days_valid"]:
             add("tls-lifecycle-ops-check current certificate validity is below requirement")
-        if (as_float(renewal.get("candidate_days_remaining")) or 0.0) < min_candidate_days:
+        if (as_float(renewal.get("candidate_days_remaining")) or 0.0) < limits["min_candidate_days_valid"]:
             add("tls-lifecycle-ops-check candidate certificate validity is below requirement")
-        if (as_float(renewal.get("overlap_days")) or 0.0) < min_overlap_days:
+        if (as_float(renewal.get("overlap_days")) or 0.0) < limits["min_overlap_days"]:
             add("tls-lifecycle-ops-check certificate overlap is below requirement")
         for flag in ("automation_enabled", "renewal_executed"):
             if renewal.get(flag) is not True:
@@ -13262,62 +10323,20 @@ def _release_tls_lifecycle_evidence_findings(stdout_json: Mapping[str, Any]) -> 
             if monitoring.get(flag) is not True:
                 add(f"tls-lifecycle-ops-check monitoring {flag} is not proven")
 
-    redaction_check = checks_by_name.get("redaction")
-    redaction_maps = [item for item in (redaction, redaction_check) if isinstance(item, Mapping)]
-    if not redaction_maps:
-        add("tls-lifecycle-ops-check redaction evidence is missing")
-    for redaction_map in redaction_maps:
-        for flag in (
-            "raw_private_keys_omitted",
-            "raw_certificate_pem_omitted",
-            "raw_acme_tokens_omitted",
-            "raw_deployment_logs_omitted",
-        ):
-            if redaction_map.get(flag) is not True:
-                add(f"tls-lifecycle-ops-check redaction flag {flag} is not proven")
-        if redaction_map.get("forbidden_raw_paths") not in ([], None):
-            add("tls-lifecycle-ops-check redaction contains raw field paths")
-        if redaction_map.get("forbidden_raw_fields_present") is True:
-            add("tls-lifecycle-ops-check redaction must prove no raw fields are present")
-
     fingerprint = str(stdout_json.get("fingerprint") or "").strip()
     if len(fingerprint) != 64:
         add("tls-lifecycle-ops-check report fingerprint is missing")
 
-    return findings
+    return review.findings
 
 
 def _release_parametric_trainer_evidence_findings(stdout_json: Mapping[str, Any]) -> list[dict[str, Any]]:
-    findings: list[dict[str, Any]] = []
-
-    def add(message: str) -> None:
-        findings.append(_release_finding("required_parametric_trainer_evidence_incomplete", message))
-
-    def as_int(value: Any) -> int | None:
-        try:
-            return int(value)
-        except (TypeError, ValueError):
-            return None
-
-    def as_float(value: Any) -> float | None:
-        try:
-            return float(value)
-        except (TypeError, ValueError):
-            return None
-
-    bundle = stdout_json.get("bundle")
-    requirements = stdout_json.get("requirements")
-    checks_raw = stdout_json.get("checks")
-    redaction = stdout_json.get("redaction")
-    if not isinstance(bundle, Mapping):
-        add("parametric-trainer-check bundle must be structured")
-        bundle = {}
-    if not isinstance(requirements, Mapping):
-        add("parametric-trainer-check requirements must be structured")
-        requirements = {}
-    if not isinstance(checks_raw, list):
-        add("parametric-trainer-check checks must be a structured list")
-        return findings
+    review = _ReleaseOps(
+        stdout_json, "parametric-trainer-check", ("trainer", "protected_suite", "gate", "rollback", "deployment", "rail_report", "metrics", "redaction"),
+        "parametric_trainer",
+    )
+    add, checks_by_name = review.add, review.checks
+    requirements, bundle = review.requirements, review.bundle
 
     for flag in (
         "non_local_trainer_provider",
@@ -13335,34 +10354,15 @@ def _release_parametric_trainer_evidence_findings(stdout_json: Mapping[str, Any]
     if requirements.get("eval_source_overlap") is not False:
         add("parametric-trainer-check must prove no eval-source overlap")
 
-    min_cases = as_int(requirements.get("min_cases"))
-    min_protected = as_int(requirements.get("min_protected"))
-    min_gate_margin = as_float(requirements.get("min_gate_margin"))
-    max_deployment_latency = as_float(requirements.get("max_deployment_latency_ms"))
-    max_mutation_rate = as_float(requirements.get("max_mutation_rate"))
+    limits = _release_limits(
+        requirements, "parametric-trainer-check", add, counts=("min_cases", "min_protected"),
+        positive=("min_gate_margin", "max_deployment_latency_ms"),
+        nonnegative=("max_mutation_rate", "max_sink_score"),
+    )
     min_reward = as_float(requirements.get("min_reward"))
-    max_sink_score = as_float(requirements.get("max_sink_score"))
-    if min_cases is None or min_cases < 1:
-        add("parametric-trainer-check min_cases requirement must be positive")
-        min_cases = 1
-    if min_protected is None or min_protected < 1:
-        add("parametric-trainer-check min_protected requirement must be positive")
-        min_protected = 1
-    if min_gate_margin is None or min_gate_margin <= 0:
-        add("parametric-trainer-check min_gate_margin requirement must be positive")
-        min_gate_margin = 0.0
-    if max_deployment_latency is None or max_deployment_latency <= 0:
-        add("parametric-trainer-check max_deployment_latency_ms requirement must be positive")
-        max_deployment_latency = 0.0
-    if max_mutation_rate is None or max_mutation_rate < 0:
-        add("parametric-trainer-check max_mutation_rate requirement must be non-negative")
-        max_mutation_rate = 0.0
     if min_reward is None:
         add("parametric-trainer-check min_reward requirement must be numeric")
         min_reward = 0.0
-    if max_sink_score is None or max_sink_score < 0:
-        add("parametric-trainer-check max_sink_score requirement must be non-negative")
-        max_sink_score = 0.0
 
     trainer_provider = str(bundle.get("trainer_provider") or "").strip().lower()
     if not trainer_provider or trainer_provider in {"local", "mock", "test", "filesystem"}:
@@ -13375,24 +10375,6 @@ def _release_parametric_trainer_evidence_findings(stdout_json: Mapping[str, Any]
     fingerprint = str(stdout_json.get("fingerprint") or "").strip()
     if len(fingerprint) != 64:
         add("parametric-trainer-check report fingerprint is missing")
-
-    checks = [check for check in checks_raw if isinstance(check, Mapping)]
-    if len(checks) != len(checks_raw):
-        add("parametric-trainer-check checks must be structured objects")
-    checks_by_name = {str(check.get("name") or ""): check for check in checks}
-    required_names = {
-        "trainer",
-        "protected_suite",
-        "gate",
-        "rollback",
-        "deployment",
-        "rail_report",
-        "metrics",
-        "redaction",
-    }
-    missing_names = sorted(name for name in required_names if name not in checks_by_name)
-    if missing_names:
-        add("parametric-trainer-check missing required checks: " + ", ".join(missing_names))
 
     trainer = checks_by_name.get("trainer")
     if isinstance(trainer, Mapping):
@@ -13411,9 +10393,9 @@ def _release_parametric_trainer_evidence_findings(stdout_json: Mapping[str, Any]
         protected_count = as_int(protected_suite.get("protected_case_count"))
         if protected_suite.get("ok") is not True:
             add("parametric-trainer-check protected_suite check must be ok")
-        if case_count is None or case_count < min_cases:
+        if case_count is None or case_count < limits["min_cases"]:
             add("parametric-trainer-check protected suite case count is below requirement")
-        if protected_count is None or protected_count < min_protected:
+        if protected_count is None or protected_count < limits["min_protected"]:
             add("parametric-trainer-check protected suite protected-case count is below requirement")
         if protected_suite.get("source_synthetic") is not False:
             add("parametric-trainer-check protected suite source must be non-synthetic")
@@ -13435,10 +10417,10 @@ def _release_parametric_trainer_evidence_findings(stdout_json: Mapping[str, Any]
         if as_int(gate.get("failed_case_count")) != 0:
             add("parametric-trainer-check gate must prove zero failed cases")
         passed_protected = gate.get("passed_protected_cases")
-        if not isinstance(passed_protected, list) or len(passed_protected) < min_protected:
+        if not isinstance(passed_protected, list) or len(passed_protected) < limits["min_protected"]:
             add("parametric-trainer-check gate must prove protected cases passed")
         margin = as_float(gate.get("margin"))
-        if margin is None or margin < min_gate_margin:
+        if margin is None or margin < limits["min_gate_margin"]:
             add("parametric-trainer-check gate margin is below requirement")
 
     rollback = checks_by_name.get("rollback")
@@ -13457,7 +10439,7 @@ def _release_parametric_trainer_evidence_findings(stdout_json: Mapping[str, Any]
         if deployment.get("endpoint_https") is not True:
             add("parametric-trainer-check deployment endpoint must be HTTPS")
         latency = as_float(deployment.get("latency_ms"))
-        if latency is None or latency > max_deployment_latency:
+        if latency is None or not 0 <= latency <= limits["max_deployment_latency_ms"]:
             add("parametric-trainer-check deployment latency is missing or above requirement")
         if deployment.get("missing_controls") not in ([], None):
             add("parametric-trainer-check deployment controls are incomplete")
@@ -13494,93 +10476,44 @@ def _release_parametric_trainer_evidence_findings(stdout_json: Mapping[str, Any]
         mutation_rate = as_float(metrics.get("mutation_rate"))
         reward = as_float(metrics.get("reward"))
         sink_score = as_float(metrics.get("sink_score"))
-        if mutation_rate is None or mutation_rate > max_mutation_rate:
+        if mutation_rate is None or not 0 <= mutation_rate <= limits["max_mutation_rate"]:
             add("parametric-trainer-check mutation rate is missing or above requirement")
         if reward is None or reward < min_reward:
             add("parametric-trainer-check reward is missing or below requirement")
-        if sink_score is None or sink_score > max_sink_score:
+        if sink_score is None or not 0 <= sink_score <= limits["max_sink_score"]:
             add("parametric-trainer-check sink score is missing or above requirement")
 
-    redaction_check = checks_by_name.get("redaction")
-    redaction_maps = [item for item in (redaction, redaction_check) if isinstance(item, Mapping)]
-    if not redaction_maps:
-        add("parametric-trainer-check redaction evidence is missing")
-    for redaction_map in redaction_maps:
-        for flag in (
-            "raw_training_data_omitted",
-            "raw_credentials_omitted",
-            "raw_artifact_bytes_omitted",
-        ):
-            if redaction_map.get(flag) is not True:
-                add(f"parametric-trainer-check redaction flag {flag} is not proven")
-        if redaction_map.get("forbidden_raw_paths") not in ([], None):
-            add("parametric-trainer-check redaction contains raw field paths")
-        if redaction_map.get("forbidden_raw_fields_present") is True:
-            add("parametric-trainer-check redaction must prove no raw fields are present")
-
-    return findings
+    return review.findings
 
 
 def _release_mcp_ops_evidence_findings(stdout_json: Mapping[str, Any]) -> list[dict[str, Any]]:
-    findings: list[dict[str, Any]] = []
-
-    def add(message: str) -> None:
-        findings.append(_release_finding("required_mcp_ops_evidence_incomplete", message))
-
-    def as_float(value: Any) -> float | None:
-        try:
-            return float(value)
-        except (TypeError, ValueError):
-            return None
-
-    def as_int(value: Any) -> int | None:
-        try:
-            return int(value)
-        except (TypeError, ValueError):
-            return None
-
-    requirements = stdout_json.get("requirements")
-    checks_raw = stdout_json.get("checks")
-    if not isinstance(requirements, Mapping):
-        add("mcp-ops-check requirements must be structured")
-        requirements = {}
-    if not isinstance(checks_raw, list):
-        add("mcp-ops-check checks must be a structured list")
-        return findings
+    review = _ReleaseOps(
+        stdout_json, "mcp-ops-check", ("http_json_rpc", "streamable_http", "tls", "redaction"),
+        "mcp_ops",
+    )
+    add, checks_by_name = review.add, review.checks
+    requirements = review.requirements
+    if requirements.get("require_legacy_sse") is True and "legacy_sse" not in checks_by_name:
+        add("mcp-ops-check missing required checks: legacy_sse")
 
     if requirements.get("allow_localhost") is not False:
         add("mcp-ops-check must prove localhost transports are disallowed")
     if requirements.get("require_client_cert") is not True:
         add("mcp-ops-check must prove client certificates are required")
 
-    min_loops = as_int(requirements.get("min_loops"))
-    max_avg_latency = as_float(requirements.get("max_avg_latency_ms"))
-    max_p95_latency = as_float(requirements.get("max_p95_latency_ms"))
+    limits = _release_limits(
+        requirements, "mcp-ops-check", add, counts=("min_loops",),
+        positive=("max_avg_latency_ms", "max_p95_latency_ms"),
+    )
     min_cert_days = as_float(requirements.get("min_cert_days"))
-    min_sse_events = as_int(requirements.get("min_sse_events"))
-    if min_loops is None or min_loops < 1:
-        add("mcp-ops-check min_loops requirement must be positive")
-        min_loops = 1
-    if max_avg_latency is None or max_avg_latency <= 0:
-        add("mcp-ops-check max_avg_latency_ms requirement must be positive")
-        max_avg_latency = 0.0
-    if max_p95_latency is None or max_p95_latency <= 0:
-        add("mcp-ops-check max_p95_latency_ms requirement must be positive")
-        max_p95_latency = 0.0
     if min_cert_days is None or min_cert_days < 1:
         add("mcp-ops-check min_cert_days requirement must be positive")
         min_cert_days = 1.0
+    min_sse_events = as_int(requirements.get("min_sse_events"))
     if min_sse_events is None or min_sse_events < 1:
+        if requirements.get("require_legacy_sse") is True:
+            add("mcp-ops-check min_sse_events requirement must be positive")
         min_sse_events = 1
-
-    checks = [check for check in checks_raw if isinstance(check, Mapping)]
-    checks_by_name = {str(check.get("name") or ""): check for check in checks}
-    required_names = {"http_json_rpc", "streamable_http", "tls", "redaction"}
-    if requirements.get("require_legacy_sse") is True:
-        required_names.add("legacy_sse")
-    missing_names = sorted(name for name in required_names if name not in checks_by_name)
-    if missing_names:
-        add("mcp-ops-check missing required checks: " + ", ".join(missing_names))
 
     transport_expectations = {
         "http_json_rpc": "http-json-rpc",
@@ -13597,13 +10530,13 @@ def _release_mcp_ops_evidence_findings(stdout_json: Mapping[str, Any]) -> list[d
         if check.get("url_present") is not True or check.get("local_url") is not False:
             add(f"mcp-ops-check {name} must prove HTTPS non-local transport")
         loop_count = as_int(check.get("loop_count"))
-        if loop_count is None or loop_count < min_loops:
+        if loop_count is None or loop_count < limits["min_loops"]:
             add(f"mcp-ops-check {name} loop count is below requirement")
         avg_latency = as_float(check.get("avg_latency_ms"))
-        if avg_latency is None or avg_latency > max_avg_latency:
+        if avg_latency is None or not 0 <= avg_latency <= limits["max_avg_latency_ms"]:
             add(f"mcp-ops-check {name} average latency is missing or above requirement")
         p95_latency = as_float(check.get("p95_latency_ms"))
-        if p95_latency is None or p95_latency > max_p95_latency:
+        if p95_latency is None or not 0 <= p95_latency <= limits["max_p95_latency_ms"]:
             add(f"mcp-ops-check {name} p95 latency is missing or above requirement")
         if check.get("auth_token_configured") is not True:
             add(f"mcp-ops-check {name} must prove bearer-token enforcement")
@@ -13639,47 +10572,16 @@ def _release_mcp_ops_evidence_findings(stdout_json: Mapping[str, Any]) -> list[d
         if tls.get("client_certificate_required") is not True:
             add("mcp-ops-check tls must prove client certificate enforcement")
 
-    redaction = checks_by_name.get("redaction")
-    if isinstance(redaction, Mapping):
-        if redaction.get("ok") is not True:
-            add("mcp-ops-check redaction check must be ok")
-        for flag in (
-            "raw_tokens_omitted",
-            "raw_session_tokens_omitted",
-            "raw_requests_omitted",
-            "raw_responses_omitted",
-        ):
-            if redaction.get(flag) is not True:
-                add(f"mcp-ops-check redaction flag {flag} is not proven")
-        if redaction.get("forbidden_raw_paths") not in ([], None):
-            add("mcp-ops-check redaction must omit raw token/request/response paths")
-
-    return findings
+    return review.findings
 
 
 def _release_privacy_ops_evidence_findings(stdout_json: Mapping[str, Any]) -> list[dict[str, Any]]:
-    findings: list[dict[str, Any]] = []
-
-    def add(message: str) -> None:
-        findings.append(_release_finding("required_privacy_ops_evidence_incomplete", message))
-
-    def as_int(value: Any) -> int | None:
-        try:
-            return int(value)
-        except (TypeError, ValueError):
-            return None
-
-    requirements = stdout_json.get("requirements")
-    checks_raw = stdout_json.get("checks")
-    bundle = stdout_json.get("bundle")
-    if not isinstance(requirements, Mapping):
-        add("privacy-ops-check requirements must be structured")
-        requirements = {}
-    if not isinstance(checks_raw, list):
-        add("privacy-ops-check checks must be a structured list")
-        return findings
-    if not isinstance(bundle, Mapping):
-        bundle = {}
+    review = _ReleaseOps(
+        stdout_json, "privacy-ops-check", ("kms", "residency", "erasure", "redaction"),
+        "privacy_ops",
+    )
+    add, checks_by_name = review.add, review.checks
+    requirements, bundle = review.requirements, review.bundle
 
     for flag in (
         "non_local_kms",
@@ -13698,13 +10600,6 @@ def _release_privacy_ops_evidence_findings(stdout_json: Mapping[str, Any]) -> li
     case_count = as_int(bundle.get("case_count"))
     if case_count is None or case_count < min_cases:
         add("privacy-ops-check bundle case count is below requirement")
-
-    checks = [check for check in checks_raw if isinstance(check, Mapping)]
-    checks_by_name = {str(check.get("name") or ""): check for check in checks}
-    required_names = {"kms", "residency", "erasure", "redaction"}
-    missing_names = sorted(name for name in required_names if name not in checks_by_name)
-    if missing_names:
-        add("privacy-ops-check missing required checks: " + ", ".join(missing_names))
 
     kms = checks_by_name.get("kms")
     if isinstance(kms, Mapping):
@@ -13766,90 +10661,15 @@ def _release_privacy_ops_evidence_findings(stdout_json: Mapping[str, Any]) -> li
                     if operator_delete.get("missing") not in ([], None):
                         add(f"privacy-ops-check erasure case {case_id} operator delete fields are missing")
 
-    redaction = checks_by_name.get("redaction")
-    if isinstance(redaction, Mapping):
-        if redaction.get("ok") is not True:
-            add("privacy-ops-check redaction check must be ok")
-        for flag in (
-            "raw_key_material_omitted",
-            "raw_object_bytes_omitted",
-            "raw_subject_identifiers_omitted",
-            "raw_kms_responses_omitted",
-        ):
-            if redaction.get(flag) is not True:
-                add(f"privacy-ops-check redaction flag {flag} is not proven")
-        if redaction.get("forbidden_raw_paths") not in ([], None):
-            add("privacy-ops-check redaction must omit raw key/object/subject/KMS paths")
-
-    return findings
+    return review.findings
 
 
 def _release_worker_ops_evidence_findings(stdout_json: Mapping[str, Any]) -> list[dict[str, Any]]:
-    findings: list[dict[str, Any]] = []
-
-    def add(message: str) -> None:
-        findings.append(_release_finding("required_worker_ops_evidence_incomplete", message))
-
-    def as_int(value: Any) -> int | None:
-        try:
-            return int(value)
-        except (TypeError, ValueError):
-            return None
-
-    def as_float(value: Any) -> float | None:
-        try:
-            return float(value)
-        except (TypeError, ValueError):
-            return None
-
-    bundle = stdout_json.get("bundle")
-    requirements = stdout_json.get("requirements")
-    checks_raw = stdout_json.get("checks")
-    emitted_findings = stdout_json.get("findings")
-    redaction = stdout_json.get("redaction")
-    missing_sections = [
-        name
-        for name, value in (
-            ("bundle", bundle),
-            ("requirements", requirements),
-            ("checks", checks_raw),
-            ("findings", emitted_findings),
-            ("redaction", redaction),
-        )
-        if value is None
-        or (isinstance(value, Mapping) and not value)
-        or (name == "checks" and isinstance(value, list) and not value)
-        or (name == "findings" and not isinstance(value, list))
-    ]
-    if missing_sections:
-        add("worker-ops-check evidence has empty or malformed sections: " + ", ".join(missing_sections))
-
-    if stdout_json.get("ok") is not True:
-        add("worker-ops-check report must be ok")
-    if isinstance(emitted_findings, list) and emitted_findings:
-        add("worker-ops-check report must not contain findings")
-    if not isinstance(checks_raw, list):
-        return findings
-
-    checks = [item for item in checks_raw if isinstance(item, Mapping)]
-    checks_by_name = {str(check.get("name") or ""): check for check in checks}
-    required_check_names = (
-        "deployment_scope",
-        "supervisor",
-        "heartbeat",
-        "queue",
-        "jobs",
-        "observability",
-        "redaction",
+    review = _ReleaseOps(
+        stdout_json, "worker-ops-check", ("deployment_scope", "supervisor", "heartbeat", "queue", "jobs", "observability", "redaction"),
+        "worker_ops",
     )
-    missing_check_names = [name for name in required_check_names if name not in checks_by_name]
-    if missing_check_names:
-        add("worker-ops-check evidence is missing checks: " + ", ".join(missing_check_names))
-
-    for name in required_check_names:
-        check = checks_by_name.get(name)
-        if isinstance(check, Mapping) and check.get("ok") is not True:
-            add(f"worker-ops-check {name} check must be ok")
+    add, checks_by_name = review.add, review.checks
 
     deployment = checks_by_name.get("deployment_scope", {})
     if isinstance(deployment, Mapping):
@@ -13858,15 +10678,12 @@ def _release_worker_ops_evidence_findings(stdout_json: Mapping[str, Any]) -> lis
         if deployment.get("operator_asserted") is not True:
             add("worker-ops-check deployment scope must include operator attestation")
 
-    requirements_map = requirements if isinstance(requirements, Mapping) else {}
-    min_processes = as_int(requirements_map.get("min_processes")) or 1
-    max_restart_seconds = as_float(requirements_map.get("max_restart_seconds")) or 120.0
-    max_heartbeat_age_seconds = as_float(requirements_map.get("max_heartbeat_age_seconds")) or 120.0
-    max_backlog = as_int(requirements_map.get("max_backlog")) or 1000
-    max_dead_jobs = as_int(requirements_map.get("max_dead_jobs"))
-    if max_dead_jobs is None:
-        max_dead_jobs = 0
-    max_oldest_pending_age_seconds = as_float(requirements_map.get("max_oldest_pending_age_seconds")) or 300.0
+    requirements_map = review.requirements
+    limits = _release_limits(
+        requirements_map, "worker-ops-check", add, counts=("min_processes",),
+        max_counts=("max_backlog", "max_dead_jobs"),
+        nonnegative=("max_restart_seconds", "max_heartbeat_age_seconds", "max_oldest_pending_age_seconds"),
+    )
 
     supervisor = checks_by_name.get("supervisor", {})
     if isinstance(supervisor, Mapping):
@@ -13876,17 +10693,17 @@ def _release_worker_ops_evidence_findings(stdout_json: Mapping[str, Any]) -> lis
         restart_seconds = as_float(supervisor.get("max_restart_seconds"))
         if supervisor_type in {"", "none", "manual", "local"}:
             add("worker-ops-check supervisor must be an external process manager")
-        if process_count is None or process_count < min_processes:
+        if process_count is None or process_count < limits["min_processes"]:
             add("worker-ops-check supervisor process count is below threshold")
-        if desired_processes is None or desired_processes < min_processes:
+        if desired_processes is None or desired_processes < limits["min_processes"]:
             add("worker-ops-check supervisor desired process count is below threshold")
-        if restart_seconds is None or restart_seconds > max_restart_seconds:
+        if restart_seconds is None or not 0 <= restart_seconds <= limits["max_restart_seconds"]:
             add("worker-ops-check restart window exceeds threshold")
 
     heartbeat = checks_by_name.get("heartbeat", {})
     if isinstance(heartbeat, Mapping):
         last_seen_age = as_float(heartbeat.get("last_seen_age_seconds"))
-        if last_seen_age is None or last_seen_age > max_heartbeat_age_seconds:
+        if last_seen_age is None or not 0 <= last_seen_age <= limits["max_heartbeat_age_seconds"]:
             add("worker-ops-check heartbeat age exceeds threshold")
 
     queue = checks_by_name.get("queue", {})
@@ -13898,11 +10715,11 @@ def _release_worker_ops_evidence_findings(stdout_json: Mapping[str, Any]) -> lis
             add("worker-ops-check queue backend must be postgres")
         if queue.get("tenant_scoped") is not True:
             add("worker-ops-check queue must prove tenant scoping")
-        if backlog is None or backlog > max_backlog:
+        if backlog is None or not 0 <= backlog <= limits["max_backlog"]:
             add("worker-ops-check queue backlog exceeds threshold")
-        if dead_jobs is None or dead_jobs > max_dead_jobs:
+        if dead_jobs is None or not 0 <= dead_jobs <= limits["max_dead_jobs"]:
             add("worker-ops-check queue contains dead jobs")
-        if oldest_pending_age is None or oldest_pending_age > max_oldest_pending_age_seconds:
+        if oldest_pending_age is None or not 0 <= oldest_pending_age <= limits["max_oldest_pending_age_seconds"]:
             add("worker-ops-check oldest pending job age exceeds threshold")
 
     jobs = checks_by_name.get("jobs", {})
@@ -13912,14 +10729,14 @@ def _release_worker_ops_evidence_findings(stdout_json: Mapping[str, Any]) -> lis
         missing_kinds = jobs.get("missing_kinds")
         failed_cycle_count = as_int(jobs.get("failed_cycle_count"))
         dead_job_count = as_int(jobs.get("dead_job_count"))
-        if isinstance(required_job_kinds, list):
-            if not isinstance(handled_kinds, list) or not set(required_job_kinds).issubset(set(handled_kinds)):
-                add("worker-ops-check handled job kinds are incomplete")
+        if (not _string_list(required_job_kinds) or not _string_list(handled_kinds)
+                or not set(required_job_kinds).issubset(handled_kinds)):
+            add("worker-ops-check handled job kinds are incomplete")
         if missing_kinds not in ([], ()):
             add("worker-ops-check has missing job kinds")
         if failed_cycle_count is None or failed_cycle_count != 0:
             add("worker-ops-check contains failed worker cycles")
-        if dead_job_count is None or dead_job_count > max_dead_jobs:
+        if dead_job_count is None or not 0 <= dead_job_count <= limits["max_dead_jobs"]:
             add("worker-ops-check job evidence contains dead jobs")
 
     observability = checks_by_name.get("observability", {})
@@ -13928,28 +10745,7 @@ def _release_worker_ops_evidence_findings(stdout_json: Mapping[str, Any]) -> lis
             if observability.get(flag) is not True:
                 add(f"worker-ops-check observability flag {flag} is not proven")
 
-    redaction_checks = []
-    check_redaction = checks_by_name.get("redaction")
-    if isinstance(check_redaction, Mapping):
-        redaction_checks.append(check_redaction)
-    if isinstance(redaction, Mapping):
-        redaction_checks.append(redaction)
-        if redaction.get("forbidden_raw_fields_present") is not False:
-            add("worker-ops-check redaction must prove no raw fields are present")
-    for redaction_check in redaction_checks:
-        for flag in (
-            "raw_env_omitted",
-            "raw_connection_strings_omitted",
-            "raw_queue_payloads_omitted",
-            "raw_worker_logs_omitted",
-        ):
-            if redaction_check.get(flag) is not True:
-                add(f"worker-ops-check redaction flag {flag} is not proven")
-        forbidden_paths = redaction_check.get("forbidden_raw_paths")
-        if isinstance(forbidden_paths, list) and forbidden_paths:
-            add("worker-ops-check redaction contains raw field paths")
-
-    return findings
+    return review.findings
 
 
 def _release_ops_dashboard_evidence_findings(stdout_json: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -13971,8 +10767,7 @@ def _release_ops_dashboard_evidence_findings(stdout_json: Mapping[str, Any]) -> 
     if not isinstance(checks_raw, list):
         add("ops-dashboard-check checks must be a list")
         return findings
-    checks = [item for item in checks_raw if isinstance(item, Mapping)]
-    checks_by_name = {str(item.get("name") or ""): item for item in checks}
+    checks_by_name = _release_check_rows(checks_raw, "ops-dashboard-check", add)
     hosted_dashboard = checks_by_name.get("hosted_dashboard")
     if not isinstance(hosted_dashboard, Mapping) or hosted_dashboard.get("ok") is not True:
         add("ops-dashboard-check hosted_dashboard check must be ok")
@@ -14129,13 +10924,25 @@ def _release_idp_jwks_evidence_findings(stdout_json: Mapping[str, Any]) -> list[
         return findings
     if kid_pinning.get("enabled") is not True:
         add("production idp-jwks-live-check evidence requires kid sha256 pinning to be enabled")
-    pinned_count = kid_pinning.get("pinned_kid_count")
-    if not isinstance(pinned_count, int) or pinned_count < 1:
-        add("production idp-jwks-live-check evidence requires at least one pinned kid sha256")
-    usable_count = kid_pinning.get("usable_key_count")
-    if not isinstance(usable_count, int) or usable_count < 1:
-        add("production idp-jwks-live-check evidence requires at least one usable pinned signing key")
+    for key, label in (("pinned_kid_count", "pinned kid sha256"), ("usable_key_count", "usable pinned signing key")):
+        count = kid_pinning.get(key)
+        if type(count) is not int or count < 1:
+            add(f"production idp-jwks-live-check evidence requires at least one {label}")
     return findings
+
+
+_RELEASE_OUTPUT_CHECKS = {
+    "idp-jwks-live-check": _release_idp_jwks_evidence_findings,
+    "mcp-ops-check": _release_mcp_ops_evidence_findings,
+    "ops-dashboard-check": _release_ops_dashboard_evidence_findings,
+    "parametric-trainer-check": _release_parametric_trainer_evidence_findings,
+    "postgres-role-check": _release_postgres_role_evidence_findings,
+    "privacy-ops-check": _release_privacy_ops_evidence_findings,
+    "retrieval-ops-check": _release_retrieval_ops_evidence_findings,
+    "tls-lifecycle-ops-check": _release_tls_lifecycle_evidence_findings,
+    "worker-ops-check": _release_worker_ops_evidence_findings,
+    "worker-run": _release_worker_run_evidence_findings,
+}
 
 
 def _release_command_output_findings(check: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -14184,28 +10991,10 @@ def _release_command_output_findings(check: Mapping[str, Any]) -> list[dict[str,
         findings.extend(
             _release_required_output_evidence_findings(command, stdout_json, required_keys)
         )
-    if not missing and command in RELEASE_AUDIT_BUNDLE_OPS_COMMANDS:
+    if validator := _RELEASE_OUTPUT_CHECKS.get(command):
+        findings.extend(validator(stdout_json))
+    elif command in RELEASE_AUDIT_BUNDLE_OPS_COMMANDS:
         findings.extend(_release_bundle_ops_evidence_findings(command, stdout_json))
-    if command == "worker-run":
-        findings.extend(_release_worker_run_evidence_findings(stdout_json))
-    if command == "ops-dashboard-check":
-        findings.extend(_release_ops_dashboard_evidence_findings(stdout_json))
-    if command == "worker-ops-check":
-        findings.extend(_release_worker_ops_evidence_findings(stdout_json))
-    if command == "retrieval-ops-check":
-        findings.extend(_release_retrieval_ops_evidence_findings(stdout_json))
-    if command == "tls-lifecycle-ops-check":
-        findings.extend(_release_tls_lifecycle_evidence_findings(stdout_json))
-    if command == "parametric-trainer-check":
-        findings.extend(_release_parametric_trainer_evidence_findings(stdout_json))
-    if command == "mcp-ops-check":
-        findings.extend(_release_mcp_ops_evidence_findings(stdout_json))
-    if command == "privacy-ops-check":
-        findings.extend(_release_privacy_ops_evidence_findings(stdout_json))
-    if command == "idp-jwks-live-check":
-        findings.extend(_release_idp_jwks_evidence_findings(stdout_json))
-    if command == "postgres-role-check":
-        findings.extend(_release_postgres_role_evidence_findings(stdout_json))
     return findings
 
 
@@ -14692,14 +11481,19 @@ def cmd_audit_chain_verify(args: argparse.Namespace) -> None:
     emit({"ok": True, **result})
 
 
-def _production_evidence_finding(
-    findings: list[dict[str, Any]],
-    code: str,
-    message: str,
-    *,
-    severity: str = "critical",
-) -> None:
-    findings.append(_release_finding(code, message, severity=severity))
+class _EvidenceChecks:
+    """Append ordered findings to the report and track failures in this section, including subchecks."""
+
+    def __init__(self, findings: list[dict[str, Any]]) -> None:
+        self.findings = findings
+        self.start = len(findings)
+
+    def fail(self, code: str, message: str) -> None:
+        self.findings.append(_release_finding(code, message))
+
+    @property
+    def ok(self) -> bool:
+        return len(self.findings) == self.start
 
 
 def _read_json_object_for_evidence(
@@ -14709,43 +11503,36 @@ def _read_json_object_for_evidence(
     *,
     bundle_dir: Path,
 ) -> dict[str, Any] | None:
+    review = _EvidenceChecks(findings)
     if path.is_symlink():
-        _production_evidence_finding(
-            findings,
-            f"{label}_symlink",
-            f"{label} must be a retained JSON file, not a symlink",
-        )
+        review.fail(f"{label}_symlink", f"{label} must be a retained JSON file, not a symlink")
         return None
     try:
         resolved_path = path.resolve(strict=True)
     except FileNotFoundError:
-        _production_evidence_finding(findings, f"{label}_missing", f"{label} is missing")
+        review.fail(f"{label}_missing", f"{label} is missing")
         return None
     except OSError as exc:
-        _production_evidence_finding(findings, f"{label}_invalid", f"{label} denied: {exc}")
+        review.fail(f"{label}_invalid", f"{label} denied: {exc}")
         return None
     try:
         resolved_path.relative_to(bundle_dir)
     except ValueError:
-        _production_evidence_finding(
-            findings,
-            f"{label}_escape",
-            f"{label} resolves outside the production evidence bundle",
-        )
+        review.fail(f"{label}_escape", f"{label} resolves outside the production evidence bundle")
         return None
     if not resolved_path.is_file():
-        _production_evidence_finding(findings, f"{label}_invalid", f"{label} must be a JSON file")
+        review.fail(f"{label}_invalid", f"{label} must be a JSON file")
         return None
     try:
-        payload = json.loads(resolved_path.read_text(encoding="utf-8"))
+        payload = _parse_strict_json(resolved_path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        _production_evidence_finding(findings, f"{label}_missing", f"{label} is missing")
+        review.fail(f"{label}_missing", f"{label} is missing")
         return None
-    except (OSError, json.JSONDecodeError) as exc:
-        _production_evidence_finding(findings, f"{label}_invalid", f"{label} denied: {exc}")
+    except (OSError, ValueError, RecursionError) as exc:
+        review.fail(f"{label}_invalid", f"{label} denied: {exc}")
         return None
     if not isinstance(payload, dict):
-        _production_evidence_finding(findings, f"{label}_invalid", f"{label} must be a JSON object")
+        review.fail(f"{label}_invalid", f"{label} must be a JSON object")
         return None
     return payload
 
@@ -14756,36 +11543,38 @@ def _production_evidence_bundle_path(
     label: str,
     findings: list[dict[str, Any]],
 ) -> Path | None:
+    review = _EvidenceChecks(findings)
     if not isinstance(value, str) or not value:
-        _production_evidence_finding(findings, "bundle_manifest_invalid_path", f"{label} must be a non-empty path")
+        review.fail("bundle_manifest_invalid_path", f"{label} must be a non-empty path")
         return None
     relative_path = Path(value)
     if relative_path.is_absolute() or ".." in relative_path.parts:
-        _production_evidence_finding(
-            findings,
-            "bundle_manifest_invalid_path",
-            f"{label} must be a relative path inside the evidence bundle",
-        )
+        review.fail("bundle_manifest_invalid_path",
+                    f"{label} must be a relative path inside the evidence bundle")
         return None
     try:
         root = bundle_dir.resolve(strict=True)
         candidate = (bundle_dir / relative_path).resolve(strict=True)
         candidate.relative_to(root)
     except FileNotFoundError:
-        _production_evidence_finding(findings, "bundle_file_missing", f"{label} is missing: {value}")
+        review.fail("bundle_file_missing", f"{label} is missing: {value}")
         return None
     except (OSError, ValueError) as exc:
-        _production_evidence_finding(findings, "bundle_manifest_invalid_path", f"{label} denied: {exc}")
+        review.fail("bundle_manifest_invalid_path", f"{label} denied: {exc}")
         return None
     return bundle_dir / relative_path
 
 
 def _production_evidence_bundle_entry(path: Path, bundle_dir: Path) -> dict[str, Any]:
-    payload = path.read_bytes()
+    before = path.stat()
+    digest = _file_sha256(path)
+    after = path.stat()
+    if not os.path.samestat(before, after) or before.st_size != after.st_size or before.st_mtime_ns != after.st_mtime_ns:
+        raise OSError("artifact changed while reading")
     return {
         "path": path.relative_to(bundle_dir).as_posix(),
-        "size_bytes": len(payload),
-        "sha256": "sha256:" + sha256(payload).hexdigest(),
+        "size_bytes": after.st_size,
+        "sha256": digest,
     }
 
 
@@ -14803,6 +11592,7 @@ def _actual_production_evidence_files(
     bundle_dir: Path,
     findings: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
+    review = _EvidenceChecks(findings)
     actual_files: list[dict[str, Any]] = []
     root = bundle_dir.resolve(strict=True)
     for path in sorted(item for item in bundle_dir.rglob("*") if item.is_file() or item.is_symlink()):
@@ -14810,22 +11600,19 @@ def _actual_production_evidence_files(
         if relative_path in PRODUCTION_EVIDENCE_BUNDLE_EXCLUDED_FILES:
             continue
         if path.is_symlink():
-            _production_evidence_finding(
-                findings,
-                "bundle_file_symlink",
-                f"production evidence artifact must not be a symlink: {relative_path}",
-            )
+            review.fail("bundle_file_symlink",
+                        f"production evidence artifact must not be a symlink: {relative_path}")
             continue
         try:
             path.resolve(strict=True).relative_to(root)
         except (OSError, ValueError) as exc:
-            _production_evidence_finding(
-                findings,
-                "bundle_file_escape",
-                f"production evidence artifact resolves outside the bundle: {relative_path}: {exc}",
-            )
+            review.fail("bundle_file_escape",
+                        f"production evidence artifact resolves outside the bundle: {relative_path}: {exc}")
             continue
-        actual_files.append(_production_evidence_bundle_entry(path, bundle_dir))
+        try:
+            actual_files.append(_production_evidence_bundle_entry(path, bundle_dir))
+        except OSError as exc:
+            review.fail("bundle_file_denied", f"production evidence artifact denied: {relative_path}: {exc}")
     return actual_files
 
 
@@ -14837,19 +11624,12 @@ def _verify_production_evidence_bundle_manifest(
     expected_bundle_fingerprint: str | None,
     findings: list[dict[str, Any]],
 ) -> tuple[str | None, str | None, list[dict[str, Any]]]:
+    review = _EvidenceChecks(findings)
     if bundle_manifest.get("schema") != PRODUCTION_EVIDENCE_BUNDLE_SCHEMA:
-        _production_evidence_finding(
-            findings,
-            "bundle_manifest_schema_invalid",
-            "bundle-manifest.json has unsupported schema",
-        )
+        review.fail("bundle_manifest_schema_invalid", "bundle-manifest.json has unsupported schema")
     manifest_files = bundle_manifest.get("files")
     if not isinstance(manifest_files, list) or not all(isinstance(item, Mapping) for item in manifest_files):
-        _production_evidence_finding(
-            findings,
-            "bundle_manifest_files_invalid",
-            "bundle-manifest.json files must be an array of objects",
-        )
+        review.fail("bundle_manifest_files_invalid", "bundle-manifest.json files must be an array of objects")
         manifest_files = []
     typed_manifest_files = [
         {
@@ -14861,137 +11641,81 @@ def _verify_production_evidence_bundle_manifest(
         if isinstance(item, Mapping)
     ]
     artifact_count = bundle_manifest.get("artifact_count")
-    if artifact_count != len(typed_manifest_files):
-        _production_evidence_finding(
-            findings,
-            "bundle_manifest_artifact_count_mismatch",
-            "bundle-manifest.json artifact_count does not match files length",
-        )
+    if type(artifact_count) is not int or artifact_count != len(typed_manifest_files):
+        review.fail("bundle_manifest_artifact_count_mismatch",
+                    "bundle-manifest.json artifact_count does not match files length")
     manifest_fingerprint = bundle_manifest.get("fingerprint")
-    if not isinstance(manifest_fingerprint, str) or not manifest_fingerprint.startswith("sha256:"):
-        _production_evidence_finding(
-            findings,
-            "bundle_manifest_fingerprint_missing",
-            "bundle-manifest.json requires a sha256 fingerprint",
-        )
+    if not _production_evidence_sha256_digest_ok(manifest_fingerprint):
+        review.fail("bundle_manifest_fingerprint_missing", "bundle-manifest.json requires a sha256 fingerprint")
         manifest_fingerprint = None
     recorded_fingerprint = _production_evidence_bundle_fingerprint(typed_manifest_files)
     if manifest_fingerprint and manifest_fingerprint != recorded_fingerprint:
-        _production_evidence_finding(
-            findings,
-            "bundle_manifest_fingerprint_mismatch",
-            "bundle-manifest.json fingerprint does not match its files payload",
-        )
+        review.fail("bundle_manifest_fingerprint_mismatch",
+                    "bundle-manifest.json fingerprint does not match its files payload")
     if expected_bundle_fingerprint and expected_bundle_fingerprint != manifest_fingerprint:
-        _production_evidence_finding(
-            findings,
-            "expected_bundle_fingerprint_mismatch",
-            "expected production evidence bundle fingerprint did not match",
-        )
+        review.fail("expected_bundle_fingerprint_mismatch",
+                    "expected production evidence bundle fingerprint did not match")
     if summary is not None and summary.get("bundle_fingerprint") != manifest_fingerprint:
-        _production_evidence_finding(
-            findings,
-            "summary_bundle_fingerprint_mismatch",
-            "summary.json bundle_fingerprint does not match bundle-manifest.json",
-        )
+        review.fail("summary_bundle_fingerprint_mismatch",
+                    "summary.json bundle_fingerprint does not match bundle-manifest.json")
 
+    # Compare against the same streamed snapshot that supplies the final fingerprint.
+    scan_findings = []
+    actual_files = _actual_production_evidence_files(bundle_dir, scan_findings)
+    actual = {item["path"]: item for item in actual_files}
     manifest_paths: set[str] = set()
     for index, item in enumerate(typed_manifest_files, start=1):
         rel_path = item.get("path")
         if not isinstance(rel_path, str):
-            _production_evidence_finding(
-                findings,
-                "bundle_manifest_invalid_path",
-                f"bundle-manifest.json files[{index}].path must be a string",
-            )
+            review.fail("bundle_manifest_invalid_path",
+                        f"bundle-manifest.json files[{index}].path must be a string")
             continue
         if rel_path in PRODUCTION_EVIDENCE_BUNDLE_EXCLUDED_FILES:
-            _production_evidence_finding(
-                findings,
-                "bundle_manifest_excluded_file",
-                f"bundle-manifest.json must not include {rel_path}",
-            )
+            review.fail("bundle_manifest_excluded_file", f"bundle-manifest.json must not include {rel_path}")
         if rel_path in manifest_paths:
-            _production_evidence_finding(
-                findings,
-                "bundle_manifest_duplicate_file",
-                f"bundle-manifest.json lists {rel_path} more than once",
-            )
+            review.fail("bundle_manifest_duplicate_file",
+                        f"bundle-manifest.json lists {rel_path} more than once")
         manifest_paths.add(rel_path)
         path = _production_evidence_bundle_path(bundle_dir, rel_path, f"files[{index}].path", findings)
         if path is None:
             continue
         if path.is_symlink():
-            _production_evidence_finding(
-                findings,
-                "bundle_file_symlink",
-                f"production evidence artifact must not be a symlink: {rel_path}",
-            )
+            review.fail("bundle_file_symlink",
+                        f"production evidence artifact must not be a symlink: {rel_path}")
             continue
-        try:
-            expected_size = item.get("size_bytes")
-            if not isinstance(expected_size, int) or expected_size < 0:
-                _production_evidence_finding(
-                    findings,
-                    "bundle_file_size_invalid",
-                    f"bundle-manifest.json files[{index}].size_bytes must be a non-negative integer",
-                )
-            elif path.stat().st_size != expected_size:
-                _production_evidence_finding(
-                    findings,
-                    "bundle_file_size_mismatch",
-                    f"production evidence artifact size mismatch: {rel_path}",
-                )
-            expected_sha256 = item.get("sha256")
-            if not isinstance(expected_sha256, str) or not expected_sha256.startswith("sha256:"):
-                _production_evidence_finding(
-                    findings,
-                    "bundle_file_sha256_invalid",
-                    f"bundle-manifest.json files[{index}].sha256 must be a sha256 digest",
-                )
-            elif _file_sha256(path) != expected_sha256:
-                _production_evidence_finding(
-                    findings,
-                    "bundle_file_sha256_mismatch",
-                    f"production evidence artifact digest mismatch: {rel_path}",
-                )
-        except OSError as exc:
-            _production_evidence_finding(
-                findings,
-                "bundle_file_denied",
-                f"production evidence artifact denied: {rel_path}: {exc}",
-            )
+        entry = actual.get(rel_path)
+        expected_size = item.get("size_bytes")
+        if type(expected_size) is not int or expected_size < 0:
+            review.fail("bundle_file_size_invalid",
+                        f"bundle-manifest.json files[{index}].size_bytes must be a non-negative integer")
+        elif entry and entry["size_bytes"] != expected_size:
+            review.fail("bundle_file_size_mismatch", f"production evidence artifact size mismatch: {rel_path}")
+        expected_sha256 = item.get("sha256")
+        if not _production_evidence_sha256_digest_ok(expected_sha256):
+            review.fail("bundle_file_sha256_invalid",
+                        f"bundle-manifest.json files[{index}].sha256 must be a sha256 digest")
+        elif entry and entry["sha256"] != expected_sha256:
+            review.fail("bundle_file_sha256_mismatch",
+                        f"production evidence artifact digest mismatch: {rel_path}")
 
-    actual_files = _actual_production_evidence_files(bundle_dir, findings)
-    actual_paths = {str(item["path"]) for item in actual_files}
+    findings.extend(scan_findings)
+    actual_paths = actual.keys()
     required_missing = sorted(PRODUCTION_EVIDENCE_REQUIRED_FILES - actual_paths)
     if required_missing:
-        _production_evidence_finding(
-            findings,
-            "production_evidence_required_file_missing",
-            "production evidence bundle is missing required files: " + ", ".join(required_missing),
-        )
+        review.fail("production_evidence_required_file_missing",
+                    "production evidence bundle is missing required files: " + ", ".join(required_missing))
     missing_from_manifest = sorted(actual_paths - manifest_paths)
     unexpected_manifest_paths = sorted(manifest_paths - actual_paths)
     if missing_from_manifest:
-        _production_evidence_finding(
-            findings,
-            "bundle_manifest_missing_actual_files",
-            "bundle-manifest.json does not list artifacts: " + ", ".join(missing_from_manifest),
-        )
+        review.fail("bundle_manifest_missing_actual_files",
+                    "bundle-manifest.json does not list artifacts: " + ", ".join(missing_from_manifest))
     if unexpected_manifest_paths:
-        _production_evidence_finding(
-            findings,
-            "bundle_manifest_unknown_files",
-            "bundle-manifest.json lists missing artifacts: " + ", ".join(unexpected_manifest_paths),
-        )
+        review.fail("bundle_manifest_unknown_files",
+                    "bundle-manifest.json lists missing artifacts: " + ", ".join(unexpected_manifest_paths))
     actual_fingerprint = _production_evidence_bundle_fingerprint(actual_files)
     if manifest_fingerprint and manifest_fingerprint != actual_fingerprint:
-        _production_evidence_finding(
-            findings,
-            "bundle_fingerprint_mismatch",
-            "bundle-manifest.json fingerprint does not match current bundle files",
-        )
+        review.fail("bundle_fingerprint_mismatch",
+                    "bundle-manifest.json fingerprint does not match current bundle files")
     return manifest_fingerprint, actual_fingerprint, actual_files
 
 
@@ -15012,7 +11736,8 @@ def _production_evidence_iso_datetime_ok(value: Any) -> bool:
         datetime.fromisoformat(value)
     except ValueError:
         return False
-    return True
+    # fromisoformat also accepts plain calendar dates with implicit midnight.
+    return ":" in value or bool(re.search(r"[Tt ]\d{2}", value))
 
 
 def _production_evidence_summary_offline_verify_argv_ok(
@@ -15029,10 +11754,9 @@ def _production_evidence_summary_offline_verify_argv_ok(
         return False
     if "expected_bundle_fingerprint" in offline_verify:
         return False
-    if offline_verify.get("expected_bundle_fingerprint_source") not in {
-        "out-of-band-fingerprint-record",
-        "out-of-band-capture-record",
-    }:
+    if offline_verify.get("expected_bundle_fingerprint_source") not in (
+        "out-of-band-fingerprint-record", "out-of-band-capture-record",
+    ):
         return False
     argv = offline_verify.get("argv")
     if (
@@ -15086,64 +11810,16 @@ def _production_evidence_bundle_relative_path(value: Any) -> str | None:
     return path.as_posix()
 
 
-def _provider_manifest_command_labels(value: Any, *, path: str) -> set[str]:
-    labels: set[str] = set()
+def _provider_manifest_commands(value: Any, path: str) -> Iterable[tuple[str, Any]]:
     if isinstance(value, Mapping):
         for key, item in value.items():
-            child_path = f"{path}.{key}" if path else str(key)
+            child = f"{path}.{key}"
             if key == "command":
-                labels.add(child_path)
-            labels.update(_provider_manifest_command_labels(item, path=child_path))
+                yield child, item
+            yield from _provider_manifest_commands(item, child)
     elif isinstance(value, list):
         for index, item in enumerate(value):
-            labels.update(_provider_manifest_command_labels(item, path=f"{path}[{index}]"))
-    return labels
-
-
-def _verify_provider_manifest_command_arguments(
-    value: Any,
-    *,
-    path: str,
-    findings: list[dict[str, Any]],
-) -> None:
-    if isinstance(value, Mapping):
-        for key, item in value.items():
-            child_path = f"{path}.{key}" if path else str(key)
-            if key == "command":
-                if not isinstance(item, str):
-                    _production_evidence_finding(
-                        findings,
-                        "preflight_provider_command_retained_value_invalid",
-                        f"{child_path} must be a retained command string in the provider manifest snapshot",
-                    )
-                    continue
-                try:
-                    command_parts = split_command(item)
-                except ValueError as exc:
-                    _production_evidence_finding(
-                        findings,
-                        "preflight_provider_command_retained_value_invalid",
-                        f"{child_path} command cannot be parsed in the retained provider manifest: {exc}",
-                    )
-                    continue
-                if len(command_parts) > 1:
-                    _production_evidence_finding(
-                        findings,
-                        "preflight_provider_command_unretained_argument",
-                        f"{child_path} command must be a single retained executable with no arguments after argv[0]",
-                    )
-            _verify_provider_manifest_command_arguments(
-                item,
-                path=child_path,
-                findings=findings,
-            )
-    elif isinstance(value, list):
-        for index, item in enumerate(value):
-            _verify_provider_manifest_command_arguments(
-                item,
-                path=f"{path}[{index}]",
-                findings=findings,
-            )
+            yield from _provider_manifest_commands(item, f"{path}[{index}]")
 
 
 def _production_evidence_provider_manifest_command_labels(
@@ -15152,6 +11828,7 @@ def _production_evidence_provider_manifest_command_labels(
     bundle_dir: Path,
     findings: list[dict[str, Any]],
 ) -> set[str]:
+    review = _EvidenceChecks(findings)
     input_artifacts = preflight.get("required_input_artifacts")
     if not isinstance(input_artifacts, list):
         return set()
@@ -15174,72 +11851,59 @@ def _production_evidence_provider_manifest_command_labels(
         try:
             snapshot_path = Path(snapshot_path_value).expanduser().resolve(strict=True)
             snapshot_path.relative_to(bundle_dir.resolve(strict=False))
-            payload = json.loads(snapshot_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            _production_evidence_finding(
-                findings,
-                "preflight_provider_manifest_command_labels_unreadable",
-                f"provider manifest command labels cannot be read from retained snapshot: {exc}",
-            )
+            payload = _parse_strict_json(snapshot_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError) as exc:
+            review.fail("preflight_provider_manifest_command_labels_unreadable",
+                        f"provider manifest command labels cannot be read from retained snapshot: {exc}")
             continue
         if not isinstance(payload, Mapping):
-            _production_evidence_finding(
-                findings,
-                "preflight_provider_manifest_command_labels_invalid",
-                "retained provider manifest must be a JSON object for command custody",
-            )
+            review.fail("preflight_provider_manifest_command_labels_invalid",
+                        "retained provider manifest must be a JSON object for command custody")
             continue
         if payload.get("forbid_local") is not True:
-            _production_evidence_finding(
-                findings,
-                "preflight_provider_manifest_forbid_local_missing",
-                "retained provider manifest must set forbid_local=true",
-            )
+            review.fail("preflight_provider_manifest_forbid_local_missing",
+                        "retained provider manifest must set forbid_local=true")
         required_checks = payload.get("required_checks")
         expected_checks = set(PRODUCTION_RELEASE_REQUIRED_PROVIDER_CHECKS)
         if not isinstance(required_checks, list) or not all(
             isinstance(item, str) for item in required_checks
         ):
-            _production_evidence_finding(
-                findings,
-                "preflight_provider_manifest_required_checks_invalid",
-                "retained provider manifest required_checks must be a string array",
-            )
+            review.fail("preflight_provider_manifest_required_checks_invalid",
+                        "retained provider manifest required_checks must be a string array")
         else:
             actual_checks = set(required_checks)
             missing_checks = sorted(expected_checks - actual_checks)
             extra_checks = sorted(actual_checks - expected_checks)
             if missing_checks:
-                _production_evidence_finding(
-                    findings,
+                review.fail(
                     "preflight_provider_manifest_required_checks_missing",
                     "retained provider manifest missing production provider checks: "
                     + ", ".join(missing_checks),
                 )
             if extra_checks:
-                _production_evidence_finding(
-                    findings,
+                review.fail(
                     "preflight_provider_manifest_required_checks_unknown",
                     "retained provider manifest contains unsupported provider checks: "
                     + ", ".join(extra_checks),
                 )
         if not isinstance(payload.get("providers"), Mapping):
-            _production_evidence_finding(
-                findings,
-                "preflight_provider_manifest_providers_invalid",
-                "retained provider manifest providers must be a JSON object",
-            )
-        _verify_provider_manifest_command_arguments(
-            payload,
-            path="provider-manifest.production.json",
-            findings=findings,
-        )
-        labels.update(
-            _provider_manifest_command_labels(
-                payload,
-                path="provider-manifest.production.json",
-            )
-        )
+            review.fail("preflight_provider_manifest_providers_invalid",
+                        "retained provider manifest providers must be a JSON object")
+        for child_path, item in _provider_manifest_commands(payload, "provider-manifest.production.json"):
+            labels.add(child_path)
+            if not isinstance(item, str):
+                review.fail("preflight_provider_command_retained_value_invalid",
+                            f"{child_path} must be a retained command string in the provider manifest snapshot")
+                continue
+            try:
+                command_parts = split_command(item)
+            except ValueError as exc:
+                review.fail("preflight_provider_command_retained_value_invalid",
+                            f"{child_path} command cannot be parsed in the retained provider manifest: {exc}")
+                continue
+            if len(command_parts) > 1:
+                review.fail("preflight_provider_command_unretained_argument",
+                            f"{child_path} command must be a single retained executable with no arguments after argv[0]")
     return labels
 
 
@@ -15249,34 +11913,24 @@ def _verify_production_evidence_executable_tool_references(
     *,
     bundle_dir: Path,
 ) -> bool:
+    review = _EvidenceChecks(findings)
     references = preflight.get("executable_tool_references")
     if not isinstance(references, list) or not references:
-        _production_evidence_finding(
-            findings,
-            "preflight_executable_tool_references_missing",
-            "preflight.json must retain executable tool reference metadata",
-        )
+        review.fail("preflight_executable_tool_references_missing",
+                    "preflight.json must retain executable tool reference metadata")
         return False
-    ok = True
     c2pa_reference_seen = False
-    provider_label_finding_count = len(findings)
     provider_command_labels = _production_evidence_provider_manifest_command_labels(
         preflight,
         bundle_dir=bundle_dir,
         findings=findings,
     )
-    if len(findings) > provider_label_finding_count:
-        ok = False
     provider_command_reference_labels: set[str] = set()
     allowed_options = {"--c2pa-tool", "suite.tool", "suite.c2pa_tool", "MNEMOSYNE_C2PA_TOOL"}
     for index, reference in enumerate(references, start=1):
         if not isinstance(reference, Mapping):
-            ok = False
-            _production_evidence_finding(
-                findings,
-                "preflight_executable_tool_reference_invalid",
-                f"preflight.json executable_tool_references[{index}] must be an object",
-            )
+            review.fail("preflight_executable_tool_reference_invalid",
+                        f"preflight.json executable_tool_references[{index}] must be an object")
             continue
         option = reference.get("option")
         path_value = reference.get("path")
@@ -15295,22 +11949,18 @@ def _verify_production_evidence_executable_tool_references(
             or not isinstance(labels, list)
             or not labels
             or not all(isinstance(label, str) and label for label in labels)
-            or not isinstance(size_bytes, int)
+            or type(size_bytes) is not int
             or size_bytes < 0
             or not _production_evidence_sha256_digest_ok(expected_sha256)
             or not isinstance(snapshot_path_value, str)
             or not snapshot_path_value
             or _production_evidence_bundle_relative_path(snapshot_relative_path) is None
-            or not isinstance(snapshot_size_bytes, int)
+            or type(snapshot_size_bytes) is not int
             or snapshot_size_bytes < 0
             or not _production_evidence_sha256_digest_ok(snapshot_sha256)
         ):
-            ok = False
-            _production_evidence_finding(
-                findings,
-                "preflight_executable_tool_reference_invalid",
-                f"preflight.json executable_tool_references[{index}] has invalid metadata",
-            )
+            review.fail("preflight_executable_tool_reference_invalid",
+                        f"preflight.json executable_tool_references[{index}] has invalid metadata")
             continue
         if option in allowed_options:
             c2pa_reference_seen = True
@@ -15318,18 +11968,12 @@ def _verify_production_evidence_executable_tool_references(
             provider_command_reference_labels.update(labels)
         tool_path = Path(path_value).expanduser()
         if not tool_path.is_absolute():
-            ok = False
-            _production_evidence_finding(
-                findings,
-                "preflight_executable_tool_reference_relative",
-                f"preflight.json executable_tool_references[{index}].path must be absolute",
-            )
+            review.fail("preflight_executable_tool_reference_relative",
+                        f"preflight.json executable_tool_references[{index}].path must be absolute")
             continue
         try:
             if tool_path.resolve(strict=False).is_relative_to(bundle_dir.resolve(strict=False)):
-                ok = False
-                _production_evidence_finding(
-                    findings,
+                review.fail(
                     "preflight_executable_tool_reference_path_not_external",
                     f"preflight.json executable_tool_references[{index}].path must be the deployed external tool path",
                 )
@@ -15341,69 +11985,47 @@ def _verify_production_evidence_executable_tool_references(
             resolved_snapshot = snapshot_path.resolve(strict=True)
             resolved_snapshot.relative_to((bundle_dir / "tool-artifacts").resolve(strict=False))
             if resolved_snapshot.is_symlink():
-                ok = False
-                _production_evidence_finding(
-                    findings,
-                    "preflight_executable_tool_snapshot_symlink",
-                    f"preflight.json executable_tool_references[{index}].snapshot_path must not be a symlink",
-                )
+                review.fail("preflight_executable_tool_snapshot_symlink",
+                            f"preflight.json executable_tool_references[{index}].snapshot_path must not be a symlink")
                 continue
             if not resolved_snapshot.is_file():
-                ok = False
-                _production_evidence_finding(
-                    findings,
-                    "preflight_executable_tool_snapshot_not_file",
-                    f"preflight.json executable_tool_references[{index}].snapshot_path is not a file",
-                )
+                review.fail("preflight_executable_tool_snapshot_not_file",
+                            f"preflight.json executable_tool_references[{index}].snapshot_path is not a file")
                 continue
             resolved_relative_path = resolved_snapshot.relative_to(bundle_dir.resolve(strict=False)).as_posix()
             if resolved_relative_path != snapshot_relative_path:
-                ok = False
-                _production_evidence_finding(
-                    findings,
+                review.fail(
                     "preflight_executable_tool_snapshot_relative_mismatch",
                     f"preflight.json executable_tool_references[{index}] snapshot relative path does not match retained file",
                 )
                 continue
             if resolved_snapshot.stat().st_size != size_bytes or snapshot_size_bytes != size_bytes:
-                ok = False
-                _production_evidence_finding(
-                    findings,
+                review.fail(
                     "preflight_executable_tool_snapshot_size_mismatch",
                     f"preflight.json executable_tool_references[{index}] size does not match retained executable snapshot",
                 )
             retained_sha256 = _file_sha256(resolved_snapshot)
             if retained_sha256 != expected_sha256 or snapshot_sha256 != expected_sha256:
-                ok = False
-                _production_evidence_finding(
-                    findings,
+                review.fail(
                     "preflight_executable_tool_snapshot_sha256_mismatch",
                     f"preflight.json executable_tool_references[{index}] sha256 does not match retained executable snapshot",
                 )
         except (OSError, ValueError) as exc:
-            ok = False
-            _production_evidence_finding(
-                findings,
+            review.fail(
                 "preflight_executable_tool_snapshot_missing",
                 f"preflight.json executable_tool_references[{index}].snapshot_path is missing or outside tool-artifacts: {exc}",
             )
     if not c2pa_reference_seen:
-        ok = False
-        _production_evidence_finding(
-            findings,
-            "preflight_c2pa_executable_reference_missing",
-            "preflight.json must retain C2PA executable digest metadata",
-        )
+        review.fail("preflight_c2pa_executable_reference_missing",
+                    "preflight.json must retain C2PA executable digest metadata")
     missing_provider_labels = sorted(provider_command_labels - provider_command_reference_labels)
     if missing_provider_labels:
-        ok = False
-        _production_evidence_finding(
-            findings,
+        review.fail(
             "preflight_provider_command_executable_reference_missing",
             "preflight.json must retain provider command executable digest metadata for: "
             + ", ".join(missing_provider_labels),
         )
-    return ok
+    return review.ok
 
 
 def _production_evidence_is_non_utf8_file(path: Path) -> bool:
@@ -15413,7 +12035,9 @@ def _production_evidence_is_non_utf8_file(path: Path) -> bool:
     treated as binary custody and thereby skip the redaction secret-scan.
     """
     try:
-        path.read_text(encoding="utf-8")
+        with path.open(encoding="utf-8") as stream:
+            while stream.read(65536):
+                pass
     except UnicodeDecodeError:
         return True
     except OSError:
@@ -15473,99 +12097,42 @@ def _verify_production_evidence_summary(
     preflight: Mapping[str, Any] | None,
     bundle_dir: Path,
     findings: list[dict[str, Any]],
-) -> None:
+) -> bool:
+    review = _EvidenceChecks(findings)
     if summary is None:
-        return
-    expected_truthy = {
-        "redaction_scan_ok": "summary.json does not confirm redaction_scan_ok",
-        "deployment_soak_ok": "summary.json does not confirm deployment_soak_ok",
-        "release_audit_ok": "summary.json does not confirm release_audit_ok",
-    }
-    for key, message in expected_truthy.items():
+        return False
+    for key in ("redaction_scan_ok", "deployment_soak_ok", "release_audit_ok"):
         if summary.get(key) is not True:
-            _production_evidence_finding(findings, f"summary_{key}_missing", message)
+            review.fail(f"summary_{key}_missing", f"summary.json does not confirm {key}")
     for key, expected_path in _production_evidence_summary_expected_paths(bundle_dir).items():
         if not _production_evidence_path_matches(summary.get(key), expected_path=expected_path):
-            _production_evidence_finding(
-                findings,
-                f"summary_{key}_invalid",
-                f"summary.json {key} must resolve to the retained production evidence path",
-            )
+            review.fail(f"summary_{key}_invalid",
+                        f"summary.json {key} must resolve to the retained production evidence path")
     completed_at = summary.get("completed_at")
     if not isinstance(completed_at, str):
-        _production_evidence_finding(
-            findings,
-            "summary_completed_at_missing",
-            "summary.json requires completed_at",
-        )
+        review.fail("summary_completed_at_missing", "summary.json requires completed_at")
     elif not _production_evidence_iso_datetime_ok(completed_at):
-        _production_evidence_finding(
-            findings,
-            "summary_completed_at_invalid",
-            "summary.json completed_at must be an ISO-8601 timestamp",
-        )
+        review.fail("summary_completed_at_invalid", "summary.json completed_at must be an ISO-8601 timestamp")
     if summary.get("release_audit_findings") != []:
-        _production_evidence_finding(
-            findings,
-            "summary_release_audit_findings_present",
-            "summary.json reports release-audit findings",
-        )
+        review.fail("summary_release_audit_findings_present", "summary.json reports release-audit findings")
     if not _production_evidence_summary_offline_verify_argv_ok(summary, bundle_dir=bundle_dir):
-        _production_evidence_finding(
-            findings,
+        review.fail(
             "summary_offline_verify_invalid",
             "summary.json offline_verify must contain a verifier command template that requires an out-of-band expected fingerprint",
         )
     summary_row_readiness = summary.get("parity_row_readiness")
     if not isinstance(summary_row_readiness, list):
-        _production_evidence_finding(
-            findings,
-            "summary_parity_row_readiness_invalid",
-            "summary.json parity_row_readiness must mirror preflight.json parity_row_readiness",
-        )
+        review.fail("summary_parity_row_readiness_invalid",
+                    "summary.json parity_row_readiness must mirror preflight.json parity_row_readiness")
     elif isinstance(preflight, Mapping):
         preflight_row_readiness = preflight.get("parity_row_readiness")
-        if isinstance(preflight_row_readiness, list) and summary_row_readiness != preflight_row_readiness:
-            _production_evidence_finding(
-                findings,
-                "summary_parity_row_readiness_mismatch",
-                "summary.json parity_row_readiness does not match preflight.json parity_row_readiness",
-            )
+        if isinstance(preflight_row_readiness, list) and not _same_json(summary_row_readiness, preflight_row_readiness):
+            review.fail("summary_parity_row_readiness_mismatch",
+                        "summary.json parity_row_readiness does not match preflight.json parity_row_readiness")
     if summary.get("row_review_source") != "preflight.json.parity_row_readiness":
-        _production_evidence_finding(
-            findings,
-            "summary_row_review_source_invalid",
-            "summary.json row_review_source must point reviewers at preflight.json.parity_row_readiness",
-        )
-
-
-def _production_evidence_summary_ok(
-    summary: Mapping[str, Any] | None,
-    *,
-    preflight: Mapping[str, Any] | None,
-    bundle_dir: Path,
-) -> bool:
-    if summary is None:
-        return False
-    summary_row_readiness = summary.get("parity_row_readiness")
-    preflight_row_readiness = preflight.get("parity_row_readiness") if isinstance(preflight, Mapping) else None
-    row_readiness_ok = isinstance(summary_row_readiness, list) and (
-        not isinstance(preflight_row_readiness, list) or summary_row_readiness == preflight_row_readiness
-    )
-    return (
-        summary.get("redaction_scan_ok") is True
-        and summary.get("deployment_soak_ok") is True
-        and summary.get("release_audit_ok") is True
-        and summary.get("release_audit_findings") == []
-        and row_readiness_ok
-        and summary.get("row_review_source") == "preflight.json.parity_row_readiness"
-        and _production_evidence_iso_datetime_ok(summary.get("completed_at"))
-        and _production_evidence_summary_offline_verify_argv_ok(summary, bundle_dir=bundle_dir)
-        and all(
-            _production_evidence_path_matches(summary.get(key), expected_path=expected_path)
-            for key, expected_path in _production_evidence_summary_expected_paths(bundle_dir).items()
-        )
-    )
+        review.fail("summary_row_review_source_invalid",
+                    "summary.json row_review_source must point reviewers at preflight.json.parity_row_readiness")
+    return review.ok
 
 
 def _production_evidence_row_review(preflight: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -15706,84 +12273,48 @@ def _production_evidence_expected_fingerprint_from_record(
     bundle_dir: Path,
     findings: list[dict[str, Any]],
 ) -> str | None:
+    review = _EvidenceChecks(findings)
     if not record_path_raw:
         return None
     record_path = Path(record_path_raw).expanduser()
     if not record_path.is_absolute():
-        _production_evidence_finding(
-            findings,
-            "fingerprint_record_path_not_absolute",
-            "production fingerprint record path must be absolute",
-        )
+        review.fail("fingerprint_record_path_not_absolute",
+                    "production fingerprint record path must be absolute")
         return None
     if record_path.is_symlink():
-        _production_evidence_finding(
-            findings,
-            "fingerprint_record_symlink",
-            "production fingerprint record must not be a symlink",
-        )
+        review.fail("fingerprint_record_symlink", "production fingerprint record must not be a symlink")
         return None
     try:
         resolved_record = record_path.resolve(strict=True)
     except OSError as exc:
-        _production_evidence_finding(
-            findings,
-            "fingerprint_record_invalid",
-            f"production fingerprint record denied: {exc}",
-        )
+        review.fail("fingerprint_record_invalid", f"production fingerprint record denied: {exc}")
         return None
     try:
         resolved_record.relative_to(bundle_dir)
     except ValueError:
         pass
     else:
-        _production_evidence_finding(
-            findings,
-            "fingerprint_record_bundle_local",
-            "production fingerprint record must be outside the evidence bundle under review",
-        )
+        review.fail("fingerprint_record_bundle_local",
+                    "production fingerprint record must be outside the evidence bundle under review")
         return None
     if not resolved_record.is_file():
-        _production_evidence_finding(
-            findings,
-            "fingerprint_record_invalid",
-            "production fingerprint record must be a JSON file",
-        )
+        review.fail("fingerprint_record_invalid", "production fingerprint record must be a JSON file")
         return None
     try:
-        record = json.loads(resolved_record.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        _production_evidence_finding(
-            findings,
-            "fingerprint_record_invalid",
-            f"production fingerprint record denied: {exc}",
-        )
+        record = _parse_strict_json(resolved_record.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
+        review.fail("fingerprint_record_invalid", f"production fingerprint record denied: {exc}")
         return None
     if not isinstance(record, Mapping):
-        _production_evidence_finding(
-            findings,
-            "fingerprint_record_invalid",
-            "production fingerprint record must contain a JSON object",
-        )
+        review.fail("fingerprint_record_invalid", "production fingerprint record must contain a JSON object")
         return None
     if record.get("schema") != "mnemosyne.production-evidence-fingerprint-record.v1":
-        _production_evidence_finding(
-            findings,
-            "fingerprint_record_schema_invalid",
-            "production fingerprint record schema is invalid",
-        )
+        review.fail("fingerprint_record_schema_invalid", "production fingerprint record schema is invalid")
     if record.get("record_kind") != "out-of-band-bundle-fingerprint":
-        _production_evidence_finding(
-            findings,
-            "fingerprint_record_kind_invalid",
-            "production fingerprint record kind is invalid",
-        )
+        review.fail("fingerprint_record_kind_invalid", "production fingerprint record kind is invalid")
     if not _production_evidence_path_matches(record.get("bundle_dir"), expected_path=bundle_dir):
-        _production_evidence_finding(
-            findings,
-            "fingerprint_record_bundle_dir_mismatch",
-            "production fingerprint record bundle_dir does not match the reviewed bundle",
-        )
+        review.fail("fingerprint_record_bundle_dir_mismatch",
+                    "production fingerprint record bundle_dir does not match the reviewed bundle")
     expected_paths = {
         "bundle_manifest": bundle_dir / "bundle-manifest.json",
         "summary": bundle_dir / "summary.json",
@@ -15793,18 +12324,12 @@ def _production_evidence_expected_fingerprint_from_record(
             record.get(key),
             expected_path=expected_path,
         ):
-            _production_evidence_finding(
-                findings,
-                f"fingerprint_record_{key}_mismatch",
-                f"production fingerprint record {key} does not match the reviewed bundle",
-            )
+            review.fail(f"fingerprint_record_{key}_mismatch",
+                        f"production fingerprint record {key} does not match the reviewed bundle")
     fingerprint = record.get("bundle_fingerprint")
     if not _production_evidence_sha256_digest_ok(fingerprint):
-        _production_evidence_finding(
-            findings,
-            "fingerprint_record_fingerprint_invalid",
-            "production fingerprint record bundle_fingerprint is invalid",
-        )
+        review.fail("fingerprint_record_fingerprint_invalid",
+                    "production fingerprint record bundle_fingerprint is invalid")
         return None
     return str(fingerprint)
 
@@ -15886,111 +12411,45 @@ def _verify_production_evidence_preflight(
 ) -> bool:
     from mnemosyne.production_parity import build_parity_row_readiness
 
+    review = _EvidenceChecks(findings)
     if preflight is None:
         return False
-    ok = True
     if preflight.get("ok") is not True:
-        ok = False
-        _production_evidence_finding(
-            findings,
-            "preflight_not_ok",
-            "preflight.json is not ok",
-        )
+        review.fail("preflight_not_ok", "preflight.json is not ok")
     if preflight.get("preflight_only") is not False:
-        ok = False
-        _production_evidence_finding(
-            findings,
-            "preflight_completion_missing",
-            "preflight.json does not describe a completed production capture",
-        )
+        review.fail("preflight_completion_missing",
+                    "preflight.json does not describe a completed production capture")
 
-    copied_manifest = preflight.get("copied_manifest")
-    if not _production_evidence_path_matches(
-        copied_manifest,
-        expected_path=bundle_dir / "operator-soak-manifest.json",
+    for key, filename in (
+        ("copied_manifest", "operator-soak-manifest.json"),
+        ("source_manifest_copy", "source-soak-manifest.json"),
+        ("redaction_scan", "redaction-scan.json"),
     ):
-        ok = False
-        _production_evidence_finding(
-            findings,
-            "preflight_copied_manifest_invalid",
-            "preflight.json copied_manifest must resolve to the retained operator-soak-manifest.json",
-        )
-    source_manifest_copy = preflight.get("source_manifest_copy")
-    if not _production_evidence_path_matches(
-        source_manifest_copy,
-        expected_path=bundle_dir / "source-soak-manifest.json",
-    ):
-        ok = False
-        _production_evidence_finding(
-            findings,
-            "preflight_source_manifest_copy_invalid",
-            "preflight.json source_manifest_copy must resolve to the retained source-soak-manifest.json",
-        )
-    redaction_scan = preflight.get("redaction_scan")
-    if not _production_evidence_path_matches(
-        redaction_scan,
-        expected_path=bundle_dir / "redaction-scan.json",
-    ):
-        ok = False
-        _production_evidence_finding(
-            findings,
-            "preflight_redaction_scan_invalid",
-            "preflight.json redaction_scan must resolve to the retained redaction-scan.json",
-        )
+        if not _production_evidence_path_matches(preflight.get(key), expected_path=bundle_dir / filename):
+            review.fail(f"preflight_{key}_invalid",
+                        f"preflight.json {key} must resolve to the retained {filename}")
 
-    required_commands = preflight.get("required_commands")
-    provided_commands = preflight.get("provided_commands")
-    expected_commands = set(PRODUCTION_RELEASE_REQUIRED_COMMANDS)
-    if (
-        not isinstance(required_commands, list)
-        or not all(isinstance(command, str) for command in required_commands)
-        or len(required_commands) != len(PRODUCTION_RELEASE_REQUIRED_COMMANDS)
-        or set(required_commands) != expected_commands
-    ):
-        ok = False
-        _production_evidence_finding(
-            findings,
-            "preflight_required_commands_mismatch",
-            "preflight.json required_commands do not match the frozen production command set",
-        )
-    if (
-        not isinstance(provided_commands, list)
-        or not all(isinstance(command, str) for command in provided_commands)
-        or len(provided_commands) != len(PRODUCTION_RELEASE_REQUIRED_COMMANDS)
-        or set(provided_commands) != expected_commands
-    ):
-        ok = False
-        _production_evidence_finding(
-            findings,
-            "preflight_provided_commands_mismatch",
-            "preflight.json provided_commands do not match the frozen production command set",
-        )
+    expected = set(PRODUCTION_RELEASE_REQUIRED_COMMANDS)
+    for key in ("required_commands", "provided_commands"):
+        commands = preflight.get(key)
+        if (not isinstance(commands, list) or not all(isinstance(cmd, str) for cmd in commands)
+                or len(commands) != len(PRODUCTION_RELEASE_REQUIRED_COMMANDS) or set(commands) != expected):
+            review.fail(f"preflight_{key}_mismatch",
+                        f"preflight.json {key} do not match the frozen production command set")
 
     input_artifacts = preflight.get("required_input_artifacts")
     if not isinstance(input_artifacts, list):
-        ok = False
-        _production_evidence_finding(
-            findings,
-            "preflight_input_artifacts_invalid",
-            "preflight.json required_input_artifacts must be a list",
-        )
+        review.fail("preflight_input_artifacts_invalid",
+                    "preflight.json required_input_artifacts must be a list")
         input_artifacts = []
     elif not input_artifacts:
-        ok = False
-        _production_evidence_finding(
-            findings,
-            "preflight_input_artifacts_missing",
-            "preflight.json must retain production input artifact snapshots",
-        )
+        review.fail("preflight_input_artifacts_missing",
+                    "preflight.json must retain production input artifact snapshots")
     snapshot_root = (bundle_dir / "input-artifacts").resolve(strict=False)
     for index, artifact in enumerate(input_artifacts, start=1):
         if not isinstance(artifact, Mapping):
-            ok = False
-            _production_evidence_finding(
-                findings,
-                "preflight_input_artifact_invalid",
-                f"preflight.json required_input_artifacts[{index}] must be an object",
-            )
+            review.fail("preflight_input_artifact_invalid",
+                        f"preflight.json required_input_artifacts[{index}] must be an object")
             continue
         source_path = artifact.get("path")
         snapshot_path_value = artifact.get("snapshot_path")
@@ -15998,33 +12457,17 @@ def _verify_production_evidence_preflight(
         labels = artifact.get("labels")
         files = artifact.get("files")
         if not isinstance(source_path, str) or not source_path:
-            ok = False
-            _production_evidence_finding(
-                findings,
-                "preflight_input_artifact_path_invalid",
-                f"preflight.json required_input_artifacts[{index}].path must be non-empty",
-            )
-        if kind not in {"file", "directory"}:
-            ok = False
-            _production_evidence_finding(
-                findings,
-                "preflight_input_artifact_kind_invalid",
-                f"preflight.json required_input_artifacts[{index}].kind must be file or directory",
-            )
+            review.fail("preflight_input_artifact_path_invalid",
+                        f"preflight.json required_input_artifacts[{index}].path must be non-empty")
+        if kind not in ("file", "directory"):
+            review.fail("preflight_input_artifact_kind_invalid",
+                        f"preflight.json required_input_artifacts[{index}].kind must be file or directory")
         if not isinstance(labels, list) or not labels or not all(isinstance(label, str) for label in labels):
-            ok = False
-            _production_evidence_finding(
-                findings,
-                "preflight_input_artifact_labels_invalid",
-                f"preflight.json required_input_artifacts[{index}].labels must be a non-empty string list",
-            )
+            review.fail("preflight_input_artifact_labels_invalid",
+                        f"preflight.json required_input_artifacts[{index}].labels must be a non-empty string list")
         if not isinstance(snapshot_path_value, str) or not snapshot_path_value:
-            ok = False
-            _production_evidence_finding(
-                findings,
-                "preflight_input_artifact_snapshot_invalid",
-                f"preflight.json required_input_artifacts[{index}].snapshot_path must be non-empty",
-            )
+            review.fail("preflight_input_artifact_snapshot_invalid",
+                        f"preflight.json required_input_artifacts[{index}].snapshot_path must be non-empty")
             artifact_snapshot_root = None
         else:
             snapshot_path = Path(snapshot_path_value).expanduser()
@@ -16033,51 +12476,36 @@ def _verify_production_evidence_preflight(
                 resolved_snapshot_path.relative_to(snapshot_root)
                 artifact_snapshot_root = resolved_snapshot_path
             except (OSError, ValueError):
-                ok = False
                 artifact_snapshot_root = None
-                _production_evidence_finding(
-                    findings,
+                review.fail(
                     "preflight_input_artifact_snapshot_invalid",
                     f"preflight.json required_input_artifacts[{index}].snapshot_path must resolve under input-artifacts",
                 )
         if not isinstance(files, list) or not files:
-            ok = False
-            _production_evidence_finding(
-                findings,
-                "preflight_input_artifact_files_invalid",
-                f"preflight.json required_input_artifacts[{index}].files must be a non-empty list",
-            )
+            review.fail("preflight_input_artifact_files_invalid",
+                        f"preflight.json required_input_artifacts[{index}].files must be a non-empty list")
             continue
         for file_index, file_entry in enumerate(files, start=1):
             if not isinstance(file_entry, Mapping):
-                ok = False
-                _production_evidence_finding(
-                    findings,
-                    "preflight_input_artifact_file_invalid",
-                    f"preflight.json required_input_artifacts[{index}].files[{file_index}] must be an object",
-                )
+                review.fail("preflight_input_artifact_file_invalid",
+                            f"preflight.json required_input_artifacts[{index}].files[{file_index}] must be an object")
                 continue
             snapshot_file_value = file_entry.get("snapshot_path")
             relative_path = file_entry.get("relative_path")
             size_bytes = file_entry.get("size_bytes")
             expected_sha256 = file_entry.get("sha256")
             if not isinstance(relative_path, str) or not relative_path:
-                ok = False
-                _production_evidence_finding(
-                    findings,
+                review.fail(
                     "preflight_input_artifact_file_relative_path_invalid",
                     f"preflight.json required_input_artifacts[{index}].files[{file_index}].relative_path must be non-empty",
                 )
             if (
                 not isinstance(snapshot_file_value, str)
-                or not isinstance(size_bytes, int)
+                or type(size_bytes) is not int
                 or size_bytes < 0
-                or not isinstance(expected_sha256, str)
-                or not expected_sha256.startswith("sha256:")
+                or not _production_evidence_sha256_digest_ok(expected_sha256)
             ):
-                ok = False
-                _production_evidence_finding(
-                    findings,
+                review.fail(
                     "preflight_input_artifact_file_digest_invalid",
                     f"preflight.json required_input_artifacts[{index}].files[{file_index}] has invalid digest metadata",
                 )
@@ -16087,9 +12515,7 @@ def _verify_production_evidence_preflight(
                 resolved_snapshot_file = snapshot_file.resolve(strict=True)
                 resolved_snapshot_file.relative_to(snapshot_root)
             except (OSError, ValueError):
-                ok = False
-                _production_evidence_finding(
-                    findings,
+                review.fail(
                     "preflight_input_artifact_file_snapshot_invalid",
                     f"preflight.json required_input_artifacts[{index}].files[{file_index}].snapshot_path must resolve under input-artifacts",
                 )
@@ -16102,46 +12528,30 @@ def _verify_production_evidence_preflight(
                     else:
                         resolved_snapshot_file.relative_to(artifact_snapshot_root)
                 except (OSError, ValueError) as exc:
-                    ok = False
-                    _production_evidence_finding(
-                        findings,
+                    review.fail(
                         "preflight_input_artifact_file_parent_mismatch",
-                        (
-                            f"preflight.json required_input_artifacts[{index}].files[{file_index}].snapshot_path "
-                            f"must stay under its artifact snapshot root: {exc}"
-                        ),
+                        f"preflight.json required_input_artifacts[{index}].files[{file_index}].snapshot_path "
+                            f"must stay under its artifact snapshot root: {exc}",
                     )
                     continue
             if not resolved_snapshot_file.is_file():
-                ok = False
-                _production_evidence_finding(
-                    findings,
-                    "preflight_input_artifact_file_missing",
-                    f"preflight.json required_input_artifacts[{index}].files[{file_index}].snapshot_path is missing",
-                )
+                review.fail("preflight_input_artifact_file_missing",
+                            f"preflight.json required_input_artifacts[{index}].files[{file_index}].snapshot_path is missing")
                 continue
             if resolved_snapshot_file.stat().st_size != size_bytes:
-                ok = False
-                _production_evidence_finding(
-                    findings,
+                review.fail(
                     "preflight_input_artifact_file_size_mismatch",
                     f"preflight.json required_input_artifacts[{index}].files[{file_index}] size does not match snapshot",
                 )
             if _file_sha256(resolved_snapshot_file) != expected_sha256:
-                ok = False
-                _production_evidence_finding(
-                    findings,
+                review.fail(
                     "preflight_input_artifact_file_sha256_mismatch",
                     f"preflight.json required_input_artifacts[{index}].files[{file_index}] sha256 does not match snapshot",
                 )
     row_readiness = preflight.get("parity_row_readiness")
     if not isinstance(row_readiness, list):
-        ok = False
-        _production_evidence_finding(
-            findings,
-            "preflight_parity_row_readiness_invalid",
-            "preflight.json parity_row_readiness must be a list",
-        )
+        review.fail("preflight_parity_row_readiness_invalid",
+                    "preflight.json parity_row_readiness must be a list")
     else:
         expected_readiness = build_parity_row_readiness(
             [
@@ -16158,20 +12568,11 @@ def _verify_production_evidence_preflight(
                 if isinstance(artifact, Mapping)
             ]
         )
-        if row_readiness != expected_readiness:
-            ok = False
-            _production_evidence_finding(
-                findings,
-                "preflight_parity_row_readiness_mismatch",
-                "preflight.json parity_row_readiness does not match retained input artifacts",
-            )
-    if not _verify_production_evidence_executable_tool_references(
-        preflight,
-        findings,
-        bundle_dir=bundle_dir,
-    ):
-        ok = False
-    return ok
+        if not _same_json(row_readiness, expected_readiness):
+            review.fail("preflight_parity_row_readiness_mismatch",
+                        "preflight.json parity_row_readiness does not match retained input artifacts")
+    _verify_production_evidence_executable_tool_references(preflight, findings, bundle_dir=bundle_dir)
+    return review.ok
 
 
 def _production_evidence_retained_input_path(
@@ -16217,9 +12618,9 @@ def _verify_production_evidence_input_artifact_custody(
     bundle_dir: Path,
     findings: list[dict[str, Any]],
 ) -> bool:
+    review = _EvidenceChecks(findings)
     if preflight is None or operator_manifest is None:
         return False
-    ok = True
     input_root_path = bundle_dir / "input-artifacts"
     input_root = input_root_path.resolve(strict=False)
     input_artifacts = preflight.get("required_input_artifacts")
@@ -16246,19 +12647,11 @@ def _verify_production_evidence_input_artifact_custody(
 
     actual_file_paths: dict[str, str] = {}
     if input_root_path.is_symlink():
-        ok = False
-        _production_evidence_finding(
-            findings,
-            "preflight_input_artifact_symlink",
-            "input-artifacts must be a retained directory, not a symlink",
-        )
+        review.fail("preflight_input_artifact_symlink",
+                    "input-artifacts must be a retained directory, not a symlink")
     elif not input_root_path.is_dir():
-        ok = False
-        _production_evidence_finding(
-            findings,
-            "preflight_input_artifact_root_missing",
-            "input-artifacts must be retained in the production evidence bundle",
-        )
+        review.fail("preflight_input_artifact_root_missing",
+                    "input-artifacts must be retained in the production evidence bundle")
     elif input_root_path.exists():
         for path in sorted(input_root_path.rglob("*")):
             try:
@@ -16266,12 +12659,8 @@ def _verify_production_evidence_input_artifact_custody(
             except ValueError:
                 display_path = str(path)
             if path.is_symlink():
-                ok = False
-                _production_evidence_finding(
-                    findings,
-                    "preflight_input_artifact_symlink",
-                    f"input-artifacts contains a symlink: {display_path}",
-                )
+                review.fail("preflight_input_artifact_symlink",
+                            f"input-artifacts contains a symlink: {display_path}")
                 continue
             if not path.is_file():
                 continue
@@ -16280,18 +12669,12 @@ def _verify_production_evidence_input_artifact_custody(
                 resolved_path.relative_to(input_root)
                 actual_file_paths[str(resolved_path)] = display_path
             except (OSError, ValueError) as exc:
-                ok = False
-                _production_evidence_finding(
-                    findings,
-                    "preflight_input_artifact_file_escape",
-                    f"input-artifacts contains an invalid retained file {display_path}: {exc}",
-                )
+                review.fail("preflight_input_artifact_file_escape",
+                            f"input-artifacts contains an invalid retained file {display_path}: {exc}")
                 continue
     unrecorded_files = sorted(set(actual_file_paths) - declared_file_paths)
     if unrecorded_files:
-        ok = False
-        _production_evidence_finding(
-            findings,
+        review.fail(
             "preflight_input_artifact_unrecorded_snapshot_file",
             "input-artifacts contains files missing from preflight.json: "
             + ", ".join(actual_file_paths[item] for item in unrecorded_files),
@@ -16304,33 +12687,28 @@ def _verify_production_evidence_input_artifact_custody(
     ]
     for value in operator_input_references:
         if not any(path in value for path in declared_paths):
-            ok = False
-            _production_evidence_finding(
-                findings,
-                "operator_manifest_input_artifact_reference_unrecorded",
-                "operator-soak-manifest.json references an input-artifacts path not recorded in preflight.json",
-            )
+            review.fail("operator_manifest_input_artifact_reference_unrecorded",
+                        "operator-soak-manifest.json references an input-artifacts path not recorded in preflight.json")
             break
 
-    reference_haystacks = list(operator_strings)
+    missing = {root for root in declared_artifact_roots if not any(root in text for text in operator_strings)}
     for file_path in sorted(declared_file_paths):
+        if not missing:
+            break
         path = Path(file_path)
         try:
             if path.stat().st_size <= 5 * 1024 * 1024:
-                reference_haystacks.append(path.read_text(encoding="utf-8"))
+                text = path.read_text(encoding="utf-8")
+                missing = {root for root in missing if root not in text}
         except (OSError, UnicodeDecodeError):
             continue
 
-    for snapshot_path in sorted(declared_artifact_roots):
-        if not any(snapshot_path in value for value in reference_haystacks):
-            ok = False
-            _production_evidence_finding(
-                findings,
-                "operator_manifest_input_artifact_reference_missing",
-                "preflight.json records an input artifact snapshot not referenced by the retained operator manifest or nested artifact metadata",
-            )
-            break
-    return ok
+    if missing:
+        review.fail(
+            "operator_manifest_input_artifact_reference_missing",
+            "preflight.json records an input artifact snapshot not referenced by the retained operator manifest or nested artifact metadata",
+        )
+    return review.ok
 
 
 def _verify_production_evidence_redaction_scan(
@@ -16343,30 +12721,15 @@ def _verify_production_evidence_redaction_scan(
 ) -> bool:
     from mnemosyne.evidence_redaction import scan_evidence_paths
 
+    review = _EvidenceChecks(findings)
     if redaction_scan is None:
         return False
-    ok = True
     if redaction_scan.get("ok") is not True:
-        ok = False
-        _production_evidence_finding(
-            findings,
-            "redaction_scan_not_ok",
-            "redaction-scan.json is not ok",
-        )
+        review.fail("redaction_scan_not_ok", "redaction-scan.json is not ok")
     if redaction_scan.get("findings") != []:
-        ok = False
-        _production_evidence_finding(
-            findings,
-            "redaction_scan_findings_present",
-            "redaction-scan.json contains findings",
-        )
+        review.fail("redaction_scan_findings_present", "redaction-scan.json contains findings")
     if redaction_scan.get("skipped_files") != []:
-        ok = False
-        _production_evidence_finding(
-            findings,
-            "redaction_scan_skipped_files_present",
-            "redaction-scan.json contains skipped files",
-        )
+        review.fail("redaction_scan_skipped_files_present", "redaction-scan.json contains skipped files")
     scan_paths: list[Path] = []
     expected_scanned: set[str] = set()
     expected_recomputed_scanned: set[str] = set()
@@ -16394,26 +12757,14 @@ def _verify_production_evidence_redaction_scan(
         reject_symlinks=True,
     )
     if recomputed.get("ok") is not True:
-        ok = False
-        _production_evidence_finding(
-            findings,
-            "redaction_scan_recompute_not_ok",
-            "fresh redaction scan over current bundle artifacts and metadata is not ok",
-        )
+        review.fail("redaction_scan_recompute_not_ok",
+                    "fresh redaction scan over current bundle artifacts and metadata is not ok")
     if recomputed.get("findings") != []:
-        ok = False
-        _production_evidence_finding(
-            findings,
-            "redaction_scan_recompute_findings_present",
-            "fresh redaction scan found high-confidence secret material",
-        )
+        review.fail("redaction_scan_recompute_findings_present",
+                    "fresh redaction scan found high-confidence secret material")
     if recomputed.get("skipped_files") != []:
-        ok = False
-        _production_evidence_finding(
-            findings,
-            "redaction_scan_recompute_skipped_files_present",
-            "fresh redaction scan skipped current bundle artifacts or metadata",
-        )
+        review.fail("redaction_scan_recompute_skipped_files_present",
+                    "fresh redaction scan skipped current bundle artifacts or metadata")
 
     def relative_scanned_files(scan: Mapping[str, Any]) -> set[str] | None:
         scanned = scan.get("scanned_files")
@@ -16430,26 +12781,13 @@ def _verify_production_evidence_redaction_scan(
     recorded_scanned = relative_scanned_files(redaction_scan)
     recomputed_scanned = relative_scanned_files(recomputed)
     if recorded_scanned is None:
-        ok = False
-        _production_evidence_finding(
-            findings,
-            "redaction_scan_scanned_files_missing",
-            "redaction-scan.json must list scanned_files",
-        )
+        review.fail("redaction_scan_scanned_files_missing", "redaction-scan.json must list scanned_files")
     elif recorded_scanned != expected_scanned:
-        ok = False
-        _production_evidence_finding(
-            findings,
-            "redaction_scan_scanned_files_mismatch",
-            "redaction-scan.json scanned_files do not match bundle-manifest artifacts except redaction-scan.json",
-        )
+        review.fail("redaction_scan_scanned_files_mismatch",
+                    "redaction-scan.json scanned_files do not match bundle-manifest artifacts except redaction-scan.json")
     if recomputed_scanned is not None and recomputed_scanned != expected_recomputed_scanned:
-        ok = False
-        _production_evidence_finding(
-            findings,
-            "redaction_scan_recompute_scanned_files_mismatch",
-            "fresh redaction scan did not cover exactly the current bundle artifacts and metadata",
-        )
+        review.fail("redaction_scan_recompute_scanned_files_mismatch",
+                    "fresh redaction scan did not cover exactly the current bundle artifacts and metadata")
     binary_custody_files = redaction_scan.get("binary_custody_files", [])
     if not isinstance(binary_custody_files, list) or not all(isinstance(item, str) for item in binary_custody_files):
         recorded_binary_custody = None
@@ -16461,20 +12799,12 @@ def _verify_production_evidence_redaction_scan(
             except ValueError:
                 recorded_binary_custody.add(item)
     if recorded_binary_custody is None:
-        ok = False
-        _production_evidence_finding(
-            findings,
-            "redaction_scan_binary_custody_files_missing",
-            "redaction-scan.json must list retained binary custody files",
-        )
+        review.fail("redaction_scan_binary_custody_files_missing",
+                    "redaction-scan.json must list retained binary custody files")
     elif recorded_binary_custody != expected_binary_custody:
-        ok = False
-        _production_evidence_finding(
-            findings,
-            "redaction_scan_binary_custody_files_mismatch",
-            "redaction-scan.json binary_custody_files do not match retained tool snapshots and binary input assets",
-        )
-    return ok
+        review.fail("redaction_scan_binary_custody_files_mismatch",
+                    "redaction-scan.json binary_custody_files do not match retained tool snapshots and binary input assets")
+    return review.ok
 
 
 def _verify_production_evidence_operator_manifest(
@@ -16486,94 +12816,48 @@ def _verify_production_evidence_operator_manifest(
 ) -> bool:
     from mnemosyne.evidence_redaction import manifest_argument_secret_errors
 
+    review = _EvidenceChecks(findings)
     if operator_manifest is None:
         return False
-    ok = True
     manifest_payload = json.dumps(operator_manifest, sort_keys=True)
     if "MNEMOSYNE_PROD_" in manifest_payload:
-        ok = False
-        _production_evidence_finding(
-            findings,
-            f"{code_prefix}_unresolved_placeholder",
-            f"{label} contains unresolved production placeholders",
-        )
+        review.fail(f"{code_prefix}_unresolved_placeholder",
+                    f"{label} contains unresolved production placeholders")
     secret_argument_errors = manifest_argument_secret_errors(operator_manifest)
     for error in secret_argument_errors:
-        ok = False
-        _production_evidence_finding(
-            findings,
-            f"{code_prefix}_secret_argument",
-            f"{label} {error}",
-        )
+        review.fail(f"{code_prefix}_secret_argument", f"{label} {error}")
 
     validation_scope = operator_manifest.get("validation_scope")
     if not isinstance(validation_scope, Mapping):
-        ok = False
-        _production_evidence_finding(
-            findings,
-            f"{code_prefix}_validation_scope_missing",
-            f"{label} is missing validation_scope",
-        )
+        review.fail(f"{code_prefix}_validation_scope_missing", f"{label} is missing validation_scope")
     else:
         if validation_scope.get("production_validated") is not True:
-            ok = False
-            _production_evidence_finding(
-                findings,
-                f"{code_prefix}_production_validation_missing",
-                f"{label} is not production validated",
-            )
+            review.fail(f"{code_prefix}_production_validation_missing", f"{label} is not production validated")
         if validation_scope.get("target_environment") != "production":
-            ok = False
-            _production_evidence_finding(
-                findings,
-                f"{code_prefix}_target_missing",
-                f"{label} did not target production",
-            )
+            review.fail(f"{code_prefix}_target_missing", f"{label} did not target production")
         if validation_scope.get("operator_asserted") is not True:
-            ok = False
-            _production_evidence_finding(
-                findings,
-                f"{code_prefix}_attestation_missing",
-                f"{label} is missing operator attestation",
-            )
+            review.fail(f"{code_prefix}_attestation_missing", f"{label} is missing operator attestation")
 
     checks = operator_manifest.get("checks")
     if not isinstance(checks, list) or not checks:
-        _production_evidence_finding(
-            findings,
-            f"{code_prefix}_checks_missing",
-            f"{label} requires a non-empty checks array",
-        )
+        review.fail(f"{code_prefix}_checks_missing", f"{label} requires a non-empty checks array")
         return False
 
     commands: list[str] = []
     for index, check in enumerate(checks, start=1):
         if not isinstance(check, Mapping):
-            ok = False
-            _production_evidence_finding(
-                findings,
-                f"{code_prefix}_check_invalid",
-                f"{label} checks[{index}] must be an object",
-            )
+            review.fail(f"{code_prefix}_check_invalid", f"{label} checks[{index}] must be an object")
             continue
         command = check.get("command")
         if not isinstance(command, str) or not command:
-            ok = False
-            _production_evidence_finding(
-                findings,
-                f"{code_prefix}_command_invalid",
-                f"{label} checks[{index}].command must be a non-empty string",
-            )
+            review.fail(f"{code_prefix}_command_invalid",
+                        f"{label} checks[{index}].command must be a non-empty string")
             continue
         try:
             _deployment_check_spec(index, dict(check), default_timeout=30.0)
         except ValueError as exc:
-            ok = False
-            _production_evidence_finding(
-                findings,
-                f"{code_prefix}_check_spec_invalid",
-                f"{label} checks[{index}] failed deployment-soak preflight validation: {exc}",
-            )
+            review.fail(f"{code_prefix}_check_spec_invalid",
+                        f"{label} checks[{index}] failed deployment-soak preflight validation: {exc}")
             continue
         commands.append(command)
 
@@ -16581,29 +12865,17 @@ def _verify_production_evidence_operator_manifest(
     provided_commands = set(commands)
     missing = sorted(required_commands - provided_commands)
     if missing:
-        ok = False
-        _production_evidence_finding(
-            findings,
-            f"{code_prefix}_required_commands_missing",
-            f"{label} is missing production commands: " + ", ".join(missing),
-        )
+        review.fail(f"{code_prefix}_required_commands_missing",
+                    f"{label} is missing production commands: " + ", ".join(missing))
     extra = sorted(provided_commands - required_commands)
     if extra:
-        ok = False
-        _production_evidence_finding(
-            findings,
-            f"{code_prefix}_unknown_commands",
-            f"{label} contains unknown production commands: " + ", ".join(extra),
-        )
+        review.fail(f"{code_prefix}_unknown_commands",
+                    f"{label} contains unknown production commands: " + ", ".join(extra))
     duplicates = sorted({command for command in commands if commands.count(command) > 1})
     if duplicates:
-        ok = False
-        _production_evidence_finding(
-            findings,
-            f"{code_prefix}_duplicate_commands",
-            f"{label} contains duplicate production commands: " + ", ".join(duplicates),
-        )
-    return ok
+        review.fail(f"{code_prefix}_duplicate_commands",
+                    f"{label} contains duplicate production commands: " + ", ".join(duplicates))
+    return review.ok
 
 
 def _production_evidence_manifest_commands(manifest: Mapping[str, Any] | None) -> list[str]:
@@ -16725,7 +12997,8 @@ def _verify_production_evidence_source_soak_manifest(
     preflight: Mapping[str, Any] | None,
     findings: list[dict[str, Any]],
 ) -> bool:
-    ok = _verify_production_evidence_operator_manifest(
+    review = _EvidenceChecks(findings)
+    _verify_production_evidence_operator_manifest(
         source_manifest,
         findings,
         label="source-soak-manifest.json",
@@ -16747,37 +13020,29 @@ def _verify_production_evidence_source_soak_manifest(
         path_rewrites={},
     )
     if source_commands != operator_commands or source_profile != operator_profile:
-        ok = False
-        _production_evidence_finding(
-            findings,
+        review.fail(
             "source_manifest_command_profile_mismatch",
-            (
-                "source-soak-manifest.json command and argument profile must match "
-                "operator-soak-manifest.json after retained input-artifact path rewrites"
-            ),
+            "source-soak-manifest.json command and argument profile must match "
+                "operator-soak-manifest.json after retained input-artifact path rewrites",
         )
-    if source_payload != operator_payload:
-        ok = False
-        _production_evidence_finding(
-            findings,
+    if not _same_json(source_payload, operator_payload):
+        review.fail(
             "source_manifest_payload_mismatch",
-            (
-                "source-soak-manifest.json payload must match operator-soak-manifest.json "
-                "after retained input-artifact path rewrites"
-            ),
+            "source-soak-manifest.json payload must match operator-soak-manifest.json "
+                "after retained input-artifact path rewrites",
         )
-    return ok
+    return review.ok
 
 
 def _production_evidence_path_matches(path_value: Any, *, expected_path: Path) -> bool:
     if not isinstance(path_value, str) or not path_value:
         return False
-    candidate = Path(path_value).expanduser()
-    if not candidate.is_absolute():
-        candidate = expected_path.parent / candidate
     try:
+        candidate = Path(path_value).expanduser()
+        if not candidate.is_absolute():
+            candidate = expected_path.parent / candidate
         return candidate.resolve(strict=True) == expected_path.resolve(strict=True)
-    except OSError:
+    except (OSError, RuntimeError, ValueError):
         return False
 
 
@@ -16787,168 +13052,82 @@ def _verify_production_evidence_manifest_contract(
     deployment_soak: Mapping[str, Any] | None,
     findings: list[dict[str, Any]],
 ) -> bool:
+    review = _EvidenceChecks(findings)
     if evidence_manifest is None:
         return False
-    ok = True
     expected_count = len(PRODUCTION_RELEASE_REQUIRED_COMMANDS)
     if evidence_manifest.get("kind") != "mnemosyne.deployment_soak_evidence":
-        ok = False
-        _production_evidence_finding(
-            findings,
-            "evidence_manifest_kind_invalid",
-            "evidence/manifest.json has unsupported kind",
-        )
-    if evidence_manifest.get("version") != 1:
-        ok = False
-        _production_evidence_finding(
-            findings,
-            "evidence_manifest_version_invalid",
-            "evidence/manifest.json requires version 1",
-        )
+        review.fail("evidence_manifest_kind_invalid", "evidence/manifest.json has unsupported kind")
+    if not _same_json(evidence_manifest.get("version"), 1):
+        review.fail("evidence_manifest_version_invalid", "evidence/manifest.json requires version 1")
     if evidence_manifest.get("ok") is not True:
-        ok = False
-        _production_evidence_finding(
-            findings,
-            "evidence_manifest_not_ok",
-            "evidence/manifest.json must confirm ok=true",
-        )
+        review.fail("evidence_manifest_not_ok", "evidence/manifest.json must confirm ok=true")
 
     validation_scope = evidence_manifest.get("validation_scope")
     if not isinstance(validation_scope, Mapping):
-        ok = False
-        _production_evidence_finding(
-            findings,
-            "evidence_manifest_validation_scope_missing",
-            "evidence/manifest.json is missing validation_scope",
-        )
+        review.fail("evidence_manifest_validation_scope_missing",
+                    "evidence/manifest.json is missing validation_scope")
     else:
         if validation_scope.get("production_validated") is not True:
-            ok = False
-            _production_evidence_finding(
-                findings,
-                "evidence_manifest_production_validation_missing",
-                "evidence/manifest.json is not production validated",
-            )
+            review.fail("evidence_manifest_production_validation_missing",
+                        "evidence/manifest.json is not production validated")
         if validation_scope.get("target_environment") != "production":
-            ok = False
-            _production_evidence_finding(
-                findings,
-                "evidence_manifest_target_missing",
-                "evidence/manifest.json did not target production",
-            )
+            review.fail("evidence_manifest_target_missing", "evidence/manifest.json did not target production")
         if validation_scope.get("operator_asserted") is not True:
-            ok = False
-            _production_evidence_finding(
-                findings,
-                "evidence_manifest_operator_attestation_missing",
-                "evidence/manifest.json is missing operator attestation",
-            )
+            review.fail("evidence_manifest_operator_attestation_missing",
+                        "evidence/manifest.json is missing operator attestation")
 
     if not _release_redaction_ok(evidence_manifest):
-        ok = False
-        _production_evidence_finding(
-            findings,
-            "evidence_manifest_redaction_missing",
-            "evidence/manifest.json redaction flags are incomplete",
-        )
+        review.fail("evidence_manifest_redaction_missing",
+                    "evidence/manifest.json redaction flags are incomplete")
 
     summary = evidence_manifest.get("summary")
     if not isinstance(summary, Mapping):
-        ok = False
-        _production_evidence_finding(
-            findings,
-            "evidence_manifest_summary_missing",
-            "evidence/manifest.json is missing summary",
-        )
+        review.fail("evidence_manifest_summary_missing", "evidence/manifest.json is missing summary")
     else:
-        if summary.get("checks") != expected_count:
-            ok = False
-            _production_evidence_finding(
-                findings,
-                "evidence_manifest_summary_check_count_mismatch",
-                "evidence/manifest.json summary.checks does not match the frozen production command set",
-            )
-        if summary.get("required_failures") != 0:
-            ok = False
-            _production_evidence_finding(
-                findings,
-                "evidence_manifest_required_failures_present",
-                "evidence/manifest.json summary reports required failures",
-            )
-        if deployment_soak is not None and deployment_soak.get("summary") != summary:
-            ok = False
-            _production_evidence_finding(
-                findings,
-                "evidence_manifest_summary_mismatch",
-                "evidence/manifest.json summary must match deployment-soak.stdout.json summary",
-            )
+        if not _same_json(summary.get("checks"), expected_count):
+            review.fail("evidence_manifest_summary_check_count_mismatch",
+                        "evidence/manifest.json summary.checks does not match the frozen production command set")
+        if not _same_json(summary.get("required_failures"), 0):
+            review.fail("evidence_manifest_required_failures_present",
+                        "evidence/manifest.json summary reports required failures")
+        if deployment_soak is not None and not _same_json(deployment_soak.get("summary"), summary):
+            review.fail("evidence_manifest_summary_mismatch",
+                        "evidence/manifest.json summary must match deployment-soak.stdout.json summary")
 
     checks = evidence_manifest.get("checks")
     report_checks = deployment_soak.get("checks") if isinstance(deployment_soak, Mapping) else None
     if not isinstance(checks, list) or not checks:
-        ok = False
-        _production_evidence_finding(
-            findings,
-            "evidence_manifest_checks_missing",
-            "evidence/manifest.json requires a non-empty checks array",
-        )
+        review.fail("evidence_manifest_checks_missing",
+                    "evidence/manifest.json requires a non-empty checks array")
         return False
     if len(checks) != expected_count:
-        ok = False
-        _production_evidence_finding(
-            findings,
-            "evidence_manifest_check_count_mismatch",
-            "evidence/manifest.json checks do not match the frozen production command set",
-        )
+        review.fail("evidence_manifest_check_count_mismatch",
+                    "evidence/manifest.json checks do not match the frozen production command set")
     commands: list[str] = []
     for index, check in enumerate(checks, start=1):
         if not isinstance(check, Mapping):
-            ok = False
-            _production_evidence_finding(
-                findings,
-                "evidence_manifest_check_invalid",
-                f"evidence/manifest.json checks[{index}] must be an object",
-            )
+            review.fail("evidence_manifest_check_invalid",
+                        f"evidence/manifest.json checks[{index}] must be an object")
             continue
         command = check.get("command")
         if not isinstance(command, str) or not command:
-            ok = False
-            _production_evidence_finding(
-                findings,
-                "evidence_manifest_command_invalid",
-                f"evidence/manifest.json checks[{index}].command must be a non-empty string",
-            )
+            review.fail("evidence_manifest_command_invalid",
+                        f"evidence/manifest.json checks[{index}].command must be a non-empty string")
         else:
             commands.append(command)
         if check.get("ok") is not True:
-            ok = False
-            _production_evidence_finding(
-                findings,
-                "evidence_manifest_check_not_ok",
-                f"evidence/manifest.json checks[{index}] is not ok",
-            )
+            review.fail("evidence_manifest_check_not_ok", f"evidence/manifest.json checks[{index}] is not ok")
         if check.get("required") is not True:
-            ok = False
-            _production_evidence_finding(
-                findings,
-                "evidence_manifest_check_not_required",
-                f"evidence/manifest.json checks[{index}] must be required for production evidence",
-            )
+            review.fail("evidence_manifest_check_not_required",
+                        f"evidence/manifest.json checks[{index}] must be required for production evidence")
         if not isinstance(check.get("path"), str) or not check.get("path"):
-            ok = False
-            _production_evidence_finding(
-                findings,
-                "evidence_manifest_check_path_missing",
-                f"evidence/manifest.json checks[{index}] requires a retained check path",
-            )
+            review.fail("evidence_manifest_check_path_missing",
+                        f"evidence/manifest.json checks[{index}] requires a retained check path")
         check_sha256 = check.get("sha256")
-        if not isinstance(check_sha256, str) or not check_sha256.startswith("sha256:"):
-            ok = False
-            _production_evidence_finding(
-                findings,
-                "evidence_manifest_check_sha256_missing",
-                f"evidence/manifest.json checks[{index}] requires a sha256 digest",
-            )
+        if not _production_evidence_sha256_digest_ok(check_sha256):
+            review.fail("evidence_manifest_check_sha256_missing",
+                        f"evidence/manifest.json checks[{index}] requires a sha256 digest")
         if isinstance(report_checks, list) and index <= len(report_checks) and isinstance(report_checks[index - 1], Mapping):
             report_check = report_checks[index - 1]
             evidence_metadata = {
@@ -16959,13 +13138,9 @@ def _verify_production_evidence_manifest_contract(
                 key: report_check.get(key)
                 for key in ("index", "name", "command", "ok", "required", "evidence_class")
             }
-            if evidence_metadata != report_metadata:
-                ok = False
-                _production_evidence_finding(
-                    findings,
-                    "evidence_manifest_check_metadata_mismatch",
-                    "evidence/manifest.json check metadata must match deployment-soak.stdout.json checks",
-                )
+            if not _same_json(evidence_metadata, report_metadata):
+                review.fail("evidence_manifest_check_metadata_mismatch",
+                            "evidence/manifest.json check metadata must match deployment-soak.stdout.json checks")
                 break
     required_commands = set(PRODUCTION_RELEASE_REQUIRED_COMMANDS)
     provided_commands = set(commands)
@@ -16973,27 +13148,15 @@ def _verify_production_evidence_manifest_contract(
     extra = sorted(provided_commands - required_commands)
     duplicates = sorted({command for command in commands if commands.count(command) > 1})
     if missing:
-        ok = False
-        _production_evidence_finding(
-            findings,
-            "evidence_manifest_required_commands_missing",
-            "evidence/manifest.json is missing production commands: " + ", ".join(missing),
-        )
+        review.fail("evidence_manifest_required_commands_missing",
+                    "evidence/manifest.json is missing production commands: " + ", ".join(missing))
     if extra:
-        ok = False
-        _production_evidence_finding(
-            findings,
-            "evidence_manifest_unknown_commands",
-            "evidence/manifest.json contains unknown production commands: " + ", ".join(extra),
-        )
+        review.fail("evidence_manifest_unknown_commands",
+                    "evidence/manifest.json contains unknown production commands: " + ", ".join(extra))
     if duplicates:
-        ok = False
-        _production_evidence_finding(
-            findings,
-            "evidence_manifest_duplicate_commands",
-            "evidence/manifest.json contains duplicate production commands: " + ", ".join(duplicates),
-        )
-    return ok
+        review.fail("evidence_manifest_duplicate_commands",
+                    "evidence/manifest.json contains duplicate production commands: " + ", ".join(duplicates))
+    return review.ok
 
 
 def _verify_production_evidence_deployment_soak_manifest(
@@ -17004,60 +13167,39 @@ def _verify_production_evidence_deployment_soak_manifest(
     evidence_manifest: Mapping[str, Any] | None,
     findings: list[dict[str, Any]],
 ) -> bool:
-    ok = True
+    review = _EvidenceChecks(findings)
     expected_count = len(PRODUCTION_RELEASE_REQUIRED_COMMANDS)
-    if deployment_soak is None:
-        ok = False
-    else:
+    if deployment_soak is not None:
         report_manifest = deployment_soak.get("manifest")
         if not isinstance(report_manifest, Mapping):
-            ok = False
-            _production_evidence_finding(
-                findings,
-                "deployment_soak_manifest_missing",
-                "deployment-soak.stdout.json is missing manifest metadata",
-            )
+            review.fail("deployment_soak_manifest_missing",
+                        "deployment-soak.stdout.json is missing manifest metadata")
         else:
             report_manifest_path = report_manifest.get("path")
             if not _production_evidence_path_matches(
                 report_manifest_path,
                 expected_path=expected_manifest_path,
             ):
-                ok = False
-                _production_evidence_finding(
-                    findings,
+                review.fail(
                     "deployment_soak_manifest_path_invalid",
                     "deployment-soak.stdout.json manifest.path must resolve to the retained operator-soak-manifest.json",
                 )
-            if report_manifest.get("check_count") != expected_count:
-                ok = False
-                _production_evidence_finding(
-                    findings,
+            if not _same_json(report_manifest.get("check_count"), expected_count):
+                review.fail(
                     "deployment_soak_manifest_check_count_mismatch",
                     "deployment-soak.stdout.json manifest.check_count does not match the frozen production command set",
                 )
-    if evidence_manifest is None:
-        ok = False
-    else:
+    if evidence_manifest is not None:
         source_manifest = evidence_manifest.get("source_manifest")
         if not _production_evidence_path_matches(
             source_manifest,
             expected_path=expected_manifest_path,
         ):
-            ok = False
-            _production_evidence_finding(
-                findings,
-                "evidence_manifest_source_manifest_invalid",
-                "evidence/manifest.json source_manifest must resolve to the retained operator-soak-manifest.json",
-            )
+            review.fail("evidence_manifest_source_manifest_invalid",
+                        "evidence/manifest.json source_manifest must resolve to the retained operator-soak-manifest.json")
         files = evidence_manifest.get("files")
         if not isinstance(files, Mapping):
-            ok = False
-            _production_evidence_finding(
-                findings,
-                "evidence_manifest_files_missing",
-                "evidence/manifest.json is missing files",
-            )
+            review.fail("evidence_manifest_files_missing", "evidence/manifest.json is missing files")
         else:
             manifest_path = bundle_dir / "evidence" / "manifest.json"
             try:
@@ -17070,34 +13212,20 @@ def _verify_production_evidence_deployment_soak_manifest(
                     ),
                     label="files.report",
                 )
-                report_payload = json.loads(report_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError, SystemExit) as exc:
-                ok = False
-                _production_evidence_finding(
-                    findings,
-                    "evidence_manifest_report_replay_failed",
-                    f"evidence/manifest.json report replay failed: {exc}",
-                )
+                report_payload = _parse_strict_json(report_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, RecursionError, SystemExit) as exc:
+                review.fail("evidence_manifest_report_replay_failed",
+                            f"evidence/manifest.json report replay failed: {exc}")
             else:
                 if not isinstance(report_payload, Mapping):
-                    ok = False
-                    _production_evidence_finding(
-                        findings,
-                        "evidence_manifest_report_invalid",
-                        "evidence/manifest.json files.report must contain a JSON object",
-                    )
-                elif deployment_soak is not None and dict(report_payload) != dict(deployment_soak):
-                    ok = False
-                    _production_evidence_finding(
-                        findings,
+                    review.fail("evidence_manifest_report_invalid",
+                                "evidence/manifest.json files.report must contain a JSON object")
+                elif deployment_soak is not None and not _same_json(dict(report_payload), dict(deployment_soak)):
+                    review.fail(
                         "deployment_soak_stdout_report_mismatch",
                         "deployment-soak.stdout.json must equal the digest-bound evidence/manifest.json files.report",
                     )
-    return ok
-
-
-def _normalized_release_audit_for_compare(report: Mapping[str, Any]) -> Any:
-    return _normalize_release_fingerprint_value(report)
+    return deployment_soak is not None and evidence_manifest is not None and review.ok
 
 
 def _verify_production_evidence_release_audit(
@@ -17108,12 +13236,9 @@ def _verify_production_evidence_release_audit(
     summary: Mapping[str, Any] | None,
     findings: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
+    review = _EvidenceChecks(findings)
     if deployment_soak is not None and deployment_soak.get("ok") is not True:
-        _production_evidence_finding(
-            findings,
-            "deployment_soak_stdout_not_ok",
-            "deployment-soak.stdout.json is not ok",
-        )
+        review.fail("deployment_soak_stdout_not_ok", "deployment-soak.stdout.json is not ok")
     if release_audit is not None:
         required_sections = {
             "source": Mapping,
@@ -17124,65 +13249,34 @@ def _verify_production_evidence_release_audit(
         for key, expected_type in required_sections.items():
             value = release_audit.get(key)
             if not isinstance(value, expected_type) or (isinstance(value, list | Mapping) and not value):
-                _production_evidence_finding(
-                    findings,
-                    f"release_audit_{key}_missing",
-                    f"release-audit.json is missing {key}",
-                )
+                review.fail(f"release_audit_{key}_missing", f"release-audit.json is missing {key}")
         if release_audit.get("ok") is not True:
-            _production_evidence_finding(findings, "release_audit_not_ok", "release-audit.json is not ok")
+            review.fail("release_audit_not_ok", "release-audit.json is not ok")
         if release_audit.get("findings") != []:
-            _production_evidence_finding(
-                findings,
-                "release_audit_findings_present",
-                "release-audit.json contains findings",
-            )
+            review.fail("release_audit_findings_present", "release-audit.json contains findings")
         requirements = release_audit.get("requirements")
         if not isinstance(requirements, Mapping):
-            _production_evidence_finding(
-                findings,
-                "release_audit_requirements_missing",
-                "release-audit.json is missing requirements",
-            )
+            review.fail("release_audit_requirements_missing", "release-audit.json is missing requirements")
         else:
             if requirements.get("require_production_validated") is not True:
-                _production_evidence_finding(
-                    findings,
-                    "release_audit_production_requirement_missing",
-                    "release-audit.json did not require production validation",
-                )
+                review.fail("release_audit_production_requirement_missing",
+                            "release-audit.json did not require production validation")
             if requirements.get("require_provider_forbid_local") is not True:
-                _production_evidence_finding(
-                    findings,
-                    "release_audit_provider_requirement_missing",
-                    "release-audit.json did not forbid local providers",
-                )
+                review.fail("release_audit_provider_requirement_missing",
+                            "release-audit.json did not forbid local providers")
         validation_scope = release_audit.get("validation_scope")
         if not isinstance(validation_scope, Mapping):
-            _production_evidence_finding(
-                findings,
-                "release_audit_validation_scope_missing",
-                "release-audit.json is missing validation_scope",
-            )
+            review.fail("release_audit_validation_scope_missing",
+                        "release-audit.json is missing validation_scope")
         else:
             if validation_scope.get("production_validated") is not True:
-                _production_evidence_finding(
-                    findings,
-                    "release_audit_production_validation_missing",
-                    "release-audit.json is not production validated",
-                )
+                review.fail("release_audit_production_validation_missing",
+                            "release-audit.json is not production validated")
             if validation_scope.get("target_environment") != "production":
-                _production_evidence_finding(
-                    findings,
-                    "release_audit_target_missing",
-                    "release-audit.json did not target production",
-                )
+                review.fail("release_audit_target_missing", "release-audit.json did not target production")
             if validation_scope.get("operator_asserted") is not True:
-                _production_evidence_finding(
-                    findings,
-                    "release_audit_operator_attestation_missing",
-                    "release-audit.json is missing operator attestation",
-                )
+                review.fail("release_audit_operator_attestation_missing",
+                            "release-audit.json is missing operator attestation")
     evidence_manifest_path = bundle_dir / "evidence" / "manifest.json"
     try:
         recomputed = _build_release_audit_report(
@@ -17197,38 +13291,21 @@ def _verify_production_evidence_release_audit(
             )
         )
     except SystemExit as exc:
-        _production_evidence_finding(
-            findings,
-            "release_audit_recompute_failed",
-            f"offline release-audit replay failed: {exc}",
-        )
+        review.fail("release_audit_recompute_failed", f"offline release-audit replay failed: {exc}")
         return None
     if recomputed.get("ok") is not True:
-        _production_evidence_finding(
-            findings,
-            "release_audit_recompute_not_ok",
-            "offline release-audit replay is not ok",
-        )
+        review.fail("release_audit_recompute_not_ok", "offline release-audit replay is not ok")
     if release_audit is not None and recomputed.get("fingerprint") != release_audit.get("fingerprint"):
-        _production_evidence_finding(
-            findings,
-            "release_audit_fingerprint_mismatch",
-            "offline release-audit replay fingerprint does not match release-audit.json",
-        )
-    if release_audit is not None and _normalized_release_audit_for_compare(
-        release_audit
-    ) != _normalized_release_audit_for_compare(recomputed):
-        _production_evidence_finding(
-            findings,
-            "release_audit_replay_mismatch",
-            "release-audit.json must match the offline replay aside from path-like volatile fields",
-        )
+        review.fail("release_audit_fingerprint_mismatch",
+                    "offline release-audit replay fingerprint does not match release-audit.json")
+    if release_audit is not None and not _same_json(
+        _normalize_release_fingerprint_value(release_audit), _normalize_release_fingerprint_value(recomputed)
+    ):
+        review.fail("release_audit_replay_mismatch",
+                    "release-audit.json must match the offline replay aside from path-like volatile fields")
     if summary is not None and summary.get("release_audit_fingerprint") != recomputed.get("fingerprint"):
-        _production_evidence_finding(
-            findings,
-            "summary_release_audit_fingerprint_mismatch",
-            "summary.json release_audit_fingerprint does not match offline replay",
-        )
+        review.fail("summary_release_audit_fingerprint_mismatch",
+                    "summary.json release_audit_fingerprint does not match offline replay")
     return recomputed
 
 
@@ -17237,6 +13314,7 @@ def cmd_production_evidence_verify(args: argparse.Namespace) -> None:
     expected_bundle_fingerprint = None
     expected_bundle_fingerprint_source = None
     findings: list[dict[str, Any]] = []
+    review = _EvidenceChecks(findings)
     if bundle_dir.is_symlink():
         raise SystemExit("production evidence bundle path must not be a symlink")
     try:
@@ -17248,11 +13326,8 @@ def cmd_production_evidence_verify(args: argparse.Namespace) -> None:
     if args.expected_bundle_fingerprint and args.fingerprint_record:
         expected_bundle_fingerprint = args.expected_bundle_fingerprint.strip()
         expected_bundle_fingerprint_source = "conflicting-sources"
-        _production_evidence_finding(
-            findings,
-            "expected_bundle_fingerprint_source_conflict",
-            "use either --fingerprint-record or --expected-bundle-fingerprint, not both",
-        )
+        review.fail("expected_bundle_fingerprint_source_conflict",
+                    "use either --fingerprint-record or --expected-bundle-fingerprint, not both")
     elif args.fingerprint_record:
         expected_bundle_fingerprint = _production_evidence_expected_fingerprint_from_record(
             args.fingerprint_record,
@@ -17265,61 +13340,19 @@ def cmd_production_evidence_verify(args: argparse.Namespace) -> None:
         expected_bundle_fingerprint = args.expected_bundle_fingerprint.strip()
         expected_bundle_fingerprint_source = "cli-argument"
 
-    summary = _read_json_object_for_evidence(
-        resolved_bundle_dir / "summary.json",
-        "summary",
-        findings,
-        bundle_dir=resolved_bundle_dir,
-    )
-    redaction_scan = _read_json_object_for_evidence(
-        resolved_bundle_dir / "redaction-scan.json",
-        "redaction_scan",
-        findings,
-        bundle_dir=resolved_bundle_dir,
-    )
-    bundle_manifest = _read_json_object_for_evidence(
-        resolved_bundle_dir / "bundle-manifest.json",
-        "bundle_manifest",
-        findings,
-        bundle_dir=resolved_bundle_dir,
-    )
-    release_audit = _read_json_object_for_evidence(
-        resolved_bundle_dir / "release-audit.json",
-        "release_audit",
-        findings,
-        bundle_dir=resolved_bundle_dir,
-    )
-    deployment_soak = _read_json_object_for_evidence(
-        resolved_bundle_dir / "deployment-soak.stdout.json",
-        "deployment_soak_stdout",
-        findings,
-        bundle_dir=resolved_bundle_dir,
-    )
-    evidence_manifest = _read_json_object_for_evidence(
-        resolved_bundle_dir / "evidence" / "manifest.json",
-        "evidence_manifest",
-        findings,
-        bundle_dir=resolved_bundle_dir,
-    )
-    preflight = _read_json_object_for_evidence(
-        resolved_bundle_dir / "preflight.json",
-        "preflight",
-        findings,
-        bundle_dir=resolved_bundle_dir,
-    )
-    operator_manifest = _read_json_object_for_evidence(
-        resolved_bundle_dir / "operator-soak-manifest.json",
-        "operator_soak_manifest",
-        findings,
-        bundle_dir=resolved_bundle_dir,
-    )
-    source_soak_manifest = _read_json_object_for_evidence(
-        resolved_bundle_dir / "source-soak-manifest.json",
-        "source_soak_manifest",
-        findings,
-        bundle_dir=resolved_bundle_dir,
-    )
-    _verify_production_evidence_summary(
+    def read(name: str, label: str) -> dict[str, Any] | None:
+        return _read_json_object_for_evidence(resolved_bundle_dir / name, label, findings, bundle_dir=resolved_bundle_dir)
+
+    summary = read("summary.json", "summary")
+    redaction_scan = read("redaction-scan.json", "redaction_scan")
+    bundle_manifest = read("bundle-manifest.json", "bundle_manifest")
+    release_audit = read("release-audit.json", "release_audit")
+    deployment_soak = read("deployment-soak.stdout.json", "deployment_soak_stdout")
+    evidence_manifest = read("evidence/manifest.json", "evidence_manifest")
+    preflight = read("preflight.json", "preflight")
+    operator_manifest = read("operator-soak-manifest.json", "operator_soak_manifest")
+    source_soak_manifest = read("source-soak-manifest.json", "source_soak_manifest")
+    summary_ok = _verify_production_evidence_summary(
         summary=summary,
         preflight=preflight,
         bundle_dir=resolved_bundle_dir,
@@ -17359,6 +13392,7 @@ def cmd_production_evidence_verify(args: argparse.Namespace) -> None:
     actual_bundle_fingerprint = None
     artifact_count = 0
     actual_files: list[dict[str, Any]] = []
+    manifest_review = _EvidenceChecks(findings)
     if bundle_manifest is not None:
         bundle_fingerprint, actual_bundle_fingerprint, actual_files = (
             _verify_production_evidence_bundle_manifest(
@@ -17370,6 +13404,7 @@ def cmd_production_evidence_verify(args: argparse.Namespace) -> None:
             )
         )
         artifact_count = len(actual_files)
+    manifest_ok = bundle_manifest is not None and manifest_review.ok
     redaction_scan_ok = _verify_production_evidence_redaction_scan(
         redaction_scan,
         bundle_dir=resolved_bundle_dir,
@@ -17387,22 +13422,17 @@ def cmd_production_evidence_verify(args: argparse.Namespace) -> None:
     expected_bundle_fingerprint_present = bool(expected_bundle_fingerprint)
     internal_consistency_only = bool(args.internal_consistency_only)
     if expected_bundle_fingerprint_present and internal_consistency_only:
-        _production_evidence_finding(
-            findings,
-            "expected_bundle_fingerprint_mode_conflict",
-            "use either custody fingerprint input or --internal-consistency-only, not both",
-        )
+        review.fail("expected_bundle_fingerprint_mode_conflict",
+                    "use either custody fingerprint input or --internal-consistency-only, not both")
     if not expected_bundle_fingerprint_present and not internal_consistency_only:
-        _production_evidence_finding(
-            findings,
+        review.fail(
             "expected_bundle_fingerprint_missing",
             "production evidence custody review requires --fingerprint-record or "
             "--expected-bundle-fingerprint from an out-of-band fingerprint record; use "
             "--internal-consistency-only only for local diagnostics",
         )
     if expected_bundle_fingerprint_present and not internal_consistency_only and not args.report_output:
-        _production_evidence_finding(
-            findings,
+        review.fail(
             "report_output_missing",
             "production evidence custody review requires --report-output outside the "
             "bundle so reviewer guidance and row review are retained",
@@ -17428,14 +13458,10 @@ def cmd_production_evidence_verify(args: argparse.Namespace) -> None:
             internal_consistency_only=internal_consistency_only,
         ),
         "checks": {
-            "summary": _production_evidence_summary_ok(
-                summary,
-                preflight=preflight,
-                bundle_dir=resolved_bundle_dir,
-            ),
+            "summary": summary_ok,
             "preflight": preflight_ok,
             "redaction_scan": redaction_scan_ok,
-            "bundle_manifest": bundle_manifest is not None and bundle_fingerprint is not None,
+            "bundle_manifest": manifest_ok,
             "operator_manifest": operator_manifest_ok,
             "source_soak_manifest": source_soak_manifest_ok,
             "input_artifact_custody": input_artifact_custody_ok,
@@ -17730,89 +13756,20 @@ def _load_tls_lifecycle_ops_bundle(args: argparse.Namespace) -> Mapping[str, Any
     return loaded
 
 
-def _tls_lifecycle_finding(code: str, message: str) -> dict[str, str]:
-    return {"code": code, "message": message}
-
-
-def _tls_lifecycle_fingerprint(report: Mapping[str, Any]) -> str:
-    stable = {
-        "bundle": report.get("bundle"),
-        "requirements": report.get("requirements"),
-        "checks": report.get("checks"),
-        "findings": report.get("findings"),
-    }
-    return sha256(json.dumps(stable, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
-
-
-def _tls_lifecycle_number(
-    value: Any,
-    *,
-    default: float,
-    code: str,
-    message: str,
-    findings: list[dict[str, str]],
-) -> float:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        findings.append(_tls_lifecycle_finding(code, message))
-        return default
-
-
 def _tls_lifecycle_hash_present(value: Any) -> bool:
     return "sha256:" in str(value or "").lower()
 
 
 def _tls_lifecycle_hostnames(raw: Any, findings: list[dict[str, str]]) -> list[str]:
     if not isinstance(raw, list):
-        findings.append(_tls_lifecycle_finding("tls_hostnames_invalid", "issuance.hostnames must be a list"))
+        findings.append(_ops_finding("tls_hostnames_invalid", "issuance.hostnames must be a list"))
         return []
     return [str(item).strip() for item in raw if str(item).strip()]
 
 
-def _tls_lifecycle_forbidden_raw_paths(value: Any, *, path: str = "$") -> list[str]:
-    paths: list[str] = []
-    if isinstance(value, Mapping):
-        for key, child in value.items():
-            key_text = str(key)
-            child_path = f"{path}.{key_text}"
-            if child_path.startswith("$.redaction."):
-                continue
-            lowered = key_text.lower()
-            if any(
-                token in lowered
-                for token in (
-                    "raw_private_key",
-                    "private_key_pem",
-                    "acme_account_key",
-                    "key_pem",
-                    "tls_key",
-                    "token",
-                    "password",
-                    "credential",
-                    "raw_cert",
-                    "certificate_pem",
-                    "fullchain_pem",
-                    "csr_pem",
-                    "raw_pem",
-                    "pem_block",
-                    "raw_log",
-                    "stdout",
-                    "stderr",
-                )
-            ):
-                paths.append(child_path)
-            paths.extend(_tls_lifecycle_forbidden_raw_paths(child, path=child_path))
-    elif isinstance(value, list):
-        for index, child in enumerate(value):
-            paths.extend(_tls_lifecycle_forbidden_raw_paths(child, path=f"{path}[{index}]"))
-    return paths
-
-
 def cmd_tls_lifecycle_ops_check(args: argparse.Namespace) -> None:
     bundle = _load_tls_lifecycle_ops_bundle(args)
-    findings: list[dict[str, str]] = []
-    checks: list[dict[str, Any]] = []
+    ops = _OpsChecks(bundle, "tls lifecycle ops")
 
     validation_raw = bundle.get("validation_scope")
     validation_present = isinstance(validation_raw, Mapping)
@@ -17830,121 +13787,83 @@ def cmd_tls_lifecycle_ops_check(args: argparse.Namespace) -> None:
     )
     if not args.allow_non_production:
         if validation.get("production_validated") is not True:
-            findings.append(_tls_lifecycle_finding("production_validation_missing", "TLS lifecycle evidence must be production validated"))
+            ops.fail("production_validation_missing", "TLS lifecycle evidence must be production validated")
         if validation.get("target_environment") != "production":
-            findings.append(_tls_lifecycle_finding("production_target_missing", "TLS lifecycle target environment must be production"))
+            ops.fail("production_target_missing", "TLS lifecycle target environment must be production")
         if validation.get("operator_asserted") is not True:
-            findings.append(_tls_lifecycle_finding("operator_attestation_missing", "TLS lifecycle evidence requires operator attestation"))
+            ops.fail("operator_attestation_missing", "TLS lifecycle evidence requires operator attestation")
         for field in ("run_id", "started_at", "completed_at"):
             if not validation.get(field):
-                findings.append(_tls_lifecycle_finding("validation_field_missing", f"validation_scope.{field} is required"))
-    checks.append(
-        {
-            "name": "validation_scope",
-            "ok": validation_ok,
-            "production_validated": validation.get("production_validated") is True,
-            "target_environment": validation.get("target_environment"),
-            "operator_asserted": validation.get("operator_asserted") is True,
-        }
+                ops.fail("validation_field_missing", f"validation_scope.{field} is required")
+    ops.record(
+        "validation_scope", validation_ok,
+        production_validated=validation.get("production_validated") is True,
+        target_environment=validation.get("target_environment"),
+        operator_asserted=validation.get("operator_asserted") is True,
     )
 
     issuance_raw = bundle.get("issuance")
     issuance_present = isinstance(issuance_raw, Mapping)
     issuance = issuance_raw if issuance_present else {}
-    hostnames = _tls_lifecycle_hostnames(issuance.get("hostnames"), findings)
+    hostnames = _tls_lifecycle_hostnames(issuance.get("hostnames"), ops.findings)
     issuer = str(issuance.get("provider") or issuance.get("issuer") or "").strip().lower()
     issuer_local = issuer in {"", "local", "self-signed", "self_signed", "test", "manual", "none"}
-    issuance_ok = (
-        issuance.get("ok") is True
-        and not issuer_local
-        and len(hostnames) >= args.min_hostnames
-        and issuance.get("self_signed") is not True
-        and _tls_lifecycle_hash_present(issuance.get("order_id_sha256") or issuance.get("request_id_sha256"))
-        and _tls_lifecycle_hash_present(issuance.get("certificate_serial_sha256"))
-        and _tls_lifecycle_hash_present(issuance.get("chain_sha256"))
+    issuance_ok = ops.verify(
+        (issuance_present, "missing_issuance_section", "TLS lifecycle bundle requires issuance section"),
+        (issuance.get("ok") is True, "tls_issuance_not_ok", "issuance evidence must be ok"),
+        (not issuer_local, "tls_issuer_local", "production TLS issuance must use a non-local CA/ACME provider"),
+        (issuance.get("self_signed") is not True,
+         "tls_self_signed", "production TLS certificate must not be self-signed"),
+        (len(hostnames) >= args.min_hostnames,
+         "tls_hostname_coverage_low", "TLS issuance hostname coverage is below threshold"),
+        (_tls_lifecycle_hash_present(issuance.get("order_id_sha256") or issuance.get("request_id_sha256")),
+         "tls_order_hash_missing", "TLS issuance requires hashed CA/ACME order or request id"),
+        (_tls_lifecycle_hash_present(issuance.get("certificate_serial_sha256")),
+         "tls_certificate_serial_missing", "TLS issuance requires hashed certificate serial"),
+        (_tls_lifecycle_hash_present(issuance.get("chain_sha256")),
+         "tls_chain_hash_missing", "TLS issuance requires certificate-chain hash"),
     )
-    if not issuance_present:
-        findings.append(_tls_lifecycle_finding("missing_issuance_section", "TLS lifecycle bundle requires issuance section"))
-    if issuance.get("ok") is not True:
-        findings.append(_tls_lifecycle_finding("tls_issuance_not_ok", "issuance evidence must be ok"))
-    if issuer_local:
-        findings.append(_tls_lifecycle_finding("tls_issuer_local", "production TLS issuance must use a non-local CA/ACME provider"))
-    if issuance.get("self_signed") is True:
-        findings.append(_tls_lifecycle_finding("tls_self_signed", "production TLS certificate must not be self-signed"))
-    if len(hostnames) < args.min_hostnames:
-        findings.append(_tls_lifecycle_finding("tls_hostname_coverage_low", "TLS issuance hostname coverage is below threshold"))
-    if not _tls_lifecycle_hash_present(issuance.get("order_id_sha256") or issuance.get("request_id_sha256")):
-        findings.append(_tls_lifecycle_finding("tls_order_hash_missing", "TLS issuance requires hashed CA/ACME order or request id"))
-    if not _tls_lifecycle_hash_present(issuance.get("certificate_serial_sha256")):
-        findings.append(_tls_lifecycle_finding("tls_certificate_serial_missing", "TLS issuance requires hashed certificate serial"))
-    if not _tls_lifecycle_hash_present(issuance.get("chain_sha256")):
-        findings.append(_tls_lifecycle_finding("tls_chain_hash_missing", "TLS issuance requires certificate-chain hash"))
-    checks.append(
-        {
-            "name": "issuance",
-            "ok": issuance_ok,
-            "provider": issuance.get("provider"),
-            "hostnames": hostnames,
-            "certificate_serial_sha256_present": _tls_lifecycle_hash_present(issuance.get("certificate_serial_sha256")),
-            "chain_sha256_present": _tls_lifecycle_hash_present(issuance.get("chain_sha256")),
-        }
+    ops.record(
+        "issuance", issuance_ok,
+        provider=issuance.get("provider"),
+        hostnames=hostnames,
+        certificate_serial_sha256_present=_tls_lifecycle_hash_present(issuance.get("certificate_serial_sha256")),
+        chain_sha256_present=_tls_lifecycle_hash_present(issuance.get("chain_sha256")),
     )
 
     renewal_raw = bundle.get("renewal")
     renewal_present = isinstance(renewal_raw, Mapping)
     renewal = renewal_raw if renewal_present else {}
-    current_days = _tls_lifecycle_number(
-        renewal.get("current_days_remaining"),
-        default=0.0,
-        code="tls_current_days_invalid",
-        message="renewal.current_days_remaining must be numeric",
-        findings=findings,
+    current_days = ops.number(
+        renewal.get('current_days_remaining'), "renewal.current_days_remaining", "tls_current_days_invalid",
+        required=True,
     )
-    candidate_days = _tls_lifecycle_number(
-        renewal.get("candidate_days_remaining"),
-        default=0.0,
-        code="tls_candidate_days_invalid",
-        message="renewal.candidate_days_remaining must be numeric",
-        findings=findings,
+    candidate_days = ops.number(
+        renewal.get('candidate_days_remaining'), "renewal.candidate_days_remaining", "tls_candidate_days_invalid",
+        required=True,
     )
-    overlap_days = _tls_lifecycle_number(
-        renewal.get("overlap_days"),
-        default=0.0,
-        code="tls_overlap_days_invalid",
-        message="renewal.overlap_days must be numeric",
-        findings=findings,
+    overlap_days = ops.number(
+        renewal.get('overlap_days'), "renewal.overlap_days", "tls_overlap_days_invalid", required=True,
     )
-    renewal_ok = (
-        renewal.get("ok") is True
-        and renewal.get("automation_enabled") is True
-        and renewal.get("renewal_executed") is True
-        and renewal.get("next_renewal_scheduled") is True
-        and renewal.get("dry_run_passed") is True
-        and current_days >= args.min_current_days_valid
-        and candidate_days >= args.min_candidate_days_valid
-        and overlap_days >= args.min_overlap_days
+    renewal_ok = ops.verify(
+        (renewal_present, "missing_renewal_section", "TLS lifecycle bundle requires renewal section"),
+        (not renewal_present or renewal.get("ok") is True,
+         "tls_renewal_not_ok", "TLS lifecycle renewal evidence must be ok"),
+        *((renewal.get(flag) is True, "tls_renewal_control_missing", f"renewal.{flag} is not proven")
+          for flag in ("automation_enabled", "renewal_executed", "next_renewal_scheduled", "dry_run_passed")),
+        (current_days >= args.min_current_days_valid,
+         "tls_current_validity_low", "current certificate validity is below threshold"),
+        (candidate_days >= args.min_candidate_days_valid,
+         "tls_candidate_validity_low", "candidate certificate validity is below threshold"),
+        (overlap_days >= args.min_overlap_days, "tls_overlap_low", "certificate overlap is below threshold"),
     )
-    if not renewal_present:
-        findings.append(_tls_lifecycle_finding("missing_renewal_section", "TLS lifecycle bundle requires renewal section"))
-    for flag in ("automation_enabled", "renewal_executed", "next_renewal_scheduled", "dry_run_passed"):
-        if renewal.get(flag) is not True:
-            findings.append(_tls_lifecycle_finding("tls_renewal_control_missing", f"renewal.{flag} is not proven"))
-    if current_days < args.min_current_days_valid:
-        findings.append(_tls_lifecycle_finding("tls_current_validity_low", "current certificate validity is below threshold"))
-    if candidate_days < args.min_candidate_days_valid:
-        findings.append(_tls_lifecycle_finding("tls_candidate_validity_low", "candidate certificate validity is below threshold"))
-    if overlap_days < args.min_overlap_days:
-        findings.append(_tls_lifecycle_finding("tls_overlap_low", "certificate overlap is below threshold"))
-    checks.append(
-        {
-            "name": "renewal",
-            "ok": renewal_ok,
-            "current_days_remaining": current_days,
-            "candidate_days_remaining": candidate_days,
-            "overlap_days": overlap_days,
-            "automation_enabled": renewal.get("automation_enabled") is True,
-            "renewal_executed": renewal.get("renewal_executed") is True,
-        }
+    ops.record(
+        "renewal", renewal_ok,
+        current_days_remaining=current_days,
+        candidate_days_remaining=candidate_days,
+        overlap_days=overlap_days,
+        automation_enabled=renewal.get("automation_enabled") is True,
+        renewal_executed=renewal.get("renewal_executed") is True,
     )
 
     deployment_raw = bundle.get("deployment")
@@ -17954,39 +13873,23 @@ def cmd_tls_lifecycle_ops_check(args: argparse.Namespace) -> None:
     endpoint_local = any(token in endpoint.lower() for token in ("localhost", "127.0.0.1", "[::1]"))
     deployed_serial = str(deployment.get("deployed_serial_sha256") or "")
     candidate_serial = str(deployment.get("candidate_serial_sha256") or issuance.get("certificate_serial_sha256") or "")
-    deployment_ok = (
-        deployment.get("ok") is True
-        and endpoint.startswith("https://")
-        and (args.allow_localhost or not endpoint_local)
-        and _tls_lifecycle_hash_present(deployed_serial)
-        and deployed_serial == candidate_serial
-        and deployment.get("chain_verified") is True
-        and deployment.get("hostname_verified") is True
-        and deployment.get("reload_verified") is True
-        and deployment.get("zero_downtime_reload") is True
+    deployment_ok = ops.verify(
+        (deployment_present, "missing_deployment_section", "TLS lifecycle bundle requires deployment section"),
+        (deployment.get("ok") is True, "tls_deployment_not_ok", "deployment evidence must be ok"),
+        (endpoint.startswith("https://"), "tls_endpoint_not_https", "deployed TLS endpoint must be HTTPS"),
+        (not endpoint_local or args.allow_localhost, "tls_endpoint_local", "production TLS endpoint must be non-local"),
+        (_tls_lifecycle_hash_present(deployed_serial) and deployed_serial == candidate_serial,
+         "tls_deployed_serial_mismatch", "deployed certificate serial must match issued candidate hash"),
+        *((deployment.get(flag) is True, "tls_deployment_control_missing",
+           f"deployment.{flag} is not proven")
+          for flag in ("chain_verified", "hostname_verified", "reload_verified", "zero_downtime_reload",)),
     )
-    if not deployment_present:
-        findings.append(_tls_lifecycle_finding("missing_deployment_section", "TLS lifecycle bundle requires deployment section"))
-    if deployment.get("ok") is not True:
-        findings.append(_tls_lifecycle_finding("tls_deployment_not_ok", "deployment evidence must be ok"))
-    if not endpoint.startswith("https://"):
-        findings.append(_tls_lifecycle_finding("tls_endpoint_not_https", "deployed TLS endpoint must be HTTPS"))
-    if endpoint_local and not args.allow_localhost:
-        findings.append(_tls_lifecycle_finding("tls_endpoint_local", "production TLS endpoint must be non-local"))
-    if not _tls_lifecycle_hash_present(deployed_serial) or deployed_serial != candidate_serial:
-        findings.append(_tls_lifecycle_finding("tls_deployed_serial_mismatch", "deployed certificate serial must match issued candidate hash"))
-    for flag in ("chain_verified", "hostname_verified", "reload_verified", "zero_downtime_reload"):
-        if deployment.get(flag) is not True:
-            findings.append(_tls_lifecycle_finding("tls_deployment_control_missing", f"deployment.{flag} is not proven"))
-    checks.append(
-        {
-            "name": "deployment",
-            "ok": deployment_ok,
-            "endpoint_https": endpoint.startswith("https://"),
-            "endpoint_local": endpoint_local,
-            "deployed_serial_matches_candidate": bool(deployed_serial) and deployed_serial == candidate_serial,
-            "reload_verified": deployment.get("reload_verified") is True,
-        }
+    ops.record(
+        "deployment", deployment_ok,
+        endpoint_https=endpoint.startswith("https://"),
+        endpoint_local=endpoint_local,
+        deployed_serial_matches_candidate=bool(deployed_serial) and deployed_serial == candidate_serial,
+        reload_verified=deployment.get("reload_verified") is True,
     )
 
     secret_raw = bundle.get("secret_distribution")
@@ -17994,39 +13897,25 @@ def cmd_tls_lifecycle_ops_check(args: argparse.Namespace) -> None:
     secret_distribution = secret_raw if secret_present else {}
     key_source = str(secret_distribution.get("private_key_source") or secret_distribution.get("source") or "").strip().lower()
     key_source_local = key_source in {"", "local", "file", "filesystem", "env", "test", "none"}
-    secret_ok = (
-        secret_distribution.get("ok") is True
-        and not key_source_local
-        and _tls_lifecycle_hash_present(secret_distribution.get("deployed_key_id_sha256"))
-        and secret_distribution.get("private_key_material_omitted") is True
-        and secret_distribution.get("least_privilege_permissions") is True
-        and secret_distribution.get("key_rotation_supported") is True
-        and secret_distribution.get("rollback_key_revocation_ready") is True
+    secret_ok = ops.verify(
+        (secret_present,
+         "missing_secret_distribution_section", "TLS lifecycle bundle requires secret_distribution section"),
+        (secret_distribution.get("ok") is True,
+         "tls_secret_distribution_not_ok", "secret distribution evidence must be ok"),
+        (not key_source_local,
+         "tls_key_source_local", "TLS private key custody must use non-local secret manager custody"),
+        (_tls_lifecycle_hash_present(secret_distribution.get("deployed_key_id_sha256")),
+         "tls_key_id_hash_missing", "secret distribution requires hashed deployed key id"),
+        *((secret_distribution.get(flag) is True, "tls_secret_control_missing",
+           f"secret_distribution.{flag} is not proven")
+          for flag in ("private_key_material_omitted", "least_privilege_permissions", "key_rotation_supported",
+                       "rollback_key_revocation_ready",)),
     )
-    if not secret_present:
-        findings.append(_tls_lifecycle_finding("missing_secret_distribution_section", "TLS lifecycle bundle requires secret_distribution section"))
-    if secret_distribution.get("ok") is not True:
-        findings.append(_tls_lifecycle_finding("tls_secret_distribution_not_ok", "secret distribution evidence must be ok"))
-    if key_source_local:
-        findings.append(_tls_lifecycle_finding("tls_key_source_local", "TLS private key custody must use non-local secret manager custody"))
-    if not _tls_lifecycle_hash_present(secret_distribution.get("deployed_key_id_sha256")):
-        findings.append(_tls_lifecycle_finding("tls_key_id_hash_missing", "secret distribution requires hashed deployed key id"))
-    for flag in (
-        "private_key_material_omitted",
-        "least_privilege_permissions",
-        "key_rotation_supported",
-        "rollback_key_revocation_ready",
-    ):
-        if secret_distribution.get(flag) is not True:
-            findings.append(_tls_lifecycle_finding("tls_secret_control_missing", f"secret_distribution.{flag} is not proven"))
-    checks.append(
-        {
-            "name": "secret_distribution",
-            "ok": secret_ok,
-            "private_key_source": secret_distribution.get("private_key_source") or secret_distribution.get("source"),
-            "key_source_local": key_source_local,
-            "deployed_key_id_hash_present": _tls_lifecycle_hash_present(secret_distribution.get("deployed_key_id_sha256")),
-        }
+    ops.record(
+        "secret_distribution", secret_ok,
+        private_key_source=secret_distribution.get("private_key_source") or secret_distribution.get("source"),
+        key_source_local=key_source_local,
+        deployed_key_id_hash_present=_tls_lifecycle_hash_present(secret_distribution.get("deployed_key_id_sha256")),
     )
 
     monitoring_raw = bundle.get("monitoring")
@@ -18040,37 +13929,22 @@ def cmd_tls_lifecycle_ops_check(args: argparse.Namespace) -> None:
     missing_monitoring = [flag for flag, ok in monitoring_flags.items() if not ok]
     monitoring_ok = monitoring.get("ok") is True and not missing_monitoring
     if monitoring.get("ok") is not True:
-        findings.append(_tls_lifecycle_finding("tls_monitoring_not_ok", "TLS lifecycle monitoring evidence must be ok"))
+        ops.fail("tls_monitoring_not_ok", "TLS lifecycle monitoring evidence must be ok")
     for flag in missing_monitoring:
-        findings.append(_tls_lifecycle_finding("tls_monitoring_missing", f"monitoring.{flag} is not proven"))
-    checks.append({"name": "monitoring", "ok": monitoring_ok, **monitoring_flags})
+        ops.fail("tls_monitoring_missing", f"monitoring.{flag} is not proven")
+    ops.checks.append({"name": "monitoring", "ok": monitoring_ok, **monitoring_flags})
 
-    redaction_raw = bundle.get("redaction")
-    redaction = redaction_raw if isinstance(redaction_raw, Mapping) else {}
-    redaction_flags = {
-        "raw_private_keys_omitted": redaction.get("raw_private_keys_omitted") is True,
-        "raw_certificate_pem_omitted": redaction.get("raw_certificate_pem_omitted") is True,
-        "raw_acme_tokens_omitted": redaction.get("raw_acme_tokens_omitted") is True,
-        "raw_deployment_logs_omitted": redaction.get("raw_deployment_logs_omitted") is True,
-    }
-    missing_redaction = [flag for flag, ok in redaction_flags.items() if not ok]
-    forbidden_raw_paths = _tls_lifecycle_forbidden_raw_paths(bundle)
-    for flag in missing_redaction:
-        findings.append(_tls_lifecycle_finding("tls_redaction_flag_missing", f"redaction.{flag} is not proven"))
-    if forbidden_raw_paths:
-        findings.append(_tls_lifecycle_finding("tls_raw_field_present", "TLS lifecycle bundle contains raw private key/cert/token/log fields"))
-    checks.append(
-        {
-            "name": "redaction",
-            "ok": not missing_redaction and not forbidden_raw_paths,
-            **redaction_flags,
-            "forbidden_raw_paths": forbidden_raw_paths,
-        }
+    redaction = ops.redaction(
+        bundle.get("redaction"),
+        _OPS_OMISSIONS["tls-lifecycle-ops-check"],
+        _forbidden_raw_paths(bundle, fragments=_TLS_LIFECYCLE_RAW_FRAGMENTS),
+        "TLS lifecycle bundle contains raw private key/cert/token/log fields",
+        missing="redaction.{} is not proven", flag_code="tls_redaction_flag_missing", raw_code="tls_raw_field_present",
     )
 
-    report: dict[str, Any] = {
-        "ok": not findings,
-        "bundle": {
+    ops.emit(
+        args.expected_fingerprint, "TLS lifecycle ops bundle", redaction,
+        bundle={
             "name": bundle.get("name"),
             "validation_scope_present": validation_present,
             "issuance_present": issuance_present,
@@ -18078,26 +13952,13 @@ def cmd_tls_lifecycle_ops_check(args: argparse.Namespace) -> None:
             "deployment_present": deployment_present,
             "secret_distribution_present": secret_present,
         },
-        "requirements": {
-            "min_hostnames": args.min_hostnames,
-            "min_current_days_valid": args.min_current_days_valid,
-            "min_candidate_days_valid": args.min_candidate_days_valid,
-            "min_overlap_days": args.min_overlap_days,
+        requirements={
+            **_report_options(args, "min_hostnames", "min_current_days_valid", "min_candidate_days_valid",
+                              "min_overlap_days"),
             "allow_non_production": bool(args.allow_non_production),
             "allow_localhost": bool(args.allow_localhost),
         },
-        "redaction": {**redaction_flags, "forbidden_raw_fields_present": bool(forbidden_raw_paths)},
-        "checks": checks,
-        "findings": findings,
-    }
-    report["fingerprint"] = _tls_lifecycle_fingerprint(report)
-    report["expected_fingerprint_present"] = bool(args.expected_fingerprint)
-    if args.expected_fingerprint and args.expected_fingerprint.strip().lower() != report["fingerprint"]:
-        report["ok"] = False
-        report["findings"].append(_tls_lifecycle_finding("fingerprint_mismatch", "TLS lifecycle ops bundle fingerprint mismatch"))
-    emit(report)
-    if not report["ok"]:
-        raise SystemExit(1)
+    )
 
 
 def _read_provider_manifest(path: str | None) -> dict[str, Any]:
@@ -19558,11 +15419,7 @@ def cmd_specialist_manifest(args: argparse.Namespace) -> None:
             "specialists": specialists,
         }
     )
-
-
-def cmd_residency_policy(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.residency_policy())
+cmd_residency_policy = _tool_command("residency_policy")
 
 
 def cmd_capability(args: argparse.Namespace) -> None:
@@ -19588,1018 +15445,6 @@ def cmd_capability(args: argparse.Namespace) -> None:
         print(f"# {key}={json.dumps(facts[key])}")
     for key, value in sorted(recommendations.items()):
         print(f"export {key}={shlex.quote(value)}")
-
-
-_COMPACT_AUDIT_PROTECTED_TOKENS = (
-    "erasure",
-    "erase",
-    "delete",
-    "shred",
-    "retention",
-    "blocked",
-    "quarantine",
-    "break_glass",
-    "defect",
-    "rollback",
-    "privacy",
-    "revoke",
-)
-_COMPACT_TOOL_RAW_OUTPUT_KEYS = frozenset(
-    {"output", "stdout", "stderr", "aggregated_output"}
-)
-_COMPACT_EPISODE_EXCERPT_LIMIT = 512
-_SQLITE_FILE_HEADER = b"SQLite format 3\x00"
-
-
-def _is_sqlite_file(path: Path) -> bool:
-    try:
-        if not path.is_file():
-            return False
-        with path.open("rb") as handle:
-            return handle.read(16) == _SQLITE_FILE_HEADER
-    except OSError:
-        return False
-
-
-def _sqlite_bundle_bytes(path: Path) -> dict[str, int]:
-    db_bytes = path.stat().st_size if path.exists() else 0
-    wal = Path(f"{path}-wal")
-    shm = Path(f"{path}-shm")
-    wal_bytes = wal.stat().st_size if wal.exists() else 0
-    shm_bytes = shm.stat().st_size if shm.exists() else 0
-    return {
-        "db_bytes": db_bytes,
-        "wal_bytes": wal_bytes,
-        "shm_bytes": shm_bytes,
-        "total_bytes": db_bytes + wal_bytes + shm_bytes,
-    }
-
-
-def _backup_sqlite_file(src: Path, stamp: str) -> Path:
-    from mnemosyne.backup import sqlite_online_backup
-
-    backup_path = src.parent / f"{src.name}.bak-{stamp}"
-    sqlite_online_backup(src, backup_path)
-    if not backup_path.exists() or backup_path.stat().st_size == 0:
-        raise RuntimeError(f"failed to create non-empty SQLite backup at {backup_path}")
-    return backup_path
-
-
-def _pack_cache_embedding_with_dtype(vector: Sequence[float], dtype: str) -> bytes:
-    import array
-    import struct
-
-    dims = len(vector)
-    if dtype == "f16":
-        return b"MN16" + struct.pack(f"<{dims}e", *(float(v) for v in vector))
-    if dtype == "f32":
-        buf = array.array("f", (float(v) for v in vector))
-        if sys.byteorder != "little":
-            buf.byteswap()
-        return b"MN32" + buf.tobytes()
-    if dtype == "f64":
-        buf64 = array.array("d", (float(v) for v in vector))
-        if sys.byteorder != "little":
-            buf64.byteswap()
-        return b"MN64" + buf64.tobytes()
-    raise ValueError(f"unsupported embedding cache dtype: {dtype!r}")
-
-
-def _compact_audit_record_envelope(
-    obj: dict[str, Any],
-    *,
-    raw_bytes: int,
-    raw_sha256: str,
-    archived: bool,
-) -> dict[str, Any]:
-    diff = obj.get("diff")
-    if str(obj.get("source") or "") == "experience" and isinstance(diff, dict):
-        raw_changes = diff.get("changes")
-        slim_changes: list[dict[str, Any]] = []
-        seen_keys: set[tuple[str, str]] = set()
-        total_changes = len(raw_changes) if isinstance(raw_changes, list) else 0
-        if isinstance(raw_changes, list):
-            for entry in raw_changes:
-                if not isinstance(entry, dict):
-                    continue
-                pair = (str(entry.get("collection") or ""), str(entry.get("key") or ""))
-                if pair in seen_keys:
-                    continue
-                seen_keys.add(pair)
-                if len(slim_changes) < 200:
-                    slim_changes.append(
-                        {
-                            "collection": pair[0],
-                            "key": pair[1],
-                            "before": None,
-                            "after": None,
-                            "compacted": True,
-                        }
-                    )
-        compact_diff: dict[str, Any] = {
-            "id": diff.get("id") or obj.get("target_id") or obj.get("id"),
-            "op": diff.get("op") or obj.get("op"),
-            "revision": diff.get("revision"),
-            "created_at": diff.get("created_at") or obj.get("at"),
-            "source": diff.get("source") or "experience",
-            "changes": slim_changes,
-            "compacted": True,
-            "compacted_original_bytes": raw_bytes,
-            "compacted_payload_sha256": raw_sha256,
-            "archived": archived,
-        }
-        if total_changes > len(slim_changes):
-            compact_diff["changes_total"] = total_changes
-    else:
-        compact_diff = {
-            "_compacted": True,
-            "original_bytes": raw_bytes,
-            "original_sha256": raw_sha256,
-            "diff_keys": sorted(str(k) for k in diff.keys()) if isinstance(diff, dict) else [],
-            "archived": archived,
-        }
-    return {**obj, "diff": compact_diff}
-
-
-def _compact_tool_obs_metadata(
-    meta_raw: str, source_content: str
-) -> tuple[str | None, int]:
-    try:
-        meta = json.loads(meta_raw)
-    except Exception:
-        return None, 0
-    if not isinstance(meta, dict):
-        return None, 0
-    tool_obs = meta.get("tool_observation")
-    if not isinstance(tool_obs, dict):
-        return None, 0
-    if not (_COMPACT_TOOL_RAW_OUTPUT_KEYS & tool_obs.keys()):
-        return None, 0
-    raw_output: str | None = None
-    for key in ("output", "stdout", "stderr", "aggregated_output"):
-        value = tool_obs.get(key)
-        if isinstance(value, str) and value:
-            raw_output = value
-            break
-    # Retain all structured tool metadata keys (name, argv, command, cwd,
-    # status, exit_code, call_id, arguments, path, file_path, truncated,
-    # output_truncated, is_truncated, partial, offset, limit, start_line,
-    # end_line, evidence_rejected, source, passed, failed, runner, etc.).
-    compact_obs = {
-        k: v for k, v in tool_obs.items() if k not in _COMPACT_TOOL_RAW_OUTPUT_KEYS
-    }
-    if raw_output is not None:
-        if source_content and "output_span" not in compact_obs:
-            start = source_content.find(raw_output)
-            if start >= 0:
-                compact_obs["output_span"] = [start, start + len(raw_output)]
-        compact_obs.setdefault(
-            "output_sha256", sha256(raw_output.encode("utf-8")).hexdigest()
-        )
-        compact_obs.setdefault("output_bytes", len(raw_output.encode("utf-8")))
-    new_meta = {**meta, "tool_observation": compact_obs}
-    serialized = json.dumps(new_meta, sort_keys=True)
-    saved = max(0, len(meta_raw.encode("utf-8")) - len(serialized.encode("utf-8")))
-    return serialized, saved
-
-
-def _compact_episode_payload(payload_raw: str) -> tuple[str | None, int]:
-    try:
-        payload = json.loads(payload_raw)
-    except Exception:
-        return None, 0
-    if not isinstance(payload, dict):
-        return None, 0
-    events = payload.get("tool_events")
-    if not isinstance(events, list) or not events:
-        return None, 0
-    changed = False
-    new_events: list[Any] = []
-    for event in events:
-        if not isinstance(event, dict):
-            new_events.append(event)
-            continue
-        raw: str | None = None
-        for key in ("output", "stdout", "stderr", "aggregated_output"):
-            val = event.get(key)
-            if isinstance(val, str) and val:
-                raw = val
-                break
-        if raw is None:
-            new_events.append(event)
-            continue
-        needs_strip = len(raw) > _COMPACT_EPISODE_EXCERPT_LIMIT or any(
-            isinstance(event.get(k), str)
-            and (
-                len(event.get(k) or "") > _COMPACT_EPISODE_EXCERPT_LIMIT
-                or (k != "output" and event.get(k) == event.get("output"))
-            )
-            for k in ("stdout", "stderr", "aggregated_output")
-        )
-        if not needs_strip:
-            new_events.append(event)
-            continue
-        changed = True
-        compact_ev = dict(event)
-        compact_ev["output_sha256"] = sha256(raw.encode("utf-8")).hexdigest()
-        compact_ev["excerpt_512"] = raw[:_COMPACT_EPISODE_EXCERPT_LIMIT]
-        if len(raw) > _COMPACT_EPISODE_EXCERPT_LIMIT:
-            for key in _COMPACT_TOOL_RAW_OUTPUT_KEYS:
-                compact_ev.pop(key, None)
-        else:
-            for key in ("stdout", "stderr", "aggregated_output"):
-                val = compact_ev.get(key)
-                if isinstance(val, str) and (
-                    len(val) > _COMPACT_EPISODE_EXCERPT_LIMIT
-                    or (key != "output" and val == compact_ev.get("output"))
-                ):
-                    compact_ev.pop(key, None)
-        new_events.append(compact_ev)
-    if not changed:
-        return None, 0
-    serialized = json.dumps({**payload, "tool_events": new_events}, sort_keys=True)
-    saved = max(0, len(payload_raw.encode("utf-8")) - len(serialized.encode("utf-8")))
-    return serialized, saved
-
-
-def compact_embedding_cache(
-    cache_path: Path,
-    *,
-    dtype: str = "f32",
-    dry_run: bool = False,
-    backup: bool = True,
-    vacuum: bool = True,
-    stamp: str | None = None,
-) -> dict[str, Any]:
-    """Migrate a local HTTP embedding cache SQLite DB from JSON strings to binary BLOBs."""
-    import sqlite3
-
-    cache_path = Path(cache_path)
-    if not _is_sqlite_file(cache_path):
-        raise ValueError(f"embedding cache is not a valid SQLite database: {cache_path}")
-    if dtype not in {"f16", "f32", "f64"}:
-        raise ValueError(f"unsupported embedding cache dtype: {dtype!r}")
-    run_stamp = stamp or datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    before_sizes = _sqlite_bundle_bytes(cache_path)
-
-    if dry_run:
-        conn = sqlite3.connect(f"file:{cache_path}?mode=ro", uri=True, timeout=30.0)
-        try:
-            cols = {
-                row[1]
-                for row in conn.execute("PRAGMA table_info(http_embedding_cache)")
-            }
-            if not cols:
-                return {
-                    "path": str(cache_path),
-                    "dry_run": True,
-                    "skipped": "missing http_embedding_cache table",
-                    "before": before_sizes,
-                }
-            has_blob = "vector_blob" in cols
-            where = "vector_blob IS NULL AND vector_json != ''" if has_blob else "vector_json != ''"
-            total_rows = int(
-                conn.execute("SELECT COUNT(*) FROM http_embedding_cache").fetchone()[0]
-            )
-            mig_row = conn.execute(
-                f"SELECT COUNT(*), COALESCE(SUM(length(vector_json)), 0), COALESCE(SUM(dims), 0) "
-                f"FROM http_embedding_cache WHERE {where}"
-            ).fetchone()
-            mig_rows = int(mig_row[0])
-            json_bytes = int(mig_row[1])
-            sum_dims = int(mig_row[2])
-            elem_bytes = {"f16": 2, "f32": 4, "f64": 8}[dtype]
-            blob_bytes = sum_dims * elem_bytes + mig_rows * 4
-            estimated_saved = max(0, json_bytes - blob_bytes)
-            return {
-                "path": str(cache_path),
-                "dry_run": True,
-                "dtype": dtype,
-                "before": before_sizes,
-                "total_rows": total_rows,
-                "rows_to_migrate": mig_rows,
-                "json_bytes_to_replace": json_bytes,
-                "estimated_blob_bytes": blob_bytes,
-                "estimated_reclaim_bytes": estimated_saved,
-                "estimated_after_bytes": max(
-                    blob_bytes, before_sizes["total_bytes"] - estimated_saved
-                ),
-            }
-        finally:
-            conn.close()
-
-    backup_path: Path | None = None
-    if backup:
-        backup_path = _backup_sqlite_file(cache_path, run_stamp)
-
-    conn = sqlite3.connect(str(cache_path), timeout=30.0)
-    migrated = 0
-    invalid = 0
-    bytes_replaced = 0
-    blob_bytes_written = 0
-    try:
-        conn.execute("PRAGMA busy_timeout=30000")
-        conn.execute("PRAGMA journal_mode=WAL")
-        cols = {
-            row[1] for row in conn.execute("PRAGMA table_info(http_embedding_cache)")
-        }
-        if not cols:
-            return {
-                "path": str(cache_path),
-                "dry_run": False,
-                "skipped": "missing http_embedding_cache table",
-                "before": before_sizes,
-                "backup_path": str(backup_path) if backup_path else None,
-            }
-        if "vector_blob" not in cols:
-            conn.execute("ALTER TABLE http_embedding_cache ADD COLUMN vector_blob BLOB")
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS http_embedding_cache_lru_idx "
-            "ON http_embedding_cache(scope_sha256, last_access_at)"
-        )
-        total_rows = int(
-            conn.execute("SELECT COUNT(*) FROM http_embedding_cache").fetchone()[0]
-        )
-        batch: list[tuple[bytes, int]] = []
-        cursor = conn.execute(
-            "SELECT rowid, dims, vector_json FROM http_embedding_cache "
-            "WHERE vector_blob IS NULL AND vector_json != ''"
-        )
-        for rowid, dims, vec_json in cursor:
-            try:
-                values = json.loads(vec_json)
-                if not isinstance(values, list) or len(values) != int(dims):
-                    invalid += 1
-                    continue
-                blob = _pack_cache_embedding_with_dtype(values, dtype)
-            except Exception:
-                invalid += 1
-                continue
-            bytes_replaced += len(vec_json.encode("utf-8"))
-            blob_bytes_written += len(blob)
-            batch.append((blob, int(rowid)))
-            migrated += 1
-            if len(batch) >= 250:
-                with conn:
-                    conn.executemany(
-                        "UPDATE http_embedding_cache SET vector_blob = ?, vector_json = '' WHERE rowid = ?",
-                        batch,
-                    )
-                batch.clear()
-        if batch:
-            with conn:
-                conn.executemany(
-                    "UPDATE http_embedding_cache SET vector_blob = ?, vector_json = '' WHERE rowid = ?",
-                    batch,
-                )
-            batch.clear()
-        if vacuum:
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            conn.execute("VACUUM")
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        quick_check = str(conn.execute("PRAGMA quick_check").fetchone()[0])
-    finally:
-        conn.close()
-
-    after_sizes = _sqlite_bundle_bytes(cache_path)
-    return {
-        "path": str(cache_path),
-        "dry_run": False,
-        "dtype": dtype,
-        "backup_path": str(backup_path) if backup_path else None,
-        "before": before_sizes,
-        "after": after_sizes,
-        "reclaimed_bytes": before_sizes["total_bytes"] - after_sizes["total_bytes"],
-        "total_rows": total_rows,
-        "rows_migrated": migrated,
-        "rows_skipped_invalid": invalid,
-        "json_bytes_replaced": bytes_replaced,
-        "blob_bytes_written": blob_bytes_written,
-        "quick_check": quick_check,
-    }
-
-
-def compact_local_store(
-    db_path: Path,
-    *,
-    dry_run: bool = False,
-    backup: bool = True,
-    archive_dir: Path | None = None,
-    keep_recent_audit_days: int = 7,
-    max_audit_record_bytes: int = 16384,
-    compact_fts: bool = True,
-    compact_tool_metadata: bool = True,
-    compact_learning: bool = True,
-    compact_knowledge_page_embeddings: bool = True,
-    compact_source_changes: bool = True,
-    expire_working: bool = True,
-    vacuum: bool = True,
-    stamp: str | None = None,
-) -> dict[str, Any]:
-    """Safely compact a local SQLite Mnemosyne store without losing real memory data."""
-    import gzip
-    import sqlite3
-    from datetime import timedelta
-    from mnemosyne.models import OPERATIONAL_SOURCE_TYPES_SQL, parse_dt
-    from mnemosyne.sqlite_schema import pack_embedding
-
-    db_path = Path(db_path)
-    if not _is_sqlite_file(db_path):
-        raise ValueError(f"target is not a valid SQLite database: {db_path}")
-    run_stamp = stamp or datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
-    now_dt = datetime.now(UTC)
-    cutoff_dt = (
-        now_dt - timedelta(days=int(keep_recent_audit_days))
-        if int(keep_recent_audit_days) >= 0
-        else None
-    )
-    before_sizes = _sqlite_bundle_bytes(db_path)
-
-    def _table_set(conn: sqlite3.Connection) -> set[str]:
-        return {
-            row[0]
-            for row in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type IN ('table', 'view')"
-            )
-        }
-
-    def _core_counts(conn: sqlite3.Connection, tables: set[str]) -> dict[str, int]:
-        counts: dict[str, int] = {}
-        for tbl in (
-            "evidence",
-            "assertions",
-            "relations",
-            "observations",
-            "knowledge_pages",
-            "mental_models",
-            "preferences",
-        ):
-            if tbl in tables:
-                counts[tbl] = int(conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
-        return counts
-
-    if dry_run:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30.0)
-        try:
-            tables = _table_set(conn)
-            core_before = _core_counts(conn, tables)
-            est: dict[str, Any] = {
-                "audit_log": {"rows_to_prune": 0, "rows_to_dedup": 0, "rows_to_compact": 0, "estimated_saved_bytes": 0},
-                "evidence_fts": {"rows_before": 0, "operational_rows_to_remove": 0},
-                "evidence_tool_metadata": {"rows_to_compact": 0, "estimated_saved_bytes": 0},
-                "learning_episodes": {"rows_to_compact": 0, "estimated_saved_bytes": 0},
-                "knowledge_pages_embeddings": {"rows_to_migrate": 0, "estimated_saved_bytes": 0},
-                "working_memory": {"expired_rows_to_delete": 0},
-                "memory_source_changes": {"rows_before": 0, "rows_to_prune": 0},
-                "wal_bytes_to_checkpoint": before_sizes["wal_bytes"],
-            }
-            if "audit_log" in tables:
-                seen_rel_keys: set[tuple[str, str, str]] = set()
-                for _seq, tid, rec in conn.execute(
-                    "SELECT seq, tenant_id, record FROM audit_log ORDER BY seq"
-                ):
-                    raw_len = len(rec.encode("utf-8"))
-                    try:
-                        obj = json.loads(rec)
-                    except Exception:
-                        continue
-                    if not isinstance(obj, dict):
-                        continue
-                    op = str(obj.get("op") or "")
-                    op_lower = op.lower()
-                    is_protected = any(tok in op_lower for tok in _COMPACT_AUDIT_PROTECTED_TOKENS)
-                    if op == "add_relation" and not is_protected:
-                        diff_hash = sha256(
-                            json.dumps(obj.get("diff"), sort_keys=True).encode("utf-8")
-                        ).hexdigest()
-                        dkey = (str(tid), str(obj.get("target_id") or ""), diff_hash)
-                        if dkey in seen_rel_keys:
-                            est["audit_log"]["rows_to_dedup"] += 1
-                            est["audit_log"]["estimated_saved_bytes"] += raw_len
-                            continue
-                        seen_rel_keys.add(dkey)
-                    source = str(obj.get("source") or "")
-                    if cutoff_dt is not None and not is_protected and source != "experience":
-                        at_dt = parse_dt(obj.get("at"))
-                        if at_dt is not None and at_dt < cutoff_dt:
-                            est["audit_log"]["rows_to_prune"] += 1
-                            est["audit_log"]["estimated_saved_bytes"] += raw_len
-                            continue
-                    if not is_protected and raw_len > int(max_audit_record_bytes):
-                        est["audit_log"]["rows_to_compact"] += 1
-                        est["audit_log"]["estimated_saved_bytes"] += max(0, raw_len - 512)
-            if compact_fts and "evidence_fts" in tables and "evidence" in tables:
-                est["evidence_fts"]["rows_before"] = int(
-                    conn.execute("SELECT COUNT(*) FROM evidence_fts").fetchone()[0]
-                )
-                est["evidence_fts"]["operational_rows_to_remove"] = int(
-                    conn.execute(
-                        "SELECT COUNT(*) FROM evidence_fts f JOIN evidence e ON e.rowid = f.rowid "
-                        f"WHERE e.source_type IN {OPERATIONAL_SOURCE_TYPES_SQL}"
-                    ).fetchone()[0]
-                )
-            if compact_tool_metadata and "evidence" in tables:
-                for content, meta_raw in conn.execute(
-                    "SELECT content, metadata FROM evidence WHERE source_type = 'learning_tool_result'"
-                ):
-                    new_meta, saved = _compact_tool_obs_metadata(meta_raw or "", content or "")
-                    if new_meta is not None:
-                        est["evidence_tool_metadata"]["rows_to_compact"] += 1
-                        est["evidence_tool_metadata"]["estimated_saved_bytes"] += saved
-            if compact_learning and "learning_episodes" in tables:
-                for (payload_raw,) in conn.execute("SELECT payload FROM learning_episodes"):
-                    new_payload, saved = _compact_episode_payload(payload_raw or "")
-                    if new_payload is not None:
-                        est["learning_episodes"]["rows_to_compact"] += 1
-                        est["learning_episodes"]["estimated_saved_bytes"] += saved
-            if compact_knowledge_page_embeddings and "knowledge_pages" in tables:
-                for (maint_raw,) in conn.execute("SELECT maintenance FROM knowledge_pages"):
-                    try:
-                        maint = json.loads(maint_raw or "{}")
-                    except Exception:
-                        continue
-                    emb = maint.get("embedding") if isinstance(maint, dict) else None
-                    if isinstance(emb, list) and emb:
-                        est["knowledge_pages_embeddings"]["rows_to_migrate"] += 1
-                        json_len = len(json.dumps(emb).encode("utf-8"))
-                        est["knowledge_pages_embeddings"]["estimated_saved_bytes"] += max(
-                            0, json_len - len(emb) * 8
-                        )
-            if expire_working and "working_memory" in tables:
-                now_iso = now_dt.isoformat()
-                est["working_memory"]["expired_rows_to_delete"] = int(
-                    conn.execute(
-                        "SELECT COUNT(*) FROM working_memory WHERE status = 'expired' OR expires_at <= ?",
-                        (now_iso,),
-                    ).fetchone()[0]
-                )
-            if compact_source_changes and "memory_source_changes" in tables:
-                total_changes = int(
-                    conn.execute("SELECT COUNT(*) FROM memory_source_changes").fetchone()[0]
-                )
-                distinct_items = int(
-                    conn.execute(
-                        "SELECT COUNT(*) FROM (SELECT DISTINCT tenant_id, collection, branch, item_id FROM memory_source_changes)"
-                    ).fetchone()[0]
-                )
-                est["memory_source_changes"]["rows_before"] = total_changes
-                est["memory_source_changes"]["rows_to_prune"] = max(
-                    0, total_changes - distinct_items
-                )
-            total_est_saved = (
-                est["audit_log"]["estimated_saved_bytes"]
-                + est["evidence_tool_metadata"]["estimated_saved_bytes"]
-                + est["learning_episodes"]["estimated_saved_bytes"]
-                + est["knowledge_pages_embeddings"]["estimated_saved_bytes"]
-                + before_sizes["wal_bytes"]
-            )
-            return {
-                "path": str(db_path),
-                "dry_run": True,
-                "before": before_sizes,
-                "core_row_counts": core_before,
-                "estimates": est,
-                "estimated_reclaim_bytes_lower_bound": total_est_saved,
-            }
-        finally:
-            conn.close()
-
-    backup_path: Path | None = None
-    if backup:
-        backup_path = _backup_sqlite_file(db_path, run_stamp)
-
-    stats: dict[str, Any] = {
-        "audit_log": {"pruned_rows": 0, "deduped_rows": 0, "compacted_rows": 0, "saved_bytes": 0},
-        "evidence_fts": {"rows_before": 0, "rows_after": 0, "triggers_upgraded": False},
-        "evidence_tool_metadata": {"compacted_rows": 0, "saved_bytes": 0},
-        "learning_episodes": {"compacted_rows": 0, "saved_bytes": 0},
-        "knowledge_pages_embeddings": {"migrated_rows": 0, "saved_bytes": 0},
-        "working_memory": {"deleted_rows": 0},
-        "memory_source_changes": {"rows_before": 0, "rows_after": 0, "pruned_rows": 0},
-    }
-    archive_info: dict[str, Any] | None = None
-
-    conn = sqlite3.connect(str(db_path), timeout=30.0)
-    try:
-        conn.execute("PRAGMA busy_timeout=30000")
-        conn.execute("PRAGMA foreign_keys=ON")
-        tables = _table_set(conn)
-        core_before = _core_counts(conn, tables)
-
-        # 1. Drop old evidence_fts table and triggers up front so subsequent
-        # evidence updates never re-index learning_tool_result and VACUUM can
-        # reclaim FTS shadow pages cleanly before recreating a fresh, aligned index.
-        had_evidence_fts = compact_fts and "evidence_fts" in tables and "evidence" in tables
-        if had_evidence_fts:
-            stats["evidence_fts"]["rows_before"] = int(
-                conn.execute("SELECT COUNT(*) FROM evidence_fts").fetchone()[0]
-            )
-            with conn:
-                conn.execute("DROP TRIGGER IF EXISTS evidence_fts_ai")
-                conn.execute("DROP TRIGGER IF EXISTS evidence_fts_ad")
-                conn.execute("DROP TRIGGER IF EXISTS evidence_fts_au")
-                conn.execute("DROP TABLE IF EXISTS evidence_fts")
-
-        # 2. Compact duplicated raw output inside evidence.metadata['tool_observation'].
-        if compact_tool_metadata and "evidence" in tables:
-            updates: list[tuple[str, int]] = []
-            for rowid, content, meta_raw in conn.execute(
-                "SELECT rowid, content, metadata FROM evidence WHERE source_type = 'learning_tool_result'"
-            ):
-                new_meta, saved = _compact_tool_obs_metadata(meta_raw or "", content or "")
-                if new_meta is not None:
-                    updates.append((new_meta, int(rowid)))
-                    stats["evidence_tool_metadata"]["compacted_rows"] += 1
-                    stats["evidence_tool_metadata"]["saved_bytes"] += saved
-                    if len(updates) >= 250:
-                        with conn:
-                            conn.executemany(
-                                "UPDATE evidence SET metadata = ? WHERE rowid = ?", updates
-                            )
-                        updates.clear()
-            if updates:
-                with conn:
-                    conn.executemany(
-                        "UPDATE evidence SET metadata = ? WHERE rowid = ?", updates
-                    )
-                updates.clear()
-
-        # 3. Compact learning_episodes duplicated multi-KB tool_events output.
-        if compact_learning and "learning_episodes" in tables:
-            ep_updates: list[tuple[str, int]] = []
-            for rowid, payload_raw in conn.execute(
-                "SELECT rowid, payload FROM learning_episodes"
-            ):
-                new_payload, saved = _compact_episode_payload(payload_raw or "")
-                if new_payload is not None:
-                    ep_updates.append((new_payload, int(rowid)))
-                    stats["learning_episodes"]["compacted_rows"] += 1
-                    stats["learning_episodes"]["saved_bytes"] += saved
-                    if len(ep_updates) >= 50:
-                        with conn:
-                            conn.executemany(
-                                "UPDATE learning_episodes SET payload = ? WHERE rowid = ?",
-                                ep_updates,
-                            )
-                        ep_updates.clear()
-            if ep_updates:
-                with conn:
-                    conn.executemany(
-                        "UPDATE learning_episodes SET payload = ? WHERE rowid = ?",
-                        ep_updates,
-                    )
-                ep_updates.clear()
-
-        # 4. Migrate knowledge_pages JSON embeddings into knowledge_pages.embedding BLOB.
-        if compact_knowledge_page_embeddings and "knowledge_pages" in tables:
-            kp_cols = {
-                row[1] for row in conn.execute("PRAGMA table_info(knowledge_pages)")
-            }
-            if "embedding" not in kp_cols:
-                with conn:
-                    conn.execute("ALTER TABLE knowledge_pages ADD COLUMN embedding BLOB")
-            kp_updates: list[tuple[str, bytes, int]] = []
-            for rowid, maint_raw, existing_blob in conn.execute(
-                "SELECT rowid, maintenance, embedding FROM knowledge_pages"
-            ):
-                try:
-                    maint = json.loads(maint_raw or "{}")
-                except Exception:
-                    continue
-                if not isinstance(maint, dict):
-                    continue
-                emb = maint.get("embedding")
-                if not (isinstance(emb, list) and emb):
-                    continue
-                try:
-                    blob = existing_blob if existing_blob is not None else pack_embedding(
-                        [float(v) for v in emb]
-                    )
-                except (TypeError, ValueError):
-                    continue
-                if blob is None:
-                    continue
-                clean_maint = {k: v for k, v in maint.items() if k != "embedding"}
-                new_maint_raw = json.dumps(clean_maint, sort_keys=True)
-                saved = max(
-                    0,
-                    len((maint_raw or "").encode("utf-8"))
-                    - len(new_maint_raw.encode("utf-8"))
-                    - len(blob),
-                )
-                kp_updates.append((new_maint_raw, blob, int(rowid)))
-                stats["knowledge_pages_embeddings"]["migrated_rows"] += 1
-                stats["knowledge_pages_embeddings"]["saved_bytes"] += saved
-            if kp_updates:
-                with conn:
-                    conn.executemany(
-                        "UPDATE knowledge_pages SET maintenance = ?, embedding = ? WHERE rowid = ?",
-                        kp_updates,
-                    )
-
-        # 5. Stream audit_log: archive (hash-chained) -> deduplicate add_relation, prune old non-protected, compact oversized.
-        if "audit_log" in tables:
-            to_delete: list[int] = []
-            to_update: list[tuple[str, int]] = []
-            seen_rel_keys: set[tuple[str, str, str]] = set()
-            archive_gz_path: Path | None = None
-            archive_manifest_path: Path | None = None
-            gz_handle = None
-            archive_count = 0
-            archive_raw_bytes = 0
-            first_seq: int | None = None
-            last_seq: int | None = None
-            genesis_sha = sha256(
-                f"mnemosyne-audit-archive:{db_path.name}:{run_stamp}".encode("utf-8")
-            ).hexdigest()
-            chain_sha = genesis_sha
-            if archive_dir is not None:
-                archive_root = Path(archive_dir)
-                archive_root.mkdir(parents=True, exist_ok=True)
-                archive_gz_path = archive_root / f"{db_path.stem}-audit-{run_stamp}.jsonl.gz"
-                archive_manifest_path = (
-                    archive_root / f"{db_path.stem}-audit-{run_stamp}.manifest.json"
-                )
-                gz_handle = gzip.open(
-                    archive_gz_path, "wt", encoding="utf-8", compresslevel=1
-                )
-
-            try:
-                for seq, tid, rec in conn.execute(
-                    "SELECT seq, tenant_id, record FROM audit_log ORDER BY seq"
-                ):
-                    raw_encoded = rec.encode("utf-8")
-                    raw_len = len(raw_encoded)
-                    try:
-                        obj = json.loads(rec)
-                    except Exception:
-                        continue
-                    if not isinstance(obj, dict):
-                        continue
-                    op = str(obj.get("op") or "")
-                    op_lower = op.lower()
-                    is_protected = any(
-                        tok in op_lower for tok in _COMPACT_AUDIT_PROTECTED_TOKENS
-                    )
-                    action: str | None = None
-                    if op == "add_relation" and not is_protected:
-                        diff_hash = sha256(
-                            json.dumps(obj.get("diff"), sort_keys=True).encode("utf-8")
-                        ).hexdigest()
-                        dkey = (str(tid), str(obj.get("target_id") or ""), diff_hash)
-                        if dkey in seen_rel_keys:
-                            action = "deduped"
-                        else:
-                            seen_rel_keys.add(dkey)
-                    source = str(obj.get("source") or "")
-                    if (
-                        action is None
-                        and cutoff_dt is not None
-                        and not is_protected
-                        and source != "experience"
-                    ):
-                        at_dt = parse_dt(obj.get("at"))
-                        if at_dt is not None and at_dt < cutoff_dt:
-                            action = "pruned"
-                    if action is None and not is_protected and raw_len > int(max_audit_record_bytes):
-                        action = "compacted"
-                    if action is None:
-                        continue
-
-                    rec_sha = sha256(raw_encoded).hexdigest()
-                    if gz_handle is not None:
-                        prev_sha = chain_sha
-                        chain_sha = sha256(
-                            f"{prev_sha}:{seq}:{rec_sha}".encode("utf-8")
-                        ).hexdigest()
-                        gz_handle.write(
-                            json.dumps(
-                                {
-                                    "seq": int(seq),
-                                    "tenant_id": str(tid),
-                                    "action": action,
-                                    "record_sha256": rec_sha,
-                                    "prev_chain_sha256": prev_sha,
-                                    "chain_sha256": chain_sha,
-                                    "record": rec,
-                                },
-                                sort_keys=True,
-                            )
-                            + "\n"
-                        )
-                        archive_count += 1
-                        archive_raw_bytes += raw_len
-                        if first_seq is None:
-                            first_seq = int(seq)
-                        last_seq = int(seq)
-
-                    if action in {"deduped", "pruned"}:
-                        to_delete.append(int(seq))
-                        if action == "deduped":
-                            stats["audit_log"]["deduped_rows"] += 1
-                        else:
-                            stats["audit_log"]["pruned_rows"] += 1
-                        stats["audit_log"]["saved_bytes"] += raw_len
-                    else:
-                        compact_obj = _compact_audit_record_envelope(
-                            obj,
-                            raw_bytes=raw_len,
-                            raw_sha256=rec_sha,
-                            archived=gz_handle is not None,
-                        )
-                        compact_rec = json.dumps(compact_obj, sort_keys=True)
-                        to_update.append((compact_rec, int(seq)))
-                        stats["audit_log"]["compacted_rows"] += 1
-                        stats["audit_log"]["saved_bytes"] += max(
-                            0, raw_len - len(compact_rec.encode("utf-8"))
-                        )
-            finally:
-                if gz_handle is not None:
-                    gz_handle.close()
-
-            if archive_gz_path is not None and archive_manifest_path is not None:
-                if archive_count == 0:
-                    archive_gz_path.unlink(missing_ok=True)
-                else:
-                    file_hash = sha256(archive_gz_path.read_bytes()).hexdigest()
-                    manifest = {
-                        "version": 1,
-                        "db_name": db_path.name,
-                        "created_at": now_dt.isoformat(),
-                        "archive_file": archive_gz_path.name,
-                        "archive_file_sha256": file_hash,
-                        "archived_rows": archive_count,
-                        "archived_raw_bytes": archive_raw_bytes,
-                        "first_seq": first_seq,
-                        "last_seq": last_seq,
-                        "genesis_sha256": genesis_sha,
-                        "head_chain_sha256": chain_sha,
-                    }
-                    archive_manifest_path.write_text(
-                        json.dumps(manifest, indent=2, sort_keys=True) + "\n",
-                        encoding="utf-8",
-                    )
-                    archive_info = {
-                        "archive_path": str(archive_gz_path),
-                        "manifest_path": str(archive_manifest_path),
-                        "archived_rows": archive_count,
-                        "head_chain_sha256": chain_sha,
-                    }
-
-            if to_delete or to_update:
-                with conn:
-                    for offset in range(0, len(to_delete), 500):
-                        chunk = to_delete[offset : offset + 500]
-                        placeholders = ",".join("?" for _ in chunk)
-                        conn.execute(
-                            f"DELETE FROM audit_log WHERE seq IN ({placeholders})", chunk
-                        )
-                    for offset in range(0, len(to_update), 250):
-                        conn.executemany(
-                            "UPDATE audit_log SET record = ? WHERE seq = ?",
-                            to_update[offset : offset + 250],
-                        )
-
-        # 6. Expire stale working_memory rows.
-        if expire_working and "working_memory" in tables:
-            now_iso = now_dt.isoformat()
-            with conn:
-                cur = conn.execute(
-                    "DELETE FROM working_memory WHERE status = 'expired' OR expires_at <= ?",
-                    (now_iso,),
-                )
-                stats["working_memory"]["deleted_rows"] = int(cur.rowcount or 0)
-
-        # 7. Compact superseded memory_source_changes history while preserving max revision watermark per tenant.
-        if compact_source_changes and "memory_source_changes" in tables:
-            before_changes = int(
-                conn.execute("SELECT COUNT(*) FROM memory_source_changes").fetchone()[0]
-            )
-            with conn:
-                conn.execute(
-                    """
-                    DELETE FROM memory_source_changes
-                    WHERE NOT EXISTS (
-                        SELECT 1 FROM (
-                            SELECT tenant_id, MAX(revision) AS keep_rev
-                            FROM memory_source_changes
-                            GROUP BY tenant_id, collection, branch, item_id
-                            UNION
-                            SELECT tenant_id, MAX(revision) AS keep_rev
-                            FROM memory_source_changes
-                            GROUP BY tenant_id
-                        ) AS kept
-                        WHERE kept.tenant_id = memory_source_changes.tenant_id
-                          AND kept.keep_rev = memory_source_changes.revision
-                    )
-                    """
-                )
-            after_changes = int(
-                conn.execute("SELECT COUNT(*) FROM memory_source_changes").fetchone()[0]
-            )
-            stats["memory_source_changes"] = {
-                "rows_before": before_changes,
-                "rows_after": after_changes,
-                "pruned_rows": max(0, before_changes - after_changes),
-            }
-
-        core_after = _core_counts(conn, tables)
-        if core_after != core_before:
-            raise RuntimeError(
-                f"compaction invariant violated: core row counts changed ({core_before} -> {core_after})"
-            )
-
-        # 8. Checkpoint WAL and VACUUM before recreating evidence_fts so implicit
-        # evidence rowids are final and FTS5 shadow tables remain checksum-valid.
-        if vacuum:
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            conn.execute("VACUUM")
-
-        # 9. Recreate slim evidence_fts + triggers excluding learning_tool_result
-        # and verify FTS5 internal integrity.
-        if had_evidence_fts:
-            with conn:
-                conn.execute(
-                    """
-                    CREATE VIRTUAL TABLE evidence_fts USING fts5(
-                        cid UNINDEXED,
-                        tenant_id UNINDEXED,
-                        branch UNINDEXED,
-                        content,
-                        tokenize = "unicode61"
-                    )
-                    """
-                )
-                conn.execute(
-                    f"""
-                    CREATE TRIGGER evidence_fts_ai AFTER INSERT ON evidence
-                    WHEN new.source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL}
-                    BEGIN
-                        INSERT INTO evidence_fts(rowid, cid, tenant_id, branch, content)
-                        VALUES (new.rowid, new.cid, new.tenant_id, new.branch, new.content);
-                    END
-                    """
-                )
-                conn.execute(
-                    f"""
-                    CREATE TRIGGER evidence_fts_ad AFTER DELETE ON evidence
-                    WHEN old.source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL}
-                    BEGIN
-                        DELETE FROM evidence_fts WHERE rowid = old.rowid;
-                    END
-                    """
-                )
-                conn.execute(
-                    f"""
-                    CREATE TRIGGER evidence_fts_au
-                    AFTER UPDATE OF cid, tenant_id, branch, content, source_type ON evidence
-                    BEGIN
-                        DELETE FROM evidence_fts WHERE rowid = old.rowid;
-                        INSERT INTO evidence_fts(rowid, cid, tenant_id, branch, content)
-                        SELECT new.rowid, new.cid, new.tenant_id, new.branch, new.content
-                        WHERE new.source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL};
-                    END
-                    """
-                )
-                conn.execute(
-                    f"""
-                    INSERT INTO evidence_fts(rowid, cid, tenant_id, branch, content)
-                    SELECT rowid, cid, tenant_id, branch, content
-                    FROM evidence
-                    WHERE source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL}
-                    """
-                )
-                conn.execute("INSERT INTO evidence_fts(evidence_fts) VALUES('optimize')")
-                conn.execute(
-                    "INSERT INTO evidence_fts(evidence_fts) VALUES('integrity-check')"
-                )
-            stats["evidence_fts"]["triggers_upgraded"] = True
-            stats["evidence_fts"]["rows_after"] = int(
-                conn.execute("SELECT COUNT(*) FROM evidence_fts").fetchone()[0]
-            )
-
-        # 10. Final WAL checkpoint and integrity check.
-        if vacuum:
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        quick_check = str(conn.execute("PRAGMA quick_check").fetchone()[0])
-        if quick_check != "ok":
-            raise RuntimeError(f"SQLite quick_check failed after compaction: {quick_check}")
-    finally:
-        conn.close()
-
-    after_sizes = _sqlite_bundle_bytes(db_path)
-    return {
-        "path": str(db_path),
-        "dry_run": False,
-        "backup_path": str(backup_path) if backup_path else None,
-        "archive": archive_info,
-        "before": before_sizes,
-        "after": after_sizes,
-        "reclaimed_bytes": before_sizes["total_bytes"] - after_sizes["total_bytes"],
-        "core_row_counts_preserved": core_after,
-        "stats": stats,
-        "quick_check": quick_check,
-    }
 
 
 def cmd_compact_local(args: argparse.Namespace) -> None:
@@ -20636,7 +15481,7 @@ def cmd_compact_local(args: argparse.Namespace) -> None:
             )
         db_files = [target]
 
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     archive_dir = Path(args.archive_dir) if getattr(args, "archive_dir", None) else None
     db_reports = [
         compact_local_store(
@@ -20691,215 +15536,59 @@ def cmd_compact_local(args: argparse.Namespace) -> None:
     emit(payload)
 
 
-#: CLI commands whose name differs from the MCP tool they run, mapped to that
-#: tool's own hyphenated name, which is accepted as an alias. With these, every
-#: tool in ``mcp_tools.TOOL_SPEC`` is reachable as ``mneme <tool-name>``.
-MCP_TOOL_COMMAND_ALIASES: dict[str, str] = {
-    "assert": "assert-fact",
-    "intention-schedule": "schedule-intention",
-    "intention-cancel": "cancel-intention",
-    "intention-update": "update-intention",
-    "intention-evaluate": "evaluate-intentions",
-    "intention-list": "list-intentions",
-}
-_CANONICAL_COMMAND: dict[str, str] = {alias: command for command, alias in MCP_TOOL_COMMAND_ALIASES.items()}
-
-
 LEARNING_TOOL_COMMANDS = (
     "prepare_context", "observe_turn", "report_use", "record_signal", "end_session", "learning_status",
     "learning_explain", "learning_rollback", "learning_pause", "learning_resume", "learning_pin",
     "learning_lock", "learning_mode", "learning_defects", "learning_defect_export", "learning_reflect", "learning_verify_defect", "learning_export_training",
 )
 
+cmd_prepare_context = _tool_command(
+    "prepare_context", "tenant_id", "user_id", "session_id", "query", "available_tools", "task_type",
+    "risk_level", "workspace", "delivery_envelope", "role", "source_trust_tier", "exclude_recent_session_turns",
+    "query_timezone", "in_context", "record",
+)
 
-def cmd_prepare_context(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.prepare_context(
-        tenant_id=args.tenant_id,
-        user_id=args.user_id,
-        session_id=args.session_id,
-        query=args.query,
-        available_tools=args.available_tools,
-        task_type=args.task_type,
-        risk_level=args.risk_level,
-        workspace=args.workspace,
-        delivery_envelope=args.delivery_envelope,
-        role=args.role,
-        source_trust_tier=args.source_trust_tier,
-        exclude_recent_session_turns=args.exclude_recent_session_turns,
-        query_timezone=args.query_timezone,
-        in_context=args.in_context,
-        record=args.record,
-    ))
+cmd_observe_turn = _tool_command(
+    "observe_turn", "tenant_id", "user_id", "session_id", "user_text", "assistant_text", "tool_events",
+    "receipt_ids", "used_skills", "used_lessons", "role", "source_trust_tier", "mentioned_at",
+    observation_id=lambda args: getattr(args, "observation_id", None),
+)
 
-def cmd_observe_turn(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.observe_turn(
-        tenant_id=args.tenant_id,
-        user_id=args.user_id,
-        session_id=args.session_id,
-        user_text=args.user_text,
-        assistant_text=args.assistant_text,
-        tool_events=args.tool_events,
-        receipt_ids=args.receipt_ids,
-        used_skills=args.used_skills,
-        used_lessons=args.used_lessons,
-        observation_id=getattr(args, "observation_id", None),
-        role=args.role,
-        source_trust_tier=args.source_trust_tier,
-        mentioned_at=args.mentioned_at,
-    ))
+cmd_report_use = _tool_command(
+    "report_use", "tenant_id", "user_id", "receipt_id", "used", "role", "source_trust_tier",
+)
 
-def cmd_report_use(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.report_use(
-        tenant_id=args.tenant_id,
-        user_id=args.user_id,
-        receipt_id=args.receipt_id,
-        used=args.used,
-        role=args.role,
-        source_trust_tier=args.source_trust_tier,
-    ))
+cmd_record_signal = _tool_command(
+    "record_signal", "tenant_id", "user_id", "session_id", "kind", "value", "episode_id", "receipt_id",
+    "evidence", "final", "role", "source_trust_tier",
+    target_ids=lambda args: getattr(args, "target_ids", None),
+)
+cmd_end_session = _tool_command("end_session", "tenant_id", "user_id", "session_id", "role", "source_trust_tier")
+cmd_learning_status = _tool_command("learning_status", "tenant_id", "role", "source_trust_tier")
 
-def cmd_record_signal(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.record_signal(
-        tenant_id=args.tenant_id,
-        user_id=args.user_id,
-        session_id=args.session_id,
-        kind=args.kind,
-        value=args.value,
-        episode_id=args.episode_id,
-        receipt_id=args.receipt_id,
-        evidence=args.evidence,
-        final=args.final,
-        target_ids=getattr(args, "target_ids", None),
-        role=args.role,
-        source_trust_tier=args.source_trust_tier,
-    ))
+cmd_learning_explain = _tool_command(
+    "learning_explain", "tenant_id", "target", "user_id", "session_id", "role", "source_trust_tier",
+)
+cmd_learning_rollback = _tool_command("learning_rollback", "tenant_id", "audit_id", "role", "source_trust_tier")
+cmd_learning_pause = _tool_command("learning_pause", "tenant_id", "role", "source_trust_tier")
+cmd_learning_resume = _tool_command("learning_resume", "tenant_id", "role", "source_trust_tier")
 
-def cmd_end_session(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.end_session(
-        tenant_id=args.tenant_id,
-        user_id=args.user_id,
-        session_id=args.session_id,
-        role=args.role,
-        source_trust_tier=args.source_trust_tier,
-    ))
+cmd_learning_pin = _tool_command(
+    "learning_pin", "tenant_id", "target", "pinned", "role", "source_trust_tier", "approve_effects",
+)
+cmd_learning_lock = _tool_command("learning_lock", "tenant_id", "target", "locked", "role", "source_trust_tier")
+cmd_learning_mode = _tool_command("learning_mode", "tenant_id", "component", "mode", "role", "source_trust_tier")
+cmd_learning_defects = _tool_command("learning_defects", "tenant_id", "status", "role", "source_trust_tier")
 
-def cmd_learning_status(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.learning_status(
-        tenant_id=args.tenant_id,
-        role=args.role,
-        source_trust_tier=args.source_trust_tier,
-    ))
+cmd_learning_defect_export = _tool_command(
+    "learning_defect_export", "tenant_id", "defect_id", "role", "source_trust_tier",
+)
+cmd_learning_reflect = _tool_command("learning_reflect", "tenant_id", "role", "source_trust_tier")
 
-def cmd_learning_explain(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.learning_explain(
-        tenant_id=args.tenant_id,
-        target=args.target,
-        user_id=args.user_id,
-        session_id=args.session_id,
-        role=args.role,
-        source_trust_tier=args.source_trust_tier,
-    ))
-
-def cmd_learning_rollback(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.learning_rollback(
-        tenant_id=args.tenant_id,
-        audit_id=args.audit_id,
-        role=args.role,
-        source_trust_tier=args.source_trust_tier,
-    ))
-
-def cmd_learning_pause(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.learning_pause(
-        tenant_id=args.tenant_id,
-        role=args.role,
-        source_trust_tier=args.source_trust_tier,
-    ))
-
-def cmd_learning_resume(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.learning_resume(
-        tenant_id=args.tenant_id,
-        role=args.role,
-        source_trust_tier=args.source_trust_tier,
-    ))
-
-def cmd_learning_pin(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.learning_pin(
-        tenant_id=args.tenant_id,
-        target=args.target,
-        pinned=args.pinned,
-        role=args.role,
-        source_trust_tier=args.source_trust_tier,
-        approve_effects=args.approve_effects,
-    ))
-
-def cmd_learning_lock(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.learning_lock(
-        tenant_id=args.tenant_id,
-        target=args.target,
-        locked=args.locked,
-        role=args.role,
-        source_trust_tier=args.source_trust_tier,
-    ))
-
-def cmd_learning_mode(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.learning_mode(
-        tenant_id=args.tenant_id,
-        component=args.component,
-        mode=args.mode,
-        role=args.role,
-        source_trust_tier=args.source_trust_tier,
-    ))
-
-def cmd_learning_defects(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.learning_defects(
-        tenant_id=args.tenant_id,
-        status=args.status,
-        role=args.role,
-        source_trust_tier=args.source_trust_tier,
-    ))
-
-def cmd_learning_defect_export(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.learning_defect_export(
-        tenant_id=args.tenant_id,
-        defect_id=args.defect_id,
-        role=args.role,
-        source_trust_tier=args.source_trust_tier,
-    ))
-
-def cmd_learning_reflect(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.learning_reflect(
-        tenant_id=args.tenant_id,
-        role=args.role,
-        source_trust_tier=args.source_trust_tier,
-    ))
-
-
-def cmd_learning_verify_defect(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.learning_verify_defect(tenant_id=args.tenant_id, defect_id=args.defect_id,
-        fixing_commit=args.fixing_commit, role=args.role, source_trust_tier=args.source_trust_tier))
-
-
-def cmd_learning_export_training(args: argparse.Namespace) -> None:
-    tools = load_tools(args)
-    emit(tools.learning_export_training(tenant_id=args.tenant_id, role=args.role,
-        source_trust_tier=args.source_trust_tier))
+cmd_learning_verify_defect = _tool_command(
+    "learning_verify_defect", "tenant_id", "defect_id", "fixing_commit", "role", "source_trust_tier",
+)
+cmd_learning_export_training = _tool_command("learning_export_training", "tenant_id", "role", "source_trust_tier")
 
 
 def cmd_learning_retention(args: argparse.Namespace) -> None:
@@ -20913,11 +15602,13 @@ def cmd_learning_retention(args: argparse.Namespace) -> None:
     ))
 
 
-def _add_learning_commands(sub) -> None:
+def _add_learning_commands(sub, requested=None) -> None:
     from mnemosyne.mcp_server import _to_mcp_tool_spec
     from mnemosyne.mcp_tools import TOOL_SPEC
     for spec in TOOL_SPEC:
-        if spec['name'] not in LEARNING_TOOL_COMMANDS:
+        if spec['name'] not in LEARNING_TOOL_COMMANDS or (
+            requested is not None and spec['name'].replace('_', '-') not in requested
+        ):
             continue
         parser = sub.add_parser(spec['name'].replace('_', '-'), help=spec['description'])
         schema = _to_mcp_tool_spec(spec)['inputSchema']
@@ -20942,2863 +15633,1598 @@ def _add_learning_commands(sub) -> None:
         parser.set_defaults(func=globals()['cmd_' + spec['name']])
 
 
-def build_parser(*, learning_commands: bool = True) -> argparse.ArgumentParser:
+type _Option = tuple[tuple[str, ...], dict[str, Any]]
+
+
+class _SelectedParser(argparse.ArgumentParser):
+    def error(self, message):
+        # Only the complete parser has the right command list for diagnostics.
+        raise argparse.ArgumentError(None, message)
+
+
+def build_parser(*, learning_commands: bool = True, _requested: set[str] | None = None) -> argparse.ArgumentParser:
     from mnemosyne.media_limits import DEFAULT_MAX_INGEST_BYTES
 
     def subparser_factory(*args: Any, **kwargs: Any) -> argparse.ArgumentParser:
         kwargs.setdefault("allow_abbrev", False)
         return argparse.ArgumentParser(*args, **kwargs)
 
-    parser = argparse.ArgumentParser(
+    parser_class = argparse.ArgumentParser if _requested is None else _SelectedParser
+    parser = parser_class(
         prog="mneme",
         description="Mnemosyne local memory compiler CLI",
         allow_abbrev=False,
     )
-    parser.add_argument("--backend", choices=["local", "postgres", "sqlite"], default=default_backend(), help="Storage backend")
-    parser.add_argument("--store", default=str(default_store()), help="Path to local JSON store")
-    parser.add_argument(
-        "--evaluation-read-only",
-        action="store_true",
-        help="Disable local-store persistence for deterministic search/explain evaluation",
-    )
-    parser.add_argument("--postgres-dsn", default=default_postgres_dsn(), help="PostgreSQL DSN for --backend postgres")
-    parser.add_argument(
-        "--postgres-require-safe-role",
-        action="store_true",
-        default=env_flag("MNEMOSYNE_POSTGRES_REQUIRE_SAFE_ROLE", default=False),
-        help="Refuse Postgres connections whose current role is superuser or can bypass RLS",
-    )
-    parser.add_argument(
-        "--queue-backend",
-        choices=["local", "postgres", "sqlite"],
-        default=os.environ.get("MNEMOSYNE_QUEUE_BACKEND", "local"),
-        help="Runtime job queue backend",
-    )
-    parser.add_argument(
-        "--queue-tenant",
-        default=os.environ.get("MNEMOSYNE_QUEUE_TENANT", "system"),
-        help="Tenant used by standalone Postgres queue commands",
-    )
-    parser.add_argument("--object-store", default=default_object_store(), help="Path to local object storage for externalized payloads")
-    parser.add_argument(
-        "--object-store-backend",
-        choices=["local", "s3"],
-        default=os.environ.get("MNEMOSYNE_OBJECT_STORE_BACKEND", "local"),
-        help="Object-store byte backend: local filesystem (default) or s3/SeaweedFS (MNEMOSYNE_S3_* env)",
-    )
-    parser.add_argument(
-        "--object-store-encryption",
-        choices=["none", "aesgcm"],
-        default=default_object_store_encryption(),
-        help="Encrypt local object storage payloads with per-object AES-GCM keys",
-    )
-    parser.add_argument(
-        "--object-key-store",
-        default=default_object_key_store(),
-        help="Path to JSON key store for --object-store-encryption aesgcm and --object-key-provider json",
-    )
-    parser.add_argument(
-        "--object-key-provider",
-        choices=["json", "command"],
-        default=default_object_key_provider(),
-        help="Envelope-key manager for encrypted object storage",
-    )
-    parser.add_argument(
-        "--object-key-command",
-        default=default_object_key_command(),
-        help="Command key provider invoked as '<command> <action>' with JSON stdin",
-    )
-    parser.add_argument(
-        "--object-key-timeout",
-        type=float,
-        default=float(os.environ.get("MNEMOSYNE_OBJECT_KEY_TIMEOUT", "30")),
-        help="Timeout in seconds for --object-key-provider command",
-    )
-    parser.add_argument(
-        "--allowed-residency",
-        action="append",
-        default=None,  # None, not the env list: append would add to it instead of replacing it
-        help="Allowed data residency label for ingestion; repeat or use MNEMOSYNE_ALLOWED_RESIDENCIES",
-    )
-    parser.add_argument(
-        "--runtime-residency",
-        default=os.environ.get("MNEMOSYNE_RUNTIME_RESIDENCY"),
-        help="Runtime processing residency; cross-region ingestion requires an allowed transfer",
-    )
-    parser.add_argument(
-        "--allowed-residency-transfer",
-        action="append",
-        default=default_allowed_residency_transfers(),
-        help="Allowed cross-region transfer in source->target form; repeat or use MNEMOSYNE_ALLOWED_RESIDENCY_TRANSFERS",
-    )
-    parser.add_argument(
-        "--require-runtime-residency",
-        action="store_true",
-        default=env_flag("MNEMOSYNE_REQUIRE_RUNTIME_RESIDENCY", default=False),
-        help="Fail ingestion unless a runtime processing residency is configured or supplied in metadata",
-    )
-    parser.add_argument(
-        "--embedding-provider", choices=["local", "http", "auto"],
-        default=os.environ.get("MNEMOSYNE_EMBEDDING_PROVIDER", "local"),
-        help="local: offline hashing (default); auto: opt-in cached/loopback semantic discovery; http: explicit endpoint",
-    )
-    parser.add_argument("--embedding-url", default=os.environ.get("MNEMOSYNE_EMBEDDING_URL"))
-    parser.add_argument("--embedding-model", default=os.environ.get("MNEMOSYNE_EMBEDDING_MODEL"))
-    parser.add_argument("--embedding-model-revision", default=os.environ.get("MNEMOSYNE_EMBEDDING_MODEL_REVISION"))
-    parser.add_argument("--embedding-api-key", default=os.environ.get("MNEMOSYNE_EMBEDDING_API_KEY"))
-    parser.add_argument("--embedding-dims", type=int, default=os.environ.get("MNEMOSYNE_EMBEDDING_DIMS") or None)
-    parser.add_argument("--embedding-cache-size", type=int, default=int(os.environ.get("MNEMOSYNE_EMBEDDING_CACHE_SIZE", "8192")))
-    parser.add_argument("--embedding-cache-path", default=os.environ.get("MNEMOSYNE_EMBEDDING_CACHE_PATH"))
-    parser.add_argument(
-        "--embedding-cache-ttl-seconds",
-        type=float,
-        default=float(os.environ.get("MNEMOSYNE_EMBEDDING_CACHE_TTL_SECONDS", "86400")),
-    )
-    parser.add_argument(
-        "--embedding-cache-scope",
-        default=os.environ.get("MNEMOSYNE_EMBEDDING_CACHE_SCOPE", "default"),
-        help="Privacy boundary label included in HTTP embedding cache keys",
-    )
-    parser.add_argument(
-        "--reranker-provider", choices=["local", "http", "auto"],
-        default=os.environ.get("MNEMOSYNE_RERANKER_PROVIDER", "local"),
-        help="local: similarity (default); auto: opt-in loopback cross-encoder discovery; http: explicit endpoint",
-    )
-    parser.add_argument("--reranker-url", default=os.environ.get("MNEMOSYNE_RERANKER_URL"))
-    parser.add_argument("--reranker-model", default=os.environ.get("MNEMOSYNE_RERANKER_MODEL"))
-    parser.add_argument("--reranker-api-key", default=os.environ.get("MNEMOSYNE_RERANKER_API_KEY"))
-    parser.add_argument(
-        "--passage-index",
-        default=os.environ.get("MNEMOSYNE_PASSAGE_INDEX"),
-        help="SQLite file of the HippoRAG passage graph (OpenIE triples and vectors); "
-        "when set, query_mode=passages ranks by it",
-    )
-    parser.add_argument(
-        "--passage-chat-url",
-        default=os.environ.get("MNEMOSYNE_PASSAGE_CHAT_URL"),
-        help="OpenAI-compatible chat completions URL for passage OpenIE and the recognition filter",
-    )
-    parser.add_argument(
-        "--passage-chat-model",
-        default=os.environ.get("MNEMOSYNE_PASSAGE_CHAT_MODEL"),
-        help="chat model that builds (and so names) the passage index",
-    )
-    parser.add_argument(
-        "--passage-chat-api-key-env",
-        default=os.environ.get("MNEMOSYNE_PASSAGE_CHAT_API_KEY_ENV"),
-        help="name of the environment variable that holds the chat API key",
-    )
-    parser.add_argument(
-        "--passage-chat-reasoning-effort", default=os.environ.get("MNEMOSYNE_PASSAGE_CHAT_REASONING_EFFORT")
-    )
-    parser.add_argument(
-        "--passage-embedding-url",
-        default=os.environ.get("MNEMOSYNE_PASSAGE_EMBEDDING_URL"),
-        help="OpenAI-compatible embeddings URL for the passage graph (default: the main embedding provider)",
-    )
-    parser.add_argument("--passage-embedding-model", default=os.environ.get("MNEMOSYNE_PASSAGE_EMBEDDING_MODEL"))
-    parser.add_argument(
-        "--passage-embedding-api-key-env",
-        default=os.environ.get("MNEMOSYNE_PASSAGE_EMBEDDING_API_KEY_ENV"),
-        help="name of the environment variable that holds the embeddings API key",
-    )
-    parser.add_argument(
-        "--passage-embedding-dims", type=int, default=int(os.environ.get("MNEMOSYNE_PASSAGE_EMBEDDING_DIMS", "1024"))
-    )
-    parser.add_argument(
-        "--passage-rerank-top",
-        type=int,
-        default=int(os.environ.get("MNEMOSYNE_PASSAGE_RERANK_TOP", "0")),
-        help="let the chat model reorder the top N graph passages (0 = off; one call per query)",
-    )
-    parser.add_argument(
-        "--passage-rerank-model",
-        default=os.environ.get("MNEMOSYNE_PASSAGE_RERANK_MODEL"),
-        help="separate local chat model for reranking and second-hop searches (default: --passage-chat-model)",
-    )
-    parser.add_argument(
-        "--passage-rerank-reasoning-effort", default=os.environ.get("MNEMOSYNE_PASSAGE_RERANK_REASONING_EFFORT")
-    )
-    parser.add_argument(
-        "--passage-second-hop",
-        action="store_true",
-        default=env_flag("MNEMOSYNE_PASSAGE_SECOND_HOP", default=False),
-        help="ask the chat model for a follow-up search and fuse a second graph walk (one call per query)",
-    )
-    parser.add_argument(
-        "--passage-recognition-filter",
-        action="store_true",
-        default=env_flag("MNEMOSYNE_PASSAGE_RECOGNITION_FILTER", default=False),
-        help="let the chat model drop linked facts that do not help the question (one call per query)",
-    )
-    parser.add_argument("--retrieval-timeout", type=float, default=float(os.environ.get("MNEMOSYNE_RETRIEVAL_TIMEOUT", "30")))
-    parser.add_argument(
-        "--lexical-provider",
-        choices=["postgres", "command"],
-        default=os.environ.get("MNEMOSYNE_LEXICAL_PROVIDER", "postgres"),
-        help="Lexical retrieval provider for Postgres backend",
-    )
-    parser.add_argument("--lexical-command", default=os.environ.get("MNEMOSYNE_LEXICAL_COMMAND"))
-    parser.add_argument("--lexical-backend", default=os.environ.get("MNEMOSYNE_LEXICAL_BACKEND", "postgres-fts"))
-    parser.add_argument(
-        "--graph-provider",
-        choices=["postgres", "command"],
-        default=os.environ.get("MNEMOSYNE_GRAPH_PROVIDER", "postgres"),
-        help="Graph retrieval provider for Postgres backend",
-    )
-    parser.add_argument("--graph-command", default=os.environ.get("MNEMOSYNE_GRAPH_COMMAND"))
-    parser.add_argument("--graph-backend", default=os.environ.get("MNEMOSYNE_GRAPH_BACKEND", "postgres-recursive-ppr"))
-    parser.add_argument("--c2pa-tool", default=os.environ.get("MNEMOSYNE_C2PA_TOOL"))
-    parser.add_argument("--trusted-provenance-issuer", action="append", default=os.environ.get("MNEMOSYNE_TRUSTED_PROVENANCE_ISSUERS", "").split(",") if os.environ.get("MNEMOSYNE_TRUSTED_PROVENANCE_ISSUERS") else [])
-    parser.add_argument("--trusted-provenance-root", action="append", default=os.environ.get("MNEMOSYNE_TRUSTED_PROVENANCE_ROOTS", "").split(",") if os.environ.get("MNEMOSYNE_TRUSTED_PROVENANCE_ROOTS") else [])
-    parser.add_argument("--provenance-trust-policy", default=os.environ.get("MNEMOSYNE_PROVENANCE_TRUST_POLICY"))
-    parser.add_argument("--provenance-timeout", type=float, default=float(os.environ.get("MNEMOSYNE_PROVENANCE_TIMEOUT", "30")))
-    parser.add_argument("--media-extractor-command", default=os.environ.get("MNEMOSYNE_MEDIA_EXTRACTOR_COMMAND"))
-    parser.add_argument("--media-extractor-timeout", type=float, default=float(os.environ.get("MNEMOSYNE_MEDIA_EXTRACTOR_TIMEOUT", "30")))
-    parser.add_argument(
-        "--max-ingest-bytes",
-        type=int,
-        default=int(os.environ.get("MNEMOSYNE_MAX_INGEST_BYTES", str(DEFAULT_MAX_INGEST_BYTES))),
-        help="Maximum bytes accepted by ingest/media extraction/media embedding paths",
-    )
-    parser.add_argument(
-        "--entity-resolver-provider",
-        choices=["deterministic", "command", "http"],
-        default=os.environ.get("MNEMOSYNE_ENTITY_RESOLVER_PROVIDER", "deterministic"),
-        help="Consolidation entity resolver provider",
-    )
-    parser.add_argument("--entity-resolver-command", default=os.environ.get("MNEMOSYNE_ENTITY_RESOLVER_COMMAND"))
-    parser.add_argument(
-        "--entity-resolver-url",
-        default=os.environ.get("MNEMOSYNE_ENTITY_RESOLVER_URL"),
-        help="HTTPS endpoint for the hosted entity resolver role provider",
-    )
-    parser.add_argument(
-        "--entity-resolver-api-key-env",
-        default=os.environ.get("MNEMOSYNE_ENTITY_RESOLVER_API_KEY_ENV"),
-        help="Env var holding an optional bearer token for the hosted entity resolver",
-    )
-    parser.add_argument(
-        "--entity-resolver-timeout",
-        type=float,
-        default=float(os.environ.get("MNEMOSYNE_ENTITY_RESOLVER_TIMEOUT", "30")),
-    )
-    parser.add_argument(
-        "--proposal-provider-class",
-        choices=["local", "frontier"],
-        default=os.environ.get("MNEMOSYNE_PROPOSAL_PROVIDER_CLASS", "local"),
-        help="Disclosure class for model-backed proposal role providers",
-    )
-    parser.add_argument(
-        "--proposal-provider-retention",
-        choices=["zero_retention", "retentive"],
-        default=os.environ.get("MNEMOSYNE_PROPOSAL_PROVIDER_RETENTION", "zero_retention"),
-        help="Retention contract for model-backed proposal role providers",
-    )
-    parser.add_argument(
-        "--proposal-provider-region",
-        default=os.environ.get("MNEMOSYNE_PROPOSAL_PROVIDER_REGION"),
-        help="Processing region for model-backed proposal role providers",
-    )
-    parser.add_argument(
-        "--proposal-evidence-window-chars",
-        type=int,
-        default=int(os.environ.get("MNEMOSYNE_PROPOSAL_EVIDENCE_WINDOW_CHARS", "0")),
-        help="Opt-in: show a local candidate extractor whole turns in windows of this many characters "
-             "(0 keeps the bounded gist; ignored unless --proposal-provider-class local)",
-    )
-    parser.add_argument(
-        "--candidate-extractor-provider",
-        choices=["deterministic", "command", "http"],
-        default=os.environ.get("MNEMOSYNE_CANDIDATE_EXTRACTOR_PROVIDER", "deterministic"),
-        help="Consolidation candidate extractor provider",
-    )
-    parser.add_argument("--candidate-extractor-command", default=os.environ.get("MNEMOSYNE_CANDIDATE_EXTRACTOR_COMMAND"))
-    parser.add_argument(
-        "--candidate-extractor-url",
-        default=os.environ.get("MNEMOSYNE_CANDIDATE_EXTRACTOR_URL"),
-        help="HTTPS endpoint for the hosted candidate extractor role provider",
-    )
-    parser.add_argument(
-        "--candidate-extractor-api-key-env",
-        default=os.environ.get("MNEMOSYNE_CANDIDATE_EXTRACTOR_API_KEY_ENV"),
-        help="Env var holding an optional bearer token for the hosted candidate extractor",
-    )
-    parser.add_argument(
-        "--candidate-extractor-timeout",
-        type=float,
-        default=float(os.environ.get("MNEMOSYNE_CANDIDATE_EXTRACTOR_TIMEOUT", "30")),
-    )
-    parser.add_argument(
-        "--summarizer-provider",
-        choices=["deterministic", "command", "http"],
-        default=os.environ.get("MNEMOSYNE_SUMMARIZER_PROVIDER", "deterministic"),
-        help="Consolidation summarizer provider",
-    )
-    parser.add_argument("--summarizer-command", default=os.environ.get("MNEMOSYNE_SUMMARIZER_COMMAND"))
-    parser.add_argument(
-        "--summarizer-url",
-        default=os.environ.get("MNEMOSYNE_SUMMARIZER_URL"),
-        help="HTTPS endpoint for the hosted summarizer role provider",
-    )
-    parser.add_argument(
-        "--summarizer-api-key-env",
-        default=os.environ.get("MNEMOSYNE_SUMMARIZER_API_KEY_ENV"),
-        help="Env var holding an optional bearer token for the hosted summarizer",
-    )
-    parser.add_argument(
-        "--summarizer-timeout",
-        type=float,
-        default=float(os.environ.get("MNEMOSYNE_SUMMARIZER_TIMEOUT", "30")),
-    )
-    parser.add_argument(
-        "--lesson-distiller-provider",
-        choices=["deterministic", "command", "http"],
-        default=os.environ.get("MNEMOSYNE_LESSON_DISTILLER_PROVIDER", "deterministic"),
-        help="Consolidation lesson distiller provider",
-    )
-    parser.add_argument("--lesson-distiller-command", default=os.environ.get("MNEMOSYNE_LESSON_DISTILLER_COMMAND"))
-    parser.add_argument(
-        "--lesson-distiller-url",
-        default=os.environ.get("MNEMOSYNE_LESSON_DISTILLER_URL"),
-        help="HTTPS endpoint for the hosted lesson distiller role provider",
-    )
-    parser.add_argument(
-        "--lesson-distiller-api-key-env",
-        default=os.environ.get("MNEMOSYNE_LESSON_DISTILLER_API_KEY_ENV"),
-        help="Env var holding an optional bearer token for the hosted lesson distiller",
-    )
-    parser.add_argument(
-        "--lesson-distiller-timeout",
-        type=float,
-        default=float(os.environ.get("MNEMOSYNE_LESSON_DISTILLER_TIMEOUT", "30")),
-    )
-    parser.add_argument(
-        "--skill-inducer-provider",
-        choices=["deterministic", "command", "http"],
-        default=os.environ.get("MNEMOSYNE_SKILL_INDUCER_PROVIDER", "deterministic"),
-        help="Consolidation skill/procedure inducer provider",
-    )
-    parser.add_argument("--skill-inducer-command", default=os.environ.get("MNEMOSYNE_SKILL_INDUCER_COMMAND"))
-    parser.add_argument(
-        "--skill-inducer-url",
-        default=os.environ.get("MNEMOSYNE_SKILL_INDUCER_URL"),
-        help="HTTPS endpoint for the hosted skill/procedure inducer role provider",
-    )
-    parser.add_argument(
-        "--skill-inducer-api-key-env",
-        default=os.environ.get("MNEMOSYNE_SKILL_INDUCER_API_KEY_ENV"),
-        help="Env var holding an optional bearer token for the hosted skill inducer",
-    )
-    parser.add_argument(
-        "--skill-inducer-timeout",
-        type=float,
-        default=float(os.environ.get("MNEMOSYNE_SKILL_INDUCER_TIMEOUT", "30")),
-    )
-    parser.add_argument(
-        "--media-embedding-provider",
-        choices=["none", "command"],
-        default=os.environ.get("MNEMOSYNE_MEDIA_EMBEDDING_PROVIDER", "none"),
-        help="Multimodal image/audio/video embedding provider",
-    )
-    parser.add_argument(
-        "--media-embedding-command",
-        default=os.environ.get("MNEMOSYNE_MEDIA_EMBEDDING_COMMAND"),
-        help="Command media embedder invoked as '<command> <file>' with JSON metadata on stdin",
-    )
-    parser.add_argument(
-        "--media-embedding-dims",
-        type=int,
-        default=int(os.environ.get("MNEMOSYNE_MEDIA_EMBEDDING_DIMS", os.environ.get("MNEMOSYNE_EMBEDDING_DIMS", "1024"))),
-    )
-    parser.add_argument(
-        "--media-embedding-timeout",
-        type=float,
-        default=float(os.environ.get("MNEMOSYNE_MEDIA_EMBEDDING_TIMEOUT", "30")),
-    )
-    parser.add_argument("--parametric-artifact-store", default=os.environ.get("MNEMOSYNE_PARAMETRIC_ARTIFACT_STORE"))
-    parser.add_argument(
-        "--parametric-provider",
-        choices=["local", "command"],
-        default=os.environ.get("MNEMOSYNE_PARAMETRIC_PROVIDER", "local"),
-        help="Parametric-tier provider for LoRA/test-time-training adapter artifacts",
-    )
-    parser.add_argument(
-        "--parametric-command",
-        default=os.environ.get("MNEMOSYNE_PARAMETRIC_COMMAND"),
-        help="Command provider invoked as '<command> <action>' with JSON stdin",
-    )
-    parser.add_argument(
-        "--parametric-adapter-kind",
-        default=os.environ.get("MNEMOSYNE_PARAMETRIC_ADAPTER_KIND", "command-parametric-adapter"),
-        help="Adapter kind label for --parametric-provider command",
-    )
-    parser.add_argument(
-        "--parametric-timeout",
-        type=float,
-        default=float(os.environ.get("MNEMOSYNE_PARAMETRIC_TIMEOUT", "300")),
-        help="Timeout in seconds for --parametric-provider command",
-    )
-    parser.add_argument("--session-token", default=os.environ.get("MNEMOSYNE_SESSION_TOKEN"), help="Signed Mnemosyne session token for CLI identity binding")
-    parser.add_argument("--session-secret", default=os.environ.get("MNEMOSYNE_SESSION_SECRET"), help="HMAC secret for --session-token verification; prefer MNEMOSYNE_SESSION_SECRET")
-    parser.add_argument(
-        "--session-keyring",
-        default=os.environ.get("MNEMOSYNE_SESSION_KEYRING"),
-        help="JSON object or comma-separated kid=secret HMAC keyring for signed session tokens",
-    )
-    parser.add_argument(
-        "--session-secret-command",
-        default=os.environ.get("MNEMOSYNE_SESSION_SECRET_COMMAND"),
-        help="Shell-free command provider that returns session secret JSON for deployment secret custody",
-    )
-    parser.add_argument(
-        "--session-secret-command-timeout",
-        type=float,
-        default=float(os.environ.get("MNEMOSYNE_SESSION_SECRET_COMMAND_TIMEOUT", "10")),
-        help="Timeout in seconds for --session-secret-command",
-    )
-    parser.add_argument(
-        "--session-key-id",
-        default=os.environ.get("MNEMOSYNE_SESSION_KEY_ID"),
-        help="Active key id used when issuing keyring-backed session tokens",
-    )
-    parser.add_argument(
-        "--session-revoked-key-ids",
-        default=os.environ.get("MNEMOSYNE_SESSION_REVOKED_KEY_IDS"),
-        help="Comma-separated session token key ids to reject",
-    )
-    parser.add_argument(
-        "--session-revoked-ids",
-        default=os.environ.get("MNEMOSYNE_SESSION_REVOKED_IDS"),
-        help="Comma-separated session ids to reject",
+
+    def option(*flags: str, **kwargs: Any) -> _Option:
+        return flags, kwargs
+
+    def setting(flag: str, *, env: str | None = None, default: Any = None, **kwargs: Any) -> _Option:
+        """Bind a flag to its MNEMOSYNE_ setting, including overrides for legacy names."""
+        name = env or "MNEMOSYNE_" + flag.removeprefix("--").upper().replace("-", "_")
+        if kwargs.get("action") == "store_true":
+            value = env_flag(name, default=bool(default))
+        else:
+            value = os.environ.get(name, default)
+            if kwargs.get("type") in (int, float):
+                value = kwargs["type"](value)
+        return option(flag, default=value, **kwargs)
+
+    def add_options(target: argparse.ArgumentParser, *options: _Option) -> None:
+        for flags, attributes in options:
+            # argparse returns the original default when the flag is omitted.
+            if isinstance(default := attributes.get("default"), list):
+                attributes = dict(attributes, default=default.copy())
+            target.add_argument(*flags, **attributes)
+
+    add_options(parser,
+        option("--backend", choices=["local", "postgres", "sqlite"], default=default_backend(), help="Storage backend"),
+        option("--store", default=str(default_store()), help="Path to local JSON store"),
+        option("--evaluation-read-only", action="store_true",
+            help="Disable local-store persistence for deterministic search/explain evaluation"),
+        option("--postgres-dsn", default=default_postgres_dsn(), help="PostgreSQL DSN for --backend postgres"),
+        setting("--postgres-require-safe-role", action="store_true",
+            help="Refuse Postgres connections whose current role is superuser or can bypass RLS"),
+        setting("--queue-backend", choices=["local", "postgres", "sqlite"], help="Runtime job queue backend",
+            default="local"),
+        setting("--queue-tenant", help="Tenant used by standalone Postgres queue commands", default="system"),
+        option("--object-store", default=default_object_store(),
+            help="Path to local object storage for externalized payloads"),
+        setting("--object-store-backend", choices=["local", "s3"],
+            help="Object-store byte backend: local filesystem (default) or s3/SeaweedFS (MNEMOSYNE_S3_* env)",
+            default="local"),
+        option("--object-store-encryption", choices=["none", "aesgcm"], default=default_object_store_encryption(),
+            help="Encrypt local object storage payloads with per-object AES-GCM keys"),
+        option("--object-key-store", default=default_object_key_store(),
+            help="Path to JSON key store for --object-store-encryption aesgcm and --object-key-provider json"),
+        option("--object-key-provider", choices=["json", "command"], default=default_object_key_provider(),
+            help="Envelope-key manager for encrypted object storage"),
+        option("--object-key-command", default=default_object_key_command(),
+            help="Command key provider invoked as '<command> <action>' with JSON stdin"),
+        setting("--object-key-timeout", type=float, help="Timeout in seconds for --object-key-provider command",
+            default=30.0),
+        # The first --allowed-residency replaces the environment list.
+        option("--allowed-residency", action="append", default=None,
+            help="Allowed data residency label for ingestion; repeat or use MNEMOSYNE_ALLOWED_RESIDENCIES"),
+        setting("--runtime-residency",
+            help="Runtime processing residency; cross-region ingestion requires an allowed transfer"),
+        option("--allowed-residency-transfer", action="append", default=default_allowed_residency_transfers(),
+            help="Allowed cross-region transfer in source->target form; repeat or use MNEMOSYNE_ALLOWED_RESIDENCY_TRANSFERS"),
+        setting("--require-runtime-residency", action="store_true",
+            help="Fail ingestion unless a runtime processing residency is configured or supplied in metadata"),
+        setting("--embedding-provider", choices=["local", "http", "auto"],
+            help="local: offline hashing (default); auto: opt-in cached/loopback semantic discovery; http: explicit endpoint",
+            default="local"),
+        setting("--embedding-url"),
+        setting("--embedding-model"),
+        setting("--embedding-model-revision"),
+        setting("--embedding-api-key"),
+        option("--embedding-dims", type=int, default=os.environ.get('MNEMOSYNE_EMBEDDING_DIMS') or None),
+        setting("--embedding-cache-size", type=int, default=8192),
+        setting("--embedding-cache-path"),
+        setting("--embedding-cache-ttl-seconds", type=float, default=86400.0),
+        setting("--embedding-cache-scope", help="Privacy boundary label included in HTTP embedding cache keys",
+            default="default"),
+        setting("--reranker-provider", choices=["local", "http", "auto"],
+            help="local: similarity (default); auto: opt-in loopback cross-encoder discovery; http: explicit endpoint",
+            default="local"),
+        setting("--reranker-url"),
+        setting("--reranker-model"),
+        setting("--reranker-api-key"),
+        setting("--passage-index",
+            help="SQLite file of the HippoRAG passage graph (OpenIE triples and vectors); when set, query_mode=passages ranks by it"),
+        setting("--passage-chat-url",
+            help="OpenAI-compatible chat completions URL for passage OpenIE and the recognition filter"),
+        setting("--passage-chat-model", help="chat model that builds (and so names) the passage index"),
+        setting("--passage-chat-api-key-env", help="name of the environment variable that holds the chat API key"),
+        setting("--passage-chat-reasoning-effort"),
+        setting("--passage-embedding-url",
+            help="OpenAI-compatible embeddings URL for the passage graph (default: the main embedding provider)"),
+        setting("--passage-embedding-model"),
+        setting("--passage-embedding-api-key-env",
+            help="name of the environment variable that holds the embeddings API key"),
+        setting("--passage-embedding-dims", type=int, default=1024),
+        setting("--passage-rerank-top", type=int,
+            help="let the chat model reorder the top N graph passages (0 = off; one call per query)", default=0),
+        setting("--passage-rerank-model",
+            help="separate local chat model for reranking and second-hop searches (default: --passage-chat-model)"),
+        setting("--passage-rerank-reasoning-effort"),
+        setting("--passage-second-hop", action="store_true",
+            help="ask the chat model for a follow-up search and fuse a second graph walk (one call per query)"),
+        setting("--passage-recognition-filter", action="store_true",
+            help="let the chat model drop linked facts that do not help the question (one call per query)"),
+        setting("--retrieval-timeout", type=float, default=30.0),
+        setting("--lexical-provider", choices=["postgres", "command"],
+            help="Lexical retrieval provider for Postgres backend", default="postgres"),
+        setting("--lexical-command"),
+        setting("--lexical-backend", default="postgres-fts"),
+        setting("--graph-provider", choices=["postgres", "command"],
+            help="Graph retrieval provider for Postgres backend", default="postgres"),
+        setting("--graph-command"),
+        setting("--graph-backend", default="postgres-recursive-ppr"),
+        setting("--c2pa-tool"),
+        option("--trusted-provenance-issuer", action="append",
+            default=os.environ.get('MNEMOSYNE_TRUSTED_PROVENANCE_ISSUERS', '').split(',') if os.environ.get('MNEMOSYNE_TRUSTED_PROVENANCE_ISSUERS') else []),
+        option("--trusted-provenance-root", action="append",
+            default=os.environ.get('MNEMOSYNE_TRUSTED_PROVENANCE_ROOTS', '').split(',') if os.environ.get('MNEMOSYNE_TRUSTED_PROVENANCE_ROOTS') else []),
+        setting("--provenance-trust-policy"),
+        setting("--provenance-timeout", type=float, default=30.0),
+        setting("--media-extractor-command"),
+        setting("--media-extractor-timeout", type=float, default=30.0),
+        setting("--max-ingest-bytes", type=int,
+            help="Maximum bytes accepted by ingest/media extraction/media embedding paths",
+            default=str(DEFAULT_MAX_INGEST_BYTES)),
+        setting("--entity-resolver-provider", choices=["deterministic", "command", "http"],
+            help="Consolidation entity resolver provider", default="deterministic"),
+        setting("--entity-resolver-command"),
+        setting("--entity-resolver-url", help="HTTPS endpoint for the hosted entity resolver role provider"),
+        setting("--entity-resolver-api-key-env",
+            help="Env var holding an optional bearer token for the hosted entity resolver"),
+        setting("--entity-resolver-timeout", type=float, default=30.0),
+        setting("--proposal-provider-class", choices=["local", "frontier"],
+            help="Disclosure class for model-backed proposal role providers", default="local"),
+        setting("--proposal-provider-retention", choices=["zero_retention", "retentive"],
+            help="Retention contract for model-backed proposal role providers", default="zero_retention"),
+        setting("--proposal-provider-region", help="Processing region for model-backed proposal role providers"),
+        setting("--proposal-evidence-window-chars", type=int,
+            help="Opt-in: show a local candidate extractor whole turns in windows of this many characters (0 keeps the bounded gist; ignored unless --proposal-provider-class local)",
+            default=0),
+        setting("--candidate-extractor-provider", choices=["deterministic", "command", "http"],
+            help="Consolidation candidate extractor provider", default="deterministic"),
+        setting("--candidate-extractor-command"),
+        setting("--candidate-extractor-url", help="HTTPS endpoint for the hosted candidate extractor role provider"),
+        setting("--candidate-extractor-api-key-env",
+            help="Env var holding an optional bearer token for the hosted candidate extractor"),
+        setting("--candidate-extractor-timeout", type=float, default=30.0),
+        setting("--summarizer-provider", choices=["deterministic", "command", "http"],
+            help="Consolidation summarizer provider", default="deterministic"),
+        setting("--summarizer-command"),
+        setting("--summarizer-url", help="HTTPS endpoint for the hosted summarizer role provider"),
+        setting("--summarizer-api-key-env", help="Env var holding an optional bearer token for the hosted summarizer"),
+        setting("--summarizer-timeout", type=float, default=30.0),
+        setting("--lesson-distiller-provider", choices=["deterministic", "command", "http"],
+            help="Consolidation lesson distiller provider", default="deterministic"),
+        setting("--lesson-distiller-command"),
+        setting("--lesson-distiller-url", help="HTTPS endpoint for the hosted lesson distiller role provider"),
+        setting("--lesson-distiller-api-key-env",
+            help="Env var holding an optional bearer token for the hosted lesson distiller"),
+        setting("--lesson-distiller-timeout", type=float, default=30.0),
+        setting("--skill-inducer-provider", choices=["deterministic", "command", "http"],
+            help="Consolidation skill/procedure inducer provider", default="deterministic"),
+        setting("--skill-inducer-command"),
+        setting("--skill-inducer-url", help="HTTPS endpoint for the hosted skill/procedure inducer role provider"),
+        setting("--skill-inducer-api-key-env",
+            help="Env var holding an optional bearer token for the hosted skill inducer"),
+        setting("--skill-inducer-timeout", type=float, default=30.0),
+        setting("--media-embedding-provider", choices=["none", "command"],
+            help="Multimodal image/audio/video embedding provider", default="none"),
+        setting("--media-embedding-command",
+            help="Command media embedder invoked as '<command> <file>' with JSON metadata on stdin"),
+        setting("--media-embedding-dims", type=int, default=os.environ.get('MNEMOSYNE_EMBEDDING_DIMS', '1024')),
+        setting("--media-embedding-timeout", type=float, default=30.0),
+        setting("--parametric-artifact-store"),
+        setting("--parametric-provider", choices=["local", "command"],
+            help="Parametric-tier provider for LoRA/test-time-training adapter artifacts", default="local"),
+        setting("--parametric-command", help="Command provider invoked as '<command> <action>' with JSON stdin"),
+        setting("--parametric-adapter-kind", help="Adapter kind label for --parametric-provider command",
+            default="command-parametric-adapter"),
+        setting("--parametric-timeout", type=float, help="Timeout in seconds for --parametric-provider command",
+            default=300.0),
+        setting("--session-token", help="Signed Mnemosyne session token for CLI identity binding"),
+        setting("--session-secret",
+            help="HMAC secret for --session-token verification; prefer MNEMOSYNE_SESSION_SECRET"),
+        setting("--session-keyring",
+            help="JSON object or comma-separated kid=secret HMAC keyring for signed session tokens"),
+        setting("--session-secret-command",
+            help="Shell-free command provider that returns session secret JSON for deployment secret custody"),
+        setting("--session-secret-command-timeout", type=float, help="Timeout in seconds for --session-secret-command",
+            default=10.0),
+        setting("--session-key-id", help="Active key id used when issuing keyring-backed session tokens"),
+        setting("--session-revoked-key-ids", help="Comma-separated session token key ids to reject"),
+        setting("--session-revoked-ids", help="Comma-separated session ids to reject"),
     )
     sub = parser.add_subparsers(dest="command", required=True, parser_class=subparser_factory)
 
-    from mnemosyne.profile_cli import add_arguments as add_profile_arguments
+    if _requested is None or "profile" in _requested:
+        from mnemosyne.profile_cli import add_arguments as add_profile_arguments
 
-    add_profile_arguments(sub.add_parser("profile", help="Share one memory across clients and subscriptions"))
+        add_profile_arguments(sub.add_parser("profile", help="Share one memory across clients and subscriptions"))
 
-    recall_report = sub.add_parser(
-        "recall-report", help="Summarise local recall telemetry (full/degraded/empty, wait p50/p95); never opens the store"
-    )
-    recall_report.add_argument("--state-dir", type=Path, required=True)
-    recall_report.add_argument("--days", type=int, default=7)
-    recall_report.set_defaults(func=cmd_recall_report)
+    def register(name: str, handler: Any, *options: _Option, **kwargs: Any) -> None:
+        if _requested is not None and name not in _requested and _requested.isdisjoint(kwargs.get("aliases", ())):
+            return
+        command = sub.add_parser(name, **kwargs)
+        add_options(command, *options)
+        command.set_defaults(func=handler)
 
-    session_exchange = sub.add_parser("session-exchange")
-    session_exchange.add_argument("--idp-token", default=os.environ.get("MNEMOSYNE_IDP_TOKEN"))
-    session_exchange.add_argument("--idp-jwks", default=os.environ.get("MNEMOSYNE_IDP_JWKS"))
-    session_exchange.add_argument("--idp-jwks-file", default=os.environ.get("MNEMOSYNE_IDP_JWKS_FILE"))
-    session_exchange.add_argument("--idp-jwks-url", default=os.environ.get("MNEMOSYNE_IDP_JWKS_URL"))
-    session_exchange.add_argument("--idp-allow-insecure-jwks-url", action="store_true", default=env_flag("MNEMOSYNE_IDP_ALLOW_INSECURE_JWKS_URL", default=False))
-    session_exchange.add_argument("--idp-authz-policy", default=os.environ.get("MNEMOSYNE_IDP_AUTHZ_POLICY"))
-    session_exchange.add_argument("--idp-authz-policy-file", default=os.environ.get("MNEMOSYNE_IDP_AUTHZ_POLICY_FILE"))
-    session_exchange.add_argument("--idp-issuer", required=not bool(os.environ.get("MNEMOSYNE_IDP_ISSUER")), default=os.environ.get("MNEMOSYNE_IDP_ISSUER"))
-    session_exchange.add_argument("--idp-audience", required=not bool(os.environ.get("MNEMOSYNE_IDP_AUDIENCE")), default=os.environ.get("MNEMOSYNE_IDP_AUDIENCE"))
-    session_exchange.add_argument("--idp-tenant-claim", default=os.environ.get("MNEMOSYNE_IDP_TENANT_CLAIM", "tenant_id"))
-    session_exchange.add_argument("--idp-user-claim", default=os.environ.get("MNEMOSYNE_IDP_USER_CLAIM", "sub"))
-    session_exchange.add_argument("--idp-role-claim", default=os.environ.get("MNEMOSYNE_IDP_ROLE_CLAIM", "mnemosyne_role"))
-    session_exchange.add_argument("--idp-trust-claim", default=os.environ.get("MNEMOSYNE_IDP_TRUST_CLAIM", "mnemosyne_source_trust_tier"))
-    session_exchange.add_argument("--idp-session-id-claim", default=os.environ.get("MNEMOSYNE_IDP_SESSION_ID_CLAIM", "jti"))
-    session_exchange.add_argument("--idp-algorithm", action="append", default=None)
-    session_exchange.add_argument("--idp-leeway-seconds", type=int, default=int(os.environ.get("MNEMOSYNE_IDP_LEEWAY_SECONDS", "60")))
-    session_exchange.add_argument("--idp-timeout", type=float, default=float(os.environ.get("MNEMOSYNE_IDP_TIMEOUT", "10")))
-    session_exchange.add_argument("--idp-jwks-max-bytes", type=int, default=int(os.environ.get("MNEMOSYNE_IDP_JWKS_MAX_BYTES", str(1024 * 1024))))
-    session_exchange.add_argument("--idp-jwks-cache-ttl-seconds", type=int, default=int(os.environ.get("MNEMOSYNE_IDP_JWKS_CACHE_TTL_SECONDS", "300")))
-    session_exchange.add_argument(
-        "--idp-disable-refresh-on-unknown-kid",
-        action="store_true",
-        default=env_flag("MNEMOSYNE_IDP_DISABLE_REFRESH_ON_UNKNOWN_KID", default=False),
-    )
-    session_exchange.add_argument(
-        "--idp-expected-kid-sha256",
-        action="append",
-        default=(os.environ.get("MNEMOSYNE_IDP_EXPECTED_KID_SHA256", "").split(",")),
-    )
-    session_exchange.add_argument(
-        "--idp-allowed-internal-hosts",
-        default=os.environ.get("MNEMOSYNE_IDP_ALLOWED_INTERNAL_HOSTS", ""),
-    )
-    session_exchange.add_argument("--session-max-ttl-seconds", type=int, default=int(os.environ.get("MNEMOSYNE_SESSION_MAX_TTL_SECONDS", "3600")))
-    session_exchange.set_defaults(func=cmd_session_exchange)
+    def family(name: str, handler: Any, description: str, configure: Any, operations: dict[str, Any]) -> None:
+        children = None
+        if _requested is None or name in _requested:
+            parent = sub.add_parser(name, help=description)
+            parent.set_defaults(func=handler)
+            children = parent.add_subparsers(dest=name.replace("-", "_") + "_command", required=True)
+        for operation, run in operations.items():
+            routes = [children.add_parser(operation)] if children is not None else []
+            alias = f"{name}-{operation}"
+            if _requested is None or alias in _requested:
+                routes.append(sub.add_parser(alias, help=argparse.SUPPRESS))
+            for route in routes:
+                configure(route, operation)
+                route.set_defaults(func=run)
 
-    idp_jwks_live_check = sub.add_parser("idp-jwks-live-check")
-    idp_jwks_live_check.add_argument("--idp-token", default=os.environ.get("MNEMOSYNE_IDP_TOKEN"))
-    idp_jwks_live_check.add_argument("--idp-jwks", default=os.environ.get("MNEMOSYNE_IDP_JWKS"))
-    idp_jwks_live_check.add_argument("--idp-jwks-file", default=os.environ.get("MNEMOSYNE_IDP_JWKS_FILE"))
-    idp_jwks_live_check.add_argument("--idp-jwks-url", default=os.environ.get("MNEMOSYNE_IDP_JWKS_URL"))
-    idp_jwks_live_check.add_argument(
-        "--idp-allow-insecure-jwks-url",
-        action="store_true",
-        default=env_flag("MNEMOSYNE_IDP_ALLOW_INSECURE_JWKS_URL", default=False),
-    )
-    idp_jwks_live_check.add_argument("--idp-authz-policy", default=os.environ.get("MNEMOSYNE_IDP_AUTHZ_POLICY"))
-    idp_jwks_live_check.add_argument(
-        "--idp-authz-policy-file",
-        default=os.environ.get("MNEMOSYNE_IDP_AUTHZ_POLICY_FILE"),
-    )
-    idp_jwks_live_check.add_argument(
-        "--idp-issuer",
-        required=not bool(os.environ.get("MNEMOSYNE_IDP_ISSUER")),
-        default=os.environ.get("MNEMOSYNE_IDP_ISSUER"),
-    )
-    idp_jwks_live_check.add_argument(
-        "--idp-audience",
-        required=not bool(os.environ.get("MNEMOSYNE_IDP_AUDIENCE")),
-        default=os.environ.get("MNEMOSYNE_IDP_AUDIENCE"),
-    )
-    idp_jwks_live_check.add_argument(
-        "--idp-tenant-claim",
-        default=os.environ.get("MNEMOSYNE_IDP_TENANT_CLAIM", "tenant_id"),
-    )
-    idp_jwks_live_check.add_argument("--idp-user-claim", default=os.environ.get("MNEMOSYNE_IDP_USER_CLAIM", "sub"))
-    idp_jwks_live_check.add_argument(
-        "--idp-role-claim",
-        default=os.environ.get("MNEMOSYNE_IDP_ROLE_CLAIM", "mnemosyne_role"),
-    )
-    idp_jwks_live_check.add_argument(
-        "--idp-trust-claim",
-        default=os.environ.get("MNEMOSYNE_IDP_TRUST_CLAIM", "mnemosyne_source_trust_tier"),
-    )
-    idp_jwks_live_check.add_argument(
-        "--idp-session-id-claim",
-        default=os.environ.get("MNEMOSYNE_IDP_SESSION_ID_CLAIM", "jti"),
-    )
-    idp_jwks_live_check.add_argument(
-        "--idp-algorithm",
-        action="append",
-        default=None,
-    )
-    idp_jwks_live_check.add_argument(
-        "--idp-leeway-seconds",
-        type=int,
-        default=int(os.environ.get("MNEMOSYNE_IDP_LEEWAY_SECONDS", "60")),
-    )
-    idp_jwks_live_check.add_argument(
-        "--idp-timeout",
-        type=float,
-        default=float(os.environ.get("MNEMOSYNE_IDP_TIMEOUT", "10")),
-    )
-    idp_jwks_live_check.add_argument(
-        "--idp-jwks-max-bytes",
-        type=int,
-        default=int(os.environ.get("MNEMOSYNE_IDP_JWKS_MAX_BYTES", str(1024 * 1024))),
-    )
-    idp_jwks_live_check.add_argument(
-        "--idp-jwks-cache-ttl-seconds",
-        type=int,
-        default=int(os.environ.get("MNEMOSYNE_IDP_JWKS_CACHE_TTL_SECONDS", "300")),
-    )
-    idp_jwks_live_check.add_argument(
-        "--idp-disable-refresh-on-unknown-kid",
-        action="store_true",
-        default=env_flag("MNEMOSYNE_IDP_DISABLE_REFRESH_ON_UNKNOWN_KID", default=False),
-    )
-    idp_jwks_live_check.add_argument(
-        "--idp-expected-kid-sha256",
-        action="append",
-        default=(os.environ.get("MNEMOSYNE_IDP_EXPECTED_KID_SHA256", "").split(",")),
-    )
-    idp_jwks_live_check.add_argument(
-        "--idp-allowed-internal-hosts",
-        default=os.environ.get("MNEMOSYNE_IDP_ALLOWED_INTERNAL_HOSTS", ""),
-    )
-    idp_jwks_live_check.set_defaults(func=cmd_idp_jwks_live_check)
+    def required(flag: str) -> _Option:
+        return option(flag, required=True)
 
-    postgres_role_check = sub.add_parser("postgres-role-check")
-    postgres_role_check.add_argument(
-        "--app-dsn",
+    def bundle(description: str) -> tuple[_Option, _Option]:
+        return (
+            option("--bundle", help=f"Path to {description}"),
+            option("--bundle-json", help=f"Inline {description} JSON"),
+        )
+
+    tenant, user = required("--tenant"), required("--user")
+    main_branch = option("--branch", default="main")
+    fingerprint = option("--expected-fingerprint")
+    source_trust = option("--source-trust-tier", type=int)
+    roles = ["reader", "agent", "consolidator", "operator"]
+    role = option("--role", choices=roles)
+    agent_role = option("--role", choices=roles, default="agent")
+    operator_role = option("--role", choices=roles, default="operator")
+    working_scope = (
+        tenant, required("--session-id"), user, required("--agent-id"), required("--task-id"), required("--branch"),
+    )
+    read_context = (
+        option("--role", default="reader", choices=roles),
+        option("--user", help="the person whose memory to read; without it their captured memories are invisible"),
+        option("--max-sensitivity", type=int), option("--capability-tag", action="append", default=[]),
+        option("--purpose"), option("--lawful-basis"), option("--residency"), option("--region"),
+        option("--break-glass", action="store_true"),
+    )
+
+    register("recall-report", cmd_recall_report,
+        option("--state-dir", type=Path, required=True), option("--days", type=int, default=7),
+        help="Summarise local recall telemetry (full/degraded/empty, wait p50/p95); never opens the store",
+    )
+
+    register("session-exchange", cmd_session_exchange,
+        setting("--idp-token"), setting("--idp-jwks"), setting("--idp-jwks-file"),
+        setting("--idp-jwks-url"),
+        setting("--idp-allow-insecure-jwks-url", action="store_true"),
+        setting("--idp-authz-policy"), setting("--idp-authz-policy-file"),
+        setting("--idp-issuer", required=not bool(os.environ.get('MNEMOSYNE_IDP_ISSUER'))),
+        setting("--idp-audience", required=not bool(os.environ.get('MNEMOSYNE_IDP_AUDIENCE'))),
+        setting("--idp-tenant-claim", default="tenant_id"), setting("--idp-user-claim", default="sub"),
+        setting("--idp-role-claim", default="mnemosyne_role"),
+        setting("--idp-trust-claim", default="mnemosyne_source_trust_tier"),
+        setting("--idp-session-id-claim", default="jti"),
+        option("--idp-algorithm", action="append", default=None),
+        setting("--idp-leeway-seconds", type=int, default=60),
+        setting("--idp-timeout", type=float, default=10.0),
+        setting("--idp-jwks-max-bytes", type=int, default=str(1024 * 1024)),
+        setting("--idp-jwks-cache-ttl-seconds", type=int, default=300),
+        setting("--idp-disable-refresh-on-unknown-kid", action="store_true"),
+        option("--idp-expected-kid-sha256", action="append",
+            default=os.environ.get('MNEMOSYNE_IDP_EXPECTED_KID_SHA256', '').split(',')),
+        setting("--idp-allowed-internal-hosts", default=""),
+        setting("--session-max-ttl-seconds", type=int, default=3600),
+    )
+
+    register("idp-jwks-live-check", cmd_idp_jwks_live_check,
+        setting("--idp-token"), setting("--idp-jwks"), setting("--idp-jwks-file"),
+        setting("--idp-jwks-url"),
+        setting("--idp-allow-insecure-jwks-url", action="store_true"),
+        setting("--idp-authz-policy"), setting("--idp-authz-policy-file"),
+        setting("--idp-issuer", required=not bool(os.environ.get('MNEMOSYNE_IDP_ISSUER'))),
+        setting("--idp-audience", required=not bool(os.environ.get('MNEMOSYNE_IDP_AUDIENCE'))),
+        setting("--idp-tenant-claim", default="tenant_id"), setting("--idp-user-claim", default="sub"),
+        setting("--idp-role-claim", default="mnemosyne_role"),
+        setting("--idp-trust-claim", default="mnemosyne_source_trust_tier"),
+        setting("--idp-session-id-claim", default="jti"),
+        option("--idp-algorithm", action="append", default=None),
+        setting("--idp-leeway-seconds", type=int, default=60),
+        setting("--idp-timeout", type=float, default=10.0),
+        setting("--idp-jwks-max-bytes", type=int, default=str(1024 * 1024)),
+        setting("--idp-jwks-cache-ttl-seconds", type=int, default=300),
+        setting("--idp-disable-refresh-on-unknown-kid", action="store_true"),
+        option("--idp-expected-kid-sha256", action="append",
+            default=os.environ.get('MNEMOSYNE_IDP_EXPECTED_KID_SHA256', '').split(',')),
+        setting("--idp-allowed-internal-hosts", default=""),
+    )
+
+    register("postgres-role-check", cmd_postgres_role_check,
         # Dedicated app-role DSN env (symmetric with --consolidator-dsn /
         # MNEMOSYNE_POSTGRES_CONSOLIDATOR_DSN) so the role-separation probe does not
         # collide with the runtime's MNEMOSYNE_POSTGRES_DSN. A unified deployment-soak
         # runs its runtime/write checks with MNEMOSYNE_POSTGRES_DSN set to the
         # consolidator DSN; this check still proves the app role's least-privilege
         # posture via its own app DSN. Falls back to MNEMOSYNE_POSTGRES_DSN.
-        default=os.environ.get("MNEMOSYNE_POSTGRES_APP_DSN")
-        or os.environ.get("MNEMOSYNE_POSTGRES_DSN"),
+        option("--app-dsn",
+            default=os.environ.get('MNEMOSYNE_POSTGRES_APP_DSN') or os.environ.get('MNEMOSYNE_POSTGRES_DSN')),
+        setting("--consolidator-dsn", env="MNEMOSYNE_POSTGRES_CONSOLIDATOR_DSN"),
+        setting("--expected-app-group", env="MNEMOSYNE_POSTGRES_APP_GROUP", default="mnemosyne_app"),
+        setting("--expected-consolidator-group", env="MNEMOSYNE_POSTGRES_CONSOLIDATOR_GROUP",
+            default="mnemosyne_consolidator"),
+        setting("--readonly-group", env="MNEMOSYNE_POSTGRES_READONLY_GROUP", default="mnemosyne_readonly"),
+        option("--audit-table", default="audit_log"),
+        setting("--app-fk-cascade-delete-tables", env="MNEMOSYNE_POSTGRES_APP_FK_CASCADE_DELETE_TABLES",
+            help="Comma-separated public tables the app role is permitted to hold DELETE on for documented derived-record deletion and ON DELETE CASCADE targets (assertions/branches/entities -> these tables) executed as the table owner (mnemosyne_app), plus the runtime_jobs operational queue. See infra/postgres/roles.sql and sql/schema.sql. DELETE on any other table, and all TRUNCATE, remain forbidden.",
+            default="justifications,contradictions,mental_models,documents,entity_aliases,runtime_jobs,evidence_segment_vectors"),
+        setting("--zero-delete-tables", env="MNEMOSYNE_POSTGRES_ZERO_DELETE_TABLES",
+            help="Comma-separated public tables enforcing Zero-DELETE where DELETE is revoked from all roles including consolidator. See infra/postgres/roles.sql.",
+            default="observations,knowledge_pages"),
+        setting("--connect-timeout", env="MNEMOSYNE_POSTGRES_CONNECT_TIMEOUT", type=int, default=10),
+        setting("--allow-localhost", env="MNEMOSYNE_POSTGRES_ROLE_CHECK_ALLOW_LOCALHOST", action="store_true"),
+        setting("--expected-fingerprint", env="MNEMOSYNE_POSTGRES_ROLE_CHECK_EXPECTED_FINGERPRINT"),
     )
-    postgres_role_check.add_argument(
-        "--consolidator-dsn",
-        default=os.environ.get("MNEMOSYNE_POSTGRES_CONSOLIDATOR_DSN"),
-    )
-    postgres_role_check.add_argument(
-        "--expected-app-group",
-        default=os.environ.get("MNEMOSYNE_POSTGRES_APP_GROUP", "mnemosyne_app"),
-    )
-    postgres_role_check.add_argument(
-        "--expected-consolidator-group",
-        default=os.environ.get("MNEMOSYNE_POSTGRES_CONSOLIDATOR_GROUP", "mnemosyne_consolidator"),
-    )
-    postgres_role_check.add_argument(
-        "--readonly-group",
-        default=os.environ.get("MNEMOSYNE_POSTGRES_READONLY_GROUP", "mnemosyne_readonly"),
-    )
-    postgres_role_check.add_argument("--audit-table", default="audit_log")
-    postgres_role_check.add_argument(
-        "--app-fk-cascade-delete-tables",
-        default=os.environ.get(
-            "MNEMOSYNE_POSTGRES_APP_FK_CASCADE_DELETE_TABLES",
-            "justifications,contradictions,mental_models,documents,entity_aliases,runtime_jobs,"
-            "evidence_segment_vectors",
-        ),
-        help=(
-            "Comma-separated public tables the app role is permitted to hold DELETE on "
-            "for documented derived-record deletion and ON DELETE CASCADE targets "
-            "(assertions/branches/entities -> these tables) executed as the table owner (mnemosyne_app), "
-            "plus the runtime_jobs operational queue. See infra/postgres/roles.sql and "
-            "sql/schema.sql. DELETE on any other table, and all TRUNCATE, remain forbidden."
-        ),
-    )
-    postgres_role_check.add_argument(
-        "--zero-delete-tables",
-        default=os.environ.get(
-            "MNEMOSYNE_POSTGRES_ZERO_DELETE_TABLES",
-            "observations,knowledge_pages",
-        ),
-        help=(
-            "Comma-separated public tables enforcing Zero-DELETE where DELETE is revoked "
-            "from all roles including consolidator. See infra/postgres/roles.sql."
-        ),
-    )
-    postgres_role_check.add_argument(
-        "--connect-timeout",
-        type=int,
-        default=int(os.environ.get("MNEMOSYNE_POSTGRES_CONNECT_TIMEOUT", "10")),
-    )
-    postgres_role_check.add_argument(
-        "--allow-localhost",
-        action="store_true",
-        default=env_flag("MNEMOSYNE_POSTGRES_ROLE_CHECK_ALLOW_LOCALHOST", default=False),
-    )
-    postgres_role_check.add_argument(
-        "--expected-fingerprint",
-        default=os.environ.get("MNEMOSYNE_POSTGRES_ROLE_CHECK_EXPECTED_FINGERPRINT"),
-    )
-    postgres_role_check.set_defaults(func=cmd_postgres_role_check)
 
-    idp_authz_policy_check = sub.add_parser("idp-authz-policy-check")
-    idp_authz_policy_check.add_argument("--idp-authz-policy", default=os.environ.get("MNEMOSYNE_IDP_AUTHZ_POLICY"))
-    idp_authz_policy_check.add_argument(
-        "--idp-authz-policy-file",
-        default=os.environ.get("MNEMOSYNE_IDP_AUTHZ_POLICY_FILE"),
+    register("idp-authz-policy-check", cmd_idp_authz_policy_check,
+        setting("--idp-authz-policy"), setting("--idp-authz-policy-file"),
     )
-    idp_authz_policy_check.set_defaults(func=cmd_idp_authz_policy_check)
 
-    idp_authz_policy_rollout_check = sub.add_parser("idp-authz-policy-rollout-check")
-    idp_authz_policy_rollout_check.add_argument(
-        "--current-idp-authz-policy",
-        default=os.environ.get("MNEMOSYNE_CURRENT_IDP_AUTHZ_POLICY"),
+    register("idp-authz-policy-rollout-check", cmd_idp_authz_policy_rollout_check,
+        setting("--current-idp-authz-policy"), setting("--current-idp-authz-policy-file"),
+        setting("--candidate-idp-authz-policy"), setting("--candidate-idp-authz-policy-file"),
+        setting("--expected-current-fingerprint", env="MNEMOSYNE_EXPECTED_CURRENT_IDP_AUTHZ_POLICY_FINGERPRINT"),
+        setting("--expected-candidate-fingerprint", env="MNEMOSYNE_EXPECTED_CANDIDATE_IDP_AUTHZ_POLICY_FINGERPRINT"),
+        setting("--simulation-file", env="MNEMOSYNE_IDP_AUTHZ_POLICY_SIMULATION_FILE",
+            help="JSON array of tenant/user/payload claim simulations for current-vs-candidate rollout checks"),
+        setting("--allow-simulation-changes", env="MNEMOSYNE_IDP_AUTHZ_POLICY_ALLOW_SIMULATION_CHANGES",
+            action="store_true"),
     )
-    idp_authz_policy_rollout_check.add_argument(
-        "--current-idp-authz-policy-file",
-        default=os.environ.get("MNEMOSYNE_CURRENT_IDP_AUTHZ_POLICY_FILE"),
+
+    register("capture", cmd_capture,
+        tenant, user,
+        option("--actor", default="user", choices=["user", "assistant", "tool", "system", "external"]),
+        required("--source-type"), option("--source-identity"), option("--session-id"),
+        option("--turn-index", type=int), required("--content"), main_branch,
+        option("--trust-tier", type=int, default=0),
+        option("--metadata", help="JSON object stored as the evidence metadata"),
+        option("--mirror-turn", action="store_true", default=False, help="Mirror captured turn to working memory"),
+        option("--mentioned-at", help="ISO 8601 time with offset when backfilled content was originally said"),
+        option("--fresh-user-statement", action="store_true", default=False,
+            help="The user is saying this now: words they erased before get a new memory instead of being blocked as a replay (actor user, trust tier 0 or 1, no --mentioned-at)"),
     )
-    idp_authz_policy_rollout_check.add_argument(
-        "--candidate-idp-authz-policy",
-        default=os.environ.get("MNEMOSYNE_CANDIDATE_IDP_AUTHZ_POLICY"),
+
+    register("working-seed", cmd_working_seed,
+        *working_scope, required("--kind"), required("--content"),
+        option("--evidence-cid", action="append", required=True),
+        option("--ttl-seconds", type=int, required=True), required("--created-at"),
+        option("--item-id"), agent_role, option("--source-trust-tier", type=int, required=True),
     )
-    idp_authz_policy_rollout_check.add_argument(
-        "--candidate-idp-authz-policy-file",
-        default=os.environ.get("MNEMOSYNE_CANDIDATE_IDP_AUTHZ_POLICY_FILE"),
+
+    register("working-replace", cmd_working_replace,
+        *working_scope, required("--kind"), required("--content"),
+        option("--evidence-cid", action="append", required=True),
+        option("--ttl-seconds", type=int, required=True), required("--created-at"),
+        option("--supersedes-item-id"), agent_role,
+        option("--source-trust-tier", type=int, required=True), option("--item-id"),
+        option("--salience", type=float, default=0.5), option("--metadata"),
     )
-    idp_authz_policy_rollout_check.add_argument(
-        "--expected-current-fingerprint",
-        default=os.environ.get("MNEMOSYNE_EXPECTED_CURRENT_IDP_AUTHZ_POLICY_FINGERPRINT"),
+
+    register("working-consolidate", cmd_working_consolidate,
+        *working_scope,
+        option("--item-id", action="append", default=[],
+            help="Specific working item IDs to consolidate; omit for all eligible items"),
+        option("--as-of"),
+        option("--role", choices=["agent", "consolidator", "operator"], default="agent"),
+        option("--source-trust-tier", type=int, default=0),
     )
-    idp_authz_policy_rollout_check.add_argument(
-        "--expected-candidate-fingerprint",
-        default=os.environ.get("MNEMOSYNE_EXPECTED_CANDIDATE_IDP_AUTHZ_POLICY_FINGERPRINT"),
+
+    register("working-query", cmd_working_query,
+        *working_scope, required("--as-of"),
+        option("--limit", type=int, help="Return at most this many items"),
+        option("--kind", action="append", default=[], help="Only items of this kind; repeat for several"),
     )
-    idp_authz_policy_rollout_check.add_argument(
-        "--simulation-file",
-        default=os.environ.get("MNEMOSYNE_IDP_AUTHZ_POLICY_SIMULATION_FILE"),
-        help="JSON array of tenant/user/payload claim simulations for current-vs-candidate rollout checks",
+
+    register("working-promote", cmd_working_promote,
+        *working_scope, required("--item-id"), required("--as-of"),
+        option("--regression-case", action="append", required=True),
+        option("--role", choices=["consolidator", "operator"], required=True),
+        option("--source-trust-tier", type=int, required=True),
     )
-    idp_authz_policy_rollout_check.add_argument(
-        "--allow-simulation-changes",
-        action="store_true",
-        default=env_flag("MNEMOSYNE_IDP_AUTHZ_POLICY_ALLOW_SIMULATION_CHANGES", default=False),
+
+    register("working-expire", cmd_working_expire,
+        *working_scope, required("--expired-at"),
+        option("--role", choices=["consolidator", "operator"], required=True),
+        option("--source-trust-tier", type=int, required=True),
+        option("--consolidate", action="store_true", default=False, help="Consolidate eligible items before expiry"),
     )
-    idp_authz_policy_rollout_check.set_defaults(func=cmd_idp_authz_policy_rollout_check)
 
-    capture = sub.add_parser("capture")
-    capture.add_argument("--tenant", required=True)
-    capture.add_argument("--user", required=True)
-    capture.add_argument("--actor", default="user", choices=["user", "assistant", "tool", "system", "external"])
-    capture.add_argument("--source-type", required=True)
-    capture.add_argument("--source-identity")
-    capture.add_argument("--session-id")
-    capture.add_argument("--turn-index", type=int)
-    capture.add_argument("--content", required=True)
-    capture.add_argument("--branch", default="main")
-    capture.add_argument("--trust-tier", type=int, default=0)
-    capture.add_argument("--metadata", help="JSON object stored as the evidence metadata")
-    capture.add_argument("--mirror-turn", action="store_true", default=False, help="Mirror captured turn to working memory")
-    capture.add_argument("--mentioned-at", help="ISO 8601 time with offset when backfilled content was originally said")
-    capture.add_argument("--fresh-user-statement", action="store_true", default=False,
-                         help="The user is saying this now: words they erased before get a new memory instead of "
-                              "being blocked as a replay (actor user, trust tier 0 or 1, no --mentioned-at)")
-    capture.set_defaults(func=cmd_capture)
-
-    def add_working_scope(command: argparse.ArgumentParser) -> None:
-        command.add_argument("--tenant", required=True)
-        command.add_argument("--session-id", required=True)
-        command.add_argument("--user", required=True)
-        command.add_argument("--agent-id", required=True)
-        command.add_argument("--task-id", required=True)
-        command.add_argument("--branch", required=True)
-
-    working_seed = sub.add_parser("working-seed")
-    add_working_scope(working_seed)
-    working_seed.add_argument("--kind", required=True)
-    working_seed.add_argument("--content", required=True)
-    working_seed.add_argument("--evidence-cid", action="append", required=True)
-    working_seed.add_argument("--ttl-seconds", type=int, required=True)
-    working_seed.add_argument("--created-at", required=True)
-    working_seed.add_argument("--item-id")
-    working_seed.add_argument("--role", choices=["reader", "agent", "consolidator", "operator"], default="agent")
-    working_seed.add_argument("--source-trust-tier", type=int, required=True)
-    working_seed.set_defaults(func=cmd_working_seed)
-
-    working_replace = sub.add_parser("working-replace")
-    add_working_scope(working_replace)
-    working_replace.add_argument("--kind", required=True)
-    working_replace.add_argument("--content", required=True)
-    working_replace.add_argument("--evidence-cid", action="append", required=True)
-    working_replace.add_argument("--ttl-seconds", type=int, required=True)
-    working_replace.add_argument("--created-at", required=True)
-    working_replace.add_argument("--supersedes-item-id")
-    working_replace.add_argument("--role", choices=["reader", "agent", "consolidator", "operator"], default="agent")
-    working_replace.add_argument("--source-trust-tier", type=int, required=True)
-    working_replace.add_argument("--item-id")
-    working_replace.add_argument("--salience", type=float, default=0.5)
-    working_replace.add_argument("--metadata")
-    working_replace.set_defaults(func=cmd_working_replace)
-
-    working_consolidate = sub.add_parser("working-consolidate")
-    add_working_scope(working_consolidate)
-    working_consolidate.add_argument("--item-id", action="append", default=[], help="Specific working item IDs to consolidate; omit for all eligible items")
-    working_consolidate.add_argument("--as-of")
-    working_consolidate.add_argument("--role", choices=["agent", "consolidator", "operator"], default="agent")
-    working_consolidate.add_argument("--source-trust-tier", type=int, default=0)
-    working_consolidate.set_defaults(func=cmd_working_consolidate)
-
-    working_query = sub.add_parser("working-query")
-    add_working_scope(working_query)
-    working_query.add_argument("--as-of", required=True)
-    working_query.add_argument("--limit", type=int, help="Return at most this many items")
-    working_query.add_argument("--kind", action="append", default=[], help="Only items of this kind; repeat for several")
-    working_query.set_defaults(func=cmd_working_query)
-
-    working_promote = sub.add_parser("working-promote")
-    add_working_scope(working_promote)
-    working_promote.add_argument("--item-id", required=True)
-    working_promote.add_argument("--as-of", required=True)
-    working_promote.add_argument("--regression-case", action="append", required=True)
-    working_promote.add_argument("--role", choices=["consolidator", "operator"], required=True)
-    working_promote.add_argument("--source-trust-tier", type=int, required=True)
-    working_promote.set_defaults(func=cmd_working_promote)
-
-    working_expire = sub.add_parser("working-expire")
-    add_working_scope(working_expire)
-    working_expire.add_argument("--expired-at", required=True)
-    working_expire.add_argument("--role", choices=["consolidator", "operator"], required=True)
-    working_expire.add_argument("--source-trust-tier", type=int, required=True)
-    working_expire.add_argument("--consolidate", action="store_true", default=False, help="Consolidate eligible items before expiry")
-    working_expire.set_defaults(func=cmd_working_expire)
-
-    capture_batch = sub.add_parser("capture-batch")
-    capture_batch.add_argument("--input-jsonl", type=Path, required=True)
-    capture_batch.add_argument("--max-records", type=int, default=100_000)
-    capture_batch.add_argument(
-        "--consolidate",
-        action="store_true",
-        help="Consolidate every captured CID before atomically publishing the store",
+    register("capture-batch", cmd_capture_batch,
+        option("--input-jsonl", type=Path, required=True),
+        option("--max-records", type=int, default=100000),
+        option("--consolidate", action="store_true",
+            help="Consolidate every captured CID before atomically publishing the store"),
+        option("--consolidation-rejections", choices=('refuse', 'report'), default="refuse",
+            help="refuse (default): publish nothing when the promotion gate rejects any candidate. report: publish the captured evidence and every promoted fact, and list the gate-rejected candidates (their trial branches are discarded as always)"),
+        option("--consolidation-gate-batch", type=int, default=64, metavar="N",
+            help="promotion-gate candidates per gate run (default 64). The gate runs once per group of up to N candidates on one canary branch; a failing group is split in half until single candidates take the per-candidate gate, so every merge follows a passing run and every rejection is per candidate. 1 checks every candidate on its own canary, which copies the tenant once per candidate and is quadratic in a big batch"),
     )
-    capture_batch.add_argument(
-        "--consolidation-rejections",
-        choices=("refuse", "report"),
-        default="refuse",
-        help=(
-            "refuse (default): publish nothing when the promotion gate rejects any candidate. "
-            "report: publish the captured evidence and every promoted fact, and list the "
-            "gate-rejected candidates (their trial branches are discarded as always)"
-        ),
+
+    register("index-passages", cmd_index_passages,
+        tenant, main_branch, option("--workers", type=int, default=8),
+        option("--user", help="also index this person's owner-scoped passages"),
+        help="index a tenant's readable passages for --retrieval-mode passages",
     )
-    capture_batch.add_argument(
-        "--consolidation-gate-batch",
-        type=int,
-        default=64,
-        metavar="N",
-        help=(
-            "promotion-gate candidates per gate run (default 64). The gate runs once per group "
-            "of up to N candidates on one canary branch; a failing group is split in half until "
-            "single candidates take the per-candidate gate, so every merge follows a passing run "
-            "and every rejection is per candidate. 1 checks every candidate on its own canary, "
-            "which copies the tenant once per candidate and is quadratic in a big batch"
-        ),
+
+    register("eval-query-batch", cmd_eval_query_batch,
+        option("--input-jsonl", type=Path, required=True),
+        option("--max-records", type=int, default=10000),
+        option("--retrieval-token-budget", type=int, help="read-only evaluation token budget (1..262144)"),
+        option("--retrieval-top-k", type=int, help="read-only evaluation result limit (1..100)"),
+        option("--retrieval-mode", choices=('passages',),
+            help="rank source passages by relevance without memory layout/recency"),
+        option("--compact", action="store_true",
+            help="omit passage text and repeated diagnostics from evaluation output"),
     )
-    capture_batch.set_defaults(func=cmd_capture_batch)
 
-    index_passages = sub.add_parser(
-        "index-passages", help="index a tenant's readable passages for --retrieval-mode passages"
+    register("answer", cmd_answer, required("--question"), required("--context-json"))
+
+    register("eval-answer-batch", cmd_eval_answer_batch,
+        option("--input-jsonl", type=Path, required=True),
+        option("--max-records", type=int, default=10000),
+        option("--include-derivation", action="store_true",
+            help="include versioned quotation/synthesis provenance in each claim"),
     )
-    index_passages.add_argument("--tenant", required=True)
-    index_passages.add_argument("--branch", default="main")
-    index_passages.add_argument("--workers", type=int, default=8)
-    index_passages.add_argument("--user", help="also index this person's owner-scoped passages")
-    index_passages.set_defaults(func=cmd_index_passages)
 
-    eval_query_batch = sub.add_parser("eval-query-batch")
-    eval_query_batch.add_argument("--input-jsonl", type=Path, required=True)
-    eval_query_batch.add_argument("--max-records", type=int, default=10_000)
-    eval_query_batch.add_argument("--retrieval-token-budget", type=int,
-                                  help="read-only evaluation token budget (1..262144)")
-    eval_query_batch.add_argument("--retrieval-top-k", type=int,
-                                  help="read-only evaluation result limit (1..100)")
-    eval_query_batch.add_argument("--retrieval-mode", choices=("passages",),
-                                  help="rank source passages by relevance without memory layout/recency")
-    eval_query_batch.add_argument("--compact", action="store_true",
-                                  help="omit passage text and repeated diagnostics from evaluation output")
-    eval_query_batch.set_defaults(func=cmd_eval_query_batch)
-
-    answer = sub.add_parser("answer")
-    answer.add_argument("--question", required=True)
-    answer.add_argument("--context-json", required=True)
-    answer.set_defaults(func=cmd_answer)
-
-    eval_answer_batch = sub.add_parser("eval-answer-batch")
-    eval_answer_batch.add_argument("--input-jsonl", type=Path, required=True)
-    eval_answer_batch.add_argument("--max-records", type=int, default=10_000)
-    eval_answer_batch.add_argument("--include-derivation", action="store_true",
-                                   help="include versioned quotation/synthesis provenance in each claim")
-    eval_answer_batch.set_defaults(func=cmd_eval_answer_batch)
-
-    ingest = sub.add_parser("ingest")
-    ingest.add_argument("--tenant", required=True)
-    ingest.add_argument("--user", required=True)
-    ingest.add_argument("--actor", default="user", choices=["user", "assistant", "tool", "system", "external"])
-    ingest.add_argument("--source-type", required=True)
-    ingest.add_argument("--source-identity")
-    ingest.add_argument("--content")
-    ingest.add_argument("--file")
-    ingest.add_argument("--modality", default="text", choices=["text", "image", "audio", "video", "binary", "multimodal"])
-    ingest.add_argument("--media-type", default="text/plain")
-    ingest.add_argument("--metadata", default="{}")
-    ingest.add_argument("--signed-provenance")
-    ingest.add_argument("--signed-provenance-file")
-    ingest.add_argument("--branch", default="main")
-    ingest.add_argument("--trust-tier", type=int)
-    ingest.add_argument("--capability-tag", action="append", default=[])
-    ingest.add_argument("--sensitivity", type=int, default=0)
-    ingest.add_argument("--mentioned-at", help="ISO 8601 time with offset when backfilled content was originally written")
-    ingest.add_argument("--no-enqueue-consolidation", action="store_true")
-    ingest.add_argument("--run-consolidation-once", action="store_true")
-    ingest.set_defaults(func=cmd_ingest)
-
-    assertion = sub.add_parser("assert", aliases=[MCP_TOOL_COMMAND_ALIASES["assert"]])
-    assertion.add_argument("--tenant", required=True)
-    assertion.add_argument("--user")
-    assertion.add_argument("--subject", required=True)
-    assertion.add_argument("--predicate", required=True)
-    assertion.add_argument("--object", required=True)
-    assertion.add_argument("--evidence-cid", action="append", default=[])
-    assertion.add_argument("--branch", default="main")
-    assertion.add_argument("--confidence", type=float, default=0.7)
-    assertion.add_argument("--trust-tier", type=int, default=0)
-    assertion.add_argument("--role", default="agent", choices=["reader", "agent", "consolidator", "operator"])
-    assertion.add_argument("--source-trust-tier", type=int)
-    assertion.add_argument("--valid-from")
-    assertion.set_defaults(func=cmd_assert)
-
-    source_sync = sub.add_parser("source-sync")
-    source_sync.add_argument("--tenant", required=True)
-    source_sync.add_argument("--user", required=True)
-    source_sync.add_argument("--root", required=True)
-    source_sync.add_argument("--branch", default="main")
-    source_sync.add_argument("--apply", action="store_true")
-    source_sync.add_argument("--allow-dirty", action="store_true")
-    source_sync.add_argument("--role", default="operator", choices=["reader", "agent", "consolidator", "operator"])
-    source_sync.add_argument("--source-trust-tier", type=int, default=0)
-    source_sync.set_defaults(func=cmd_source_sync)
-
-    source_export = sub.add_parser(
-        "source-export", help="Write current facts as editable Markdown that source-sync applies back"
+    register("ingest", cmd_ingest,
+        tenant, user,
+        option("--actor", default="user", choices=["user", "assistant", "tool", "system", "external"]),
+        required("--source-type"), option("--source-identity"), option("--content"),
+        option("--file"),
+        option("--modality", default="text", choices=["text", "image", "audio", "video", "binary", "multimodal"]),
+        option("--media-type", default="text/plain"), option("--metadata", default="{}"),
+        option("--signed-provenance"), option("--signed-provenance-file"),
+        main_branch, option("--trust-tier", type=int),
+        option("--capability-tag", action="append", default=[]),
+        option("--sensitivity", type=int, default=0),
+        option("--mentioned-at", help="ISO 8601 time with offset when backfilled content was originally written"),
+        option("--no-enqueue-consolidation", action="store_true"),
+        option("--run-consolidation-once", action="store_true"),
     )
-    source_export.add_argument("--tenant", required=True)
-    source_export.add_argument("--root", required=True)
-    source_export.add_argument("--branch", default="main")
-    _add_read_context_args(source_export)
-    source_export.set_defaults(func=cmd_source_export)
 
-    relation = sub.add_parser("relation")
-    relation.add_argument("--tenant", required=True)
-    relation.add_argument("--source", required=True)
-    relation.add_argument("--predicate", required=True)
-    relation.add_argument("--target", required=True)
-    relation.add_argument("--evidence-cid", action="append", default=[])
-    relation.add_argument("--branch", default="main")
-    relation.add_argument("--confidence", type=float, default=0.7)
-    relation.add_argument("--role", default="agent", choices=["reader", "agent", "consolidator", "operator"])
-    relation.add_argument("--source-trust-tier", type=int, default=3)
-    relation.set_defaults(func=cmd_relation)
-
-    preference = sub.add_parser("preference")
-    preference.add_argument("--tenant", required=True)
-    preference.add_argument("--user", required=True)
-    preference.add_argument("--category", required=True, choices=["format", "tone", "workflow", "tooling", "domain", "constraint"])
-    preference.add_argument("--statement", required=True)
-    preference.add_argument("--explicit", action="store_true")
-    preference.add_argument("--confidence", type=float, default=0.7)
-    preference.add_argument("--evidence-cid", action="append", default=[])
-    preference.add_argument("--role", default="agent", choices=["reader", "agent", "consolidator", "operator"])
-    preference.add_argument("--source-trust-tier", type=int)
-    preference.add_argument("--access-policy", help="JSON object stored as the preference's access policy")
-    preference.set_defaults(func=cmd_preference)
-
-    reflect = sub.add_parser("reflect", help="Answer from authorized memory with grounded citations")
-    reflect.add_argument("--tenant", required=True)
-    reflect.add_argument("--question", required=True)
-    reflect.add_argument("--branch", default="main")
-    reflect.add_argument("--role", default="reader", choices=["reader", "agent", "consolidator", "operator"])
-    reflect.add_argument("--user")
-    reflect.add_argument("--source-trust-tier", type=int)
-    reflect.add_argument("--max-trust-tier", type=int)
-    reflect.add_argument("--max-sensitivity", type=int)
-    reflect.add_argument("--capability-tag", action="append", default=[])
-    reflect.add_argument("--purpose", action="append", default=[])
-    reflect.add_argument("--lawful-basis", action="append", default=[])
-    reflect.add_argument("--residency")
-    reflect.add_argument("--region")
-    reflect.add_argument("--break-glass", action="store_true")
-    reflect.add_argument("--as-of", help="Only use evidence visible at this timezone-aware ISO 8601 instant")
-    reflect.add_argument("--disposition", help="JSON object of reflect disposition traits")
-    reflect.add_argument("--mission", help="Advisory mission string for reflection prioritization")
-    reflect.add_argument(
-        "--hierarchy-first",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Prioritize hierarchical knowledge pages and observations before raw evidence",
+    register("assert", cmd_assert,
+        tenant, option("--user"), required("--subject"), required("--predicate"),
+        required("--object"), option("--evidence-cid", action="append", default=[]),
+        main_branch, option("--confidence", type=float, default=0.7),
+        option("--trust-tier", type=int, default=0), agent_role, source_trust,
+        option("--valid-from"), aliases=[MCP_TOOL_COMMAND_ALIASES['assert']],
     )
-    reflect.set_defaults(func=cmd_reflect)
 
-    entity_unmerge = sub.add_parser(
-        "entity-unmerge",
+    register("source-sync", cmd_source_sync,
+        tenant, user, required("--root"), main_branch, option("--apply", action="store_true"),
+        option("--allow-dirty", action="store_true"), operator_role,
+        option("--source-trust-tier", type=int, default=0),
+    )
+
+    register("source-export", cmd_source_export,
+        tenant, required("--root"), main_branch, *read_context,
+        help="Write current facts as editable Markdown that source-sync applies back",
+    )
+
+    register("relation", cmd_relation,
+        tenant, required("--source"), required("--predicate"), required("--target"),
+        option("--evidence-cid", action="append", default=[]), main_branch,
+        option("--confidence", type=float, default=0.7), agent_role,
+        option("--source-trust-tier", type=int, default=3),
+    )
+
+    register("preference", cmd_preference,
+        tenant, user,
+        option("--category", required=True, choices=["format", "tone", "workflow", "tooling", "domain", "constraint"]),
+        required("--statement"), option("--explicit", action="store_true"),
+        option("--confidence", type=float, default=0.7),
+        option("--evidence-cid", action="append", default=[]), agent_role,
+        source_trust,
+        option("--access-policy", help="JSON object stored as the preference's access policy"),
+    )
+
+    register("reflect", cmd_reflect,
+        tenant, required("--question"), main_branch, option("--role", default="reader", choices=roles),
+        option("--user"), source_trust, option("--max-trust-tier", type=int),
+        option("--max-sensitivity", type=int), option("--capability-tag", action="append", default=[]),
+        option("--purpose", action="append", default=[]),
+        option("--lawful-basis", action="append", default=[]), option("--residency"),
+        option("--region"), option("--break-glass", action="store_true"),
+        option("--as-of", help="Only use evidence visible at this timezone-aware ISO 8601 instant"),
+        option("--disposition", help="JSON object of reflect disposition traits"),
+        option("--mission", help="Advisory mission string for reflection prioritization"),
+        option("--hierarchy-first", action=argparse.BooleanOptionalAction, default=True,
+            help="Prioritize hierarchical knowledge pages and observations before raw evidence"),
+        help="Answer from authorized memory with grounded citations",
+    )
+
+    register("entity-unmerge", cmd_entity_unmerge,
+        tenant, required("--merged-entity-id"), option("--split-canonical-key"),
+        main_branch, operator_role, option("--source-trust-tier", type=int, default=1),
         help="Split a previously merged entity back into separate canonical identities",
     )
-    entity_unmerge.add_argument("--tenant", required=True)
-    entity_unmerge.add_argument("--merged-entity-id", required=True)
-    entity_unmerge.add_argument("--split-canonical-key")
-    entity_unmerge.add_argument("--branch", default="main")
-    entity_unmerge.add_argument(
-        "--role",
-        default="operator",
-        choices=["reader", "agent", "consolidator", "operator"],
+
+    family("mental-model", cmd_mental_model, "Manage private saved grounded answers",
+           _add_mental_model_args, {
+        "create": cmd_mental_model_create,
+        "get": cmd_mental_model_get,
+        "list": cmd_mental_model_list,
+        "refresh": cmd_mental_model_refresh,
+        "update": cmd_mental_model_update,
+        "schedule": cmd_mental_model_schedule,
+        "delete": cmd_mental_model_delete,
+        "history": cmd_mental_model_history,
+    })
+
+    if _requested is None or "mental-model-worker" in _requested:
+        mental_worker = sub.add_parser("mental-model-worker", help="Run opt-in scheduled mental-model freshness checks")
+        _add_mental_model_args(mental_worker, "worker")
+        mental_worker.set_defaults(func=cmd_mental_model_worker)
+
+    family("document", cmd_document, "Manage private document revisions",
+           _add_document_args, {
+        "create": cmd_document_create,
+        "replace": cmd_document_replace,
+        "append": cmd_document_append,
+        "get": cmd_document_get,
+        "reconcile-branch": cmd_document_reconcile_branch,
+    })
+
+    register("memory", cmd_memory,
+        option("memory_command", choices=["view", "create", "str_replace", "insert", "delete", "rename"]),
+        tenant, user, option("--path"), option("--view-range", type=int, nargs=2),
+        *(option(flag) for flag in ('--file-text', '--old-str', '--new-str', '--insert-text', '--old-path', '--new-path')),
+        option("--insert-line", type=int), main_branch, agent_role,
+        source_trust,
+        help="Claude memory tool commands over files under /memories",
     )
-    entity_unmerge.add_argument("--source-trust-tier", type=int, default=1)
-    entity_unmerge.set_defaults(func=cmd_entity_unmerge)
 
-    mental_model = sub.add_parser("mental-model", help="Manage private saved grounded answers")
-    mental_model.set_defaults(func=cmd_mental_model)
-    mental_sub = mental_model.add_subparsers(dest="mental_model_command", required=True)
-    for operation, handler in (
-        ("create", cmd_mental_model_create),
-        ("get", cmd_mental_model_get),
-        ("list", cmd_mental_model_list),
-        ("refresh", cmd_mental_model_refresh),
-        ("update", cmd_mental_model_update),
-        ("schedule", cmd_mental_model_schedule),
-        ("delete", cmd_mental_model_delete),
-        ("history", cmd_mental_model_history),
-    ):
-        command = mental_sub.add_parser(operation)
-        _add_mental_model_args(command, operation)
-        command.set_defaults(func=handler)
-        # Keep the canonical MCP-name route alongside the grouped CLI.
-        alias = sub.add_parser(f"mental-model-{operation}", help=argparse.SUPPRESS)
-        _add_mental_model_args(alias, operation)
-        alias.set_defaults(func=handler)
+    family("observation", cmd_observation, "Manage evolving observations",
+           _add_observation_args, {
+        "upsert": cmd_observation_upsert,
+        "get": cmd_observation_get,
+        "list": cmd_observation_list,
+        "reconcile": cmd_observation_reconcile,
+    })
 
-    mental_worker = sub.add_parser("mental-model-worker", help="Run opt-in scheduled mental-model freshness checks")
-    _add_mental_model_args(mental_worker, "worker")
-    mental_worker.set_defaults(func=cmd_mental_model_worker)
+    family("knowledge-page", cmd_knowledge_page, "Manage living knowledge pages",
+           _add_knowledge_page_args, {
+        "create": cmd_knowledge_page_create,
+        "update": cmd_knowledge_page_update,
+        "get": cmd_knowledge_page_get,
+        "list": cmd_knowledge_page_list,
+        "refresh": cmd_knowledge_page_refresh,
+        "render-markdown": cmd_knowledge_page_render_markdown,
+    })
 
-    document = sub.add_parser("document", help="Manage private document revisions")
-    document.set_defaults(func=cmd_document)
-    document_sub = document.add_subparsers(dest="document_command", required=True)
-    for operation, handler in (
-        ("create", cmd_document_create),
-        ("replace", cmd_document_replace),
-        ("append", cmd_document_append),
-        ("get", cmd_document_get),
-        ("reconcile-branch", cmd_document_reconcile_branch),
-    ):
-        command = document_sub.add_parser(operation)
-        _add_document_args(command, operation)
-        command.set_defaults(func=handler)
-        # Keep the canonical MCP-name route alongside the grouped CLI.
-        alias = sub.add_parser(f"document-{operation}", help=argparse.SUPPRESS)
-        _add_document_args(alias, operation)
-        alias.set_defaults(func=handler)
-
-    memory = sub.add_parser("memory", help="Claude memory tool commands over files under /memories")
-    memory.add_argument("memory_command", choices=["view", "create", "str_replace", "insert", "delete", "rename"])
-    memory.add_argument("--tenant", required=True)
-    memory.add_argument("--user", required=True)
-    memory.add_argument("--path")
-    memory.add_argument("--view-range", type=int, nargs=2)
-    for flag in ("--file-text", "--old-str", "--new-str", "--insert-text", "--old-path", "--new-path"):
-        memory.add_argument(flag)
-    memory.add_argument("--insert-line", type=int)
-    memory.add_argument("--branch", default="main")
-    memory.add_argument("--role", default="agent", choices=["reader", "agent", "consolidator", "operator"])
-    memory.add_argument("--source-trust-tier", type=int)
-    memory.set_defaults(func=cmd_memory)
-
-    observation = sub.add_parser("observation", help="Manage evolving observations")
-    observation.set_defaults(func=cmd_observation)
-    observation_sub = observation.add_subparsers(dest="observation_command", required=True)
-    for operation, handler in (
-        ("upsert", cmd_observation_upsert),
-        ("get", cmd_observation_get),
-        ("list", cmd_observation_list),
-        ("reconcile", cmd_observation_reconcile),
-    ):
-        command = observation_sub.add_parser(operation)
-        _add_observation_args(command, operation)
-        command.set_defaults(func=handler)
-        # Keep the canonical MCP-name route alongside the grouped CLI.
-        alias = sub.add_parser(f"observation-{operation}", help=argparse.SUPPRESS)
-        _add_observation_args(alias, operation)
-        alias.set_defaults(func=handler)
-
-    knowledge_page = sub.add_parser("knowledge-page", help="Manage living knowledge pages")
-    knowledge_page.set_defaults(func=cmd_knowledge_page)
-    kp_sub = knowledge_page.add_subparsers(dest="knowledge_page_command", required=True)
-    for operation, handler in (
-        ("create", cmd_knowledge_page_create),
-        ("update", cmd_knowledge_page_update),
-        ("get", cmd_knowledge_page_get),
-        ("list", cmd_knowledge_page_list),
-        ("refresh", cmd_knowledge_page_refresh),
-        ("render-markdown", cmd_knowledge_page_render_markdown),
-    ):
-        command = kp_sub.add_parser(operation)
-        _add_knowledge_page_args(command, operation)
-        command.set_defaults(func=handler)
-        # Keep the canonical MCP-name route alongside the grouped CLI.
-        alias = sub.add_parser(f"knowledge-page-{operation}", help=argparse.SUPPRESS)
-        _add_knowledge_page_args(alias, operation)
-        alias.set_defaults(func=handler)
-
-    search = sub.add_parser("search")
-    search.add_argument("--tenant", required=True)
-    search.add_argument("--query", required=True)
-    search.add_argument("--branch", default="main")
-    search.add_argument("--min-trust-tier", type=int)
-    search.add_argument("--max-trust-tier", type=int)
-    search.add_argument("--session-id", help="Also read this session's working memory; needs --session-token for it")
-    search.add_argument("--token-budget", type=int, help="Cap the returned context at this many tokens")
-    search.add_argument("--lean", action="store_true", help="Return the compact payload without diagnostics")
-    search.add_argument("--query-mode", help="Retrieval mode, for example passages")
-    search.add_argument("--evaluated-at", help="ISO 8601 instant the question is asked at")
-    search.add_argument(
-        "--query-timezone", type=_query_timezone_arg,
-        help="IANA timezone for relative dates, e.g. America/New_York (default: host local zone)",
+    register("search", cmd_search,
+        tenant, required("--query"), main_branch, option("--min-trust-tier", type=int),
+        option("--max-trust-tier", type=int),
+        option("--session-id", help="Also read this session's working memory; needs --session-token for it"),
+        option("--token-budget", type=int, help="Cap the returned context at this many tokens"),
+        option("--lean", action="store_true", help="Return the compact payload without diagnostics"),
+        option("--query-mode", help="Retrieval mode, for example passages"),
+        option("--evaluated-at", help="ISO 8601 instant the question is asked at"),
+        option("--query-timezone", type=_query_timezone_arg,
+            help="IANA timezone for relative dates, e.g. America/New_York (default: host local zone)"),
+        option("--multi-hop", action="store_true", help="Follow entity links one hop from the top match"),
+        *read_context,
     )
-    search.add_argument("--multi-hop", action="store_true", help="Follow entity links one hop from the top match")
-    _add_read_context_args(search)
-    search.set_defaults(func=cmd_search)
 
-    deep = sub.add_parser("deep-search")
-    deep.add_argument("--tenant", required=True)
-    deep.add_argument("--query", required=True)
-    deep.add_argument("--branch", default="main")
-    deep.add_argument("--session-id", help="Also read this session's working memory; needs --session-token for it")
-    deep.add_argument("--token-budget", type=int, help="Cap the returned context at this many tokens")
-    deep.add_argument("--lean", action="store_true", help="Return the compact payload without diagnostics")
-    deep.add_argument("--multi-hop", action="store_true", help="Follow entity links one hop from the top match")
-    deep.add_argument("--query-timezone", type=_query_timezone_arg, help="IANA timezone for relative dates in the query")
-    _add_read_context_args(deep)
-    deep.set_defaults(func=cmd_deep_search)
-
-    explain = sub.add_parser("explain")
-    explain.add_argument("--tenant", required=True)
-    explain.add_argument("--query", required=True)
-    explain.add_argument("--branch", default="main")
-    _add_read_context_args(explain)
-    explain.set_defaults(func=cmd_explain)
-
-    get = sub.add_parser("get")
-    get.add_argument("--tenant", required=True)
-    get.add_argument("--id", required=True)
-    get.add_argument("--branch")
-    _add_read_context_args(get)
-    get.set_defaults(func=cmd_get)
-
-    propose = sub.add_parser("propose")
-    propose.add_argument("--tenant", required=True)
-    propose.add_argument("--user", required=True)
-    propose.add_argument("--subject", required=True)
-    propose.add_argument("--predicate", required=True)
-    propose.add_argument("--object", required=True)
-    propose.add_argument("--evidence-cid", action="append", default=[])
-    propose.add_argument("--confidence", type=float, default=0.7)
-    propose.add_argument("--trust-tier", type=int, default=1)
-    propose.add_argument("--branch")
-    propose.add_argument("--role", default="agent", choices=["reader", "agent", "consolidator", "operator"])
-    propose.add_argument("--source-trust-tier", type=int)
-    propose.set_defaults(func=cmd_propose)
-
-    confirm = sub.add_parser("confirm")
-    confirm.add_argument("--id", required=True)
-    confirm.add_argument("--tenant")
-    confirm.add_argument("--branch")
-    confirm.add_argument("--into", default="main")
-    confirm.add_argument("--role", choices=["reader", "agent", "consolidator", "operator"])
-    confirm.add_argument("--source-trust-tier", type=int)
-    confirm.set_defaults(func=cmd_confirm)
-
-    supersede = sub.add_parser("supersede")
-    supersede.add_argument("--tenant", required=True)
-    supersede.add_argument("--user", required=True)
-    supersede.add_argument("--id", required=True)
-    supersede.add_argument("--new", help="JSON object containing object_value/object and optional assertion fields")
-    supersede.add_argument("--branch", default="main")
-    supersede.add_argument("--confidence", type=float, default=0.95)
-    supersede.add_argument("--role", default="agent", choices=["reader", "agent", "consolidator", "operator"])
-    supersede.add_argument("--source-trust-tier", type=int, default=0)
-    supersede.add_argument("--valid-from")
-    supersede.add_argument("--content", help="Corrected text replacing a memory source (evidence cid) instead of --new")
-    supersede.add_argument("--actor", help="Actor of the replacement source; defaults to the replaced source's actor")
-    supersede.set_defaults(func=cmd_supersede)
-
-    correct = sub.add_parser("correct")
-    correct.add_argument("--tenant", required=True)
-    correct.add_argument("--user", required=True)
-    correct.add_argument("--subject", required=True)
-    correct.add_argument("--predicate", required=True)
-    correct.add_argument("--object", required=True)
-    correct.add_argument("--correction", required=True)
-    correct.add_argument("--branch", default="main")
-    correct.add_argument("--confidence", type=float, default=0.95)
-    correct.add_argument("--role", default="agent", choices=["reader", "agent", "consolidator", "operator"])
-    correct.add_argument("--source-trust-tier", type=int, default=0)
-    correct.set_defaults(func=cmd_correct)
-
-    forget = sub.add_parser("forget")
-    forget.add_argument("--tenant", required=True)
-    forget.add_argument("--cid", required=True)
-    forget.add_argument("--user", help="Owner of the hit id to resolve: preferences are visible only to their owner")
-    forget.add_argument("--branch", default="main")
-    forget.add_argument("--requested-by", default="user")
-    forget.add_argument("--role", default="operator", choices=["reader", "agent", "consolidator", "operator"])
-    forget.add_argument("--source-trust-tier", type=int, default=0)
-    forget.add_argument("--erasure-mode", default="tombstone_recompute", choices=["tombstone_recompute", "hard_delete_legal"])
-    forget.add_argument(
-        "--all-branches",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Erase from every branch holding the cid (default); --no-all-branches erases on --branch only",
+    register("deep-search", cmd_deep_search,
+        tenant, required("--query"), main_branch,
+        option("--session-id", help="Also read this session's working memory; needs --session-token for it"),
+        option("--token-budget", type=int, help="Cap the returned context at this many tokens"),
+        option("--lean", action="store_true", help="Return the compact payload without diagnostics"),
+        option("--multi-hop", action="store_true", help="Follow entity links one hop from the top match"),
+        option("--query-timezone", type=_query_timezone_arg, help="IANA timezone for relative dates in the query"),
+        *read_context,
     )
-    forget.set_defaults(func=cmd_forget)
 
-    forget_matching = sub.add_parser(
-        "forget-matching", help="Preview, then erase, every source stating a phrase (pass the preview's --confirm-token)"
+    register("explain", cmd_explain, tenant, required("--query"), main_branch, *read_context)
+
+    register("get", cmd_get, tenant, required("--id"), option("--branch"), *read_context)
+
+    register("propose", cmd_propose,
+        tenant, user, required("--subject"), required("--predicate"),
+        required("--object"), option("--evidence-cid", action="append", default=[]),
+        option("--confidence", type=float, default=0.7), option("--trust-tier", type=int, default=1),
+        option("--branch"), agent_role, source_trust,
     )
-    forget_matching.add_argument("--tenant", required=True)
-    forget_matching.add_argument("--query", required=True)
-    forget_matching.add_argument("--confirm-token", help="Token from the dry run; without it nothing is erased")
-    forget_matching.add_argument("--user")
-    forget_matching.add_argument("--branch", default="main")
-    forget_matching.add_argument("--requested-by", default="user")
-    forget_matching.add_argument("--role", default="operator", choices=["reader", "agent", "consolidator", "operator"])
-    forget_matching.add_argument("--source-trust-tier", type=int, default=0)
-    forget_matching.add_argument("--erasure-mode", default="tombstone_recompute", choices=["tombstone_recompute", "hard_delete_legal"])
-    forget_matching.set_defaults(func=cmd_forget_matching)
 
-    backup = sub.add_parser("backup", help="Copy the whole local or SQLite store, consistently, while clients keep running")
-    backup.add_argument("--to", type=Path, help="New backup directory (default: beside the store, in backups/<UTC stamp>)")
-    backup.set_defaults(func=cmd_backup)
+    register("confirm", cmd_confirm,
+        required("--id"), option("--tenant"), option("--branch"), option("--into", default="main"),
+        role, source_trust,
+    )
 
-    restore = sub.add_parser("restore", help="Replace the store with a backup, re-applying erasures made since")
-    restore.add_argument("backup", type=Path, help="Backup directory from 'mneme backup'")
-    restore.add_argument("--skip-erasure-replay", action="store_true",
-                         help="Restore even when the current store is unreadable, so later erasures cannot be re-applied")
-    restore.set_defaults(func=cmd_restore)
+    register("supersede", cmd_supersede,
+        tenant, user, required("--id"),
+        option("--new", help="JSON object containing object_value/object and optional assertion fields"),
+        main_branch, option("--confidence", type=float, default=0.95),
+        agent_role, option("--source-trust-tier", type=int, default=0),
+        option("--valid-from"),
+        option("--content", help="Corrected text replacing a memory source (evidence cid) instead of --new"),
+        option("--actor", help="Actor of the replacement source; defaults to the replaced source's actor"),
+    )
 
-    store = sub.add_parser("store", help="'store migrate': copy every row of a store into a new, empty store on "
-                                         "another backend (a dry run unless --apply)")
-    store.add_argument("store_command", choices=["migrate"])
-    store.add_argument("--from", dest="source", required=True,
-                       help="Source store: local:PATH, sqlite:DIR or a postgresql:// DSN (a bare *.json path is Local)")
-    store.add_argument("--to", dest="target", required=True, help="New, empty target store, same forms")
-    store.add_argument("--apply", action="store_true", help="Write the target; without it, only report the plan")
-    store.set_defaults(func=cmd_store_migrate)
+    register("correct", cmd_correct,
+        tenant, user, required("--subject"), required("--predicate"),
+        required("--object"), required("--correction"), main_branch,
+        option("--confidence", type=float, default=0.95), agent_role,
+        option("--source-trust-tier", type=int, default=0),
+    )
 
-    export = sub.add_parser("export")
-    export.add_argument("--tenant", required=True)
-    _add_read_context_args(export)
-    export.set_defaults(func=cmd_export)
+    register("forget", cmd_forget,
+        tenant, required("--cid"),
+        option("--user", help="Owner of the hit id to resolve: preferences are visible only to their owner"),
+        main_branch, option("--requested-by", default="user"), operator_role,
+        option("--source-trust-tier", type=int, default=0),
+        option("--erasure-mode", default="tombstone_recompute", choices=["tombstone_recompute", "hard_delete_legal"]),
+        option("--all-branches", action=argparse.BooleanOptionalAction, default=True,
+            help="Erase from every branch holding the cid (default); --no-all-branches erases on --branch only"),
+    )
 
-    list_memories = sub.add_parser("list-memories", help="Page remembered items newest first; each cid works with forget")
-    list_memories.add_argument("--tenant", required=True)
-    list_memories.add_argument("--limit", type=int, default=50)
-    list_memories.add_argument("--cursor")
-    list_memories.add_argument("--branch", default="main")
-    _add_read_context_args(list_memories)
-    list_memories.set_defaults(func=cmd_list_memories)
+    register("forget-matching", cmd_forget_matching,
+        tenant, required("--query"),
+        option("--confirm-token", help="Token from the dry run; without it nothing is erased"),
+        option("--user"), main_branch, option("--requested-by", default="user"),
+        operator_role, option("--source-trust-tier", type=int, default=0),
+        option("--erasure-mode", default="tombstone_recompute", choices=["tombstone_recompute", "hard_delete_legal"]),
+        help="Preview, then erase, every source stating a phrase (pass the preview's --confirm-token)",
+    )
 
-    calibration_tune = sub.add_parser("calibration-tune")
-    calibration_tune.add_argument("--tenant", required=True)
-    calibration_tune.add_argument("--memory-type", default="fact")
-    calibration_tune.add_argument("--dataset", help="Path to JSON array of labeled calibration examples")
-    calibration_tune.add_argument("--dataset-json", help="Inline JSON array of labeled calibration examples")
-    calibration_tune.add_argument("--target-coverage", type=float, default=0.9)
-    calibration_tune.add_argument("--min-examples", type=int, default=20)
-    calibration_tune.add_argument("--min-correct", type=int, default=1)
-    calibration_tune.add_argument("--min-incorrect", type=int, default=1)
-    calibration_tune.add_argument("--min-empirical-coverage", type=float)
-    calibration_tune.add_argument("--max-false-accept-rate", type=float, default=0.1)
-    calibration_tune.add_argument("--max-prediction-set-size", type=int, default=3)
-    calibration_tune.add_argument("--dry-run", action="store_true")
-    calibration_tune.set_defaults(func=cmd_calibration_tune)
+    register("backup", cmd_backup,
+        option("--to", type=Path, help="New backup directory (default: beside the store, in backups/<UTC stamp>)"),
+        help="Copy the whole local or SQLite store, consistently, while clients keep running",
+    )
 
-    forgetting_policy_check = sub.add_parser("forgetting-policy-check")
-    forgetting_policy_check.add_argument("--cases", help="Path to JSON array of forgetting policy cases")
-    forgetting_policy_check.add_argument("--cases-json", help="Inline JSON array of forgetting policy cases")
-    forgetting_policy_check.add_argument("--now", default=os.environ.get("MNEMOSYNE_FORGETTING_POLICY_NOW"))
-    forgetting_policy_check.add_argument("--utility-threshold", type=float, default=0.18)
-    forgetting_policy_check.add_argument("--min-cases", type=int, default=3)
-    forgetting_policy_check.add_argument("--require-case", action="append", default=[])
-    forgetting_policy_check.add_argument("--expected-fingerprint")
-    forgetting_policy_check.set_defaults(func=cmd_forgetting_policy_check)
+    register("restore", cmd_restore,
+        option("backup", type=Path, help="Backup directory from 'mneme backup'"),
+        option("--skip-erasure-replay", action="store_true",
+            help="Restore even when the current store is unreadable, so later erasures cannot be re-applied"),
+        help="Replace the store with a backup, re-applying erasures made since",
+    )
 
-    policy_ops_check = sub.add_parser("policy-ops-check")
-    policy_ops_check.add_argument("--bundle", help="Path to policy ops validation bundle")
-    policy_ops_check.add_argument("--bundle-json", help="Inline policy ops validation bundle JSON")
-    policy_ops_check.add_argument("--min-variants", type=int, default=2)
-    policy_ops_check.add_argument("--min-outcomes", type=int, default=3)
-    policy_ops_check.add_argument("--min-tripwires", type=int, default=1)
-    policy_ops_check.add_argument("--require-variant", action="append", default=[])
-    policy_ops_check.add_argument("--min-outcomes-per-required-variant", type=int, default=1)
-    policy_ops_check.add_argument("--min-cadence-window-hours", type=float, default=1.0)
-    policy_ops_check.add_argument("--max-updates-per-day", type=int, default=4)
-    policy_ops_check.add_argument("--min-diversity", type=float, default=0.2)
-    policy_ops_check.add_argument("--max-proxy-gap", type=float, default=0.15)
-    policy_ops_check.add_argument("--expected-fingerprint")
-    policy_ops_check.set_defaults(func=cmd_policy_ops_check)
+    register("store", cmd_store_migrate,
+        option("store_command", choices=["migrate"]),
+        option("--from", dest="source", required=True,
+            help="Source store: local:PATH, sqlite:DIR or a postgresql:// DSN (a bare *.json path is Local)"),
+        option("--to", dest="target", required=True, help="New, empty target store, same forms"),
+        option("--apply", action="store_true", help="Write the target; without it, only report the plan"),
+        help="'store migrate': copy every row of a store into a new, empty store on another backend (a dry run unless --apply)",
+    )
 
-    privacy_backfill_report = sub.add_parser("privacy-backfill-report")
-    privacy_backfill_report.add_argument("--tenant", required=True)
-    privacy_backfill_report.add_argument("--branch", default="main")
-    privacy_backfill_report.add_argument("--pii-sensitivity", default=3)
-    privacy_backfill_report.add_argument("--include-clean", action="store_true")
-    privacy_backfill_report.add_argument("--fail-on-findings", action="store_true")
-    privacy_backfill_report.set_defaults(func=cmd_privacy_backfill_report)
+    register("export", cmd_export, tenant, *read_context)
 
-    privacy_backfill_apply = sub.add_parser("privacy-backfill-apply")
-    privacy_backfill_apply.add_argument("--tenant", required=True)
-    privacy_backfill_apply.add_argument("--branch", default="main")
-    privacy_backfill_apply.add_argument("--pii-sensitivity", default=3)
-    privacy_backfill_apply.add_argument("--actor", default="operator")
-    privacy_backfill_apply.add_argument("--confirm-apply", action="store_true")
-    privacy_backfill_apply.set_defaults(func=cmd_privacy_backfill_apply)
-    memory_repair = sub.add_parser(
-        "memory-repair",
+    register("list-memories", cmd_list_memories,
+        tenant, option("--limit", type=int, default=50), option("--cursor"),
+        main_branch, *read_context,
+        help="Page remembered items newest first; each cid works with forget",
+    )
+
+    register("calibration-tune", cmd_calibration_tune,
+        tenant, option("--memory-type", default="fact"),
+        option("--dataset", help="Path to JSON array of labeled calibration examples"),
+        option("--dataset-json", help="Inline JSON array of labeled calibration examples"),
+        option("--target-coverage", type=float, default=0.9),
+        option("--min-examples", type=int, default=20), option("--min-correct", type=int, default=1),
+        option("--min-incorrect", type=int, default=1), option("--min-empirical-coverage", type=float),
+        option("--max-false-accept-rate", type=float, default=0.1),
+        option("--max-prediction-set-size", type=int, default=3),
+        option("--dry-run", action="store_true"),
+    )
+
+    register("forgetting-policy-check", cmd_forgetting_policy_check,
+        option("--cases", help="Path to JSON array of forgetting policy cases"),
+        option("--cases-json", help="Inline JSON array of forgetting policy cases"),
+        setting("--now", env="MNEMOSYNE_FORGETTING_POLICY_NOW"),
+        option("--utility-threshold", type=float, default=0.18),
+        option("--min-cases", type=int, default=3),
+        option("--require-case", action="append", default=[]), fingerprint,
+    )
+
+    register("policy-ops-check", cmd_policy_ops_check,
+        *bundle("policy ops validation bundle"), option("--min-variants", type=int, default=2),
+        option("--min-outcomes", type=int, default=3), option("--min-tripwires", type=int, default=1),
+        option("--require-variant", action="append", default=[]),
+        option("--min-outcomes-per-required-variant", type=int, default=1),
+        option("--min-cadence-window-hours", type=float, default=1.0),
+        option("--max-updates-per-day", type=int, default=4),
+        option("--min-diversity", type=float, default=0.2),
+        option("--max-proxy-gap", type=float, default=0.15), fingerprint,
+    )
+
+    register("privacy-backfill-report", cmd_privacy_backfill_report,
+        tenant, main_branch, option("--pii-sensitivity", default=3),
+        option("--include-clean", action="store_true"),
+        option("--fail-on-findings", action="store_true"),
+    )
+
+    register("privacy-backfill-apply", cmd_privacy_backfill_apply,
+        tenant, main_branch, option("--pii-sensitivity", default=3),
+        option("--actor", default="operator"), option("--confirm-apply", action="store_true"),
+    )
+    register("memory-repair", cmd_memory_repair,
+        tenant, main_branch, option("--actor", default="operator"),
+        option("--confirm-apply", action="store_true", help="Apply; without it the command only reports"),
         help="Remove tool-derived assertions, host-notice and mixed user turns, leftover observations and stranded canary branches",
     )
-    memory_repair.add_argument("--tenant", required=True)
-    memory_repair.add_argument("--branch", default="main")
-    memory_repair.add_argument("--actor", default="operator")
-    memory_repair.add_argument("--confirm-apply", action="store_true", help="Apply; without it the command only reports")
-    memory_repair.set_defaults(func=cmd_memory_repair)
 
-    owner_scope_captures = sub.add_parser(
-        "owner-scope-captures",
+    register("owner-scope-captures", cmd_owner_scope_captures,
+        tenant, main_branch, option("--actor", default="operator"),
+        option("--apply", action="store_true", help="Change the store (default: count only)"),
         help="Count captures older versions left readable tenant-wide; --apply limits each to its owner",
     )
-    owner_scope_captures.add_argument("--tenant", required=True)
-    owner_scope_captures.add_argument("--branch", default="main")
-    owner_scope_captures.add_argument("--actor", default="operator")
-    owner_scope_captures.add_argument("--apply", action="store_true", help="Change the store (default: count only)")
-    owner_scope_captures.set_defaults(func=cmd_owner_scope_captures)
 
-    vector_backfill_apply = sub.add_parser("vector-backfill-apply")
-    vector_backfill_apply.add_argument("--tenant", required=True)
-    vector_backfill_apply.add_argument("--branch", default="main")
-    vector_backfill_apply.add_argument("--limit", type=int, default=100)
-    vector_backfill_apply.add_argument("--actor", default="operator")
-    vector_backfill_apply.add_argument("--confirm-apply", action="store_true")
-    vector_backfill_apply.set_defaults(func=cmd_vector_backfill_apply)
-
-    residue_cleanup = sub.add_parser(
-        "residue-cleanup", help="Count leftovers older versions wrote to this store; --apply removes them"
+    register("vector-backfill-apply", cmd_vector_backfill_apply,
+        tenant, main_branch, option("--limit", type=int, default=100),
+        option("--actor", default="operator"), option("--confirm-apply", action="store_true"),
     )
-    residue_cleanup.add_argument("--apply", action="store_true", help="Change the store (default: count only)")
-    residue_cleanup.add_argument(
-        "--skip-compaction", action="store_true",
-        help="With --apply, skip the SQLite FTS rebuild, VACUUM and WAL truncate (free pages stay reported)")
-    residue_cleanup.add_argument(
-        "--every-bucket-store-registered", action="store_true",
-        help="On an S3 object store, confirm every store sharing the bucket has opened with this version (a bucket "
-             "has no neighbour scan). With --apply this is recorded in the bucket once (who, when): from then on "
-             "forget, discard and residue-cleanup shred there without holding payloads back for unknown stores")
-    residue_cleanup.set_defaults(func=cmd_residue_cleanup)
 
-    assistant_retier = sub.add_parser(
-        "assistant-retier",
+    register("residue-cleanup", cmd_residue_cleanup,
+        option("--apply", action="store_true", help="Change the store (default: count only)"),
+        option("--skip-compaction", action="store_true",
+            help="With --apply, skip the SQLite FTS rebuild, VACUUM and WAL truncate (free pages stay reported)"),
+        option("--every-bucket-store-registered", action="store_true",
+            help="On an S3 object store, confirm every store sharing the bucket has opened with this version (a bucket has no neighbour scan). With --apply this is recorded in the bucket once (who, when): from then on forget, discard and residue-cleanup shred there without holding payloads back for unknown stores"),
+        help="Count leftovers older versions wrote to this store; --apply removes them",
+    )
+
+    register("assistant-retier", cmd_assistant_retier,
+        tenant, main_branch, option("--actor", default="operator"),
+        option("--apply", action="store_true", help="Change the store (default: count only)"),
         help="Count assistant turns older versions stored at another trust tier; --apply re-tiers them, audited",
     )
-    assistant_retier.add_argument("--tenant", required=True)
-    assistant_retier.add_argument("--branch", default="main")
-    assistant_retier.add_argument("--actor", default="operator")
-    assistant_retier.add_argument("--apply", action="store_true", help="Change the store (default: count only)")
-    assistant_retier.set_defaults(func=cmd_assistant_retier)
 
-    privacy_ops_check = sub.add_parser("privacy-ops-check")
-    privacy_ops_check.add_argument("--bundle", help="Path to production privacy/KMS/residency evidence bundle")
-    privacy_ops_check.add_argument("--bundle-json", help="Inline production privacy/KMS/residency evidence bundle JSON")
-    privacy_ops_check.add_argument("--min-cases", type=int, default=4)
-    privacy_ops_check.add_argument("--require-case", action="append", default=[])
-    privacy_ops_check.add_argument("--expected-fingerprint")
-    privacy_ops_check.set_defaults(func=cmd_privacy_ops_check)
-
-    parametric_trainer_check = sub.add_parser("parametric-trainer-check")
-    parametric_trainer_check.add_argument("--bundle", help="Path to production parametric trainer evidence bundle")
-    parametric_trainer_check.add_argument("--bundle-json", help="Inline production parametric trainer evidence bundle JSON")
-    parametric_trainer_check.add_argument("--min-cases", type=int, default=3)
-    parametric_trainer_check.add_argument("--min-protected", type=int, default=1)
-    parametric_trainer_check.add_argument("--min-gate-margin", type=float, default=0.01)
-    parametric_trainer_check.add_argument("--max-deployment-latency-ms", type=float, default=2000.0)
-    parametric_trainer_check.add_argument("--max-mutation-rate", type=float, default=0.05)
-    parametric_trainer_check.add_argument("--min-reward", type=float, default=0.0)
-    parametric_trainer_check.add_argument("--max-sink-score", type=float, default=0.05)
-    parametric_trainer_check.add_argument("--expected-fingerprint")
-    parametric_trainer_check.set_defaults(func=cmd_parametric_trainer_check)
-
-    retrieval_ops_check = sub.add_parser("retrieval-ops-check")
-    retrieval_ops_check.add_argument("--bundle", help="Path to production retrieval evidence bundle")
-    retrieval_ops_check.add_argument("--bundle-json", help="Inline production retrieval evidence bundle JSON")
-    retrieval_ops_check.add_argument("--require-provider-check", action="append", default=[])
-    retrieval_ops_check.add_argument("--require-adapter-probe", action="append", choices=("graph", "lexical", "reranker", "vector"), default=[])
-    retrieval_ops_check.add_argument("--min-cases", type=int, default=3)
-    retrieval_ops_check.add_argument("--min-lexical-cases", type=int, default=1)
-    retrieval_ops_check.add_argument("--min-vector-cases", type=int, default=1)
-    retrieval_ops_check.add_argument("--min-graph-cases", type=int, default=1)
-    retrieval_ops_check.add_argument("--min-reranked-cases", type=int, default=1)
-    retrieval_ops_check.add_argument("--max-adapter-latency-ms", type=float, default=1000.0)
-    retrieval_ops_check.add_argument("--min-calibration-examples", type=int, default=20)
-    retrieval_ops_check.add_argument("--min-calibration-correct", type=int, default=1)
-    retrieval_ops_check.add_argument("--min-calibration-incorrect", type=int, default=1)
-    retrieval_ops_check.add_argument("--min-empirical-coverage", type=float, default=0.9)
-    retrieval_ops_check.add_argument("--max-false-accept-rate", type=float, default=0.1)
-    retrieval_ops_check.add_argument("--expected-fingerprint")
-    retrieval_ops_check.set_defaults(func=cmd_retrieval_ops_check)
-
-    auth_ops_check = sub.add_parser("auth-ops-check")
-    auth_ops_check.add_argument("--bundle", help="Path to production auth evidence bundle")
-    auth_ops_check.add_argument("--bundle-json", help="Inline production auth evidence bundle JSON")
-    auth_ops_check.add_argument("--min-jwks-keys", type=int, default=2)
-    auth_ops_check.add_argument("--min-token-ttl-seconds", type=int, default=60)
-    auth_ops_check.add_argument("--min-source-trust-tier", type=int, default=1)
-    auth_ops_check.add_argument("--max-authz-simulation-changes", type=int, default=0)
-    auth_ops_check.add_argument("--min-authz-allowed-cases", type=int, default=1)
-    auth_ops_check.add_argument("--min-authz-denied-cases", type=int, default=1)
-    auth_ops_check.add_argument("--min-session-secret-keys", type=int, default=2)
-    auth_ops_check.add_argument(
-        "--min-cert-days",
-        type=float,
-        default=float(os.environ.get("MNEMOSYNE_AUTH_OPS_MIN_CERT_DAYS", "30")),
+    register("privacy-ops-check", cmd_privacy_ops_check,
+        *bundle("production privacy/KMS/residency evidence bundle"),
+        option("--min-cases", type=int, default=4),
+        option("--require-case", action="append", default=[]), fingerprint,
     )
-    # Env default mirrors --min-cert-days above: 24h ACME deployments declare
-    # their real rotation-overlap policy instead of being structurally rejected
-    # by the long-lived-cert constant.
-    auth_ops_check.add_argument(
-        "--min-cert-overlap-days",
-        type=float,
-        default=float(os.environ.get("MNEMOSYNE_AUTH_OPS_MIN_CERT_OVERLAP_DAYS", "7")),
-    )
-    auth_ops_check.add_argument("--min-tenants", type=int, default=2)
-    auth_ops_check.add_argument("--min-tenant-cases", type=int, default=2)
-    auth_ops_check.add_argument("--min-tenant-allowed-cases", type=int, default=1)
-    auth_ops_check.add_argument("--min-tenant-denied-cases", type=int, default=1)
-    auth_ops_check.add_argument("--expected-fingerprint")
-    auth_ops_check.set_defaults(func=cmd_auth_ops_check)
 
-    mcp_ops_check = sub.add_parser("mcp-ops-check")
-    mcp_ops_check.add_argument("--bundle", help="Path to production MCP runtime evidence bundle")
-    mcp_ops_check.add_argument("--bundle-json", help="Inline production MCP runtime evidence bundle JSON")
-    mcp_ops_check.add_argument("--min-loops", type=int, default=3)
-    mcp_ops_check.add_argument("--max-avg-latency-ms", type=float, default=750.0)
-    mcp_ops_check.add_argument("--max-p95-latency-ms", type=float, default=1500.0)
-    # Env default mirrors tls-lifecycle/rotation checks: short-lived automated
-    # ACME deployments (24h step-ca leafs) declare their real policy instead of
-    # being structurally rejected by the long-lived-cert constant.
-    mcp_ops_check.add_argument(
-        "--min-cert-days",
-        type=float,
-        default=float(os.environ.get("MNEMOSYNE_MCP_OPS_MIN_CERT_DAYS", "30")),
+    register("parametric-trainer-check", cmd_parametric_trainer_check,
+        *bundle("production parametric trainer evidence bundle"),
+        option("--min-cases", type=int, default=3), option("--min-protected", type=int, default=1),
+        option("--min-gate-margin", type=float, default=0.01),
+        option("--max-deployment-latency-ms", type=float, default=2000.0),
+        option("--max-mutation-rate", type=float, default=0.05),
+        option("--min-reward", type=float, default=0.0),
+        option("--max-sink-score", type=float, default=0.05), fingerprint,
     )
-    mcp_ops_check.add_argument("--require-client-cert", action="store_true")
-    mcp_ops_check.add_argument("--require-legacy-sse", action="store_true")
-    mcp_ops_check.add_argument("--min-sse-events", type=int, default=1)
-    mcp_ops_check.add_argument("--allow-localhost", action="store_true")
-    mcp_ops_check.add_argument("--expected-fingerprint")
-    mcp_ops_check.set_defaults(func=cmd_mcp_ops_check)
 
-    mcp_serve = sub.add_parser(
-        "mcp-serve",
+    register("retrieval-ops-check", cmd_retrieval_ops_check,
+        *bundle("production retrieval evidence bundle"),
+        option("--require-provider-check", action="append", default=[]),
+        option("--require-adapter-probe", action="append", choices=('graph', 'lexical', 'reranker', 'vector'),
+            default=[]),
+        option("--min-cases", type=int, default=3), option("--min-lexical-cases", type=int, default=1),
+        option("--min-vector-cases", type=int, default=1),
+        option("--min-graph-cases", type=int, default=1),
+        option("--min-reranked-cases", type=int, default=1),
+        option("--max-adapter-latency-ms", type=float, default=1000.0),
+        option("--min-calibration-examples", type=int, default=20),
+        option("--min-calibration-correct", type=int, default=1),
+        option("--min-calibration-incorrect", type=int, default=1),
+        option("--min-empirical-coverage", type=float, default=0.9),
+        option("--max-false-accept-rate", type=float, default=0.1),
+        fingerprint,
+    )
+
+    register("auth-ops-check", cmd_auth_ops_check,
+        *bundle("production auth evidence bundle"), option("--min-jwks-keys", type=int, default=2),
+        option("--min-token-ttl-seconds", type=int, default=60),
+        option("--min-source-trust-tier", type=int, default=1),
+        option("--max-authz-simulation-changes", type=int, default=0),
+        option("--min-authz-allowed-cases", type=int, default=1),
+        option("--min-authz-denied-cases", type=int, default=1),
+        option("--min-session-secret-keys", type=int, default=2),
+        setting("--min-cert-days", env="MNEMOSYNE_AUTH_OPS_MIN_CERT_DAYS", type=float, default=30.0),
+        # Env default mirrors --min-cert-days above: 24h ACME deployments declare
+        # their real rotation-overlap policy instead of being structurally rejected
+        # by the long-lived-cert constant.
+        setting("--min-cert-overlap-days", env="MNEMOSYNE_AUTH_OPS_MIN_CERT_OVERLAP_DAYS", type=float, default=7.0),
+        option("--min-tenants", type=int, default=2),
+        option("--min-tenant-cases", type=int, default=2),
+        option("--min-tenant-allowed-cases", type=int, default=1),
+        option("--min-tenant-denied-cases", type=int, default=1), fingerprint,
+    )
+
+    register("mcp-ops-check", cmd_mcp_ops_check,
+        *bundle("production MCP runtime evidence bundle"), option("--min-loops", type=int, default=3),
+        option("--max-avg-latency-ms", type=float, default=750.0),
+        option("--max-p95-latency-ms", type=float, default=1500.0),
+        # Env default mirrors tls-lifecycle/rotation checks: short-lived automated
+        # ACME deployments (24h step-ca leafs) declare their real policy instead of
+        # being structurally rejected by the long-lived-cert constant.
+        setting("--min-cert-days", env="MNEMOSYNE_MCP_OPS_MIN_CERT_DAYS", type=float, default=30.0),
+        option("--require-client-cert", action="store_true"),
+        option("--require-legacy-sse", action="store_true"),
+        option("--min-sse-events", type=int, default=1),
+        option("--allow-localhost", action="store_true"), fingerprint,
+    )
+
+    register("mcp-serve", cmd_mcp_serve,
+        setting("--transport", env="MNEMOSYNE_MCP_SERVE_TRANSPORT", choices=list(_MCP_SERVE_TRANSPORTS),
+            help="stdio (default, what MCP clients spawn), sdk-stdio, streamable-http (localhost HTTP for the official SDK), or http (hosted JSON-RPC)",
+            default="stdio"),
+        setting("--host", env="MNEMOSYNE_MCP_HTTP_HOST", help="Bind address for the HTTP transports",
+            default="127.0.0.1"),
+        setting("--port", env="MNEMOSYNE_MCP_HTTP_PORT", type=int, help="Bind port for the HTTP transports",
+            default=8765),
+        option("--path", default="/mcp", help="JSON-RPC endpoint path for the HTTP transports"),
+        option("--health-path", default="/healthz", help="Liveness endpoint path for the HTTP transports"),
+        option("--stateful-sessions", action="store_true",
+            help="Use stateful StreamableHTTP sessions instead of stateless per-request transports"),
+        option("--auth-token",
+            help="Require this bearer token for tools/call; prefer MNEMOSYNE_MCP_TOKEN, which the server reads itself"),
+        option("--require-session", action="store_true", help="Require a valid signed session token on tools/call"),
+        option("--self-test", action="store_true", help="Run MCP deployment validation checks and exit"),
+        option("--print-command", action="store_true",
+            help="Print the mneme-mcp argv this would run, as JSON, and exit without serving"),
+        option("--mcp-arg", action="append", default=[],
+            help="Extra raw mneme-mcp argument to forward verbatim; repeatable. Values that start with a dash need the equals form: --mcp-arg=--queue-tenant"),
         help="Start the local MCP server using the same runtime as the mneme-mcp executable",
     )
-    mcp_serve.add_argument(
-        "--transport",
-        choices=list(_MCP_SERVE_TRANSPORTS),
-        default=os.environ.get("MNEMOSYNE_MCP_SERVE_TRANSPORT", "stdio"),
-        help=(
-            "stdio (default, what MCP clients spawn), sdk-stdio, "
-            "streamable-http (localhost HTTP for the official SDK), or http (hosted JSON-RPC)"
-        ),
-    )
-    mcp_serve.add_argument(
-        "--host",
-        default=os.environ.get("MNEMOSYNE_MCP_HTTP_HOST", "127.0.0.1"),
-        help="Bind address for the HTTP transports",
-    )
-    mcp_serve.add_argument(
-        "--port",
-        type=int,
-        default=int(os.environ.get("MNEMOSYNE_MCP_HTTP_PORT", "8765")),
-        help="Bind port for the HTTP transports",
-    )
-    mcp_serve.add_argument("--path", default="/mcp", help="JSON-RPC endpoint path for the HTTP transports")
-    mcp_serve.add_argument("--health-path", default="/healthz", help="Liveness endpoint path for the HTTP transports")
-    mcp_serve.add_argument(
-        "--stateful-sessions",
-        action="store_true",
-        help="Use stateful StreamableHTTP sessions instead of stateless per-request transports",
-    )
-    mcp_serve.add_argument(
-        "--auth-token",
-        help="Require this bearer token for tools/call; prefer MNEMOSYNE_MCP_TOKEN, which the server reads itself",
-    )
-    mcp_serve.add_argument(
-        "--require-session",
-        action="store_true",
-        help="Require a valid signed session token on tools/call",
-    )
-    mcp_serve.add_argument("--self-test", action="store_true", help="Run MCP deployment validation checks and exit")
-    mcp_serve.add_argument(
-        "--print-command",
-        action="store_true",
-        help="Print the mneme-mcp argv this would run, as JSON, and exit without serving",
-    )
-    mcp_serve.add_argument(
-        "--mcp-arg",
-        action="append",
-        default=[],
-        help=(
-            "Extra raw mneme-mcp argument to forward verbatim; repeatable. "
-            "Values that start with a dash need the equals form: --mcp-arg=--queue-tenant"
-        ),
-    )
-    mcp_serve.set_defaults(func=cmd_mcp_serve)
-
-    worker_ops_check = sub.add_parser("worker-ops-check")
-    worker_ops_check.add_argument("--bundle", help="Path to production worker deployment evidence bundle")
-    worker_ops_check.add_argument("--bundle-json", help="Inline production worker deployment evidence bundle JSON")
-    worker_ops_check.add_argument("--min-processes", type=int, default=1)
-    worker_ops_check.add_argument("--max-restart-seconds", type=float, default=120.0)
-    worker_ops_check.add_argument("--max-heartbeat-age-seconds", type=float, default=120.0)
-    worker_ops_check.add_argument("--max-backlog", type=int, default=1000)
-    worker_ops_check.add_argument("--max-dead-jobs", type=int, default=0)
-    worker_ops_check.add_argument("--max-oldest-pending-age-seconds", type=float, default=300.0)
-    worker_ops_check.add_argument("--require-job-kind", action="append", default=[])
-    worker_ops_check.add_argument("--allow-non-production", action="store_true")
-    worker_ops_check.add_argument("--expected-fingerprint")
-    worker_ops_check.set_defaults(func=cmd_worker_ops_check)
-
-    consolidation_ops_check = sub.add_parser("consolidation-ops-check")
-    consolidation_ops_check.add_argument("--bundle", help="Path to production consolidation evidence bundle")
-    consolidation_ops_check.add_argument("--bundle-json", help="Inline production consolidation evidence bundle JSON")
-    consolidation_ops_check.add_argument("--min-worker-cycles", type=int, default=3)
-    consolidation_ops_check.add_argument("--min-processed-jobs", type=int, default=5)
-    consolidation_ops_check.add_argument("--max-dead-jobs", type=int, default=0)
-    consolidation_ops_check.add_argument("--require-worker-kind", action="append", default=[])
-    consolidation_ops_check.add_argument("--require-provider-check", action="append", default=[])
-    consolidation_ops_check.add_argument("--require-hosted-role", action="append", default=[])
-    consolidation_ops_check.add_argument("--min-projection-cases", type=int, default=1)
-    consolidation_ops_check.add_argument("--min-affected-assertions", type=int, default=1)
-    consolidation_ops_check.add_argument("--min-affected-entities", type=int, default=1)
-    consolidation_ops_check.add_argument("--min-affected-relations", type=int, default=1)
-    consolidation_ops_check.add_argument("--min-gate-cases", type=int, default=3)
-    consolidation_ops_check.add_argument("--min-protected", type=int, default=1)
-    consolidation_ops_check.add_argument("--require-tier", choices=["smoke", "core", "archive"], action="append")
-    consolidation_ops_check.add_argument("--min-embedding-dimensions", type=int, default=512)
-    consolidation_ops_check.add_argument("--min-embedding-cids", type=int, default=1)
-    consolidation_ops_check.add_argument("--require-consolidation-pass", action="append", default=[])
-    consolidation_ops_check.add_argument("--min-evaluated-candidates", type=int, default=1)
-    consolidation_ops_check.add_argument("--min-promoted-candidates", type=int, default=1)
-    consolidation_ops_check.add_argument("--min-calibration-examples", type=int, default=20)
-    consolidation_ops_check.add_argument("--min-calibration-correct", type=int, default=1)
-    consolidation_ops_check.add_argument("--min-calibration-incorrect", type=int, default=1)
-    consolidation_ops_check.add_argument("--min-calibration-coverage", type=float, default=0.9)
-    consolidation_ops_check.add_argument("--max-calibration-false-accept-rate", type=float, default=0.1)
-    consolidation_ops_check.add_argument("--min-lifecycle-evaluated", type=int, default=1)
-    consolidation_ops_check.add_argument("--require-ops-counter", action="append", default=[])
-    consolidation_ops_check.add_argument("--max-contradiction-backlog", type=int, default=0)
-    consolidation_ops_check.add_argument("--max-deployment-latency-ms", type=float, default=2000.0)
-    consolidation_ops_check.add_argument("--expected-fingerprint")
-    consolidation_ops_check.set_defaults(func=cmd_consolidation_ops_check)
-
-    belief_revision_check = sub.add_parser("belief-revision-check")
-    belief_revision_check.add_argument("--cases", help="Path to JSON array of belief revision cases")
-    belief_revision_check.add_argument("--cases-json", help="Inline JSON array of belief revision cases")
-    belief_revision_check.add_argument("--min-cases", type=int, default=3)
-    belief_revision_check.add_argument("--require-case", action="append", default=[])
-    belief_revision_check.add_argument("--expected-fingerprint")
-    belief_revision_check.set_defaults(func=cmd_belief_revision_check)
-
-    provenance_trust_check = sub.add_parser("provenance-trust-check")
-    provenance_trust_check.add_argument("--suite", help="Path to provenance trust validation suite JSON")
-    provenance_trust_check.add_argument("--suite-json", help="Inline provenance trust validation suite JSON")
-    provenance_trust_check.add_argument(
-        "--c2pa-tool",
-        default=os.environ.get("MNEMOSYNE_C2PA_TOOL"),
-        help="Override c2patool-compatible verifier path for all suite cases",
-    )
-    provenance_trust_check.add_argument(
-        "--timeout",
-        type=float,
-        default=float(os.environ.get("MNEMOSYNE_PROVENANCE_TRUST_TIMEOUT", "30")),
-        help="Per-case verifier timeout in seconds",
-    )
-    provenance_trust_check.add_argument("--min-cases", type=int, default=1)
-    provenance_trust_check.add_argument("--require-case", action="append", default=[])
-    provenance_trust_check.add_argument("--expected-fingerprint")
-    provenance_trust_check.set_defaults(func=cmd_provenance_trust_check)
-
-    provenance_ops_check = sub.add_parser("provenance-ops-check")
-    provenance_ops_check.add_argument("--bundle", help="Path to production provenance operations evidence bundle")
-    provenance_ops_check.add_argument("--bundle-json", help="Inline production provenance operations evidence bundle JSON")
-    provenance_ops_check.add_argument("--min-cases", type=int, default=3)
-    provenance_ops_check.add_argument("--min-trusted-cases", type=int, default=1)
-    provenance_ops_check.add_argument("--min-quarantine-cases", type=int, default=1)
-    provenance_ops_check.add_argument("--min-trusted-roots", type=int, default=1)
-    provenance_ops_check.add_argument("--min-trusted-issuers", type=int, default=1)
-    provenance_ops_check.add_argument("--max-verifier-timeout-seconds", type=float, default=30.0)
-    provenance_ops_check.add_argument("--max-deployment-latency-ms", type=float, default=2000.0)
-    provenance_ops_check.add_argument("--expected-fingerprint")
-    provenance_ops_check.set_defaults(func=cmd_provenance_ops_check)
-
-    multimodal_ops_check = sub.add_parser("multimodal-ops-check")
-    multimodal_ops_check.add_argument("--bundle", help="Path to production multimodal retrieval evidence bundle")
-    multimodal_ops_check.add_argument("--bundle-json", help="Inline production multimodal retrieval evidence bundle JSON")
-    multimodal_ops_check.add_argument("--min-media-cases", type=int, default=3)
-    multimodal_ops_check.add_argument("--min-embedding-dimensions", type=int, default=512)
-    multimodal_ops_check.add_argument("--min-vector-cases", type=int, default=1)
-    multimodal_ops_check.add_argument("--min-derived-text-cases", type=int, default=1)
-    multimodal_ops_check.add_argument("--max-dead-jobs", type=int, default=0)
-    multimodal_ops_check.add_argument("--max-deployment-latency-ms", type=float, default=2000.0)
-    multimodal_ops_check.add_argument("--require-provider-check", action="append", default=[])
-    multimodal_ops_check.add_argument("--require-modality", choices=["image", "audio", "video", "binary", "multimodal"], action="append")
-    multimodal_ops_check.add_argument("--expected-fingerprint")
-    multimodal_ops_check.set_defaults(func=cmd_multimodal_ops_check)
-
-    branch = sub.add_parser("branch")
-    branch.add_argument("--name", required=True)
-    branch.add_argument("--from-branch", "--from", dest="from_branch", default="main")
-    branch.add_argument("--kind", default="scratch")
-    branch.add_argument("--tenant", help="Tenant scope for Postgres backend")
-    branch.add_argument("--role", choices=["reader", "agent", "consolidator", "operator"])
-    branch.add_argument("--source-trust-tier", type=int)
-    branch.set_defaults(func=cmd_branch)
-
-    merge = sub.add_parser("merge")
-    merge.add_argument("--from-branch", required=True)
-    merge.add_argument("--into", default="main")
-    merge.add_argument("--tenant", help="Tenant scope for Postgres backend")
-    merge.add_argument("--role", choices=["reader", "agent", "consolidator", "operator"])
-    merge.add_argument("--source-trust-tier", type=int)
-    merge.set_defaults(func=cmd_merge)
-
-    discard = sub.add_parser("discard")
-    discard.add_argument("--branch", required=True)
-    discard.add_argument("--tenant", help="Tenant scope for Postgres backend")
-    discard.add_argument("--role", choices=["reader", "agent", "consolidator", "operator"])
-    discard.add_argument("--source-trust-tier", type=int)
-    discard.set_defaults(func=cmd_discard)
-
-    profile_add = sub.add_parser("profile-add")
-    profile_add.add_argument("--tenant", required=True)
-    profile_add.add_argument("--user", required=True)
-    profile_add.add_argument("--kind", required=True, choices=["identity", "hard_instruction", "explicit_preference", "inferred_preference", "situational_preference", "temporary_state"])
-    profile_add.add_argument("--statement", required=True)
-    profile_add.add_argument("--scope", default="{}")
-    profile_add.add_argument("--exceptions", default="{}")
-    profile_add.add_argument("--confidence", type=float, default=0.7)
-    profile_add.add_argument("--evidence-cid", action="append", default=[])
-    profile_add.add_argument("--role", default="agent", choices=["reader", "agent", "consolidator", "operator"])
-    profile_add.add_argument("--source-trust-tier", type=int)
-    profile_add.set_defaults(func=cmd_profile_add)
-
-    profile_context = sub.add_parser("profile-context")
-    profile_context.add_argument("--tenant", required=True)
-    profile_context.add_argument("--user", required=True)
-    profile_context.add_argument("--scope", default="{}")
-    profile_context.set_defaults(func=cmd_profile_context)
-
-    profile_get_relevant = sub.add_parser("profile-get-relevant")
-    profile_get_relevant.add_argument("--tenant", required=True)
-    profile_get_relevant.add_argument("--user", required=True)
-    profile_get_relevant.add_argument("--context", default="{}")
-    profile_get_relevant.set_defaults(func=cmd_profile_get_relevant)
-
-    profile_record_explicit = sub.add_parser("profile-record-explicit")
-    profile_record_explicit.add_argument("--tenant", required=True)
-    profile_record_explicit.add_argument("--user", required=True)
-    profile_record_explicit.add_argument("--statement", required=True)
-    profile_record_explicit.add_argument("--scope", default="{}")
-    profile_record_explicit.add_argument("--confidence", type=float, default=0.9)
-    profile_record_explicit.add_argument("--evidence-cid", action="append", default=[])
-    profile_record_explicit.set_defaults(func=cmd_profile_record_explicit)
-
-    profile_propose_inference = sub.add_parser("profile-propose-inference")
-    profile_propose_inference.add_argument("--tenant", required=True)
-    profile_propose_inference.add_argument("--user", required=True)
-    profile_propose_inference.add_argument("--statement", required=True)
-    profile_propose_inference.add_argument("--context", default="{}")
-    profile_propose_inference.add_argument("--confidence", type=float, default=0.55)
-    profile_propose_inference.add_argument("--evidence-cid", action="append", default=[])
-    profile_propose_inference.set_defaults(func=cmd_profile_propose_inference)
-
-    profile_correct = sub.add_parser("profile-correct")
-    profile_correct.add_argument("--tenant", required=True)
-    profile_correct.add_argument("--user", required=True)
-    profile_correct.add_argument("--id", required=True)
-    profile_correct.add_argument("--statement", required=True)
-    profile_correct.add_argument("--context", help="JSON object scope for the correction; omit to keep the corrected entry's scope")
-    profile_correct.add_argument("--confidence", type=float, default=0.95)
-    profile_correct.add_argument("--role", default="agent", choices=["reader", "agent", "consolidator", "operator"])
-    profile_correct.add_argument("--source-trust-tier", type=int, default=0)
-    profile_correct.set_defaults(func=cmd_profile_correct)
-
-    profile_retire = sub.add_parser("profile-retire")
-    profile_retire.add_argument("--tenant", required=True)
-    profile_retire.add_argument("--user", required=True)
-    profile_retire.add_argument("--id", required=True)
-    profile_retire.add_argument("--role", default="operator", choices=["reader", "agent", "consolidator", "operator"])
-    profile_retire.add_argument("--source-trust-tier", type=int, default=0)
-    profile_retire.set_defaults(func=cmd_profile_retire)
-
-    profile_record_mistake = sub.add_parser("profile-record-mistake")
-    profile_record_mistake.add_argument("--tenant", required=True)
-    profile_record_mistake.add_argument("--user", required=True)
-    profile_record_mistake.add_argument("--pattern", required=True)
-    profile_record_mistake.add_argument("--description", required=True)
-    profile_record_mistake.add_argument("--scope", default="{}")
-    profile_record_mistake.add_argument("--suggestion")
-    profile_record_mistake.add_argument("--occurred-at")
-    profile_record_mistake.add_argument("--role", default="agent", choices=["reader", "agent", "consolidator", "operator"])
-    profile_record_mistake.add_argument("--source-trust-tier", type=int)
-    profile_record_mistake.set_defaults(func=cmd_profile_record_mistake)
-
-    profile_retire_support = sub.add_parser("profile-retire-support-strategy")
-    profile_retire_support.add_argument("--tenant", required=True)
-    profile_retire_support.add_argument("--user", required=True)
-    profile_retire_support.add_argument("--strategy-id", required=True)
-    profile_retire_support.add_argument("--role", default="operator", choices=["reader", "agent", "consolidator", "operator"])
-    profile_retire_support.add_argument("--source-trust-tier", type=int, default=0)
-    profile_retire_support.set_defaults(func=cmd_profile_retire_support_strategy)
-
-    graph_neighbors = sub.add_parser("graph-neighbors")
-    graph_neighbors.add_argument("--tenant", required=True)
-    graph_neighbors.add_argument("--seed", action="append", required=True)
-    graph_neighbors.add_argument("--branch", default="main")
-    graph_neighbors.add_argument("-k", type=int, default=8)
-    _add_read_context_args(graph_neighbors)
-    graph_neighbors.set_defaults(func=cmd_graph_neighbors)
-
-    graph_query = sub.add_parser("graph-query")
-    graph_query.add_argument("--tenant", required=True)
-    graph_query.add_argument("--seed", action="append", required=True)
-    graph_query.add_argument("--branch", default="main")
-    graph_query.add_argument("--hops", type=int, default=1)
-    graph_query.add_argument("-k", type=int, default=8)
-    _add_read_context_args(graph_query)
-    graph_query.set_defaults(func=cmd_graph_query)
-
-    graph_timeline = sub.add_parser("graph-timeline")
-    graph_timeline.add_argument("--tenant", required=True)
-    graph_timeline.add_argument("--entity", required=True)
-    graph_timeline.add_argument("--branch", default="main")
-    _add_read_context_args(graph_timeline)
-    graph_timeline.set_defaults(func=cmd_graph_timeline)
-
-    graph_as_of = sub.add_parser("graph-as-of")
-    graph_as_of.add_argument("--tenant", required=True)
-    graph_as_of.add_argument("--subject", required=True)
-    graph_as_of.add_argument("--predicate", required=True)
-    graph_as_of.add_argument("--time", required=True)
-    graph_as_of.add_argument("--branch", default="main")
-    _add_read_context_args(graph_as_of)
-    graph_as_of.set_defaults(func=cmd_graph_as_of)
-
-    prefetch = sub.add_parser("prefetch")
-    prefetch.add_argument("--tenant", required=True)
-    prefetch.add_argument("--candidates", required=True, help="JSON array of {query, probability, reason, metadata?}")
-    prefetch.add_argument("--branch", default="main")
-    prefetch.add_argument("--role", default="agent", choices=["reader", "agent", "consolidator", "operator"])
-    prefetch.add_argument("--user")
-    prefetch.add_argument("--capability-tag", action="append", default=[])
-    prefetch.add_argument("--purpose")
-    prefetch.set_defaults(func=cmd_prefetch)
-
-    trajectory_log = sub.add_parser("trajectory-log")
-    trajectory_log.add_argument("--tenant", required=True)
-    trajectory_log.add_argument("--user", required=True)
-    trajectory_log.add_argument("--session", required=True)
-    trajectory_log.add_argument("--task", required=True)
-    trajectory_log.add_argument("--steps", required=True, help="JSON array of trajectory steps")
-    trajectory_log.add_argument("--outcome", required=True, choices=["success", "failure"])
-    trajectory_log.add_argument("--reward", type=float, required=True)
-    trajectory_log.add_argument("--memory-version", required=True)
-    trajectory_log.set_defaults(func=cmd_trajectory_log)
-
-    trajectory_record = sub.add_parser("trajectory-record")
-    trajectory_record.add_argument("--tenant", required=True)
-    trajectory_record.add_argument("--user", required=True)
-    trajectory_record.add_argument("--session", required=True)
-    trajectory_record.add_argument("--task", required=True)
-    trajectory_record.add_argument("--steps", required=True, help="JSON array of trajectory steps")
-    trajectory_record.add_argument("--outcome", required=True, choices=["success", "failure"])
-    trajectory_record.add_argument("--reward", type=float, required=True)
-    trajectory_record.add_argument("--memory-version", required=True)
-    trajectory_record.set_defaults(func=cmd_trajectory_record)
-
-    trajectory_attribute = sub.add_parser("trajectory-attribute")
-    trajectory_attribute.add_argument("--tenant")
-    trajectory_attribute.add_argument("--trajectory-id", required=True)
-    trajectory_attribute.set_defaults(func=cmd_trajectory_attribute)
-
-    lesson_induce = sub.add_parser("lesson-induce")
-    lesson_induce.add_argument("--tenant")
-    lesson_induce.add_argument("--trajectory-id", required=True)
-    lesson_induce.set_defaults(func=cmd_lesson_induce)
-
-    lesson_propose = sub.add_parser("lesson-propose")
-    lesson_propose.add_argument("--tenant")
-    lesson_propose.add_argument("--trajectory-id", required=True)
-    lesson_propose.set_defaults(func=cmd_lesson_propose)
-
-    procedure_induce = sub.add_parser("procedure-induce")
-    procedure_induce.add_argument("--tenant")
-    procedure_induce.add_argument("--lesson-id", required=True)
-    procedure_induce.set_defaults(func=cmd_procedure_induce)
-
-    procedure_propose = sub.add_parser("procedure-propose")
-    procedure_propose.add_argument("--tenant")
-    procedure_propose.add_argument("--lesson-id", required=True)
-    procedure_propose.set_defaults(func=cmd_procedure_propose)
-
-    lesson_promote = sub.add_parser("lesson-promote")
-    lesson_promote.add_argument("--tenant")
-    lesson_promote.add_argument("--lesson-id", required=True)
-    lesson_promote.add_argument("--cases", required=True, help="JSON array of regression cases")
-    lesson_promote.add_argument("--role", choices=["reader", "agent", "consolidator", "operator"])
-    lesson_promote.add_argument("--source-trust-tier", type=int)
-    lesson_promote.set_defaults(func=cmd_lesson_promote)
-
-    procedure_validate = sub.add_parser("procedure-validate")
-    procedure_validate.add_argument("--tenant")
-    procedure_validate.add_argument("--procedure-id", required=True)
-    procedure_validate.add_argument("--role", choices=["reader", "agent", "consolidator", "operator"])
-    procedure_validate.add_argument("--source-trust-tier", type=int)
-    procedure_validate.set_defaults(func=cmd_procedure_validate)
-
-    procedure_promote = sub.add_parser("procedure-promote")
-    procedure_promote.add_argument("--tenant")
-    procedure_promote.add_argument("--procedure-id", required=True)
-    procedure_promote.add_argument("--role", choices=["reader", "agent", "consolidator", "operator"])
-    procedure_promote.add_argument("--source-trust-tier", type=int)
-    procedure_promote.set_defaults(func=cmd_procedure_promote)
-
-    lesson_search = sub.add_parser("lesson-search")
-    lesson_search.add_argument("--signature", required=True)
-    lesson_search.add_argument("--tenant")
-    lesson_search.add_argument("--status")
-    lesson_search.add_argument("--user")
-    lesson_search.add_argument("--role", choices=["reader", "agent", "consolidator", "operator"], default="operator")
-    lesson_search.add_argument("--limit", type=int, default=10)
-    lesson_search.set_defaults(func=cmd_lesson_search)
-
-    procedure_search = sub.add_parser("procedure-search")
-    procedure_search.add_argument("--query", required=True)
-    procedure_search.add_argument("--tenant")
-    procedure_search.add_argument("--status")
-    procedure_search.add_argument("--user")
-    procedure_search.add_argument("--role", choices=["reader", "agent", "consolidator", "operator"], default="operator")
-    procedure_search.add_argument("--limit", type=int, default=10)
-    procedure_search.set_defaults(func=cmd_procedure_search)
-
-    framework_import = sub.add_parser("framework-import")
-    framework_import.add_argument("--path", required=True)
-    framework_import.add_argument("--model", default="")
-    framework_import.add_argument("--name")
-    framework_import.add_argument("--tenant-id")
-    framework_import.add_argument("--user-id")
-    framework_import.add_argument("--wait", action="store_true", help="keep running until conversion finishes")
-    framework_import.set_defaults(func=cmd_framework_import)
-
-    make_burnskill = sub.add_parser("skill-make-burnskill")
-    make_burnskill.add_argument("--skill-id", required=True)
-    make_burnskill.add_argument("--model", default="")
-    make_burnskill.add_argument("--tenant-id")
-    make_burnskill.add_argument("--user-id")
-    make_burnskill.add_argument("--wait", action="store_true", help="keep running until conversion finishes")
-    make_burnskill.set_defaults(func=cmd_skill_make_burnskill)
-
-    skill_ask = sub.add_parser("skill-ask")
-    skill_ask.add_argument("--skill-id", required=True)
-    skill_ask.add_argument("--question", required=True)
-    skill_ask.add_argument("--revision", type=int)
-    skill_ask.set_defaults(func=cmd_skill_ask)
-
-    framework_status = sub.add_parser("framework-status")
-    framework_status.add_argument("--skill-id", required=True)
-    framework_status.add_argument("--revision", type=int)
-    framework_status.set_defaults(func=cmd_framework_status)
-
-    skill_search = sub.add_parser("skill-search")
-    skill_search.add_argument("--query", required=True)
-    skill_search.add_argument("--available", action="append")
-    skill_search.add_argument("--include-drafts", action="store_true")
-    skill_search.add_argument("--limit", type=int, default=5)
-    skill_search.set_defaults(func=cmd_skill_search)
-
-    skill_get = sub.add_parser("skill-get")
-    skill_get.add_argument("--skill-id", required=True)
-    skill_get.add_argument("--revision", type=int)
-    skill_get.add_argument("--section")
-    skill_get.add_argument("--node-id", type=int)
-    skill_get.add_argument("--attachment")
-    skill_get.add_argument("--offset", type=int, default=0)
-    skill_get.add_argument("--limit", type=int, default=6000)
-    skill_get.set_defaults(func=cmd_skill_get)
-
-    skill_set_state = sub.add_parser("skill-set-state")
-    skill_set_state.add_argument("--skill-id", required=True)
-    skill_set_state.add_argument("--state", required=True, choices=["draft", "probation", "active", "labile", "demoted", "retired"])
-    skill_set_state.add_argument("--revision", type=int)
-    skill_set_state.add_argument("--approve-effects", action="store_true")
-    skill_set_state.add_argument("--role", default="reader", choices=["reader", "agent", "consolidator", "operator"])
-    skill_set_state.add_argument("--source-trust-tier", type=int, default=1)
-    skill_set_state.set_defaults(func=cmd_skill_set_state)
-
-    skill_forget = sub.add_parser("skill-forget")
-    skill_forget.add_argument("--skill-id", required=True)
-    skill_forget.set_defaults(func=cmd_skill_forget)
-
-    skill_export = sub.add_parser("skill-export")
-    skill_export.add_argument("--skill-id", required=True)
-    skill_export.add_argument("--path", required=True)
-    skill_export.add_argument("--revision", type=int)
-    skill_export.set_defaults(func=cmd_skill_export)
-
-    skill_validate = sub.add_parser("skill-validate")
-    skill_validate.add_argument("--path", required=True)
-    skill_validate.set_defaults(func=cmd_skill_validate)
-
-    skill_outcome = sub.add_parser("skill-outcome")
-    skill_outcome.add_argument("--tenant", required=True)
-    skill_outcome.add_argument("--user", required=True)
-    skill_outcome.add_argument("--skill-id", required=True)
-    skill_outcome.add_argument("--revision", type=int, required=True)
-    skill_outcome.add_argument("--success", required=True, choices=["true", "false"])
-    skill_outcome.add_argument("--evidence", required=True)
-    skill_outcome.add_argument("--task", default="")
-    skill_outcome.add_argument("--role", default="agent", choices=["reader", "agent", "consolidator", "operator"])
-    skill_outcome.add_argument("--source-trust-tier", type=int, default=1)
-    skill_outcome.set_defaults(func=cmd_skill_outcome)
-
-    procedure_rollback = sub.add_parser("procedure-rollback")
-    procedure_rollback.add_argument("--tenant")
-    procedure_rollback.add_argument("--procedure-id", required=True)
-    procedure_rollback.add_argument("--role", choices=["reader", "agent", "consolidator", "operator"])
-    procedure_rollback.add_argument("--source-trust-tier", type=int)
-    procedure_rollback.set_defaults(func=cmd_procedure_rollback)
-
-    intention_schedule = sub.add_parser("intention-schedule", aliases=[MCP_TOOL_COMMAND_ALIASES["intention-schedule"]])
-    intention_schedule.add_argument("--tenant", required=True)
-    intention_schedule.add_argument("--user", required=True)
-    intention_schedule.add_argument("--agent", required=True)
-    intention_schedule.add_argument("--trigger-type", default="exact_time")
-    intention_schedule.add_argument("--trigger-expression", required=True)
-    intention_schedule.add_argument("--action", required=True)
-    intention_schedule.add_argument("--due-at", required=True)
-    intention_schedule.add_argument("--evidence-cid", action="append", default=[])
-    intention_schedule.add_argument("--priority", default="normal")
-    intention_schedule.add_argument("--dependency", action="append", default=[])
-    intention_schedule.add_argument("--recurrence-policy")
-    intention_schedule.add_argument("--reschedule-history", help="JSON array of earlier reschedule records")
-    intention_schedule.add_argument("--idempotency-key")
-    intention_schedule.set_defaults(func=cmd_intention_schedule)
-
-    intention_cancel = sub.add_parser("intention-cancel", aliases=[MCP_TOOL_COMMAND_ALIASES["intention-cancel"]])
-    intention_cancel.add_argument("--tenant", required=True)
-    intention_cancel.add_argument("--intention-id", required=True)
-    intention_cancel.add_argument("--expected-revision")
-    intention_cancel.add_argument("--idempotency-key")
-    intention_cancel.add_argument("--cancelled-by")
-    intention_cancel.set_defaults(func=cmd_intention_cancel)
-
-    intention_update = sub.add_parser("intention-update", aliases=[MCP_TOOL_COMMAND_ALIASES["intention-update"]])
-    intention_update.add_argument("--tenant", required=True)
-    intention_update.add_argument("--intention-id", required=True)
-    intention_update.add_argument("--user", required=True)
-    intention_update.add_argument("--agent", required=True)
-    intention_update.add_argument("--due-at")
-    intention_update.add_argument("--action")
-    intention_update.add_argument("--recurrence-policy")
-    intention_update.add_argument("--expected-revision")
-    intention_update.add_argument("--idempotency-key")
-    intention_update.set_defaults(func=cmd_intention_update)
-
-    intention_evaluate = sub.add_parser("intention-evaluate", aliases=[MCP_TOOL_COMMAND_ALIASES["intention-evaluate"]])
-    intention_evaluate.add_argument("--tenant", required=True)
-    intention_evaluate.add_argument("--evaluated-at", required=True)
-    intention_evaluate.add_argument("--trigger-context", required=True)
-    intention_evaluate.add_argument("--operating-point", required=True)
-    intention_evaluate.set_defaults(func=cmd_intention_evaluate)
-
-    intention_list = sub.add_parser("intention-list", aliases=[MCP_TOOL_COMMAND_ALIASES["intention-list"]])
-    intention_list.add_argument("--tenant", required=True)
-    intention_list.add_argument("--include-revision", action="store_true")
-    intention_list.set_defaults(func=cmd_intention_list)
-
-    outcome_evaluate = sub.add_parser("outcome-evaluate")
-    outcome_evaluate.add_argument("--trajectory-id")
-    outcome_evaluate.add_argument("--before-successes", type=int)
-    outcome_evaluate.add_argument("--after-successes", type=int)
-    outcome_evaluate.add_argument("--total-cases", type=int)
-    outcome_evaluate.set_defaults(func=cmd_outcome_evaluate)
-
-    parametric_propose = sub.add_parser("parametric-propose")
-    parametric_propose.add_argument("--tenant", required=True)
-    parametric_propose.add_argument("--role", choices=["reader", "agent", "consolidator", "operator"])
-    parametric_propose.add_argument("--source-trust-tier", type=int)
-    parametric_propose.set_defaults(func=cmd_parametric_propose)
-
-    parametric_evaluate = sub.add_parser("parametric-evaluate")
-    parametric_evaluate.add_argument("--artifact-uri", required=True)
-    parametric_evaluate.add_argument("--role", choices=["reader", "agent", "consolidator", "operator"])
-    parametric_evaluate.add_argument("--source-trust-tier", type=int)
-    parametric_evaluate.add_argument("--protected-case-count", type=int, default=1)
-    parametric_evaluate.add_argument("--gate-failed", action="store_true")
-    parametric_evaluate.add_argument("--protected-regression", action="append", default=[])
-    parametric_evaluate.set_defaults(func=cmd_parametric_evaluate)
-
-    parametric_rollback = sub.add_parser("parametric-rollback")
-    parametric_rollback.add_argument("--artifact-uri", required=True)
-    parametric_rollback.add_argument("--reason", required=True)
-    parametric_rollback.add_argument("--role", choices=["reader", "agent", "consolidator", "operator"])
-    parametric_rollback.add_argument("--source-trust-tier", type=int)
-    parametric_rollback.add_argument("--protected-case-count", type=int, default=1)
-    parametric_rollback.set_defaults(func=cmd_parametric_rollback)
-
-    tools = sub.add_parser("tools")
-    tools.set_defaults(func=cmd_tools)
-
-    eval_cmd = sub.add_parser("eval")
-    eval_cmd.add_argument("suite", nargs="?", choices=["seed", "g0"], default="seed")
-    eval_cmd.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[2])
-    eval_cmd.add_argument("--out-dir", type=Path, default=Path("eval/g0/reports"))
-    eval_cmd.add_argument("--baseline-name", default="baseline-0")
-    eval_cmd.add_argument("--pinned-commit")
-    eval_cmd.add_argument(
-        "--controller-telemetry",
-        type=Path,
-        help=(
-            "optional JSON artifact with controller_avg_watts and "
-            "controller_cost_usd_per_hour for controller_watts_per_dollar"
-        ),
-    )
-    eval_cmd.add_argument("--write-baseline", action="store_true")
-    eval_cmd.add_argument("--print-json", action="store_true")
-    eval_cmd.set_defaults(func=cmd_eval)
-
-    queue_snapshot = sub.add_parser("queue-snapshot")
-    queue_snapshot.set_defaults(func=cmd_queue_snapshot)
-
-    gate_case_add = sub.add_parser("gate-case-add")
-    gate_case_add.add_argument("--id")
-    gate_case_add.add_argument("--signature", required=True)
-    gate_case_add.add_argument("--query", required=True)
-    gate_case_add.add_argument("--expected-substring", required=True)
-    gate_case_add.add_argument("--tier", choices=["smoke", "core", "archive"], default="smoke")
-    gate_case_add.add_argument("--origin", choices=["curated", "genuine", "synthetic"], default="curated")
-    gate_case_add.add_argument("--mode", choices=["shadow", "active"], default="active")
-    gate_case_add.add_argument("--protected", action="store_true")
-    gate_case_add.set_defaults(func=cmd_gate_case_add)
-
-    gate_case_list = sub.add_parser("gate-case-list")
-    gate_case_list.set_defaults(func=cmd_gate_case_list)
-
-    gate_suite_check = sub.add_parser("gate-suite-check")
-    gate_suite_check.add_argument("--min-cases", type=int, default=0)
-    gate_suite_check.add_argument("--min-protected", type=int, default=1)
-    gate_suite_check.add_argument("--require-tier", choices=["smoke", "core", "archive"], action="append")
-    gate_suite_check.add_argument("--expected-fingerprint")
-    gate_suite_check.add_argument("--include-cases", action="store_true")
-    gate_suite_check.set_defaults(func=cmd_gate_suite_check)
-
-    queue_enqueue = sub.add_parser("queue-enqueue")
-    queue_enqueue.add_argument("--kind", required=True)
-    queue_enqueue.add_argument("--payload", default="{}")
-    queue_enqueue.add_argument("--max-attempts", type=int, default=3)
-    queue_enqueue.set_defaults(func=cmd_queue_enqueue)
-
-    projection_recompute_enqueue = sub.add_parser("projection-recompute-enqueue")
-    projection_recompute_enqueue.add_argument("--tenant", required=True)
-    projection_recompute_enqueue.add_argument("--user", default="system")
-    projection_recompute_enqueue.add_argument("--branch", default="main")
-    projection_recompute_enqueue.add_argument("--cid", action="append", required=True)
-    projection_recompute_enqueue.add_argument("--max-attempts", type=int, default=3)
-    projection_recompute_enqueue.add_argument("--no-enqueue-consolidation", action="store_true")
-    projection_recompute_enqueue.set_defaults(func=cmd_projection_recompute_enqueue)
-
-    projection_recompute_once = sub.add_parser("projection-recompute-once")
-    projection_recompute_once.add_argument("--tenant", required=True)
-    projection_recompute_once.add_argument("--user", default="system")
-    projection_recompute_once.add_argument("--branch", default="main")
-    projection_recompute_once.add_argument("--cid", action="append", required=True)
-    projection_recompute_once.add_argument("--max-attempts", type=int, default=3)
-    projection_recompute_once.add_argument("--no-enqueue-consolidation", action="store_true")
-    projection_recompute_once.set_defaults(func=cmd_projection_recompute_once)
-
-    queue_drain = sub.add_parser("queue-drain")
-    queue_drain.add_argument("--kind")
-    queue_drain.add_argument("--limit", type=int, default=10)
-    queue_drain.set_defaults(func=cmd_queue_drain)
-
-    worker_run = sub.add_parser("worker-run")
-    worker_run.add_argument("--kind")
-    worker_run.add_argument("--limit", type=int, default=int(os.environ.get("MNEMOSYNE_WORKER_LIMIT", "10")))
-    worker_run.add_argument(
-        "--max-cycles",
-        type=int,
-        default=int(os.environ.get("MNEMOSYNE_WORKER_MAX_CYCLES", "1")),
-        help="Maximum worker supervision cycles before exiting",
-    )
-    worker_run.add_argument(
-        "--idle-exit-after",
-        type=int,
-        default=int(os.environ.get("MNEMOSYNE_WORKER_IDLE_EXIT_AFTER", "1")),
-        help="Stop after this many idle cycles; set 0 to disable idle exit",
-    )
-    worker_run.add_argument(
-        "--poll-interval",
-        type=float,
-        default=float(os.environ.get("MNEMOSYNE_WORKER_POLL_INTERVAL", "0")),
-        help="Seconds to sleep between worker cycles",
-    )
-    worker_run.add_argument(
-        "--fail-on-dead",
-        action="store_true",
-        default=env_flag("MNEMOSYNE_WORKER_FAIL_ON_DEAD", default=False),
-        help="Exit nonzero if the final queue snapshot contains dead jobs",
-    )
-    worker_run.set_defaults(func=cmd_worker_run)
-
-    ops_report = sub.add_parser("ops-report")
-    ops_report.add_argument("--tenant", required=True)
-    ops_report.add_argument("--proxy-score", type=float)
-    ops_report.add_argument("--true-score", type=float)
-    ops_report.add_argument("--min-diversity", type=float, default=0.2)
-    ops_report.add_argument("--max-proxy-gap", type=float, default=0.15)
-    ops_report.add_argument("--max-open-contradictions", type=int, default=0)
-    ops_report.add_argument(
-        "--require-clean-vector-hygiene",
-        action="store_true",
-        help="Fail ops-report if Postgres has embeddable NULL vectors or vectors in the non-embeddable none partition",
-    )
-    ops_report.add_argument("--dashboard-html", help="Write a static HTML dashboard artifact to this path")
-    ops_report.add_argument(
-        "--dashboard-package-dir",
-        help="Write static dashboard HTML, JSON snapshot, and manifest files to this directory",
-    )
-    ops_report.add_argument(
-        "--audit-hmac-command",
-        default=os.environ.get("MNEMOSYNE_AUDIT_HMAC_COMMAND"),
-        help="External Vault-transit HMAC adapter; setting it emits the audit-retention evidence section",
-    )
-    ops_report.add_argument(
-        "--audit-hmac-timeout",
-        type=float,
-        default=float(os.environ.get("MNEMOSYNE_AUDIT_HMAC_TIMEOUT", "30")),
-    )
-    ops_report.add_argument(
-        "--audit-local-hmac-secret-file",
-        default=os.environ.get("MNEMOSYNE_AUDIT_LOCAL_HMAC_SECRET_FILE"),
-        help="Development-only non-production audit HMAC secret (never satisfies the vault-hmac gate)",
-    )
-    ops_report.add_argument(
-        "--audit-retention-dir",
-        default=os.environ.get("MNEMOSYNE_AUDIT_RETENTION_DIR"),
-        help="Durable directory that retains the verified audit hash-chain document (hash_chain.retained)",
-    )
-    ops_report.add_argument(
-        "--audit-pgaudit-dsn",
-        default=os.environ.get("MNEMOSYNE_AUDIT_PGAUDIT_DSN"),
-        help="DSN for the live pgaudit enablement/retention probe (defaults to the postgres backend DSN)",
-    )
-    ops_report.add_argument(
-        "--audit-worm-command",
-        default=os.environ.get("MNEMOSYNE_AUDIT_WORM_COMMAND"),
-        help="External adapter that writes an object-locked WORM copy of the chain and prints retention evidence",
-    )
-    ops_report.add_argument(
-        "--audit-worm-timeout",
-        type=float,
-        default=float(os.environ.get("MNEMOSYNE_AUDIT_WORM_TIMEOUT", "120")),
-    )
-    ops_report.set_defaults(func=cmd_ops_report)
-
-    ops_metrics_push = sub.add_parser("ops-metrics-push")
-    ops_metrics_push.add_argument("--tenant", required=True)
-    ops_metrics_push.add_argument(
-        "--metrics-url",
-        default=os.environ.get("MNEMOSYNE_OPS_METRICS_URL"),
-        help="VictoriaMetrics /api/v1/import/prometheus endpoint",
-    )
-    ops_metrics_push.add_argument(
-        "--interval",
-        type=float,
-        default=float(os.environ.get("MNEMOSYNE_OPS_METRICS_INTERVAL", "0")),
-        help="Seconds between pushes; 0 pushes once and exits",
-    )
-    ops_metrics_push.add_argument("--timeout", type=float, default=10.0)
-    ops_metrics_push.add_argument(
-        "--dashboard-html-out",
-        default=os.environ.get("MNEMOSYNE_OPS_DASHBOARD_HTML_OUT"),
-        help="Also render the ops dashboard HTML artifact to this path each push",
-    )
-    ops_metrics_push.add_argument("--min-diversity", type=float, default=0.2)
-    ops_metrics_push.add_argument("--max-proxy-gap", type=float, default=0.15)
-    ops_metrics_push.add_argument("--max-open-contradictions", type=int, default=0)
-    ops_metrics_push.set_defaults(func=cmd_ops_metrics_push)
-
-    ops_dashboard_check = sub.add_parser("ops-dashboard-check")
-    ops_dashboard_check.add_argument("--dashboard-package-dir", help="Path to an ops-report dashboard package directory")
-    ops_dashboard_check.add_argument("--dashboard-url", help="Hosted dashboard HTML URL to validate")
-    ops_dashboard_check.add_argument("--manifest-url", help="Optional hosted dashboard package manifest URL")
-    ops_dashboard_check.add_argument("--snapshot-url", help="Optional hosted dashboard snapshot JSON URL")
-    ops_dashboard_check.add_argument("--ops-bundle", help="Path to production dashboard operations evidence bundle")
-    ops_dashboard_check.add_argument("--ops-bundle-json", help="Inline production dashboard operations evidence bundle JSON")
-    ops_dashboard_check.add_argument("--expected-tenant", help="Require dashboard package tenant_id to match this value")
-    ops_dashboard_check.add_argument(
-        "--allow-insecure-localhost",
-        action="store_true",
-        help="Allow http://localhost or 127.0.0.1 only for local hosted dashboard tests",
-    )
-    ops_dashboard_check.add_argument(
-        "--timeout",
-        type=float,
-        default=float(os.environ.get("MNEMOSYNE_OPS_DASHBOARD_CHECK_TIMEOUT", "10")),
-    )
-    ops_dashboard_check.add_argument(
-        "--max-bytes",
-        type=int,
-        default=int(os.environ.get("MNEMOSYNE_OPS_DASHBOARD_CHECK_MAX_BYTES", str(1024 * 1024))),
-    )
-    ops_dashboard_check.add_argument("--max-refresh-age-seconds", type=float, default=300.0)
-    ops_dashboard_check.add_argument("--max-refresh-interval-seconds", type=float, default=300.0)
-    ops_dashboard_check.add_argument("--allow-non-production", action="store_true")
-    ops_dashboard_check.add_argument("--expected-fingerprint")
-    ops_dashboard_check.set_defaults(func=cmd_ops_dashboard_check)
-
-    provider_check = sub.add_parser("provider-check")
-    provider_check.add_argument("--provider-manifest", help="JSON deployment manifest for provider health gates")
-    provider_check.add_argument(
-        "--provider-latency-samples",
-        type=int,
-        default=int(os.environ.get("MNEMOSYNE_PROVIDER_CHECK_LATENCY_SAMPLES", "1")),
-        help="Number of embedding/reranker health-call latency samples to collect",
-    )
-    provider_check.add_argument(
-        "--max-provider-p95-latency-ms",
-        type=float,
-        default=float(os.environ.get("MNEMOSYNE_PROVIDER_CHECK_MAX_P95_LATENCY_MS", "2000")),
-        help="Fail provider-check when embedding or reranker p95 latency exceeds this threshold",
-    )
-    provider_check.add_argument(
-        "--provider-oidc-allowed-internal-hosts",
-        default=os.environ.get("MNEMOSYNE_IDP_ALLOWED_INTERNAL_HOSTS", ""),
-        help=(
-            "Comma-separated internal/private hostnames the OIDC JWKS URL may "
-            "resolve to for a self-hosted IdP behind a private-network ingress. "
-            "Mirrors idp-jwks-live-check's --idp-allowed-internal-hosts; without "
-            "it the JWKS fetch is refused as an SSRF risk and the oidc subcheck "
-            "can never pass on a self-hosted deployment."
-        ),
-    )
-    provider_check.set_defaults(func=cmd_provider_check)
-
-    specialist_manifest = sub.add_parser("specialist-manifest")
-    specialist_manifest.add_argument(
-        "--role",
-        choices=[
-            "reasoner",
-            "extractor",
-            "resolver",
-            "embedder",
-            "media_embedder",
-            "reranker",
-            "lexical_retriever",
-            "graph_retriever",
-            "parametric_trainer",
-            "dreamer",
-            "reality_monitor",
-            "workspace_controller",
-        ],
-        help="Return only specialists with this role",
-    )
-    specialist_manifest.set_defaults(func=cmd_specialist_manifest)
-
-    hosted_llm_check = sub.add_parser("hosted-llm-check")
-    hosted_llm_check.add_argument(
-        "--hosted-llm-manifest",
-        required=True,
-        help="JSON manifest of hosted LLM/provider role endpoints to validate",
-    )
-    hosted_llm_check.add_argument(
-        "--timeout",
-        type=float,
-        default=float(os.environ.get("MNEMOSYNE_HOSTED_LLM_CHECK_TIMEOUT", "30")),
-        help="Default per-provider timeout in seconds",
-    )
-    hosted_llm_check.add_argument(
-        "--allow-insecure-localhost",
-        action="store_true",
-        help="Allow http://localhost or 127.0.0.1 only for local validation tests",
-    )
-    hosted_llm_check.add_argument("--expected-fingerprint")
-    hosted_llm_check.set_defaults(func=cmd_hosted_llm_check)
-
-    deployment_soak = sub.add_parser("deployment-soak")
-    deployment_soak.add_argument(
-        "--soak-manifest",
-        default=os.environ.get("MNEMOSYNE_DEPLOYMENT_SOAK_MANIFEST"),
-        required=not bool(os.environ.get("MNEMOSYNE_DEPLOYMENT_SOAK_MANIFEST")),
-        help="JSON manifest of allowed deployment preflight commands to run",
-    )
-    deployment_soak.add_argument(
-        "--check-timeout",
-        type=float,
-        default=float(os.environ.get("MNEMOSYNE_DEPLOYMENT_SOAK_CHECK_TIMEOUT", "30")),
-        help="Default per-check timeout in seconds",
-    )
-    deployment_soak.add_argument(
-        "--evidence-dir",
-        help="Write deployment-soak report, per-check JSON, and manifest evidence files to this directory",
-    )
-    deployment_soak.set_defaults(func=cmd_deployment_soak)
-
-    release_audit = sub.add_parser("release-audit")
-    release_audit.add_argument("--soak-report", help="Path to deployment-soak-report.json")
-    release_audit.add_argument(
-        "--evidence-manifest",
-        help="Path to a mnemosyne.deployment_soak_evidence manifest.json bundle",
-    )
-    release_audit.add_argument(
-        "--require-command",
-        action="append",
-        choices=sorted(DEPLOYMENT_SOAK_COMMANDS),
-        help="Required deployment-soak child command; defaults to the production release profile",
-    )
-    release_audit.add_argument(
-        "--require-provider-check",
-        action="append",
-        choices=sorted(PRODUCTION_RELEASE_REQUIRED_PROVIDER_CHECKS),
-        help="Required provider-check subcheck; defaults to the production release profile",
-    )
-    release_audit.add_argument(
-        "--require-provider-forbid-local",
-        action="store_true",
-        dest="require_provider_forbid_local",
-        default=True,
-        help="Require provider-check manifest forbid_local=true and non-local retrieval backends",
-    )
-    release_audit.add_argument(
-        "--allow-provider-local",
-        action="store_false",
-        dest="require_provider_forbid_local",
-        help="Allow local provider/retrieval evidence for non-production dry runs",
-    )
-    release_audit.add_argument(
-        "--require-production-validated",
-        action="store_true",
-        default=False,
-        help=(
-            "Fail unless the deployment-soak report is production scoped, "
-            "operator asserted, and explicitly marked production_validated"
-        ),
-    )
-    release_audit.add_argument("--expected-fingerprint")
-    release_audit.add_argument(
-        "--collector-public-key-file",
-        default=os.environ.get("MNEMOSYNE_COLLECTOR_PUBLIC_KEY_FILE"),
-        help="Collector Ed25519 public key (PEM) used to verify the evidence-bundle signature",
-    )
-    release_audit.add_argument(
-        "--evidence-signature-file",
-        default=os.environ.get("MNEMOSYNE_EVIDENCE_SIGNATURE_FILE"),
-        help="Detached signature document; defaults to <evidence-manifest>.sig.json",
-    )
-    release_audit.add_argument(
-        "--require-signed-evidence",
-        action="store_true",
-        default=env_flag("MNEMOSYNE_REQUIRE_SIGNED_EVIDENCE", default=False),
-        help="Fail unless the evidence manifest carries a valid collector signature",
-    )
-    release_audit.set_defaults(func=cmd_release_audit)
-
-    evidence_keygen = sub.add_parser("evidence-keygen")
-    evidence_keygen.add_argument(
-        "--private-key-file",
-        required=not bool(os.environ.get("MNEMOSYNE_COLLECTOR_SIGNING_KEY_FILE")),
-        default=os.environ.get("MNEMOSYNE_COLLECTOR_SIGNING_KEY_FILE"),
-    )
-    evidence_keygen.add_argument(
-        "--public-key-file",
-        required=not bool(os.environ.get("MNEMOSYNE_COLLECTOR_PUBLIC_KEY_FILE")),
-        default=os.environ.get("MNEMOSYNE_COLLECTOR_PUBLIC_KEY_FILE"),
-    )
-    evidence_keygen.set_defaults(func=cmd_evidence_keygen)
-
-    evidence_sign = sub.add_parser("evidence-sign")
-    evidence_sign.add_argument("--evidence-manifest", required=True)
-    evidence_sign.add_argument(
-        "--private-key-file",
-        required=not bool(os.environ.get("MNEMOSYNE_COLLECTOR_SIGNING_KEY_FILE")),
-        default=os.environ.get("MNEMOSYNE_COLLECTOR_SIGNING_KEY_FILE"),
-    )
-    evidence_sign.add_argument("--signature-file", default=os.environ.get("MNEMOSYNE_EVIDENCE_SIGNATURE_FILE"))
-    evidence_sign.set_defaults(func=cmd_evidence_sign)
-
-    evidence_verify = sub.add_parser("evidence-verify")
-    evidence_verify.add_argument("--evidence-manifest", required=True)
-    evidence_verify.add_argument(
-        "--public-key-file",
-        required=not bool(os.environ.get("MNEMOSYNE_COLLECTOR_PUBLIC_KEY_FILE")),
-        default=os.environ.get("MNEMOSYNE_COLLECTOR_PUBLIC_KEY_FILE"),
-    )
-    evidence_verify.add_argument("--signature-file", default=os.environ.get("MNEMOSYNE_EVIDENCE_SIGNATURE_FILE"))
-    evidence_verify.set_defaults(func=cmd_evidence_verify)
-
-    audit_chain_export = sub.add_parser("audit-chain-export")
-    audit_chain_export.add_argument("--tenant", required=True)
-    audit_chain_export.add_argument("--output", required=True)
-    audit_chain_export.add_argument("--hmac-command", default=os.environ.get("MNEMOSYNE_AUDIT_HMAC_COMMAND"))
-    audit_chain_export.add_argument(
-        "--hmac-timeout",
-        type=float,
-        default=float(os.environ.get("MNEMOSYNE_AUDIT_HMAC_TIMEOUT", "30")),
-    )
-    audit_chain_export.add_argument(
-        "--local-hmac-secret-file",
-        default=os.environ.get("MNEMOSYNE_AUDIT_LOCAL_HMAC_SECRET_FILE"),
-    )
-    audit_chain_export.set_defaults(func=cmd_audit_chain_export)
-
-    audit_chain_verify = sub.add_parser("audit-chain-verify")
-    audit_chain_verify.add_argument("--tenant", required=True)
-    audit_chain_verify.add_argument("--chain-file", required=True)
-    audit_chain_verify.add_argument("--hmac-command", default=os.environ.get("MNEMOSYNE_AUDIT_HMAC_COMMAND"))
-    audit_chain_verify.add_argument(
-        "--hmac-timeout",
-        type=float,
-        default=float(os.environ.get("MNEMOSYNE_AUDIT_HMAC_TIMEOUT", "30")),
-    )
-    audit_chain_verify.add_argument(
-        "--local-hmac-secret-file",
-        default=os.environ.get("MNEMOSYNE_AUDIT_LOCAL_HMAC_SECRET_FILE"),
-    )
-    audit_chain_verify.set_defaults(func=cmd_audit_chain_verify)
-
-    production_evidence_verify = sub.add_parser("production-evidence-verify")
-    production_evidence_verify.add_argument(
-        "bundle_dir",
-        help=(
-            "Path to an already captured production evidence bundle; verifies custody "
-            "metadata offline without rerunning production checks"
-        ),
-    )
-    production_evidence_verify.add_argument(
-        "--expected-bundle-fingerprint",
-        help=(
-            "Expected bundle-manifest.json sha256 fingerprint from an out-of-band "
-            "operator fingerprint record; required for custody review"
-        ),
-    )
-    production_evidence_verify.add_argument(
-        "--fingerprint-record",
-        help=(
-            "Absolute path to the out-of-band production fingerprint record written "
-            "by capture-production-evidence.sh; preferred over copying the fingerprint manually"
-        ),
-    )
-    production_evidence_verify.add_argument(
-        "--internal-consistency-only",
-        action="store_true",
-        help=(
-            "Allow offline structure/redaction replay without an out-of-band "
-            "fingerprint; diagnostic only, not custody evidence"
-        ),
-    )
-    production_evidence_verify.add_argument(
-        "--report-output",
-        help=(
-            "Absolute path outside the bundle under review where the verifier "
-            "JSON report is written; the file must not already exist"
-        ),
-    )
-    production_evidence_verify.set_defaults(func=cmd_production_evidence_verify)
-
-    tls_cert_check = sub.add_parser("tls-cert-check")
-    tls_cert_check.add_argument("--url", default=os.environ.get("MNEMOSYNE_TLS_CHECK_URL"))
-    tls_cert_check.add_argument("--host", default=os.environ.get("MNEMOSYNE_TLS_CHECK_HOST"))
-    tls_cert_check.add_argument(
-        "--port",
-        type=int,
-        default=int(os.environ.get("MNEMOSYNE_TLS_CHECK_PORT", "443")),
-    )
-    tls_cert_check.add_argument("--server-name", default=os.environ.get("MNEMOSYNE_TLS_CHECK_SERVER_NAME"))
-    tls_cert_check.add_argument("--ca-file", default=os.environ.get("MNEMOSYNE_TLS_CHECK_CA_FILE"))
-    tls_cert_check.add_argument(
-        "--timeout",
-        type=float,
-        default=float(os.environ.get("MNEMOSYNE_TLS_CHECK_TIMEOUT", "10")),
-    )
-    tls_cert_check.add_argument(
-        "--min-days-valid",
-        type=float,
-        default=float(os.environ.get("MNEMOSYNE_TLS_CHECK_MIN_DAYS_VALID", "30")),
-    )
-    tls_cert_check.add_argument(
-        "--min-tls-version",
-        choices=["TLSv1.2", "TLSv1.3"],
-        default=os.environ.get("MNEMOSYNE_TLS_CHECK_MIN_TLS_VERSION", "TLSv1.2"),
-    )
-    tls_cert_check.set_defaults(func=cmd_tls_cert_check)
-
-    tls_rotation_plan_check = sub.add_parser("tls-rotation-plan-check")
-    tls_rotation_plan_check.add_argument(
-        "--current-cert-file",
-        default=os.environ.get("MNEMOSYNE_TLS_ROTATION_CURRENT_CERT_FILE"),
-        required=not bool(os.environ.get("MNEMOSYNE_TLS_ROTATION_CURRENT_CERT_FILE")),
-    )
-    tls_rotation_plan_check.add_argument(
-        "--candidate-cert-file",
-        default=os.environ.get("MNEMOSYNE_TLS_ROTATION_CANDIDATE_CERT_FILE"),
-        required=not bool(os.environ.get("MNEMOSYNE_TLS_ROTATION_CANDIDATE_CERT_FILE")),
-    )
-    tls_rotation_plan_check.add_argument(
-        "--hostname",
-        action="append",
-        default=(
-            os.environ.get("MNEMOSYNE_TLS_ROTATION_HOSTNAMES", "").split(",")
-            if os.environ.get("MNEMOSYNE_TLS_ROTATION_HOSTNAMES")
-            else []
-        ),
-        help="Hostname expected on both current and candidate certificates; repeat or comma-separate",
-    )
-    tls_rotation_plan_check.add_argument(
-        "--min-current-days-valid",
-        type=float,
-        default=float(os.environ.get("MNEMOSYNE_TLS_ROTATION_MIN_CURRENT_DAYS_VALID", "7")),
-    )
-    tls_rotation_plan_check.add_argument(
-        "--min-candidate-days-valid",
-        type=float,
-        default=float(os.environ.get("MNEMOSYNE_TLS_ROTATION_MIN_CANDIDATE_DAYS_VALID", "30")),
-    )
-    tls_rotation_plan_check.add_argument(
-        "--min-overlap-days",
-        type=float,
-        default=float(os.environ.get("MNEMOSYNE_TLS_ROTATION_MIN_OVERLAP_DAYS", "7")),
-    )
-    tls_rotation_plan_check.add_argument(
-        "--require-issuer-continuity",
-        action="store_true",
-        default=env_flag("MNEMOSYNE_TLS_ROTATION_REQUIRE_ISSUER_CONTINUITY", default=False),
-    )
-    tls_rotation_plan_check.set_defaults(func=cmd_tls_rotation_plan_check)
-
-    tls_lifecycle_ops_check = sub.add_parser("tls-lifecycle-ops-check")
-    tls_lifecycle_ops_check.add_argument("--bundle", help="Path to production TLS lifecycle evidence bundle")
-    tls_lifecycle_ops_check.add_argument("--bundle-json", help="Inline production TLS lifecycle evidence bundle JSON")
-    tls_lifecycle_ops_check.add_argument("--min-hostnames", type=int, default=1)
-    # Mirrors tls-rotation-plan-check: deployments with short-lived automated
-    # ACME certificates (e.g. 24h step-ca leafs) declare their real rotation
-    # policy through these environment defaults instead of the long-lived-cert
-    # constants, so honest lifecycle evidence is not rejected structurally.
-    tls_lifecycle_ops_check.add_argument(
-        "--min-current-days-valid",
-        type=float,
-        default=float(os.environ.get("MNEMOSYNE_TLS_LIFECYCLE_MIN_CURRENT_DAYS_VALID", "7")),
-    )
-    tls_lifecycle_ops_check.add_argument(
-        "--min-candidate-days-valid",
-        type=float,
-        default=float(os.environ.get("MNEMOSYNE_TLS_LIFECYCLE_MIN_CANDIDATE_DAYS_VALID", "30")),
-    )
-    tls_lifecycle_ops_check.add_argument(
-        "--min-overlap-days",
-        type=float,
-        default=float(os.environ.get("MNEMOSYNE_TLS_LIFECYCLE_MIN_OVERLAP_DAYS", "7")),
-    )
-    tls_lifecycle_ops_check.add_argument("--allow-non-production", action="store_true")
-    tls_lifecycle_ops_check.add_argument("--allow-localhost", action="store_true")
-    tls_lifecycle_ops_check.add_argument("--expected-fingerprint")
-    tls_lifecycle_ops_check.set_defaults(func=cmd_tls_lifecycle_ops_check)
-
-    mcp_sse_soak = sub.add_parser("mcp-sse-soak")
-    mcp_sse_soak.add_argument(
-        "--base-url",
-        dest="mcp_sse_base_url",
-        default=os.environ.get("MNEMOSYNE_MCP_SSE_BASE_URL"),
-        help="Legacy MCP SSE base URL; derives /sse when --sse-url is omitted",
-    )
-    mcp_sse_soak.add_argument(
-        "--sse-url",
-        dest="mcp_sse_url",
-        default=os.environ.get("MNEMOSYNE_MCP_SSE_URL"),
-        help="Explicit legacy MCP SSE endpoint URL",
-    )
-    mcp_sse_soak.add_argument(
-        "--auth-token",
-        default=os.environ.get("MNEMOSYNE_MCP_SSE_AUTH_TOKEN") or os.environ.get("MNEMOSYNE_MCP_TOKEN"),
-        help="Bearer token for legacy SSE requests",
-    )
-    mcp_sse_soak.add_argument(
-        "--mcp-session-token",
-        default=os.environ.get("MNEMOSYNE_MCP_SSE_SESSION_TOKEN") or os.environ.get("MNEMOSYNE_MCP_SESSION_TOKEN"),
-        help="Signed Mnemosyne session token forwarded to the legacy SSE endpoint",
-    )
-    mcp_sse_soak.add_argument(
-        "--iterations",
-        type=int,
-        default=int(os.environ.get("MNEMOSYNE_MCP_SSE_SOAK_ITERATIONS", "3")),
-        help="Number of legacy SSE stream-open checks to run",
-    )
-    mcp_sse_soak.add_argument(
-        "--timeout",
-        type=float,
-        default=float(os.environ.get("MNEMOSYNE_MCP_SSE_SOAK_TIMEOUT", "10")),
-        help="Per-stream timeout in seconds",
-    )
-    mcp_sse_soak.add_argument(
-        "--min-events",
-        type=int,
-        default=int(os.environ.get("MNEMOSYNE_MCP_SSE_MIN_EVENTS", "1")),
-        help="Minimum SSE events each stream must emit",
-    )
-    mcp_sse_soak.add_argument(
-        "--max-bytes",
-        type=int,
-        default=int(os.environ.get("MNEMOSYNE_MCP_SSE_MAX_BYTES", "65536")),
-        help="Maximum bytes read from each SSE stream before failing closed",
-    )
-    mcp_sse_soak.add_argument(
-        "--expected-event",
-        default=os.environ.get("MNEMOSYNE_MCP_SSE_EXPECTED_EVENT", "endpoint"),
-        help="Required SSE event name; pass an empty string to skip this check",
-    )
-    mcp_sse_soak.add_argument(
-        "--require-endpoint-data",
-        action="store_true",
-        dest="require_endpoint_data",
-        default=env_flag("MNEMOSYNE_MCP_SSE_REQUIRE_ENDPOINT_DATA", default=True),
-        help="Fail unless an endpoint event carries non-empty data",
-    )
-    mcp_sse_soak.add_argument(
-        "--no-require-endpoint-data",
-        action="store_false",
-        dest="require_endpoint_data",
-        help="Allow streams without endpoint-event data",
-    )
-    mcp_sse_soak.set_defaults(func=cmd_mcp_sse_soak)
-
-    mcp_http_soak = sub.add_parser("mcp-http-soak")
-    mcp_http_soak.add_argument(
-        "--base-url",
-        dest="mcp_http_base_url",
-        default=os.environ.get("MNEMOSYNE_MCP_HTTP_BASE_URL"),
-        help="Hosted MCP HTTP base URL; derives /healthz and /mcp when explicit URLs are omitted",
-    )
-    mcp_http_soak.add_argument(
-        "--health-url",
-        dest="mcp_http_health_url",
-        default=os.environ.get("MNEMOSYNE_MCP_HTTP_HEALTH_URL"),
-        help="Explicit hosted MCP health URL",
-    )
-    mcp_http_soak.add_argument(
-        "--rpc-url",
-        dest="mcp_http_rpc_url",
-        default=os.environ.get("MNEMOSYNE_MCP_HTTP_RPC_URL"),
-        help="Explicit hosted MCP JSON-RPC URL",
-    )
-    mcp_http_soak.add_argument(
-        "--auth-token",
-        default=os.environ.get("MNEMOSYNE_MCP_HTTP_AUTH_TOKEN") or os.environ.get("MNEMOSYNE_MCP_TOKEN"),
-        help="Bearer token for hosted MCP requests",
-    )
-    mcp_http_soak.add_argument(
-        "--mcp-session-token",
-        default=os.environ.get("MNEMOSYNE_MCP_HTTP_SESSION_TOKEN") or os.environ.get("MNEMOSYNE_MCP_SESSION_TOKEN"),
-        help="Signed Mnemosyne session token forwarded to the hosted MCP endpoint",
-    )
-    mcp_http_soak.add_argument(
-        "--iterations",
-        type=int,
-        default=int(os.environ.get("MNEMOSYNE_MCP_HTTP_SOAK_ITERATIONS", "5")),
-        help="Number of initialize/list/read-only-call loops to run",
-    )
-    mcp_http_soak.add_argument(
-        "--timeout",
-        type=float,
-        default=float(os.environ.get("MNEMOSYNE_MCP_HTTP_SOAK_TIMEOUT", "10")),
-        help="Per-request timeout in seconds",
-    )
-    mcp_http_soak.add_argument(
-        "--read-only-tool",
-        default=os.environ.get("MNEMOSYNE_MCP_HTTP_SOAK_TOOL", "residency_policy"),
-        help="Read-only MCP tool used for the repeated call check",
-    )
-    mcp_http_soak.add_argument(
-        "--tool-arguments",
-        default=os.environ.get("MNEMOSYNE_MCP_HTTP_SOAK_TOOL_ARGUMENTS", "{}"),
-        help="JSON object of read-only tool arguments",
-    )
-    mcp_http_soak.add_argument(
-        "--expected-transport",
-        default=os.environ.get("MNEMOSYNE_MCP_HTTP_EXPECTED_TRANSPORT", "http-json-rpc"),
-        help="Expected health transport value; pass an empty string to skip this check",
-    )
-    mcp_http_soak.add_argument(
-        "--require-stateless",
-        action="store_true",
-        default=env_flag("MNEMOSYNE_MCP_HTTP_SOAK_REQUIRE_STATELESS", default=False),
-        help="Fail unless /healthz reports stateless=true",
-    )
-    mcp_http_soak.add_argument(
-        "--client-cert",
-        dest="client_cert",
-        default=os.environ.get("MNEMOSYNE_MCP_HTTP_CLIENT_CERT"),
-        help="PEM client certificate (leaf+intermediate bundle) presented for mutual TLS; requires --client-key",
-    )
-    mcp_http_soak.add_argument(
-        "--client-key",
-        dest="client_key",
-        default=os.environ.get("MNEMOSYNE_MCP_HTTP_CLIENT_KEY"),
-        help="PEM private key for --client-cert (mutual TLS)",
-    )
-    mcp_http_soak.set_defaults(func=cmd_mcp_http_soak)
-
-    mcp_streamable_http_soak = sub.add_parser("mcp-streamable-http-soak")
-    mcp_streamable_http_soak.add_argument(
-        "--base-url",
-        dest="mcp_streamable_http_base_url",
-        default=os.environ.get("MNEMOSYNE_MCP_STREAMABLE_HTTP_BASE_URL"),
-        help="Official SDK StreamableHTTP base URL; derives /healthz and /mcp when explicit URLs are omitted",
-    )
-    mcp_streamable_http_soak.add_argument(
-        "--health-url",
-        dest="mcp_streamable_http_health_url",
-        default=os.environ.get("MNEMOSYNE_MCP_STREAMABLE_HTTP_HEALTH_URL"),
-        help="Explicit SDK StreamableHTTP health URL",
-    )
-    mcp_streamable_http_soak.add_argument(
-        "--streamable-url",
-        dest="mcp_streamable_http_url",
-        default=os.environ.get("MNEMOSYNE_MCP_STREAMABLE_HTTP_URL"),
-        help="Explicit SDK StreamableHTTP MCP endpoint URL",
-    )
-    mcp_streamable_http_soak.add_argument(
-        "--auth-token",
-        default=os.environ.get("MNEMOSYNE_MCP_STREAMABLE_HTTP_AUTH_TOKEN") or os.environ.get("MNEMOSYNE_MCP_TOKEN"),
-        help="Bearer token for hosted StreamableHTTP gateway requests",
-    )
-    mcp_streamable_http_soak.add_argument(
-        "--mcp-session-token",
-        default=os.environ.get("MNEMOSYNE_MCP_STREAMABLE_HTTP_SESSION_TOKEN")
-        or os.environ.get("MNEMOSYNE_MCP_SESSION_TOKEN"),
-        help="Signed Mnemosyne session token forwarded to the hosted StreamableHTTP endpoint",
-    )
-    mcp_streamable_http_soak.add_argument(
-        "--iterations",
-        type=int,
-        default=int(os.environ.get("MNEMOSYNE_MCP_STREAMABLE_HTTP_SOAK_ITERATIONS", "3")),
-        help="Number of initialize/list/read-only-call StreamableHTTP loops to run",
-    )
-    mcp_streamable_http_soak.add_argument(
-        "--timeout",
-        type=float,
-        default=float(os.environ.get("MNEMOSYNE_MCP_STREAMABLE_HTTP_SOAK_TIMEOUT", "10")),
-        help="Per-request timeout in seconds",
-    )
-    mcp_streamable_http_soak.add_argument(
-        "--read-only-tool",
-        default=os.environ.get("MNEMOSYNE_MCP_STREAMABLE_HTTP_SOAK_TOOL", "residency_policy"),
-        help="Read-only MCP tool used for the repeated call check",
-    )
-    mcp_streamable_http_soak.add_argument(
-        "--tool-arguments",
-        default=os.environ.get("MNEMOSYNE_MCP_STREAMABLE_HTTP_SOAK_TOOL_ARGUMENTS", "{}"),
-        help="JSON object of read-only tool arguments",
-    )
-    mcp_streamable_http_soak.add_argument(
-        "--expected-transport",
-        default=os.environ.get("MNEMOSYNE_MCP_STREAMABLE_HTTP_EXPECTED_TRANSPORT", "mcp-sdk-streamable-http"),
-        help="Expected health transport value; pass an empty string to skip this check",
-    )
-    mcp_streamable_http_soak.add_argument(
-        "--client-cert",
-        dest="client_cert",
-        default=os.environ.get("MNEMOSYNE_MCP_STREAMABLE_HTTP_CLIENT_CERT"),
-        help="PEM client certificate (leaf+intermediate bundle) presented for mutual TLS; requires --client-key",
-    )
-    mcp_streamable_http_soak.add_argument(
-        "--client-key",
-        dest="client_key",
-        default=os.environ.get("MNEMOSYNE_MCP_STREAMABLE_HTTP_CLIENT_KEY"),
-        help="PEM private key for --client-cert (mutual TLS)",
-    )
-    mcp_streamable_http_soak.set_defaults(func=cmd_mcp_streamable_http_soak)
-
-    residency_policy = sub.add_parser("residency-policy")
-    residency_policy.set_defaults(func=cmd_residency_policy)
-
-    consolidate_once = sub.add_parser("consolidate-once")
-    consolidate_once.set_defaults(func=cmd_consolidate_once)
-
-    capability = sub.add_parser("capability")
-    capability.add_argument(
-        "--json",
-        dest="as_json",
-        action="store_true",
-        help="Emit the capability report as JSON instead of shell-exportable lines",
-    )
-    capability.set_defaults(func=cmd_capability)
-
-    compact_local = sub.add_parser(
-        "compact-local",
+
+    register("worker-ops-check", cmd_worker_ops_check,
+        *bundle("production worker deployment evidence bundle"),
+        option("--min-processes", type=int, default=1),
+        option("--max-restart-seconds", type=float, default=120.0),
+        option("--max-heartbeat-age-seconds", type=float, default=120.0),
+        option("--max-backlog", type=int, default=1000),
+        option("--max-dead-jobs", type=int, default=0),
+        option("--max-oldest-pending-age-seconds", type=float, default=300.0),
+        option("--require-job-kind", action="append", default=[]),
+        option("--allow-non-production", action="store_true"), fingerprint,
+    )
+
+    register("consolidation-ops-check", cmd_consolidation_ops_check,
+        *bundle("production consolidation evidence bundle"),
+        option("--min-worker-cycles", type=int, default=3),
+        option("--min-processed-jobs", type=int, default=5),
+        option("--max-dead-jobs", type=int, default=0),
+        option("--require-worker-kind", action="append", default=[]),
+        option("--require-provider-check", action="append", default=[]),
+        option("--require-hosted-role", action="append", default=[]),
+        option("--min-projection-cases", type=int, default=1),
+        option("--min-affected-assertions", type=int, default=1),
+        option("--min-affected-entities", type=int, default=1),
+        option("--min-affected-relations", type=int, default=1),
+        option("--min-gate-cases", type=int, default=3),
+        option("--min-protected", type=int, default=1),
+        option("--require-tier", choices=["smoke", "core", "archive"], action="append"),
+        option("--min-embedding-dimensions", type=int, default=512),
+        option("--min-embedding-cids", type=int, default=1),
+        option("--require-consolidation-pass", action="append", default=[]),
+        option("--min-evaluated-candidates", type=int, default=1),
+        option("--min-promoted-candidates", type=int, default=1),
+        option("--min-calibration-examples", type=int, default=20),
+        option("--min-calibration-correct", type=int, default=1),
+        option("--min-calibration-incorrect", type=int, default=1),
+        option("--min-calibration-coverage", type=float, default=0.9),
+        option("--max-calibration-false-accept-rate", type=float, default=0.1),
+        option("--min-lifecycle-evaluated", type=int, default=1),
+        option("--require-ops-counter", action="append", default=[]),
+        option("--max-contradiction-backlog", type=int, default=0),
+        option("--max-deployment-latency-ms", type=float, default=2000.0),
+        fingerprint,
+    )
+
+    register("belief-revision-check", cmd_belief_revision_check,
+        option("--cases", help="Path to JSON array of belief revision cases"),
+        option("--cases-json", help="Inline JSON array of belief revision cases"),
+        option("--min-cases", type=int, default=3),
+        option("--require-case", action="append", default=[]), fingerprint,
+    )
+
+    register("provenance-trust-check", cmd_provenance_trust_check,
+        option("--suite", help="Path to provenance trust validation suite JSON"),
+        option("--suite-json", help="Inline provenance trust validation suite JSON"),
+        setting("--c2pa-tool", help="Override c2patool-compatible verifier path for all suite cases"),
+        setting("--timeout", env="MNEMOSYNE_PROVENANCE_TRUST_TIMEOUT", type=float,
+            help="Per-case verifier timeout in seconds", default=30.0),
+        option("--min-cases", type=int, default=1),
+        option("--require-case", action="append", default=[]), fingerprint,
+    )
+
+    register("provenance-ops-check", cmd_provenance_ops_check,
+        *bundle("production provenance operations evidence bundle"),
+        option("--min-cases", type=int, default=3), option("--min-trusted-cases", type=int, default=1),
+        option("--min-quarantine-cases", type=int, default=1),
+        option("--min-trusted-roots", type=int, default=1),
+        option("--min-trusted-issuers", type=int, default=1),
+        option("--max-verifier-timeout-seconds", type=float, default=30.0),
+        option("--max-deployment-latency-ms", type=float, default=2000.0),
+        fingerprint,
+    )
+
+    register("multimodal-ops-check", cmd_multimodal_ops_check,
+        *bundle("production multimodal retrieval evidence bundle"),
+        option("--min-media-cases", type=int, default=3),
+        option("--min-embedding-dimensions", type=int, default=512),
+        option("--min-vector-cases", type=int, default=1),
+        option("--min-derived-text-cases", type=int, default=1),
+        option("--max-dead-jobs", type=int, default=0),
+        option("--max-deployment-latency-ms", type=float, default=2000.0),
+        option("--require-provider-check", action="append", default=[]),
+        option("--require-modality", choices=["image", "audio", "video", "binary", "multimodal"], action="append"),
+        fingerprint,
+    )
+
+    register("branch", cmd_branch,
+        required("--name"),
+        option("--from-branch", "--from", dest="from_branch", default="main"),
+        option("--kind", default="scratch"),
+        option("--tenant", help="Tenant scope for Postgres backend"),
+        role, source_trust,
+    )
+
+    register("merge", cmd_merge,
+        required("--from-branch"), option("--into", default="main"),
+        option("--tenant", help="Tenant scope for Postgres backend"),
+        role, source_trust,
+    )
+
+    register("discard", cmd_discard,
+        required("--branch"),
+        option("--tenant", help="Tenant scope for Postgres backend"),
+        role, source_trust,
+    )
+
+    register("profile-add", cmd_profile_add,
+        tenant, user,
+        option("--kind", required=True,
+            choices=["identity", "hard_instruction", "explicit_preference", "inferred_preference", "situational_preference", "temporary_state"]),
+        required("--statement"), option("--scope", default="{}"), option("--exceptions", default="{}"),
+        option("--confidence", type=float, default=0.7),
+        option("--evidence-cid", action="append", default=[]), agent_role,
+        source_trust,
+    )
+
+    register("profile-context", cmd_profile_context, tenant, user, option("--scope", default="{}"))
+
+    register("profile-get-relevant", cmd_profile_get_relevant,
+        tenant, user, option("--context", default="{}"),
+    )
+
+    register("profile-record-explicit", cmd_profile_record_explicit,
+        tenant, user, required("--statement"), option("--scope", default="{}"),
+        option("--confidence", type=float, default=0.9),
+        option("--evidence-cid", action="append", default=[]),
+    )
+
+    register("profile-propose-inference", cmd_profile_propose_inference,
+        tenant, user, required("--statement"), option("--context", default="{}"),
+        option("--confidence", type=float, default=0.55),
+        option("--evidence-cid", action="append", default=[]),
+    )
+
+    register("profile-correct", cmd_profile_correct,
+        tenant, user, required("--id"), required("--statement"),
+        option("--context", help="JSON object scope for the correction; omit to keep the corrected entry's scope"),
+        option("--confidence", type=float, default=0.95), agent_role,
+        option("--source-trust-tier", type=int, default=0),
+    )
+
+    register("profile-retire", cmd_profile_retire,
+        tenant, user, required("--id"), operator_role,
+        option("--source-trust-tier", type=int, default=0),
+    )
+
+    register("profile-record-mistake", cmd_profile_record_mistake,
+        tenant, user, required("--pattern"), required("--description"),
+        option("--scope", default="{}"), option("--suggestion"), option("--occurred-at"),
+        agent_role, source_trust,
+    )
+
+    register("profile-retire-support-strategy", cmd_profile_retire_support_strategy,
+        tenant, user, required("--strategy-id"), operator_role,
+        option("--source-trust-tier", type=int, default=0),
+    )
+
+    register("graph-neighbors", cmd_graph_neighbors,
+        tenant, option("--seed", action="append", required=True), main_branch,
+        option("-k", type=int, default=8), *read_context,
+    )
+
+    register("graph-query", cmd_graph_query,
+        tenant, option("--seed", action="append", required=True), main_branch,
+        option("--hops", type=int, default=1), option("-k", type=int, default=8),
+        *read_context,
+    )
+
+    register("graph-timeline", cmd_graph_timeline, tenant, required("--entity"), main_branch, *read_context)
+
+    register("graph-as-of", cmd_graph_as_of,
+        tenant, required("--subject"), required("--predicate"), required("--time"),
+        main_branch, *read_context,
+    )
+
+    register("prefetch", cmd_prefetch,
+        tenant,
+        option("--candidates", required=True, help="JSON array of {query, probability, reason, metadata?}"),
+        main_branch, agent_role, option("--user"),
+        option("--capability-tag", action="append", default=[]), option("--purpose"),
+    )
+
+    for name, handler in (
+        ("trajectory-log", cmd_trajectory_log),
+        ("trajectory-record", cmd_trajectory_record),
+    ):
+        register(name, handler,
+            tenant, user, required("--session"), required("--task"),
+            option("--steps", required=True, help="JSON array of trajectory steps"),
+            option("--outcome", required=True, choices=["success", "failure"]),
+            option("--reward", type=float, required=True), required("--memory-version"),
+        )
+
+    for name, handler in (
+        ("trajectory-attribute", cmd_trajectory_attribute),
+        ("lesson-induce", cmd_lesson_induce),
+        ("lesson-propose", cmd_lesson_propose),
+    ):
+        register(name, handler, option("--tenant"), required("--trajectory-id"))
+
+    for name, handler in (
+        ("procedure-induce", cmd_procedure_induce),
+        ("procedure-propose", cmd_procedure_propose),
+    ):
+        register(name, handler, option("--tenant"), required("--lesson-id"))
+
+    register("lesson-promote", cmd_lesson_promote,
+        option("--tenant"), required("--lesson-id"),
+        option("--cases", required=True, help="JSON array of regression cases"),
+        role, source_trust,
+    )
+
+    for name, handler in (
+        ("procedure-validate", cmd_procedure_validate),
+        ("procedure-promote", cmd_procedure_promote),
+    ):
+        register(name, handler, option("--tenant"), required("--procedure-id"), role, source_trust)
+
+    register("lesson-search", cmd_lesson_search,
+        required("--signature"), option("--tenant"), option("--status"),
+        option("--user"), operator_role, option("--limit", type=int, default=10),
+    )
+
+    register("procedure-search", cmd_procedure_search,
+        required("--query"), option("--tenant"), option("--status"),
+        option("--user"), operator_role, option("--limit", type=int, default=10),
+    )
+
+    register("framework-import", cmd_framework_import,
+        required("--path"), option("--model", default=""), option("--name"),
+        option("--tenant-id"), option("--user-id"),
+        option("--wait", action="store_true", help="keep running until conversion finishes"),
+    )
+
+    register("skill-make-burnskill", cmd_skill_make_burnskill,
+        required("--skill-id"), option("--model", default=""), option("--tenant-id"),
+        option("--user-id"),
+        option("--wait", action="store_true", help="keep running until conversion finishes"),
+    )
+
+    register("skill-ask", cmd_skill_ask,
+        required("--skill-id"), required("--question"), option("--revision", type=int),
+    )
+
+    register("framework-status", cmd_framework_status, required("--skill-id"), option("--revision", type=int))
+
+    register("skill-search", cmd_skill_search,
+        required("--query"), option("--available", action="append"),
+        option("--include-drafts", action="store_true"), option("--limit", type=int, default=5),
+    )
+
+    register("skill-get", cmd_skill_get,
+        required("--skill-id"), option("--revision", type=int), option("--section"),
+        option("--node-id", type=int), option("--attachment"), option("--offset", type=int, default=0),
+        option("--limit", type=int, default=6000),
+    )
+
+    register("skill-set-state", cmd_skill_set_state,
+        required("--skill-id"),
+        option("--state", required=True, choices=["draft", "probation", "active", "labile", "demoted", "retired"]),
+        option("--revision", type=int), option("--approve-effects", action="store_true"),
+        option("--role", default="reader", choices=roles),
+        option("--source-trust-tier", type=int, default=1),
+    )
+
+    register("skill-forget", cmd_skill_forget, required("--skill-id"))
+
+    register("skill-export", cmd_skill_export,
+        required("--skill-id"), required("--path"), option("--revision", type=int),
+    )
+
+    register("skill-validate", cmd_skill_validate, required("--path"))
+
+    register("skill-outcome", cmd_skill_outcome,
+        tenant, user, required("--skill-id"), option("--revision", type=int, required=True),
+        option("--success", required=True, choices=["true", "false"]),
+        required("--evidence"), option("--task", default=""), agent_role,
+        option("--source-trust-tier", type=int, default=1),
+    )
+
+    register("procedure-rollback", cmd_procedure_rollback,
+        option("--tenant"), required("--procedure-id"), role, source_trust,
+    )
+
+    register("intention-schedule", cmd_intention_schedule,
+        tenant, user, required("--agent"), option("--trigger-type", default="exact_time"),
+        required("--trigger-expression"), required("--action"), required("--due-at"),
+        option("--evidence-cid", action="append", default=[]), option("--priority", default="normal"),
+        option("--dependency", action="append", default=[]), option("--recurrence-policy"),
+        option("--reschedule-history", help="JSON array of earlier reschedule records"),
+        option("--idempotency-key"), aliases=[MCP_TOOL_COMMAND_ALIASES['intention-schedule']],
+    )
+
+    register("intention-cancel", cmd_intention_cancel,
+        tenant, required("--intention-id"), option("--expected-revision"),
+        option("--idempotency-key"), option("--cancelled-by"),
+        aliases=[MCP_TOOL_COMMAND_ALIASES['intention-cancel']],
+    )
+
+    register("intention-update", cmd_intention_update,
+        tenant, required("--intention-id"), user, required("--agent"),
+        option("--due-at"), option("--action"), option("--recurrence-policy"),
+        option("--expected-revision"), option("--idempotency-key"),
+        aliases=[MCP_TOOL_COMMAND_ALIASES['intention-update']],
+    )
+
+    register("intention-evaluate", cmd_intention_evaluate,
+        tenant, required("--evaluated-at"), required("--trigger-context"),
+        required("--operating-point"), aliases=[MCP_TOOL_COMMAND_ALIASES['intention-evaluate']],
+    )
+
+    register("intention-list", cmd_intention_list,
+        tenant, option("--include-revision", action="store_true"),
+        aliases=[MCP_TOOL_COMMAND_ALIASES['intention-list']],
+    )
+
+    register("outcome-evaluate", cmd_outcome_evaluate,
+        option("--trajectory-id"), option("--before-successes", type=int),
+        option("--after-successes", type=int), option("--total-cases", type=int),
+    )
+
+    register("parametric-propose", cmd_parametric_propose, tenant, role, source_trust)
+
+    register("parametric-evaluate", cmd_parametric_evaluate,
+        required("--artifact-uri"), role, source_trust,
+        option("--protected-case-count", type=int, default=1),
+        option("--gate-failed", action="store_true"),
+        option("--protected-regression", action="append", default=[]),
+    )
+
+    register("parametric-rollback", cmd_parametric_rollback,
+        required("--artifact-uri"), required("--reason"), role, source_trust,
+        option("--protected-case-count", type=int, default=1),
+    )
+
+    register("tools", cmd_tools)
+
+    register("eval", cmd_eval,
+        option("suite", nargs="?", choices=["seed", "g0"], default="seed"),
+        option("--repo-root", type=Path, default=Path(__file__).resolve().parents[2]),
+        option("--out-dir", type=Path, default=Path('eval/g0/reports')),
+        option("--baseline-name", default="baseline-0"), option("--pinned-commit"),
+        option("--controller-telemetry", type=Path,
+            help="optional JSON artifact with controller_avg_watts and controller_cost_usd_per_hour for controller_watts_per_dollar"),
+        option("--write-baseline", action="store_true"), option("--print-json", action="store_true"),
+    )
+
+    register("queue-snapshot", cmd_queue_snapshot)
+
+    register("gate-case-add", cmd_gate_case_add,
+        option("--id"), required("--signature"), required("--query"),
+        required("--expected-substring"),
+        option("--tier", choices=["smoke", "core", "archive"], default="smoke"),
+        option("--origin", choices=["curated", "genuine", "synthetic"], default="curated"),
+        option("--mode", choices=["shadow", "active"], default="active"),
+        option("--protected", action="store_true"),
+    )
+
+    register("gate-case-list", cmd_gate_case_list)
+
+    register("gate-suite-check", cmd_gate_suite_check,
+        option("--min-cases", type=int, default=0), option("--min-protected", type=int, default=1),
+        option("--require-tier", choices=["smoke", "core", "archive"], action="append"),
+        fingerprint, option("--include-cases", action="store_true"),
+    )
+
+    register("queue-enqueue", cmd_queue_enqueue,
+        required("--kind"), option("--payload", default="{}"),
+        option("--max-attempts", type=int, default=3),
+    )
+
+    for name, handler in (
+        ("projection-recompute-enqueue", cmd_projection_recompute_enqueue),
+        ("projection-recompute-once", cmd_projection_recompute_once),
+    ):
+        register(name, handler,
+            tenant, option("--user", default="system"), main_branch,
+            option("--cid", action="append", required=True),
+            option("--max-attempts", type=int, default=3),
+            option("--no-enqueue-consolidation", action="store_true"),
+        )
+
+    register("queue-drain", cmd_queue_drain, option("--kind"), option("--limit", type=int, default=10))
+
+    register("worker-run", cmd_worker_run,
+        option("--kind"),
+        setting("--limit", env="MNEMOSYNE_WORKER_LIMIT", type=int, default=10),
+        setting("--max-cycles", env="MNEMOSYNE_WORKER_MAX_CYCLES", type=int,
+            help="Maximum worker supervision cycles before exiting", default=1),
+        setting("--idle-exit-after", env="MNEMOSYNE_WORKER_IDLE_EXIT_AFTER", type=int,
+            help="Stop after this many idle cycles; set 0 to disable idle exit", default=1),
+        setting("--poll-interval", env="MNEMOSYNE_WORKER_POLL_INTERVAL", type=float,
+            help="Seconds to sleep between worker cycles", default=0.0),
+        setting("--fail-on-dead", env="MNEMOSYNE_WORKER_FAIL_ON_DEAD", action="store_true",
+            help="Exit nonzero if the final queue snapshot contains dead jobs"),
+    )
+
+    register("ops-report", cmd_ops_report,
+        tenant, option("--proxy-score", type=float), option("--true-score", type=float),
+        option("--min-diversity", type=float, default=0.2),
+        option("--max-proxy-gap", type=float, default=0.15),
+        option("--max-open-contradictions", type=int, default=0),
+        option("--require-clean-vector-hygiene", action="store_true",
+            help="Fail ops-report if Postgres has embeddable NULL vectors or vectors in the non-embeddable none partition"),
+        option("--dashboard-html", help="Write a static HTML dashboard artifact to this path"),
+        option("--dashboard-package-dir",
+            help="Write static dashboard HTML, JSON snapshot, and manifest files to this directory"),
+        setting("--audit-hmac-command",
+            help="External Vault-transit HMAC adapter; setting it emits the audit-retention evidence section"),
+        setting("--audit-hmac-timeout", type=float, default=30.0),
+        setting("--audit-local-hmac-secret-file",
+            help="Development-only non-production audit HMAC secret (never satisfies the vault-hmac gate)"),
+        setting("--audit-retention-dir",
+            help="Durable directory that retains the verified audit hash-chain document (hash_chain.retained)"),
+        setting("--audit-pgaudit-dsn",
+            help="DSN for the live pgaudit enablement/retention probe (defaults to the postgres backend DSN)"),
+        setting("--audit-worm-command",
+            help="External adapter that writes an object-locked WORM copy of the chain and prints retention evidence"),
+        setting("--audit-worm-timeout", type=float, default=120.0),
+    )
+
+    register("ops-metrics-push", cmd_ops_metrics_push,
+        tenant,
+        setting("--metrics-url", env="MNEMOSYNE_OPS_METRICS_URL",
+            help="VictoriaMetrics /api/v1/import/prometheus endpoint"),
+        setting("--interval", env="MNEMOSYNE_OPS_METRICS_INTERVAL", type=float,
+            help="Seconds between pushes; 0 pushes once and exits", default=0.0),
+        option("--timeout", type=float, default=10.0),
+        setting("--dashboard-html-out", env="MNEMOSYNE_OPS_DASHBOARD_HTML_OUT",
+            help="Also render the ops dashboard HTML artifact to this path each push"),
+        option("--min-diversity", type=float, default=0.2),
+        option("--max-proxy-gap", type=float, default=0.15),
+        option("--max-open-contradictions", type=int, default=0),
+    )
+
+    register("ops-dashboard-check", cmd_ops_dashboard_check,
+        option("--dashboard-package-dir", help="Path to an ops-report dashboard package directory"),
+        option("--dashboard-url", help="Hosted dashboard HTML URL to validate"),
+        option("--manifest-url", help="Optional hosted dashboard package manifest URL"),
+        option("--snapshot-url", help="Optional hosted dashboard snapshot JSON URL"),
+        option("--ops-bundle", help="Path to production dashboard operations evidence bundle"),
+        option("--ops-bundle-json", help="Inline production dashboard operations evidence bundle JSON"),
+        option("--expected-tenant", help="Require dashboard package tenant_id to match this value"),
+        option("--allow-insecure-localhost", action="store_true",
+            help="Allow http://localhost or 127.0.0.1 only for local hosted dashboard tests"),
+        setting("--timeout", env="MNEMOSYNE_OPS_DASHBOARD_CHECK_TIMEOUT", type=float, default=10.0),
+        setting("--max-bytes", env="MNEMOSYNE_OPS_DASHBOARD_CHECK_MAX_BYTES", type=int, default=str(1024 * 1024)),
+        option("--max-refresh-age-seconds", type=float, default=300.0),
+        option("--max-refresh-interval-seconds", type=float, default=300.0),
+        option("--allow-non-production", action="store_true"), fingerprint,
+    )
+
+    register("provider-check", cmd_provider_check,
+        option("--provider-manifest", help="JSON deployment manifest for provider health gates"),
+        setting("--provider-latency-samples", env="MNEMOSYNE_PROVIDER_CHECK_LATENCY_SAMPLES", type=int,
+            help="Number of embedding/reranker health-call latency samples to collect", default=1),
+        setting("--max-provider-p95-latency-ms", env="MNEMOSYNE_PROVIDER_CHECK_MAX_P95_LATENCY_MS", type=float,
+            help="Fail provider-check when embedding or reranker p95 latency exceeds this threshold", default=2000.0),
+        setting("--provider-oidc-allowed-internal-hosts", env="MNEMOSYNE_IDP_ALLOWED_INTERNAL_HOSTS",
+            help="Comma-separated internal/private hostnames the OIDC JWKS URL may resolve to for a self-hosted IdP behind a private-network ingress. Mirrors idp-jwks-live-check's --idp-allowed-internal-hosts; without it the JWKS fetch is refused as an SSRF risk and the oidc subcheck can never pass on a self-hosted deployment.",
+            default=""),
+    )
+
+    register("specialist-manifest", cmd_specialist_manifest,
+        option("--role",
+            choices=["reasoner", "extractor", "resolver", "embedder", "media_embedder", "reranker", "lexical_retriever", "graph_retriever", "parametric_trainer", "dreamer", "reality_monitor", "workspace_controller"],
+            help="Return only specialists with this role"),
+    )
+
+    register("hosted-llm-check", cmd_hosted_llm_check,
+        option("--hosted-llm-manifest", required=True,
+            help="JSON manifest of hosted LLM/provider role endpoints to validate"),
+        setting("--timeout", env="MNEMOSYNE_HOSTED_LLM_CHECK_TIMEOUT", type=float,
+            help="Default per-provider timeout in seconds", default=30.0),
+        option("--allow-insecure-localhost", action="store_true",
+            help="Allow http://localhost or 127.0.0.1 only for local validation tests"),
+        fingerprint,
+    )
+
+    register("deployment-soak", cmd_deployment_soak,
+        setting("--soak-manifest", env="MNEMOSYNE_DEPLOYMENT_SOAK_MANIFEST",
+            required=not bool(os.environ.get('MNEMOSYNE_DEPLOYMENT_SOAK_MANIFEST')),
+            help="JSON manifest of allowed deployment preflight commands to run"),
+        setting("--check-timeout", env="MNEMOSYNE_DEPLOYMENT_SOAK_CHECK_TIMEOUT", type=float,
+            help="Default per-check timeout in seconds", default=30.0),
+        option("--evidence-dir",
+            help="Write deployment-soak report, per-check JSON, and manifest evidence files to this directory"),
+    )
+
+    register("release-audit", cmd_release_audit,
+        option("--soak-report", help="Path to deployment-soak-report.json"),
+        option("--evidence-manifest", help="Path to a mnemosyne.deployment_soak_evidence manifest.json bundle"),
+        option("--require-command", action="append", choices=sorted(DEPLOYMENT_SOAK_COMMANDS),
+            help="Required deployment-soak child command; defaults to the production release profile"),
+        option("--require-provider-check", action="append",
+            choices=sorted(PRODUCTION_RELEASE_REQUIRED_PROVIDER_CHECKS),
+            help="Required provider-check subcheck; defaults to the production release profile"),
+        option("--require-provider-forbid-local", action="store_true", dest="require_provider_forbid_local",
+            default=True, help="Require provider-check manifest forbid_local=true and non-local retrieval backends"),
+        option("--allow-provider-local", action="store_false", dest="require_provider_forbid_local",
+            help="Allow local provider/retrieval evidence for non-production dry runs"),
+        option("--require-production-validated", action="store_true", default=False,
+            help="Fail unless the deployment-soak report is production scoped, operator asserted, and explicitly marked production_validated"),
+        fingerprint,
+        setting("--collector-public-key-file",
+            help="Collector Ed25519 public key (PEM) used to verify the evidence-bundle signature"),
+        setting("--evidence-signature-file",
+            help="Detached signature document; defaults to <evidence-manifest>.sig.json"),
+        setting("--require-signed-evidence", action="store_true",
+            help="Fail unless the evidence manifest carries a valid collector signature"),
+    )
+
+    register("evidence-keygen", cmd_evidence_keygen,
+        setting("--private-key-file", env="MNEMOSYNE_COLLECTOR_SIGNING_KEY_FILE",
+            required=not bool(os.environ.get('MNEMOSYNE_COLLECTOR_SIGNING_KEY_FILE'))),
+        setting("--public-key-file", env="MNEMOSYNE_COLLECTOR_PUBLIC_KEY_FILE",
+            required=not bool(os.environ.get('MNEMOSYNE_COLLECTOR_PUBLIC_KEY_FILE'))),
+    )
+
+    register("evidence-sign", cmd_evidence_sign,
+        required("--evidence-manifest"),
+        setting("--private-key-file", env="MNEMOSYNE_COLLECTOR_SIGNING_KEY_FILE",
+            required=not bool(os.environ.get('MNEMOSYNE_COLLECTOR_SIGNING_KEY_FILE'))),
+        setting("--signature-file", env="MNEMOSYNE_EVIDENCE_SIGNATURE_FILE"),
+    )
+
+    register("evidence-verify", cmd_evidence_verify,
+        required("--evidence-manifest"),
+        setting("--public-key-file", env="MNEMOSYNE_COLLECTOR_PUBLIC_KEY_FILE",
+            required=not bool(os.environ.get('MNEMOSYNE_COLLECTOR_PUBLIC_KEY_FILE'))),
+        setting("--signature-file", env="MNEMOSYNE_EVIDENCE_SIGNATURE_FILE"),
+    )
+
+    register("audit-chain-export", cmd_audit_chain_export,
+        tenant, required("--output"),
+        setting("--hmac-command", env="MNEMOSYNE_AUDIT_HMAC_COMMAND"),
+        setting("--hmac-timeout", env="MNEMOSYNE_AUDIT_HMAC_TIMEOUT", type=float, default=30.0),
+        setting("--local-hmac-secret-file", env="MNEMOSYNE_AUDIT_LOCAL_HMAC_SECRET_FILE"),
+    )
+
+    register("audit-chain-verify", cmd_audit_chain_verify,
+        tenant, required("--chain-file"),
+        setting("--hmac-command", env="MNEMOSYNE_AUDIT_HMAC_COMMAND"),
+        setting("--hmac-timeout", env="MNEMOSYNE_AUDIT_HMAC_TIMEOUT", type=float, default=30.0),
+        setting("--local-hmac-secret-file", env="MNEMOSYNE_AUDIT_LOCAL_HMAC_SECRET_FILE"),
+    )
+
+    register("production-evidence-verify", cmd_production_evidence_verify,
+        option("bundle_dir",
+            help="Path to an already captured production evidence bundle; verifies custody metadata offline without rerunning production checks"),
+        option("--expected-bundle-fingerprint",
+            help="Expected bundle-manifest.json sha256 fingerprint from an out-of-band operator fingerprint record; required for custody review"),
+        option("--fingerprint-record",
+            help="Absolute path to the out-of-band production fingerprint record written by capture-production-evidence.sh; preferred over copying the fingerprint manually"),
+        option("--internal-consistency-only", action="store_true",
+            help="Allow offline structure/redaction replay without an out-of-band fingerprint; diagnostic only, not custody evidence"),
+        option("--report-output",
+            help="Absolute path outside the bundle under review where the verifier JSON report is written; the file must not already exist"),
+    )
+
+    register("tls-cert-check", cmd_tls_cert_check,
+        setting("--url", env="MNEMOSYNE_TLS_CHECK_URL"),
+        setting("--host", env="MNEMOSYNE_TLS_CHECK_HOST"),
+        setting("--port", env="MNEMOSYNE_TLS_CHECK_PORT", type=int, default=443),
+        setting("--server-name", env="MNEMOSYNE_TLS_CHECK_SERVER_NAME"),
+        setting("--ca-file", env="MNEMOSYNE_TLS_CHECK_CA_FILE"),
+        setting("--timeout", env="MNEMOSYNE_TLS_CHECK_TIMEOUT", type=float, default=10.0),
+        setting("--min-days-valid", env="MNEMOSYNE_TLS_CHECK_MIN_DAYS_VALID", type=float, default=30.0),
+        setting("--min-tls-version", env="MNEMOSYNE_TLS_CHECK_MIN_TLS_VERSION", choices=["TLSv1.2", "TLSv1.3"],
+            default="TLSv1.2"),
+    )
+
+    register("tls-rotation-plan-check", cmd_tls_rotation_plan_check,
+        setting("--current-cert-file", env="MNEMOSYNE_TLS_ROTATION_CURRENT_CERT_FILE",
+            required=not bool(os.environ.get('MNEMOSYNE_TLS_ROTATION_CURRENT_CERT_FILE'))),
+        setting("--candidate-cert-file", env="MNEMOSYNE_TLS_ROTATION_CANDIDATE_CERT_FILE",
+            required=not bool(os.environ.get('MNEMOSYNE_TLS_ROTATION_CANDIDATE_CERT_FILE'))),
+        option("--hostname", action="append",
+            default=os.environ.get('MNEMOSYNE_TLS_ROTATION_HOSTNAMES', '').split(',') if os.environ.get('MNEMOSYNE_TLS_ROTATION_HOSTNAMES') else [],
+            help="Hostname expected on both current and candidate certificates; repeat or comma-separate"),
+        setting("--min-current-days-valid", env="MNEMOSYNE_TLS_ROTATION_MIN_CURRENT_DAYS_VALID", type=float,
+            default=7.0),
+        setting("--min-candidate-days-valid", env="MNEMOSYNE_TLS_ROTATION_MIN_CANDIDATE_DAYS_VALID", type=float,
+            default=30.0),
+        setting("--min-overlap-days", env="MNEMOSYNE_TLS_ROTATION_MIN_OVERLAP_DAYS", type=float, default=7.0),
+        setting("--require-issuer-continuity", env="MNEMOSYNE_TLS_ROTATION_REQUIRE_ISSUER_CONTINUITY",
+            action="store_true"),
+    )
+
+    register("tls-lifecycle-ops-check", cmd_tls_lifecycle_ops_check,
+        *bundle("production TLS lifecycle evidence bundle"),
+        option("--min-hostnames", type=int, default=1),
+        # Mirrors tls-rotation-plan-check: deployments with short-lived automated
+        # ACME certificates (e.g. 24h step-ca leafs) declare their real rotation
+        # policy through these environment defaults instead of the long-lived-cert
+        # constants, so honest lifecycle evidence is not rejected structurally.
+        setting("--min-current-days-valid", env="MNEMOSYNE_TLS_LIFECYCLE_MIN_CURRENT_DAYS_VALID", type=float,
+            default=7.0),
+        setting("--min-candidate-days-valid", env="MNEMOSYNE_TLS_LIFECYCLE_MIN_CANDIDATE_DAYS_VALID", type=float,
+            default=30.0),
+        setting("--min-overlap-days", env="MNEMOSYNE_TLS_LIFECYCLE_MIN_OVERLAP_DAYS", type=float, default=7.0),
+        option("--allow-non-production", action="store_true"),
+        option("--allow-localhost", action="store_true"), fingerprint,
+    )
+
+    register("mcp-sse-soak", cmd_mcp_sse_soak,
+        setting("--base-url", env="MNEMOSYNE_MCP_SSE_BASE_URL", dest="mcp_sse_base_url",
+            help="Legacy MCP SSE base URL; derives /sse when --sse-url is omitted"),
+        setting("--sse-url", env="MNEMOSYNE_MCP_SSE_URL", dest="mcp_sse_url",
+            help="Explicit legacy MCP SSE endpoint URL"),
+        option("--auth-token",
+            default=os.environ.get('MNEMOSYNE_MCP_SSE_AUTH_TOKEN') or os.environ.get('MNEMOSYNE_MCP_TOKEN'),
+            help="Bearer token for legacy SSE requests"),
+        option("--mcp-session-token",
+            default=os.environ.get('MNEMOSYNE_MCP_SSE_SESSION_TOKEN') or os.environ.get('MNEMOSYNE_MCP_SESSION_TOKEN'),
+            help="Signed Mnemosyne session token forwarded to the legacy SSE endpoint"),
+        setting("--iterations", env="MNEMOSYNE_MCP_SSE_SOAK_ITERATIONS", type=int,
+            help="Number of legacy SSE stream-open checks to run", default=3),
+        setting("--timeout", env="MNEMOSYNE_MCP_SSE_SOAK_TIMEOUT", type=float, help="Per-stream timeout in seconds",
+            default=10.0),
+        setting("--min-events", env="MNEMOSYNE_MCP_SSE_MIN_EVENTS", type=int,
+            help="Minimum SSE events each stream must emit", default=1),
+        setting("--max-bytes", env="MNEMOSYNE_MCP_SSE_MAX_BYTES", type=int,
+            help="Maximum bytes read from each SSE stream before failing closed", default=65536),
+        setting("--expected-event", env="MNEMOSYNE_MCP_SSE_EXPECTED_EVENT",
+            help="Required SSE event name; pass an empty string to skip this check", default="endpoint"),
+        setting("--require-endpoint-data", env="MNEMOSYNE_MCP_SSE_REQUIRE_ENDPOINT_DATA", action="store_true",
+            dest="require_endpoint_data", help="Fail unless an endpoint event carries non-empty data", default=True),
+        option("--no-require-endpoint-data", action="store_false", dest="require_endpoint_data",
+            help="Allow streams without endpoint-event data"),
+    )
+
+    register("mcp-http-soak", cmd_mcp_http_soak,
+        setting("--base-url", env="MNEMOSYNE_MCP_HTTP_BASE_URL", dest="mcp_http_base_url",
+            help="Hosted MCP HTTP base URL; derives /healthz and /mcp when explicit URLs are omitted"),
+        setting("--health-url", env="MNEMOSYNE_MCP_HTTP_HEALTH_URL", dest="mcp_http_health_url",
+            help="Explicit hosted MCP health URL"),
+        setting("--rpc-url", env="MNEMOSYNE_MCP_HTTP_RPC_URL", dest="mcp_http_rpc_url",
+            help="Explicit hosted MCP JSON-RPC URL"),
+        option("--auth-token",
+            default=os.environ.get('MNEMOSYNE_MCP_HTTP_AUTH_TOKEN') or os.environ.get('MNEMOSYNE_MCP_TOKEN'),
+            help="Bearer token for hosted MCP requests"),
+        option("--mcp-session-token",
+            default=os.environ.get('MNEMOSYNE_MCP_HTTP_SESSION_TOKEN') or os.environ.get('MNEMOSYNE_MCP_SESSION_TOKEN'),
+            help="Signed Mnemosyne session token forwarded to the hosted MCP endpoint"),
+        setting("--iterations", env="MNEMOSYNE_MCP_HTTP_SOAK_ITERATIONS", type=int,
+            help="Number of initialize/list/read-only-call loops to run", default=5),
+        setting("--timeout", env="MNEMOSYNE_MCP_HTTP_SOAK_TIMEOUT", type=float, help="Per-request timeout in seconds",
+            default=10.0),
+        setting("--read-only-tool", env="MNEMOSYNE_MCP_HTTP_SOAK_TOOL",
+            help="Read-only MCP tool used for the repeated call check", default="residency_policy"),
+        setting("--tool-arguments", env="MNEMOSYNE_MCP_HTTP_SOAK_TOOL_ARGUMENTS",
+            help="JSON object of read-only tool arguments", default="{}"),
+        setting("--expected-transport", env="MNEMOSYNE_MCP_HTTP_EXPECTED_TRANSPORT",
+            help="Expected health transport value; pass an empty string to skip this check", default="http-json-rpc"),
+        setting("--require-stateless", env="MNEMOSYNE_MCP_HTTP_SOAK_REQUIRE_STATELESS", action="store_true",
+            help="Fail unless /healthz reports stateless=true"),
+        setting("--client-cert", env="MNEMOSYNE_MCP_HTTP_CLIENT_CERT", dest="client_cert",
+            help="PEM client certificate (leaf+intermediate bundle) presented for mutual TLS; requires --client-key"),
+        setting("--client-key", env="MNEMOSYNE_MCP_HTTP_CLIENT_KEY", dest="client_key",
+            help="PEM private key for --client-cert (mutual TLS)"),
+    )
+
+    register("mcp-streamable-http-soak", cmd_mcp_streamable_http_soak,
+        setting("--base-url", env="MNEMOSYNE_MCP_STREAMABLE_HTTP_BASE_URL", dest="mcp_streamable_http_base_url",
+            help="Official SDK StreamableHTTP base URL; derives /healthz and /mcp when explicit URLs are omitted"),
+        setting("--health-url", env="MNEMOSYNE_MCP_STREAMABLE_HTTP_HEALTH_URL", dest="mcp_streamable_http_health_url",
+            help="Explicit SDK StreamableHTTP health URL"),
+        setting("--streamable-url", env="MNEMOSYNE_MCP_STREAMABLE_HTTP_URL", dest="mcp_streamable_http_url",
+            help="Explicit SDK StreamableHTTP MCP endpoint URL"),
+        option("--auth-token",
+            default=os.environ.get('MNEMOSYNE_MCP_STREAMABLE_HTTP_AUTH_TOKEN') or os.environ.get('MNEMOSYNE_MCP_TOKEN'),
+            help="Bearer token for hosted StreamableHTTP gateway requests"),
+        option("--mcp-session-token",
+            default=os.environ.get('MNEMOSYNE_MCP_STREAMABLE_HTTP_SESSION_TOKEN') or os.environ.get('MNEMOSYNE_MCP_SESSION_TOKEN'),
+            help="Signed Mnemosyne session token forwarded to the hosted StreamableHTTP endpoint"),
+        setting("--iterations", env="MNEMOSYNE_MCP_STREAMABLE_HTTP_SOAK_ITERATIONS", type=int,
+            help="Number of initialize/list/read-only-call StreamableHTTP loops to run", default=3),
+        setting("--timeout", env="MNEMOSYNE_MCP_STREAMABLE_HTTP_SOAK_TIMEOUT", type=float,
+            help="Per-request timeout in seconds", default=10.0),
+        setting("--read-only-tool", env="MNEMOSYNE_MCP_STREAMABLE_HTTP_SOAK_TOOL",
+            help="Read-only MCP tool used for the repeated call check", default="residency_policy"),
+        setting("--tool-arguments", env="MNEMOSYNE_MCP_STREAMABLE_HTTP_SOAK_TOOL_ARGUMENTS",
+            help="JSON object of read-only tool arguments", default="{}"),
+        setting("--expected-transport", env="MNEMOSYNE_MCP_STREAMABLE_HTTP_EXPECTED_TRANSPORT",
+            help="Expected health transport value; pass an empty string to skip this check",
+            default="mcp-sdk-streamable-http"),
+        setting("--client-cert", env="MNEMOSYNE_MCP_STREAMABLE_HTTP_CLIENT_CERT", dest="client_cert",
+            help="PEM client certificate (leaf+intermediate bundle) presented for mutual TLS; requires --client-key"),
+        setting("--client-key", env="MNEMOSYNE_MCP_STREAMABLE_HTTP_CLIENT_KEY", dest="client_key",
+            help="PEM private key for --client-cert (mutual TLS)"),
+    )
+
+    register("residency-policy", cmd_residency_policy)
+
+    register("consolidate-once", cmd_consolidate_once)
+
+    register("capability", cmd_capability,
+        option("--json", dest="as_json", action="store_true",
+            help="Emit the capability report as JSON instead of shell-exportable lines"),
+    )
+
+    register("compact-local", cmd_compact_local,
+        option("--db",
+            help="Path to a local SQLite database file or directory of per-tenant SQLite DBs (defaults to --store)"),
+        option("--embedding-cache",
+            help="Optional path to HTTP embedding cache SQLite database to migrate to binary BLOB storage"),
+        option("--embedding-cache-dtype", default="f64", choices=["f32", "f16", "f64"],
+            help="Precision for existing JSON vectors. The default f64 preserves values. f32 and f16 round them."),
+        option("--dry-run", action="store_true", help="Inspect and report estimated savings without mutating any file"),
+        option("--backup", action=argparse.BooleanOptionalAction, default=True,
+            help="Create a verified SQLite backup before mutating files (default: enabled)"),
+        option("--archive-dir",
+            help="Directory for SHA-256 hash-chained gzip archives of pruned/compacted audit_log records"),
+        option("--keep-recent-audit-days", type=int, default=7,
+            help="Retain non-security audit_log rows newer than N days; pass -1 to disable age pruning"),
+        option("--max-audit-record-bytes", type=int, default=16384,
+            help="Compact oversized non-security audit_log diff payloads larger than this threshold"),
+        option("--compact-fts", action=argparse.BooleanOptionalAction, default=True,
+            help="Rebuild search with date anchors, excluding erased and operational rows"),
+        option("--compact-tool-metadata", action=argparse.BooleanOptionalAction, default=True,
+            help="Strip duplicated raw tool output from evidence.metadata['tool_observation'] while preserving structured keys"),
+        option("--compact-learning", action=argparse.BooleanOptionalAction, default=True,
+            help="Replace duplicate long tool outputs with checked references to live evidence"),
+        option("--compact-knowledge-page-embeddings", action=argparse.BooleanOptionalAction, default=True,
+            help="Migrate knowledge_pages.maintenance JSON embeddings into knowledge_pages.embedding BLOB"),
+        option("--compact-source-changes", action=argparse.BooleanOptionalAction, default=True,
+            help="Prune changes older than the last 4096 revisions per tenant, keeping incremental reads intact"),
+        option("--expire-working", action=argparse.BooleanOptionalAction, default=True,
+            help="Record due expirations and remove expired working items"),
+        option("--vacuum", action=argparse.BooleanOptionalAction, default=True,
+            help="Checkpoint WAL, VACUUM, and run PRAGMA quick_check after compaction"),
         help="Safely compact local SQLite memory store and optional embedding cache (never mutates Postgres)",
     )
-    compact_local.add_argument(
-        "--db",
-        help="Path to a local SQLite database file or directory of per-tenant SQLite DBs (defaults to --store)",
+    register("learning-retention", cmd_learning_retention,
+        required("--tenant-id"),
+        option("--days", type=int, default=None,
+            help="Age cutoff in days (default: OperatingPolicy.learning_retention_days, else 90)"),
+        option("--apply", action="store_true", help="Fold and drop the reported history; without it nothing is written"),
+        option("--role", default="reader", help="Needs operator authority"),
+        option("--source-trust-tier", type=int, default=1),
+        help="Report, or with --apply drop, terminal learning episodes and receipts older than --days after folding everything derived from them into aggregates (operator only; dry run by default)",
     )
-    compact_local.add_argument(
-        "--embedding-cache",
-        help="Optional path to HTTP embedding cache SQLite database to migrate to binary BLOB storage",
-    )
-    compact_local.add_argument(
-        "--embedding-cache-dtype",
-        default="f32",
-        choices=["f32", "f16", "f64"],
-        help="Binary storage dtype for migrated embedding cache vectors (default: f32)",
-    )
-    compact_local.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Inspect and report estimated savings without mutating any file",
-    )
-    compact_local.add_argument(
-        "--backup",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Create a verified SQLite backup before mutating files (default: enabled)",
-    )
-    compact_local.add_argument(
-        "--archive-dir",
-        help="Directory for SHA-256 hash-chained gzip archives of pruned/compacted audit_log records",
-    )
-    compact_local.add_argument(
-        "--keep-recent-audit-days",
-        type=int,
-        default=7,
-        help="Retain non-security audit_log rows newer than N days; pass -1 to disable age pruning",
-    )
-    compact_local.add_argument(
-        "--max-audit-record-bytes",
-        type=int,
-        default=16384,
-        help="Compact oversized non-security audit_log diff payloads larger than this threshold",
-    )
-    compact_local.add_argument(
-        "--compact-fts",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Upgrade evidence_fts triggers and rebuild slim FTS excluding operational tool rows",
-    )
-    compact_local.add_argument(
-        "--compact-tool-metadata",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Strip duplicated raw tool output from evidence.metadata['tool_observation'] while preserving structured keys",
-    )
-    compact_local.add_argument(
-        "--compact-learning",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Compact multi-KB raw tool outputs in learning_episodes tool_events",
-    )
-    compact_local.add_argument(
-        "--compact-knowledge-page-embeddings",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Migrate knowledge_pages.maintenance JSON embeddings into knowledge_pages.embedding BLOB",
-    )
-    compact_local.add_argument(
-        "--compact-source-changes",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Deduplicate superseded memory_source_changes history while preserving max revision watermarks",
-    )
-    compact_local.add_argument(
-        "--expire-working",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Delete expired rows from working_memory",
-    )
-    compact_local.add_argument(
-        "--vacuum",
-        action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Checkpoint WAL, VACUUM, and run PRAGMA quick_check after compaction",
-    )
-    compact_local.set_defaults(func=cmd_compact_local)
-    learning_retention = sub.add_parser(
-        "learning-retention",
-        help="Report, or with --apply drop, terminal learning episodes and receipts older than --days "
-             "after folding everything derived from them into aggregates (operator only; dry run by default)",
-    )
-    learning_retention.add_argument("--tenant-id", required=True)
-    learning_retention.add_argument(
-        "--days", type=int, default=None,
-        help="Age cutoff in days (default: OperatingPolicy.learning_retention_days, else 90)",
-    )
-    learning_retention.add_argument(
-        "--apply", action="store_true",
-        help="Fold and drop the reported history; without it nothing is written",
-    )
-    learning_retention.add_argument("--role", default="reader", help="Needs operator authority")
-    learning_retention.add_argument("--source-trust-tier", type=int, default=1)
-    learning_retention.set_defaults(func=cmd_learning_retention)
     if learning_commands:
-        _add_learning_commands(sub)
+        _add_learning_commands(sub, _requested)
     return parser
 
 
@@ -23810,10 +17236,14 @@ def main(argv: list[str] | None = None) -> int:
     # unless the flag is set (registered in CONFIG-DRIFT-CHECKS.md).
     maybe_autotune()
     tokens = sys.argv[1:] if argv is None else argv
-    # Learning subcommands are generated from TOOL_SPEC, which imports the whole tool stack; skip it unless one may be named.
-    learning = {name.replace("_", "-") for name in LEARNING_TOOL_COMMANDS}
-    parser = build_parser(learning_commands=not tokens or any(t in learning or t in {"-h", "--help"} for t in tokens))
-    args = parser.parse_args(argv)
+    # A flag value can also be a command name. Build every possible match and
+    # let argparse decide which token is the command. Help needs the full list.
+    requested = None if not tokens or "-h" in tokens or "--help" in tokens else set(tokens)
+    learning = requested is None or any(name.replace("_", "-") in requested for name in LEARNING_TOOL_COMMANDS)
+    try:
+        args = build_parser(learning_commands=learning, _requested=requested).parse_args(tokens)
+    except argparse.ArgumentError:
+        args = build_parser(learning_commands=learning).parse_args(tokens)
     # An MCP-name alias runs as the command it names, so the session and
     # authorization checks keyed on the command name apply to it unchanged.
     args.command = _CANONICAL_COMMAND.get(args.command, args.command)
@@ -23821,7 +17251,7 @@ def main(argv: list[str] | None = None) -> int:
         args.backend != "local"
         or args.command not in {"search", "explain", "answer", "eval-query-batch", "eval-answer-batch"}
     ):
-        parser.error(
+        build_parser(learning_commands=learning).error(
             "--evaluation-read-only is restricted to local evaluation query/answer commands"
         )
     if args.command not in {"session-exchange", "idp-authz-policy-check"}:

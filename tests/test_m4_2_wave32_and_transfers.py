@@ -15,6 +15,7 @@ from mnemosyne.models import Evidence
 from mnemosyne.postgres_engine import PostgresEngine
 from mnemosyne.retrieval import HashingEmbeddingProvider, Reranker, RetrievalAdapters
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.records import seed_evidence
 
 
 class _Iter12PosNeuralReranker(Reranker):
@@ -598,16 +599,7 @@ def test_m4_2_wave32_and_m41_structural_transfers_dual_tz(
             tenant = f"t_w32_{label}_{backend}_{uuid4().hex[:6]}"
             ingested = [c for c, _ in docs]
             for content, created_at in docs:
-                eng.append_evidence(
-                    Evidence(
-                        tenant_id=tenant,
-                        user_id="u1",
-                        actor="user",
-                        source_type="chat",
-                        content=content,
-                        created_at=created_at,
-                    )
-                )
+                seed_evidence(eng, tenant, "u1", content, created_at=created_at)
             for tz_name in ("America/Los_Angeles", "UTC"):
                 res = eng.retrieve(
                     query,
@@ -843,16 +835,7 @@ def test_m4_2_iter3_wave32_d1_to_d6_dual_tz_parity(
             tenant = f"t_w32i3_{label}_{backend}_{uuid4().hex[:6]}"
             ingested = [c for c, _ in docs]
             for content, created_at in docs:
-                eng.append_evidence(
-                    Evidence(
-                        tenant_id=tenant,
-                        user_id="u1",
-                        actor="user",
-                        source_type="chat",
-                        content=content,
-                        created_at=created_at,
-                    )
-                )
+                seed_evidence(eng, tenant, "u1", content, created_at=created_at)
             for tz_name in ("America/Los_Angeles", "UTC"):
                 res = eng.retrieve(
                     query,
@@ -906,16 +889,7 @@ def test_m4_2_iter4_e1_to_e8_dual_tz_parity(
             tenant = f"t_i4_{label}_{backend}_{uuid4().hex[:6]}"
             ingested = [c for c, _ in docs]
             for content, created_at in docs:
-                eng.append_evidence(
-                    Evidence(
-                        tenant_id=tenant,
-                        user_id="u1",
-                        actor="user",
-                        source_type="chat",
-                        content=content,
-                        created_at=created_at,
-                    )
-                )
+                seed_evidence(eng, tenant, "u1", content, created_at=created_at)
             for tz_name in ("America/Los_Angeles", "UTC"):
                 res = eng.retrieve(
                     query,
@@ -969,16 +943,7 @@ def test_m4_2_iter5_f1_to_f7_dual_tz_parity(
             tenant = f"t_i5_{label}_{backend}_{uuid4().hex[:6]}"
             ingested = [c for c, _ in docs]
             for content, created_at in docs:
-                eng.append_evidence(
-                    Evidence(
-                        tenant_id=tenant,
-                        user_id="u1",
-                        actor="user",
-                        source_type="chat",
-                        content=content,
-                        created_at=created_at,
-                    )
-                )
+                seed_evidence(eng, tenant, "u1", content, created_at=created_at)
             for tz_name in ("America/Los_Angeles", "UTC"):
                 res = eng.retrieve(
                     query,
@@ -1038,16 +1003,7 @@ def test_m4_2_iter6_g1_to_g6_dual_tz_parity(
             tenant = f"t_i6_{label}_{backend}_{uuid4().hex[:6]}"
             ingested = [c for c, _ in docs]
             for content, created_at in docs:
-                eng.append_evidence(
-                    Evidence(
-                        tenant_id=tenant,
-                        user_id="u1",
-                        actor="user",
-                        source_type="chat",
-                        content=content,
-                        created_at=created_at,
-                    )
-                )
+                seed_evidence(eng, tenant, "u1", content, created_at=created_at)
             for tz_name in ("America/Los_Angeles", "UTC"):
                 res = eng.retrieve(
                     query,
@@ -1106,16 +1062,7 @@ def test_m4_2_iter7_h1_to_h6_dual_tz_parity(
             tenant = f"t_i7_{label}_{backend}_{uuid4().hex[:6]}"
             ingested = [c for c, _ in docs]
             for content, created_at in docs:
-                eng.append_evidence(
-                    Evidence(
-                        tenant_id=tenant,
-                        user_id="u1",
-                        actor="user",
-                        source_type="chat",
-                        content=content,
-                        created_at=created_at,
-                    )
-                )
+                seed_evidence(eng, tenant, "u1", content, created_at=created_at)
             for tz_name in ("America/Los_Angeles", "UTC"):
                 res = eng.retrieve(
                     query,
@@ -1178,16 +1125,7 @@ def test_m4_2_iter8_i1_to_i6_dual_tz_parity(
             tenant = f"t_i8_{label}_{backend}_{uuid4().hex[:6]}"
             ingested = [c for c, _ in docs]
             for content, created_at in docs:
-                eng.append_evidence(
-                    Evidence(
-                        tenant_id=tenant,
-                        user_id="u1",
-                        actor="user",
-                        source_type="chat",
-                        content=content,
-                        created_at=created_at,
-                    )
-                )
+                seed_evidence(eng, tenant, "u1", content, created_at=created_at)
             for tz_name in ("America/Los_Angeles", "UTC"):
                 res = eng.retrieve(
                     query,
@@ -1251,16 +1189,7 @@ def test_m4_2_iter9_j1_to_j6_dual_tz_parity(
             tenant = f"t_i9_{label}_{backend}_{uuid4().hex[:6]}"
             ingested = [c for c, _ in docs]
             for content, created_at in docs:
-                eng.append_evidence(
-                    Evidence(
-                        tenant_id=tenant,
-                        user_id="u1",
-                        actor="user",
-                        source_type="chat",
-                        content=content,
-                        created_at=created_at,
-                    )
-                )
+                seed_evidence(eng, tenant, "u1", content, created_at=created_at)
             for tz_name in ("America/Los_Angeles", "UTC"):
                 res = eng.retrieve(
                     query,
@@ -1318,16 +1247,7 @@ def test_m4_2_iter10_k1_to_k5_dual_tz_parity(
             tenant = f"t_i10_{label}_{backend}_{uuid4().hex[:6]}"
             ingested = [c for c, _ in docs]
             for content, created_at in docs:
-                eng.append_evidence(
-                    Evidence(
-                        tenant_id=tenant,
-                        user_id="u1",
-                        actor="user",
-                        source_type="chat",
-                        content=content,
-                        created_at=created_at,
-                    )
-                )
+                seed_evidence(eng, tenant, "u1", content, created_at=created_at)
             for tz_name in ("America/Los_Angeles", "UTC"):
                 res = eng.retrieve(
                     query,
@@ -1438,16 +1358,7 @@ def test_m4_2_iter11_l1_to_l6_dual_tz_parity(
             tenant = f"t_i11_{label}_{backend}_{uuid4().hex[:6]}"
             ingested = [c for c, _ in docs]
             for content, created_at in docs:
-                eng.append_evidence(
-                    Evidence(
-                        tenant_id=tenant,
-                        user_id="u1",
-                        actor="user",
-                        source_type="chat",
-                        content=content,
-                        created_at=created_at,
-                    )
-                )
+                seed_evidence(eng, tenant, "u1", content, created_at=created_at)
             for tz_name in ("America/Los_Angeles", "UTC"):
                 res = eng.retrieve(
                     query,
@@ -1581,16 +1492,7 @@ def test_m4_2_iter12_m1_to_m6_audit_remediation_dual_tz_parity(
             tenant = f"t_i12_{label}_{backend}_{uuid4().hex[:6]}"
             ingested = [c for c, _ in docs]
             for content, created_at in docs:
-                eng.append_evidence(
-                    Evidence(
-                        tenant_id=tenant,
-                        user_id="u1",
-                        actor="user",
-                        source_type="chat",
-                        content=content,
-                        created_at=created_at,
-                    )
-                )
+                seed_evidence(eng, tenant, "u1", content, created_at=created_at)
             for tz_name in ("America/Los_Angeles", "UTC"):
                 res = eng.retrieve(
                     query,
@@ -1699,16 +1601,7 @@ def test_m4_2_iter13_n1_n2_n3_audit_and_challenger_dual_tz_parity(
             tenant = f"t_i13_{label}_{backend}_{uuid4().hex[:6]}"
             ingested = [c for c, _ in docs]
             for content, created_at in docs:
-                eng.append_evidence(
-                    Evidence(
-                        tenant_id=tenant,
-                        user_id="u1",
-                        actor="user",
-                        source_type="chat",
-                        content=content,
-                        created_at=created_at,
-                    )
-                )
+                seed_evidence(eng, tenant, "u1", content, created_at=created_at)
             for tz_name in ("America/Los_Angeles", "UTC"):
                 res = eng.retrieve(
                     query,
@@ -1858,16 +1751,7 @@ def test_m4_2_iter14_remediation_dual_tz_parity(
             tenant = f"t_i14_{label}_{backend}_{uuid4().hex[:6]}"
             ingested = [c for c, _ in docs]
             for content, created_at in docs:
-                eng.append_evidence(
-                    Evidence(
-                        tenant_id=tenant,
-                        user_id="u1",
-                        actor="user",
-                        source_type="chat",
-                        content=content,
-                        created_at=created_at,
-                    )
-                )
+                seed_evidence(eng, tenant, "u1", content, created_at=created_at)
             for tz_name in ("America/Los_Angeles", "UTC"):
                 res = eng.retrieve(
                     query,
@@ -1884,16 +1768,7 @@ def test_m4_2_iter14_remediation_dual_tz_parity(
 
         # O4.4: explicit RetrievalAdapters(reranker=None) across all 3 backends
         t_norr = f"t_i14_norr_{backend}_{uuid4().hex[:6]}"
-        eng_no_rr.append_evidence(
-            Evidence(
-                tenant_id=t_norr,
-                user_id="u1",
-                actor="user",
-                source_type="chat",
-                content="Nora washed the cups in February 2026.",
-                created_at=d_feb26,
-            )
-        )
+        seed_evidence(eng_no_rr, t_norr, "u1", "Nora washed the cups in February 2026.", created_at=d_feb26)
         for tz_name in ("America/Los_Angeles", "UTC"):
             res_nr = eng_no_rr.retrieve(
                 "Did Nora wash the cups in February 2026?",
@@ -2015,16 +1890,7 @@ def test_m4_2_iter15_remediation_dual_tz_parity(
             tenant = f"t_i15_{label}_{backend}_{uuid4().hex[:6]}"
             ingested = [c for c, _ in docs]
             for content, created_at in docs:
-                eng.append_evidence(
-                    Evidence(
-                        tenant_id=tenant,
-                        user_id="u1",
-                        actor="user",
-                        source_type="chat",
-                        content=content,
-                        created_at=created_at,
-                    )
-                )
+                seed_evidence(eng, tenant, "u1", content, created_at=created_at)
             for tz_name in ("America/Los_Angeles", "UTC"):
                 res = eng.retrieve(
                     query,
@@ -2117,16 +1983,7 @@ def test_m4_2_iter16_remediation_dual_tz_parity(
             t_id = f"t_i16_{label}_{backend}_{uuid4().hex[:6]}"
             ingested = set()
             for text, created_at in docs:
-                eng.append_evidence(
-                    Evidence(
-                        tenant_id=t_id,
-                        user_id="u1",
-                        actor="user",
-                        source_type="chat",
-                        content=text,
-                        created_at=created_at,
-                    )
-                )
+                seed_evidence(eng, t_id, "u1", text, created_at=created_at)
                 ingested.add(text)
             for tz_name in ("America/Los_Angeles", "UTC"):
                 res = eng.retrieve(

@@ -11,7 +11,7 @@ import pytest
 
 from mnemosyne.branch_index import BranchIndexedStore, indexed
 from mnemosyne.engine import LocalMemoryEngine
-from mnemosyne.models import Assertion, Relation
+from mnemosyne.models import Assertion, Evidence, Relation
 
 TENANTS = ["t1", "t2", "t3"]
 BRANCHES = ["main", "canary-a", "canary-b", "scratch"]
@@ -28,6 +28,10 @@ class Item:
     target: str
     n: int
 
+    @property
+    def erased(self):
+        return self.n % 2 == 0
+
 
 def _item(rng: random.Random, n: int) -> Item:
     return Item(rng.choice(TENANTS), rng.choice(BRANCHES), rng.choice(WORDS), rng.choice(WORDS),
@@ -42,6 +46,8 @@ def _check(store: BranchIndexedStore, kind: str | None) -> None:
             assert list(store.branch_view(tenant, branch).items()) == expected
             if tenant is not None:
                 assert list(store.in_branch(tenant, branch).items()) == expected
+                if kind == "evidence":
+                    assert store.tombstone_keys(tenant, branch) == tuple(k for k, v in expected if v.erased)
         if tenant is not None:
             assert list(store.of_tenant(tenant).items()) == [(k, v) for k, v in items if v.tenant_id == tenant]
     for branch in BRANCHES:
@@ -65,7 +71,7 @@ def _check(store: BranchIndexedStore, kind: str | None) -> None:
                             assert list(store.peers(t, b, s, p, o).items()) == expected
 
 
-@pytest.mark.parametrize("kind", [None, "assertion", "relation"])
+@pytest.mark.parametrize("kind", [None, "assertion", "relation", "evidence"])
 @pytest.mark.parametrize("seed", range(8))
 def test_views_equal_filtered_scans_under_random_operations(kind: str | None, seed: int) -> None:
     rng = random.Random(seed)
@@ -112,6 +118,24 @@ def test_views_equal_filtered_scans_under_random_operations(kind: str | None, se
         _check(store, kind)
 
 
+def test_scope_delimiters_keep_evidence_and_assertions_separate_after_reload(tmp_path):
+    path = tmp_path / "store.json"
+    scopes = [("team:blue", "notes"), ("team", "blue:notes"), ("team%3Ablue", "notes")]
+    with LocalMemoryEngine(store_path=path) as engine:
+        for tenant, branch in scopes:
+            engine.branch(branch, tenant_id=tenant)
+        cid = engine.append_evidence(Evidence("team:blue", "u", "user", "chat", "Private note"), "notes")
+        for tenant, branch in scopes[1:]:
+            assert engine.get_evidence(tenant, cid, branch) is None
+        for tenant, branch in scopes:
+            engine.upsert_assertion(Assertion(tenant, "room", "colour", tenant, id="shared"), branch)
+    with LocalMemoryEngine(store_path=path) as engine:
+        for tenant, branch in scopes:
+            row = engine._get_projection_for_adapter(tenant, branch, "assertion", "shared")
+            assert (row.tenant_id, row.branch, row.object) == (tenant, branch, tenant)
+            assert bool(engine.get_evidence(tenant, cid, branch)) == (tenant == "team:blue")
+
+
 def test_engine_wraps_assigned_maps_and_keeps_their_order() -> None:
     engine = LocalMemoryEngine()
     a = Assertion(tenant_id="t", subject="s", predicate="p", object="o")
@@ -124,3 +148,82 @@ def test_engine_wraps_assigned_maps_and_keeps_their_order() -> None:
     engine.relations["t:main:r"] = Relation(tenant_id="t", source="s", predicate="p", target="o")
     assert list(engine.relations.peers("t", "main", "s", "p", "o"))== ["t:main:r"]
     assert indexed(engine.evidence, "evidence") is engine.evidence
+
+
+def test_citation_lookup_scans_a_shared_batch_once_and_follows_revisions(monkeypatch):
+    from mnemosyne.cid_lists import CidList, intern_cids
+
+    engine = LocalMemoryEngine()
+    batch = intern_cids(f"batch-{i}" for i in range(200))
+    for i in range(100):
+        engine.assertions[str(i)] = Assertion(
+            "t", "record", "value", str(i), id=str(i), status="active", source_evidence_cids=batch,
+        )
+    old, new = engine.assertions["0"], engine.assertions["1"]
+    old.source_evidence_cids, old.status, old.superseded_by = ["wanted"], "superseded", new.id
+    new.source_evidence_cids = ["updated"]
+    visits = 0
+
+    def visit(values):
+        nonlocal visits
+        if values is batch:
+            visits += 1
+        return list.__iter__(values)
+
+    monkeypatch.setattr(CidList, "__iter__", visit)
+    assert [row.id for row in engine.assertions_citing("t", ["wanted"])] == [old.id, new.id]
+    assert visits <= 1
+    new.source_evidence_cids.append("added")
+    assert [row.id for row in engine.assertions_citing("t", ["added"])] == [new.id]
+
+
+@pytest.mark.parametrize("field,hidden", [("erased", True), ("access_policy", {"restricted": True})])
+def test_warm_search_tracks_in_place_visibility_changes(monkeypatch, field, hidden):
+    monkeypatch.setenv("MNEMOSYNE_RETRIEVAL_RESULT_CACHE_SIZE", "32")
+    engine = LocalMemoryEngine()
+    cid = engine.append_evidence(Evidence("t", "u", "user", "chat", "My cat loves kumquats."))
+    row = engine.evidence[engine._evidence_key("t", "main", cid)]
+    scope = {"tenant_id": "t", "user_id": "u"}
+    original = getattr(row, field)
+    for value, expected in [(original, [cid]), (hidden, []), (original, [cid])]:
+        setattr(row, field, value)
+        hits = engine.retrieve("kumquats", "t", filt=scope, record_access=False).hits
+        assert [hit.id for hit in hits] == expected
+        assert [hit.id for hit in engine.lexical_search("kumquats", 3, scope)] == expected
+        assert [hit.id for hit in engine.vector_search("kumquats", 3, scope)] == expected
+
+
+def test_replay_fence_sees_in_place_erasure_without_rescanning_live_rows(monkeypatch):
+    engine = LocalMemoryEngine()
+
+    def append(user, text):
+        return engine.append_evidence(Evidence(
+            tenant_id="t", user_id=user, actor="user", source_type="chat", content=text, sensitivity=3,
+        ))
+
+    first = append("u", "Same words")
+    seed = engine.evidence[engine._evidence_key("t", "main", first)]
+    seed.erased = True
+    # A different owner's unsegmented replay is blocked, including after copying the ledger.
+    assert append("v", "Same words") == first
+    engine.evidence = engine.evidence.copy()
+    assert append("v", "Same words") == first
+    assert engine.get_evidence("t", first) is None
+
+    # Appending live rows does not change the set of tombstones.
+    scans = 0
+    original = BranchIndexedStore.in_branch
+    def counted(store, tenant, branch):
+        nonlocal scans
+        if store is engine.evidence:
+            scans += 1
+        return original(store, tenant, branch)
+
+    monkeypatch.setattr(BranchIndexedStore, "in_branch", counted)
+    for i in range(12):
+        append("v", f"New memory {i}")
+    assert append("v", "Same words") == first
+    assert scans <= 1
+    del engine.evidence[engine._evidence_key("t", "main", first)]
+    restored = append("v", "Same words")
+    assert restored != first and engine.get_evidence("t", restored).user_id == "v"

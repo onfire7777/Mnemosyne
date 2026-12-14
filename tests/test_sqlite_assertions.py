@@ -25,6 +25,7 @@ from mnemosyne.calibration import CalibrationSet
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.models import Assertion, Evidence, Preference, Relation, RetrievalResult, dt_to_json, parse_dt
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.records import seed_relation
 
 FIXED_CREATED = parse_dt("2026-07-02T03:04:05.123456Z")
 T0 = parse_dt("2026-01-01T00:00:00Z")
@@ -269,32 +270,16 @@ def test_add_relation_export_parity_vs_local(tmp_path: Path):
 
     def seed(engine):
         cid = _seed_evidence(engine, tenant, "Grounded note about the beacon.")
-        engine.add_relation(
-            Relation(
-                tenant_id=tenant,
-                source="beacon",
-                predicate="emits",
-                target="topaz glow",
-                confidence=0.8,
-                valid_from=T1,
-                source_evidence_cids=[cid],
-                access_policy={"tenant": tenant},
-                id="rel-1",
-            )
+        seed_relation(
+            engine, tenant, "beacon", "emits", "topaz glow",
+            confidence=0.8, valid_from=T1, source_evidence_cids=[cid], access_policy={"tenant": tenant},
+            id="rel-1",
         )
         second_cid = _seed_evidence(engine, tenant, "A second grounded beacon note.")
-        engine.add_relation(
-            Relation(
-                tenant_id=tenant,
-                source="beacon",
-                predicate="emits",
-                target="topaz glow",
-                confidence=0.9,
-                valid_from=T2,
-                source_evidence_cids=[cid, second_cid],
-                access_policy={"tenant": tenant},
-                id="rel-1",
-            )
+        seed_relation(
+            engine, tenant, "beacon", "emits", "topaz glow",
+            confidence=0.9, valid_from=T2, source_evidence_cids=[cid, second_cid],
+            access_policy={"tenant": tenant}, id="rel-1",
         )
 
     seed(sqlite)

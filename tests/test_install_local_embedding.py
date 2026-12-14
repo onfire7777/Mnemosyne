@@ -12,6 +12,7 @@ import pytest
 from mnemosyne.hosts.query_embedding import inspect_store_vector_space
 from mnemosyne.models import Evidence
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.records import seed_evidence
 
 INSTALL_PATH = Path(__file__).resolve().parents[1] / "integrations/codex/install.py"
 EMB_PATH = Path(__file__).resolve().parents[1] / "integrations/codex/embedding_service.py"
@@ -213,17 +214,7 @@ def test_install_reembed_flow_and_gate(tmp_path):
 
     store = root / "codex-memory"
     engine = SqliteEngine(store)
-    engine.append_evidence(
-        Evidence(
-            tenant_id="personal",
-            user_id="jake",
-            actor="user",
-            source_type="chat",
-            content="Main evidence",
-            embedding=[1.0, 0.0, 0.0, 0.0],
-            branch="main",
-        )
-    )
+    seed_evidence(engine, "personal", "jake", "Main evidence", embedding=[1.0, 0.0, 0.0, 0.0], branch="main")
     engine.branch("gbrain-history", frm="main", tenant_id="personal")
     engine.append_evidence(
         Evidence(
@@ -276,17 +267,7 @@ def test_install_reembed_openrouter_uses_openrouter_provider(tmp_path, monkeypat
 
     store = root / "codex-memory"
     engine = SqliteEngine(store)
-    engine.append_evidence(
-        Evidence(
-            tenant_id="personal",
-            user_id="jake",
-            actor="user",
-            source_type="chat",
-            content="Main evidence",
-            embedding=[1.0, 0.0, 0.0, 0.0],
-            branch="main",
-        )
-    )
+    seed_evidence(engine, "personal", "jake", "Main evidence", embedding=[1.0, 0.0, 0.0, 0.0], branch="main")
     engine.close()
 
     calls = []

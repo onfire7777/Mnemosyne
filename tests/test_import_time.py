@@ -75,3 +75,22 @@ def test_package_unknown_attribute_raises() -> None:
         "    raise SystemExit('AttributeError not raised')\n"
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_place_names_are_discovered_once_on_demand():
+    proc = _run("""
+import zoneinfo
+scans = []
+def locations():
+    scans.append(1)
+    return {"Europe/Testopolis", "Pacific/Port_Quill", "Asia/Jordan"}
+zoneinfo.available_timezones = locations
+from mnemosyne import retrieval
+assert scans == []
+for _ in range(2):
+    single, multi = retrieval._load_iso_and_tz_places()
+    assert "testopolis" in single and "port quill" in multi
+    assert "jordan" not in single
+assert len(scans) == 1
+""")
+    assert proc.returncode == 0, proc.stderr

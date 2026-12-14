@@ -18,6 +18,53 @@ _QUERY_CUSTODY_ENV = {
 }
 
 
+def test_one_cli_invocation_does_not_build_every_other_command(monkeypatch):
+    import argparse
+    from mnemosyne import cli
+
+    created = []
+    original = argparse.ArgumentParser.__init__
+
+    def count(parser, *args, **kwargs):
+        original(parser, *args, **kwargs)
+        created.append(parser.prog)
+
+    calls = []
+    monkeypatch.setattr(argparse.ArgumentParser, "__init__", count)
+    monkeypatch.setattr(cli, "cmd_tools", lambda args: calls.append((args.command, args.store)))
+    assert cli.main(["--store", "search", "tools"]) == 0
+    assert calls == [("tools", "search")]
+    # A value may also be a command name. It must never select the handler.
+    assert set(created) <= {"mneme", "mneme tools", "mneme search"}
+
+
+@pytest.mark.parametrize("tokens", [
+    ["unknown-command"], ["--missing"], ["search", "--tenant", "t", "--query", "q", "--bad-option"],
+    ["knowledge-page", "unknown-operation"], ["schedule-intention", "--help"], ["--help"],
+])
+def test_cli_reports_the_complete_parser_diagnostic(tokens, capsys):
+    from mnemosyne import cli
+
+    def run(command):
+        with pytest.raises(SystemExit) as exc:
+            command(tokens)
+        result = capsys.readouterr()
+        return exc.value.code, result.out, result.err
+
+    expected = run(cli.build_parser(learning_commands="--help" in tokens).parse_args)
+    assert expected[0] == (0 if "--help" in tokens else 2)
+    assert run(cli.main) == expected
+
+
+def test_shared_read_options_do_not_carry_capability_tags_across_commands():
+    from mnemosyne.cli import build_parser
+
+    parser = build_parser(learning_commands=False)
+    first = parser.parse_args(["search", "--tenant", "one", "--query", "example"])
+    first.capability_tag.append("example-access")
+    assert parser.parse_args(["get", "--tenant", "two", "--id", "test"]).capability_tag == []
+
+
 def test_evaluation_read_only_disables_http_cache_and_command_retrievers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -68,6 +115,20 @@ def test_evaluation_read_only_disables_http_cache_and_command_retrievers(
     args.lexical_command = "external"
     with pytest.raises(SystemExit, match="forbids command"):
         cli_module.load_retrieval_adapters(args)
+
+
+@pytest.mark.parametrize("bad", [{"trust_tier": -1}, {"trust_tier": 6}, {"trust_tier": True}, {"actor": {}}])
+def test_invalid_later_row_is_rejected_before_staging_a_batch(tmp_path, monkeypatch, bad):
+    from mnemosyne import cli
+
+    row = {"tenant": "t", "user": "u", "source_type": "cli", "content": "First"}
+    source = tmp_path / "records.jsonl"
+    source.write_text(json.dumps(row) + "\n" + json.dumps({**row, **bad}) + "\n", encoding="utf-8")
+    store = tmp_path / "store.json"
+    monkeypatch.setattr(cli, "load_tools", lambda *_: pytest.fail("opened a store for invalid input"))
+    with pytest.raises(ValueError, match="capture batch line 2 has invalid"):
+        cli.main(["--store", str(store), "capture-batch", "--input-jsonl", str(source)])
+    assert not store.exists()
 
 
 def test_capture_batch_consolidation_preserves_trust_boundaries(tmp_path: Path) -> None:

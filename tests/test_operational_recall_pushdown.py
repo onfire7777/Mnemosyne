@@ -38,7 +38,7 @@ def test_ordinary_recall_skips_tool_log_scoring_but_retains_source_custody(
 
     def recall(include_operational=False):
         return _diverse_learning_search(
-            engine.lexical_search, "archive", 10, scope, lambda hit: (hit.id,),
+            engine.lexical_search, "archive", 10, scope, lambda hits: [(hit.id,) for hit in hits],
             include_operational=include_operational,
         )
 

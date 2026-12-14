@@ -284,33 +284,31 @@ def _line_for_json_key(text: str, key: str) -> int:
 
 
 def _structured_secret_findings(source: str, text: str) -> list[dict[str, object]]:
+    # Top-level scalars and ordinary prose cannot contain object fields.
+    if not re.match(r"\s*[{[]", text):
+        return []
+    findings = []
     try:
-        payload = json.loads(text)
+        _scan_json(json.loads(text), "$", source, text, findings)
     except json.JSONDecodeError:
         return []
-    findings: list[dict[str, object]] = []
-
-    def visit(value: Any, path: str = "$") -> None:
-        if isinstance(value, Mapping):
-            for raw_key, raw_child in value.items():
-                key = str(raw_key)
-                child_path = f"{path}.{key}"
-                if _is_secret_key(key) and _is_raw_secret_scalar(raw_child):
-                    findings.append(
-                        {
-                            "source": source,
-                            "line": _line_for_json_key(text, key),
-                            "kind": "structured_secret_key",
-                            "path": child_path,
-                        }
-                    )
-                visit(raw_child, child_path)
-        elif isinstance(value, list):
-            for index, item in enumerate(value):
-                visit(item, f"{path}[{index}]")
-
-    visit(payload)
+    except (RecursionError, ValueError):
+        return [{"source": source, "line": 1, "kind": "structured_json_limit"}]
     return findings
+
+
+def _scan_json(value, path, source, text, findings):
+    # A local self-recursive function would keep the scanned text alive in a reference cycle.
+    if isinstance(value, dict):
+        for key, child in value.items():
+            child_path = f"{path}.{key}"
+            if _is_secret_key(key) and _is_raw_secret_scalar(child):
+                findings.append({"source": source, "line": _line_for_json_key(text, key),
+                                 "kind": "structured_secret_key", "path": child_path})
+            _scan_json(child, child_path, source, text, findings)
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            _scan_json(item, f"{path}[{index}]", source, text, findings)
 
 
 def manifest_argument_secret_errors(manifest: Mapping[str, object]) -> list[str]:
@@ -431,6 +429,19 @@ def _scan_file(
     findings.extend(redaction_findings(str(path), text))
 
 
+def _is_binary_custody_path(path: Path, roots: list[Path]) -> bool:
+    if not roots:
+        return False
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError:
+        return False
+    return any(
+        _path_is_relative_to(resolved, custody_root)
+        for custody_root in roots
+    )
+
+
 def scan_evidence_paths(
     paths: list[Path],
     *,
@@ -456,18 +467,6 @@ def scan_evidence_paths(
     resolved_binary_custody_roots = [
         root.resolve(strict=False) for root in (binary_custody_roots or [])
     ]
-
-    def _is_binary_custody_path(path: Path) -> bool:
-        if not resolved_binary_custody_roots:
-            return False
-        try:
-            resolved = path.resolve(strict=True)
-        except OSError:
-            return False
-        return any(
-            _path_is_relative_to(resolved, custody_root)
-            for custody_root in resolved_binary_custody_roots
-        )
 
     def _is_forbidden(path: Path) -> bool:
         try:
@@ -508,7 +507,7 @@ def scan_evidence_paths(
         if not path.is_file():
             skipped_files.append({"path": str(path), "reason": "not a file"})
             return
-        if _is_binary_custody_path(Path(key)):
+        if _is_binary_custody_path(Path(key), resolved_binary_custody_roots):
             binary_custody_files.append(key)
             return
         _scan_file(
@@ -563,18 +562,6 @@ def scan_evidence_tree(
         root.resolve(strict=False) for root in (binary_custody_roots or [])
     ]
 
-    def _is_binary_custody_path(path: Path) -> bool:
-        if not resolved_binary_custody_roots:
-            return False
-        try:
-            resolved = path.resolve(strict=True)
-        except OSError:
-            return False
-        return any(
-            _path_is_relative_to(resolved, custody_root)
-            for custody_root in resolved_binary_custody_roots
-        )
-
     if reject_symlinks and out_root.is_symlink():
         skipped_files.append({"path": str(out_root), "reason": "symlink not allowed"})
         return redaction_scan(
@@ -590,7 +577,7 @@ def scan_evidence_tree(
             continue
         if not path.is_file() or path == root_scan_report:
             continue
-        if _is_binary_custody_path(path):
+        if _is_binary_custody_path(path, resolved_binary_custody_roots):
             binary_custody_files.append(str(path))
             continue
         _scan_file(

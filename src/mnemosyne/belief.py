@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import copy
 import json
 from collections import defaultdict, deque
 from collections.abc import Mapping
+from dataclasses import replace
 from hashlib import sha256
 from typing import Any
 
@@ -59,19 +59,20 @@ class BeliefRevisionCore:
         ``SUPERSEDE`` (different object, strictly newer valid time), or
         ``CONTEST`` (different object, not newer) — the AGM minimal-change rule.
         """
+        with self.engine._lock:
+            return self._classify(assertion, self._peers(assertion, branch))
+
+    def _peers(self, fact: Assertion, branch: str, *, live: bool = True) -> list[Assertion]:
+        rows = self.engine.assertions.peers(
+            fact.tenant_id, branch, fact.subject, assertion_predicate_key(fact.predicate)[0],
+        )
+        return [item for item in rows.values() if item.user_id == fact.user_id and item.scope == fact.scope
+                and (not live or item.status in {"active", "contested"})]
+
+    @staticmethod
+    def _classify(assertion: Assertion, peers: list[Assertion]) -> str:
         if assertion.status not in {"active", "candidate", "contested"}:
             return "ADD"
-        peers = [
-            item
-            for item in self.engine.assertions.values()
-            if item.tenant_id == assertion.tenant_id
-            and item.branch == branch
-            and item.user_id == assertion.user_id
-            and item.subject == assertion.subject
-            and assertion_predicate_key(item.predicate)[0] == assertion_predicate_key(assertion.predicate)[0]
-            and item.scope == assertion.scope
-            and item.status in {"active", "contested"}
-        ]
         replacement_id = assertion_replacement_id(
             assertion.calibration, {item.id for item in peers},
             replayed_calibration=next(
@@ -114,60 +115,35 @@ class BeliefRevisionCore:
         assertion/justification ids, the affected assertion ids, and any opened
         contradiction ids.
         """
-        operation = self.classify(assertion, branch)
-        before = {
-            item.id: copy.deepcopy(item)
-            for item in self.engine.assertions.values()
-            if item.tenant_id == assertion.tenant_id
-            and item.branch == branch
-            and item.user_id == assertion.user_id
-            and item.subject == assertion.subject
-            and assertion_predicate_key(item.predicate)[0] == assertion_predicate_key(assertion.predicate)[0]
-            and item.scope == assertion.scope
-            and item.status in {"active", "contested"}
-        }
-        assertion_id = self.engine.upsert_assertion(assertion, branch=branch)
-        after = self.engine.assertions[self.engine._branch_key(assertion.tenant_id, branch, assertion_id)]
-        justification = Justification(
-            tenant_id=assertion.tenant_id,
-            assertion_id=assertion_id,
-            evidence_cids=list(after.source_evidence_cids),
-            rule=rule or operation,
-            dependency_ids=[],
-            kind="support",
-            hypothesis_prob=after.calibration.get("hypothesis_prob"),
-        )
-        justification_id = self.engine.add_justification(justification)
-        after.justification_id = justification_id
-        contradictions: list[str] = []
-        if operation in {"SUPERSEDE", "CONTEST"}:
-            for peer in before.values():
+        return self._revise(assertion, branch, rule, [])
+
+    def _revise(self, assertion, branch, rule, dependencies):
+        engine, tenant = self.engine, assertion.tenant_id
+        with engine._lock, engine._memory_write(batch=True):
+            before = self._peers(assertion, branch)
+            operation = self._classify(assertion, before)
+            # Revision closes old validity intervals. Test overlap while they are still open.
+            conflicts = []
+            if operation in {"SUPERSEDE", "CONTEST"}:
                 target = assertion.calibration.get("replaces_assertion_id")
-                if (assertions_conflict(peer, assertion) if target is None else peer.id == target):
-                    contradictions.append(self.engine.add_contradiction(Contradiction(assertion.tenant_id, peer.id, assertion_id)))
-        affected = sorted(
-            item.id
-            for item in self.engine.assertions.values()
-            if item.tenant_id == assertion.tenant_id
-            and item.branch == branch
-            and item.user_id == assertion.user_id
-            and item.subject == assertion.subject
-            and assertion_predicate_key(item.predicate)[0] == assertion_predicate_key(assertion.predicate)[0]
-            and item.scope == assertion.scope
-        )
-        self.engine._persist()
-        atms = {
-            aid: self.atms_label(assertion.tenant_id, aid, branch=branch) for aid in affected
-        }
-        return BeliefRevisionReport(
-            operation=operation,  # type: ignore[arg-type]
-            assertion_id=assertion_id,
-            justification_id=justification_id,
-            affected_assertion_ids=affected,
-            contradictions=contradictions,
-            agm_operation=agm_operation(operation),
-            atms_by_assertion_id=atms,
-        )
+                conflicts = [peer.id for peer in before if (
+                    assertions_conflict(peer, assertion) if target is None else peer.id == target
+                )]
+            assertion_id = engine.upsert_assertion(assertion, branch=branch)
+            after = engine.assertions[engine._branch_key(tenant, branch, assertion_id)]
+            after.justification_id = engine.add_justification(Justification(
+                tenant_id=tenant, assertion_id=assertion_id, evidence_cids=list(after.source_evidence_cids),
+                rule=rule or operation, dependency_ids=dependencies, kind="support",
+                hypothesis_prob=after.calibration.get("hypothesis_prob"),
+            ))
+            contradictions = [engine.add_contradiction(Contradiction(tenant, key, assertion_id))
+                              for key in conflicts]
+            affected = sorted(item.id for item in self._peers(assertion, branch, live=False))
+            return BeliefRevisionReport(
+                operation=operation, assertion_id=assertion_id, justification_id=after.justification_id,
+                affected_assertion_ids=affected, contradictions=contradictions, agm_operation=agm_operation(operation),
+                atms_by_assertion_id=self._labels(tenant, affected, branch),
+            )
 
     def contract(
         self,
@@ -184,12 +160,10 @@ class BeliefRevisionCore:
         ``CONTRACTION``, ``agm_operation="contraction"``, and ATMS in/out labels
         for the root and every cascade-invalidated assertion.
         """
-        invalidated = self.cascade_invalidate(
-            tenant_id, assertion_id, reason=reason, branch=branch
-        )
-        # Include root even if already retracted / no-op cascade
-        ids = sorted(set(invalidated) | {assertion_id})
-        atms = {aid: self.atms_label(tenant_id, aid, branch=branch) for aid in ids}
+        with self.engine._lock:
+            invalidated = self.cascade_invalidate(tenant_id, assertion_id, reason=reason, branch=branch)
+            ids = sorted(set(invalidated) | {assertion_id})
+            atms = self._labels(tenant_id, ids, branch)
         return BeliefRevisionReport(
             operation="CONTRACTION",
             assertion_id=assertion_id,
@@ -217,9 +191,7 @@ class BeliefRevisionCore:
         ingestion lane, which owns detecting ``is_tier0_user_correction``; this
         method owns the belief-state effect and never mutates the caller's input.
         """
-        correction = copy.deepcopy(assertion)
-        correction.trust_tier = 0
-        correction.status = "active"
+        correction = replace(assertion, trust_tier=0, status="active")
         return self.revise(correction, branch=branch, rule="tier0_user_correction")
 
     def add_derived_belief(
@@ -235,12 +207,7 @@ class BeliefRevisionCore:
         justification so that :meth:`cascade_invalidate` can retract this belief
         when any of its supports is retracted.
         """
-        report = self.revise(assertion, branch=branch, rule=rule)
-        if report.justification_id:
-            justification = self.engine.justifications[report.justification_id]
-            justification.dependency_ids = list(dependency_ids)
-            self.engine._persist()
-        return report
+        return self._revise(assertion, branch, rule, list(dependency_ids))
 
     def cascade_invalidate(
         self,
@@ -262,80 +229,49 @@ class BeliefRevisionCore:
         cloned across branches via ``engine.branch()``; membership is keyed by
         presence on the requested branch — never a lossy id→branch map.
         """
-        # ids that exist on the requested branch (or all ids when branch is None)
-        ids_on_scope: set[str] = set()
-        for item in self.engine.assertions.values():
-            if item.tenant_id != tenant_id:
-                continue
-            if branch is None or item.branch == branch:
-                ids_on_scope.add(item.id)
-        dependencies: dict[str, list[str]] = defaultdict(list)
-        for justification in self.engine.justifications.values():
-            if justification.tenant_id != tenant_id:
-                continue
-            if justification.assertion_id not in ids_on_scope:
-                continue
-            for dependency in justification.dependency_ids:
-                if dependency not in ids_on_scope:
-                    continue
-                dependencies[dependency].append(justification.assertion_id)
-        invalidated: list[str] = []
-        queue: deque[str] = deque([assertion_id])
-        seen: set[str] = set()
-        while queue:
-            current = queue.popleft()
-            if current in seen:
-                continue
-            seen.add(current)
-            for key, assertion in self.engine.assertions.items():
-                if (
-                    assertion.tenant_id == tenant_id
-                    and assertion.id == current
-                    and assertion.status != "retracted"
-                    and (branch is None or assertion.branch == branch)
-                ):
-                    assertion.status = "retracted"
-                    assertion.calibration["invalidated_reason"] = reason
-                    assertion.calibration["standing_cascade"] = {
-                        "schema_version": "standing.belief-cascade.v1",
-                        "standing_fn_version": STANDING_FN_VERSION,
-                        "dependency_root_assertion_id": assertion_id,
-                        "action": "assertion_retracted",
-                        "reason": reason,
-                        "standing_recomputed_on_read": True,
-                        "bitemporal_replay": True,
-                        "h8_cascade_to_dependents": True,
-                        "h12_observable_replayable_reversible": True,
-                    }
-                    invalidated.append(current)
-                    self.engine.assertions[key] = assertion
-            for dependent in dependencies.get(current, []):
-                if dependent not in ids_on_scope:
-                    continue
-                queue.append(dependent)
-        if invalidated:
-            self.engine._audit(
-                tenant_id,
-                "belief-core",
-                "cascade_invalidate",
-                assertion_id,
-                {
-                    "invalidated": invalidated,
-                    "reason": reason,
-                    "branch": branch,
-                    "standing_cascade": {
-                        "schema_version": "standing.belief-cascade.v1",
-                        "standing_fn_version": STANDING_FN_VERSION,
-                        "dependency_root_assertion_id": assertion_id,
-                        "retracted_assertions": invalidated,
-                        "standing_recomputed_on_read": True,
-                        "h8_cascade_to_dependents": True,
-                        "h12_observable_replayable_reversible": True,
-                    },
-                },
-            )
-            self.engine._persist()
-        return invalidated
+        engine = self.engine
+        with engine._lock, engine._memory_write() as stage:
+            rows = engine.assertions
+            branches = (branch,) if branch is not None else tuple(engine.branches)
+            dependencies = defaultdict(list)
+            for link in engine.justifications.values():
+                if link.tenant_id == tenant_id:
+                    for parent in link.dependency_ids:
+                        dependencies[parent].append(link.assertion_id)
+            trace = {
+                "schema_version": "standing.belief-cascade.v1", "standing_fn_version": STANDING_FN_VERSION,
+                "dependency_root_assertion_id": assertion_id, "standing_recomputed_on_read": True,
+                "bitemporal_replay": True, "h8_cascade_to_dependents": True, "h12_observable_replayable_reversible": True,
+            }
+            queue, seen, invalidated = deque([assertion_id]), {assertion_id}, []
+            while queue:
+                current = queue.popleft()
+                present = False
+                for name in branches:
+                    key = engine._branch_key(tenant_id, name, current)
+                    item = rows.get(key)
+                    if item is None:
+                        continue
+                    present = True
+                    if item.status != "retracted":
+                        calibration = {**item.calibration, "invalidated_reason": reason,
+                                       "standing_cascade": {**trace, "action": "assertion_retracted", "reason": reason}}
+                        stage.watch(item)
+                        item.status, item.calibration = "retracted", calibration
+                        invalidated.append(current)
+                # A dependency that exists only on another branch cannot carry this cascade.
+                if present:
+                    for child in dependencies.get(current, ()):
+                        if child not in seen:
+                            seen.add(child)
+                            queue.append(child)
+            if invalidated:
+                engine._audit(tenant_id, "belief-core", "cascade_invalidate", assertion_id, {
+                    "invalidated": invalidated, "reason": reason, "branch": branch,
+                    "standing_cascade": {**trace, "retracted_assertions": invalidated},
+                })
+                engine._persist()
+            return invalidated
 
     def contested_hypotheses(self, tenant_id: str, subject: str, predicate: str, branch: str = "main") -> list[dict[str, object]]:
         """Return competing hypotheses for a subject/predicate with probabilities.
@@ -345,15 +281,10 @@ class BeliefRevisionCore:
         (descending), each annotated with a confidence-normalised probability so
         the set sums to 1.0 (the multi-hypothesis side of I8).
         """
-        alternatives = [
-            item
-            for item in self.engine.assertions.values()
-            if item.tenant_id == tenant_id
-            and item.branch == branch
-            and item.subject == subject
-            and item.predicate == predicate
-            and item.status in {"active", "contested"}
-        ]
+        with self.engine._lock:
+            rows = self.engine.assertions.peers(tenant_id, branch, subject, assertion_predicate_key(predicate)[0])
+            alternatives = [item for item in rows.values()
+                            if item.predicate == predicate and item.status in {"active", "contested"}]
         total = sum(max(item.confidence, 0.01) for item in alternatives)
         if total <= 0:
             return []
@@ -378,31 +309,42 @@ class BeliefRevisionCore:
         ``"out"`` when retracted/superseded, missing, or every justification is
         undermined by a retracted dependency.
         """
-        target: Assertion | None = None
-        for item in self.engine.assertions.values():
-            if item.tenant_id == tenant_id and item.id == assertion_id and item.branch == branch:
-                target = item
-                break
-        if target is None or target.status not in {"active", "contested"}:
-            return "out"
-        # Branch-scoped statuses: engine.branch() clones keep the same id, so a
-        # tenant-wide map would conflate main vs scratch dependency state.
-        status_by_id = {
-            item.id: item.status
-            for item in self.engine.assertions.values()
-            if item.tenant_id == tenant_id and item.branch == branch
-        }
-        justifications = [
-            justification
-            for justification in self.engine.justifications.values()
-            if justification.tenant_id == tenant_id and justification.assertion_id == assertion_id
-        ]
-        if not justifications:
-            return "in"
-        for justification in justifications:
-            if all(status_by_id.get(dep) != "retracted" for dep in justification.dependency_ids):
-                return "in"
-        return "out"
+        with self.engine._lock:
+            return self._labels(tenant_id, [assertion_id], branch)[assertion_id]
+
+    def _labels(self, tenant, ids, branch):
+        """Check the attached support first, then scan once for alternative justifications."""
+        rows, links = self.engine.assertions, self.engine.justifications
+
+        def lookup(key):
+            return rows.get(self.engine._branch_key(tenant, branch, key))
+
+        def supported(link):
+            return all(getattr(lookup(dep), "status", None) != "retracted" for dep in link.dependency_ids)
+
+        labels, pending = {}, set()
+        for key in ids:
+            item = lookup(key)
+            if item is None or item.status not in {"active", "contested"}:
+                labels[key] = "out"
+                continue
+            labels[key] = "in"
+            link = links.get(item.justification_id)
+            if not (link and link.tenant_id == tenant and link.assertion_id == key and supported(link)):
+                pending.add(key)
+        if pending:
+            # Without any derivation the assertion is a premise. Otherwise one live support suffices.
+            for link in links.values():
+                key = link.assertion_id
+                if key in pending and link.tenant_id == tenant:
+                    if supported(link):
+                        pending.remove(key)
+                        labels[key] = "in"
+                        if not pending:
+                            break
+                    else:
+                        labels[key] = "out"
+        return labels
 
 
 def assertion_from_case(row: Mapping[str, Any], *, tenant_id: str, user_id: str | None, branch: str) -> Assertion:

@@ -250,7 +250,9 @@ def test_restating_a_fact_in_a_new_session_keeps_its_own_row(tmp_path, engine_ki
         assert retry["idempotent"] and retry["cid"] == first["cid"]
         assert later["created"] and later["cid"] != first["cid"]
         assert engine.get_evidence("t", later["cid"]).session_id == "s-b"
-        assert capture(None)["cid"] == capture(None)["cid"]
+        unscoped, repeated = capture(None), capture(None)
+        assert unscoped["created"] and unscoped["cid"] not in {first["cid"], later["cid"]}
+        assert repeated["idempotent"] and repeated["cid"] == unscoped["cid"]
 
 
 @pytest.mark.parametrize("engine_kind", ["local", "sqlite"])

@@ -196,3 +196,59 @@ def test_outcome_ceilings_carry_across_a_foreign_write_only_when_outcomes_were_a
         added["episodes"].values(), added["receipts"])
     rewritten = {**old, "episodes": {"episode": deepcopy(old["episodes"]["episode"])}}
     assert guards._carried_bounds(rewritten, index) is None  # a resolved outcome may have changed
+
+
+@pytest.fixture
+def ledger(engine):
+    from uuid import uuid4
+    from mnemosyne.experience.writer import LearningWriter
+
+    return LearningWriter(engine), f"copies-{uuid4()}"
+
+
+@pytest.mark.parametrize("copy_row", [
+    dict, lambda row: row | {}, lambda row: {} | row, lambda row: row.copy(),
+    lambda row: {"signals": list(reversed(row["signals"]))},
+    lambda row: {"signals": row["signals"] + []},
+    lambda row: {"signals": [] + row["signals"]},
+    lambda row: {"signals": row["signals"] * 1},
+    lambda row: {"signals": 1 * row["signals"]},
+], ids=["dict", "union", "reverse-union", "copy", "reverse", "append", "prepend", "repeat", "left-repeat"])
+def test_ordinary_copies_never_expose_cached_learning_rows(ledger, copy_row):
+    writer, tenant = ledger
+    writer.apply(tenant, "observe", lambda rows: rows["episodes"].update(a=_episode("a", tenant_id=tenant)))
+    view = writer.read(tenant)["episodes"]["a"]
+    snapshot = copy_row(view)
+    snapshot["signals"][0]["value"] = -1.0
+    assert view["signals"][0]["value"] == -1.0  # shallow copies share this reader's children
+    assert writer.read(tenant)["episodes"]["a"]["signals"][0]["value"] == 1.0
+
+
+def test_local_failed_audit_leaves_the_previous_learning_state(monkeypatch):
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.experience.writer import LearningWriter
+
+    engine = LocalMemoryEngine()
+    writer = LearningWriter(engine)
+    writer.apply("t", "observe", lambda rows: rows["episodes"].update(a=_episode("a")))
+    prior = writer.read("t")
+    history = list(engine.audit_log)
+
+    def unavailable(*args, **kwargs):
+        raise OSError("audit unavailable")
+
+    monkeypatch.setattr(engine, "_audit", unavailable)
+    with pytest.raises(OSError, match="audit unavailable"):
+        writer.apply("t", "observe", lambda rows: rows["episodes"].update(b=_episode("b")))
+    assert writer.read("t") == prior
+    assert engine.audit_log == history
+
+
+def test_ledger_write_owns_nested_inputs_and_keeps_batch_order(ledger):
+    writer, tenant = ledger
+    supplied = {key: _episode(key, tenant_id=tenant) for key in ("later", "early", "middle", "last")}
+    writer.apply(tenant, "observe", lambda rows: rows["episodes"].update(supplied))
+    supplied["early"]["signals"][0]["source"] = "changed after validation"
+    stored = writer.read(tenant)["episodes"]
+    assert stored["early"]["signals"][0]["source"] == "ci"
+    assert list(stored) == list(supplied)

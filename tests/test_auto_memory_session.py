@@ -187,17 +187,21 @@ def test_auto_memory_session_consolidation_into_observations(engine: LocalMemory
         session.step("Goal: migrate MySQL database to PostgreSQL 16.", dummy_chat)
         session.step("Always use TLS 1.3 for all database connections.", dummy_chat)
 
-    # Check observations created in engine
-    obs_list = engine.observation_list(tenant)
-    assert len(obs_list) >= 1
+    from mnemosyne.observations import verify_proof_quote
 
-    # Verify that observation contains proof quotes grounded in source evidence CIDs
-    for obs in obs_list:
-        assert obs.tenant_id == tenant
+    expected = {"Goal": "Goal: migrate MySQL database to PostgreSQL 16",
+                "Constraint": "Always use TLS 1.3 for all database connections"}
+    observations = engine.observation_list(tenant)
+    assert sorted(obs.topic for obs in observations) == sorted(expected)
+    for obs in observations:
         assert obs.user_id == user
-        if obs.proof_quotes:
-            for pq in obs.proof_quotes:
-                assert pq.cid in session._session_evidence_cids
+        quote, = obs.proof_quotes
+        assert quote.quote == expected[obs.topic]
+        assert quote.cid in session._session_evidence_cids
+        assert obs.source_evidence_cids == [quote.cid]
+        source = engine.get_evidence(tenant, quote.cid)
+        assert source.actor == "user" and quote.sha256
+        verify_proof_quote(quote, source.content)
 
 
 # --- 4. 1-Line wrap_chat_callable Middleware ---
@@ -227,6 +231,25 @@ def test_wrap_chat_callable_string_prompt(engine: LocalMemoryEngine) -> None:
     out2 = wrapped("Now add generic type aliases.")
     assert out2 == "I will use Python 3.12 syntax."
     assert len(call_log) == 2
+    recent = call_log[1].split("### Recent Conversation Context")[1]
+    assert recent.index(call_log[0]) < recent.index(out1) < recent.index("Now add generic")
+
+
+def test_working_turn_window_uses_most_recent_messages_in_order(engine):
+    session = AutoMemorySession(engine, "tenant", "user", max_working_turns=2)
+    session.post_turn_capture("earlier request", "earlier response")
+    session.post_turn_capture("latest request", "latest response")
+    context = session.pre_turn_retrieve("")["context_text"]
+    assert "earlier" not in context
+    assert context.index("latest request") < context.index("latest response")
+    session.max_working_turns = 0
+    assert "Recent Conversation Context" not in session.pre_turn_retrieve("")["context_text"]
+
+
+def test_empty_assistant_turn_preserves_user_message(engine):
+    session = AutoMemorySession(engine, "tenant", "user")
+    assert session.step("check backups", lambda _: "") == ""
+    assert "check backups" in session.pre_turn_retrieve("")["context_text"]
 
 
 def test_wrap_chat_callable_message_list(engine: LocalMemoryEngine) -> None:

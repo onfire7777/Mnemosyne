@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import copy
 import math
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
-from mnemosyne.access_policy import validate_access_policy
-from mnemosyne.ids import content_cid
-from mnemosyne.models import dt_to_json
+from mnemosyne._measurements import measurement
+from mnemosyne.access_policy import (
+    apply_record_redactions, apply_text_redactions, may_read_item, merge_access_policies, validate_access_policy,
+)
+from mnemosyne.ids import content_cid, stable_uuid
 from mnemosyne.security import TrustTier
 
 _WORKING_MEMORY_KINDS = {
@@ -32,32 +34,6 @@ _WORKING_MEMORY_KINDS = {
 PINNED_WORKING_KINDS: frozenset[str] = frozenset(
     {"active_goal", "active_constraint", "current_plan"}
 )
-
-_WORKING_FIELDS = (
-    "item_id",
-    "tenant_id",
-    "session_id",
-    "user_id",
-    "agent_id",
-    "kind",
-    "task_id",
-    "content",
-    "created_at",
-    "expires_at",
-    "evidence_ids",
-    "trust_tier",
-    "access_policy",
-    "metadata",
-    "capability_tags",
-    "sensitivity",
-    "salience",
-    "access_count",
-    "last_accessed_at",
-    "status",
-    "expired_at",
-    "superseded_by",
-)
-
 
 def normalize_working_json(value: Any, *, path: str) -> Any:
     """Return a plain JSON value without invoking caller-defined copy hooks."""
@@ -115,6 +91,10 @@ def select_working_items(
             raise ValueError("limit must be a positive integer")
         selected = selected[:limit]
     return selected
+
+
+class WorkingItemExists(ValueError):
+    """A working item ID is occupied, possibly by an inactive item."""
 
 
 @dataclass(slots=True)
@@ -182,6 +162,7 @@ class WorkingMemoryItem:
             raise ValueError("evidence_ids must contain non-empty strings")
         if len(set(self.evidence_ids)) != len(self.evidence_ids):
             raise ValueError("evidence_ids must not contain duplicates")
+        self.evidence_ids = self.evidence_ids.copy()
         if type(self.trust_tier) is not int or isinstance(self.trust_tier, bool):
             raise ValueError("trust_tier must be an integer")
         if (
@@ -206,6 +187,7 @@ class WorkingMemoryItem:
             raise ValueError("capability_tags must be a list of non-empty strings")
         if len(set(self.capability_tags)) != len(self.capability_tags):
             raise ValueError("capability_tags must not contain duplicates")
+        self.capability_tags = self.capability_tags.copy()
         if type(self.sensitivity) is not int or isinstance(self.sensitivity, bool):
             raise ValueError("sensitivity must be an integer")
         if self.sensitivity < 0:
@@ -261,27 +243,7 @@ class WorkingMemoryItem:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "item_id": self.item_id,
-            "tenant_id": self.tenant_id,
-            "session_id": self.session_id,
-            "user_id": self.user_id,
-            "agent_id": self.agent_id,
-            "kind": self.kind,
-            "task_id": self.task_id,
-            "content": self.content,
-            "created_at": self.created_at.isoformat(),
-            "expires_at": self.expires_at.isoformat(),
-            "evidence_ids": list(self.evidence_ids),
-            "trust_tier": self.trust_tier,
-            "access_policy": copy.deepcopy(self.access_policy),
-            "metadata": copy.deepcopy(self.metadata),
-            "capability_tags": list(self.capability_tags),
-            "sensitivity": self.sensitivity,
-            "salience": self.salience,
-            "access_count": self.access_count,
-            "last_accessed_at": self.last_accessed_at.isoformat()
-            if self.last_accessed_at
-            else None,
+            **working_snapshot(self),
             "status": self.status,
             "expired_at": self.expired_at.isoformat() if self.expired_at else None,
             "superseded_by": self.superseded_by,
@@ -291,7 +253,7 @@ class WorkingMemoryItem:
     def from_dict(cls, row: dict[str, Any]) -> WorkingMemoryItem:
         if type(row) is not dict:
             raise ValueError("stored working-memory item must be a JSON object")
-        parsed = copy.deepcopy(row)
+        parsed = row.copy()
         for name in ("created_at", "expires_at", "expired_at", "last_accessed_at"):
             value = parsed.get(name)
             if value is not None:
@@ -303,10 +265,6 @@ class WorkingMemoryItem:
                     raise ValueError(
                         f"stored working-memory {name} must be ISO-8601"
                     ) from exc
-        parsed.setdefault("salience", 0.5)
-        parsed.setdefault("access_count", 0)
-        parsed.setdefault("last_accessed_at", None)
-        parsed.setdefault("superseded_by", None)
         return cls(**parsed)
 
 
@@ -316,142 +274,19 @@ def working_datetime(value: Any, field_name: str) -> datetime:
     return value.astimezone(UTC)
 
 
+_WORKING_FIELDS = tuple(field.name for field in fields(WorkingMemoryItem))
+_LIFECYCLE_FIELDS = {"status", "expired_at", "superseded_by"}
+
+
+def working_values(item: WorkingMemoryItem) -> dict[str, Any]:
+    """Shallow projection of an already validated, privately owned item."""
+    return {name: getattr(item, name) for name in _WORKING_FIELDS}
+
+
 def working_payload(item: Any) -> dict[str, Any]:
-    """Validate and canonicalize a WorkingMemoryItem (or item-like object) for SQL."""
+    """Revalidate mutable caller input and detach its containers at the write boundary."""
     values = {name: getattr(item, name, None) for name in _WORKING_FIELDS}
-    for name in (
-        "item_id",
-        "tenant_id",
-        "session_id",
-        "user_id",
-        "agent_id",
-        "kind",
-        "task_id",
-        "content",
-    ):
-        if type(values[name]) is not str or not values[name].strip():
-            raise ValueError(f"working-memory {name} must be a non-empty string")
-    if type(values["kind"]) is not str or values["kind"] not in _WORKING_MEMORY_KINDS:
-        raise ValueError(f"unsupported working-memory kind: {values['kind']!r}")
-    created_at = working_datetime(values["created_at"], "created_at")
-    expires_at = working_datetime(values["expires_at"], "expires_at")
-    if expires_at <= created_at:
-        raise ValueError("working-memory expires_at must be after created_at")
-    if expires_at - created_at > timedelta(hours=24):
-        raise ValueError("working-memory TTL cannot exceed 24 hours")
-    status = values["status"]
-    if type(status) is not str or status not in {"active", "expired"}:
-        raise ValueError(f"unsupported working-memory status: {status!r}")
-    expired_at = values["expired_at"]
-    if expired_at is not None:
-        expired_at = working_datetime(expired_at, "expired_at")
-    if status == "active" and expired_at is not None:
-        raise ValueError("active working-memory items cannot have expired_at")
-    if status == "expired" and expired_at is None:
-        raise ValueError("expired working-memory items require expired_at")
-    evidence_ids = values["evidence_ids"]
-    if type(evidence_ids) is not list or not evidence_ids:
-        raise ValueError(
-            "working-memory evidence_ids must contain originating evidence"
-        )
-    if any(type(cid) is not str or not cid.strip() for cid in evidence_ids):
-        raise ValueError("working-memory evidence_ids must contain non-empty strings")
-    if len(set(evidence_ids)) != len(evidence_ids):
-        raise ValueError("working-memory evidence_ids must not contain duplicates")
-    trust_tier = values["trust_tier"]
-    if type(trust_tier) is not int or isinstance(trust_tier, bool):
-        raise ValueError("working-memory trust_tier must be an integer")
-    if (
-        not int(TrustTier.DIRECT_USER)
-        <= trust_tier
-        <= int(TrustTier.UNTRUSTED_EXTERNAL)
-    ):
-        raise ValueError("working-memory trust_tier is out of range")
-    capability_tags = values["capability_tags"] or []
-    if type(capability_tags) is not list or any(
-        type(tag) is not str or not tag.strip() for tag in capability_tags
-    ):
-        raise ValueError(
-            "working-memory capability_tags must be a list of non-empty strings"
-        )
-    if len(set(capability_tags)) != len(capability_tags):
-        raise ValueError("working-memory capability_tags must not contain duplicates")
-    sensitivity = values["sensitivity"]
-    if type(sensitivity) is not int or isinstance(sensitivity, bool) or sensitivity < 0:
-        raise ValueError("working-memory sensitivity must be a non-negative integer")
-
-    salience = values.get("salience", 0.5)
-    if (
-        type(salience) not in {int, float}
-        or isinstance(salience, bool)
-        or not math.isfinite(float(salience))
-    ):
-        raise ValueError("working-memory salience must be a finite float")
-    if not (0.0 <= float(salience) <= 1.0):
-        raise ValueError("working-memory salience must be between 0.0 and 1.0")
-    salience = float(salience)
-
-    access_count = values.get("access_count", 0)
-    if (
-        type(access_count) is not int
-        or isinstance(access_count, bool)
-        or access_count < 0
-    ):
-        raise ValueError("working-memory access_count must be a non-negative integer")
-
-    last_accessed_at = values.get("last_accessed_at")
-    if last_accessed_at is not None:
-        last_accessed_at = working_datetime(last_accessed_at, "last_accessed_at")
-        if last_accessed_at < created_at:
-            raise ValueError(
-                "working-memory last_accessed_at cannot precede created_at"
-            )
-        if last_accessed_at > expires_at:
-            raise ValueError("working-memory last_accessed_at cannot exceed expires_at")
-
-    superseded_by = values.get("superseded_by")
-    if superseded_by is not None:
-        if type(superseded_by) is not str or not superseded_by.strip():
-            raise ValueError("working-memory superseded_by must be a non-empty string")
-    if status == "active" and superseded_by is not None:
-        raise ValueError("active working-memory items cannot have superseded_by")
-
-    access_policy = validate_access_policy(
-        values["access_policy"],
-        tenant_id=values["tenant_id"],
-        location="working_memory.access_policy",
-    )
-    norm_evidence_ids = normalize_working_json(
-        evidence_ids, path="working_memory.evidence_ids"
-    )
-    norm_access_policy = normalize_working_json(
-        access_policy, path="working_memory.access_policy"
-    )
-    metadata = normalize_working_json(
-        values["metadata"], path="working_memory.metadata"
-    )
-    if type(norm_evidence_ids) is not list or type(norm_access_policy) is not dict:
-        raise ValueError(
-            "working-memory evidence_ids and access_policy have invalid JSON shapes"
-        )
-    if type(metadata) is not dict:
-        raise ValueError("working-memory metadata must be a JSON object")
-    return {
-        **values,
-        "created_at": created_at,
-        "expires_at": expires_at,
-        "expired_at": expired_at,
-        "evidence_ids": norm_evidence_ids,
-        "trust_tier": trust_tier,
-        "access_policy": norm_access_policy,
-        "metadata": metadata,
-        "capability_tags": list(capability_tags),
-        "sensitivity": sensitivity,
-        "salience": salience,
-        "access_count": access_count,
-        "last_accessed_at": last_accessed_at,
-        "superseded_by": superseded_by,
-    }
+    return working_values(WorkingMemoryItem(**values))
 
 
 def _working_field(item_or_values: WorkingMemoryItem | Mapping[str, Any], name: str, default: Any = None) -> Any:
@@ -460,33 +295,215 @@ def _working_field(item_or_values: WorkingMemoryItem | Mapping[str, Any], name: 
     return getattr(item_or_values, name, default)
 
 
-def working_snapshot(item_or_values: WorkingMemoryItem | Mapping[str, Any]) -> dict[str, Any]:
-    created_at = _working_field(item_or_values, "created_at")
-    expires_at = _working_field(item_or_values, "expires_at")
-    last_accessed_at = _working_field(item_or_values, "last_accessed_at")
+WORKING_SOURCE_FIELDS = (
+    "user_id", "session_id", "erased", "retired_at", "trust_tier",
+    "capability_tags", "sensitivity", "access_policy",
+)
+
+
+def working_provenance(
+    values: dict[str, Any], sources: Mapping[str, dict[str, Any]], max_trust_tier: int,
+    *, normalize_tags: bool = True, owner: tuple[str, str] | None = None, stored: bool = False,
+) -> tuple[int, list[str], int, dict[str, Any]]:
+    """Derive one item's restrictions from its exact sources. Never share decisions."""
+    tenant = values["tenant_id"]
+    user, session = owner or (values["user_id"], values["session_id"])
+    tier = values["trust_tier"]
+    if tier > max_trust_tier:
+        raise PermissionError("working item exceeds the working write trust ceiling")
+    sensitivity = values["sensitivity"]
+    tags = set(values["capability_tags"])
+    policies = [values["access_policy"]]
+    for cid in values["evidence_ids"]:
+        row = sources.get(cid)
+        if row is None:
+            raise ValueError(f"evidence {cid!r} is missing or outside the working tenant")
+        if row["erased"]:
+            raise ValueError(f"evidence {cid!r} is erased")
+        if not stored and row["retired_at"] is not None:
+            raise ValueError(f"evidence {cid!r} is retired")
+        if (row["user_id"] is None or str(row["user_id"]) != user
+                or row.get("external_user_id") not in (None, values["user_id"])):
+            raise ValueError("working item user must match originating evidence")
+        if (row["session_id"] is None or str(row["session_id"]) != session
+                or row.get("external_session_id") not in (None, values["session_id"])):
+            raise ValueError("working item session must match originating evidence")
+        source_tier = row["trust_tier"]
+        if type(source_tier) is not int:
+            raise ValueError("originating evidence trust tier is invalid")
+        if not TrustTier.DIRECT_USER <= source_tier <= TrustTier.UNTRUSTED_EXTERNAL:
+            raise ValueError("originating evidence trust tier is out of range")
+        if source_tier > max_trust_tier:
+            raise PermissionError("originating evidence exceeds the working write trust ceiling")
+        source_tags = row["capability_tags"]
+        if type(source_tags) is not list or any(
+            type(tag) is not str or not tag.strip() for tag in source_tags
+        ):
+            raise ValueError("originating evidence capability tags are invalid")
+        if type(row["sensitivity"]) is not int:
+            raise ValueError("originating evidence sensitivity is invalid")
+        if row["sensitivity"] < 0:
+            raise ValueError("originating evidence sensitivity is negative")
+        tier = max(tier, source_tier)
+        sensitivity = max(sensitivity, row["sensitivity"])
+        tags.update(source_tags)
+        policies.append(row["access_policy"])
+
+    # merge_access_policies validates each nonempty policy. Do not let a
+    # malformed falsey object bypass validation as if it were an empty policy.
+    for policy in policies:
+        if policy is not None and not isinstance(policy, Mapping):
+            raise ValueError("working-memory source access_policy must be a JSON object")
+    policy = merge_access_policies(policies, tenant_id=tenant)
+    if normalize_tags:
+        tags = {tag.strip().lower() for tag in tags}
+    capabilities = sorted(tags)
+    values.update(trust_tier=tier, capability_tags=capabilities, sensitivity=sensitivity, access_policy=policy)
+    return tier, capabilities, sensitivity, policy
+
+
+def working_replacements(
+    item: WorkingMemoryItem, rows: Iterable[WorkingMemoryItem], target: str | None,
+) -> list[WorkingMemoryItem]:
+    """Select under the write lock. A session can contain several independent tasks."""
+    matches = [
+        row for row in rows
+        if row.status == "active" and row.tenant_id == item.tenant_id and row.session_id == item.session_id
+        and row.user_id == item.user_id and row.agent_id == item.agent_id and row.task_id == item.task_id
+        and row.metadata.get("branch") == item.metadata.get("branch")
+        and (row.kind == item.kind if target is None else row.item_id == target)
+    ]
+    if target is not None and not matches:
+        raise KeyError(f"working item to supersede {target!r} not found in session")
+    return sorted(matches, key=lambda row: (-row.created_at.timestamp(), row.item_id))
+
+
+@dataclass(slots=True)
+class WorkingReader:
+    """Apply a verified session's read rules to the projection itself."""
+
+    context: Mapping[str, Any]
+    max_sensitivity: int
+
+    def project(self, item: WorkingMemoryItem, *, raw: bool = True) -> WorkingMemoryItem | None:
+        if item.tenant_id != self.context.get("tenant_id") or item.user_id != self.context.get("user_id"):
+            return None
+        decision = may_read_item(
+            item_tenant_id=item.tenant_id, sensitivity=item.sensitivity, access_policy=item.access_policy,
+            context=self.context, policy_max_sensitivity=self.max_sensitivity,
+        )
+        if not decision.allowed or (raw and decision.redacted):
+            return None
+        if not decision.redacted:
+            return item
+        return replace(
+            item, content=apply_text_redactions(item.content, item.access_policy, decision)[0],
+            metadata=apply_record_redactions(item.metadata, item.access_policy, decision)[0],
+        )
+
+
+@dataclass(slots=True)
+class WorkingSources:
+    """One batch of source rows. Derive permissions separately for every owned item."""
+
+    rows: Mapping[str, dict[str, Any]]
+    ceiling: int
+    backend: Literal["local", "sqlite", "postgres"]
+
+    def refresh(self, item: WorkingMemoryItem, *, stored: bool = True) -> bool:
+        owner = None
+        if self.backend == "postgres":
+            owner = stable_uuid("user", item.user_id), stable_uuid("session", item.session_id)
+        item.trust_tier, item.capability_tags, item.sensitivity, item.access_policy = working_provenance(
+            working_values(item), self.rows, self.ceiling, normalize_tags=self.backend != "sqlite",
+            owner=owner, stored=stored,
+        )
+        # A retired source hides the projection. Still validate all sources and
+        # permit an audited sweep. Missing or erased evidence remains an error.
+        return not stored or all(self.rows[cid]["retired_at"] is None for cid in item.evidence_ids)
+
+    def prepare(
+        self, item: WorkingMemoryItem, replaced: list[WorkingMemoryItem], evicted: list[WorkingMemoryItem],
+        target: str | None, reader: WorkingReader | None,
+    ) -> list[str]:
+        self.refresh(item, stored=False)
+        replaced[:] = [old for old in replaced
+                       if self.refresh(old) and (reader is None or reader.project(old) is not None)]
+        if target is not None and not replaced:
+            raise KeyError(f"working item to supersede {target!r} not found in session")
+        superseded = []
+        for old in replaced:
+            superseded.append(old.item_id)
+            old.superseded_by = item.item_id
+            old.metadata = {**old.metadata, "superseded_by": item.item_id}
+        if superseded:
+            item.metadata["supersedes"] = superseded
+        for old in evicted:
+            self.refresh(old)
+            old.metadata = {**old.metadata, "evicted": True, "eviction_reason": "capacity"}
+        for old in (*replaced, *evicted):
+            old.status, old.expired_at = "expired", item.created_at
+        return superseded
+
+
+def working_touch(
+    item: WorkingMemoryItem, clock: datetime, salience: float | None,
+    salience_delta: float | None, extend_ttl_seconds: float | None,
+) -> dict[str, Any] | None:
+    """Only rehearse inside the lifetime, including any explicit keep-alive."""
+    age = clock - item.created_at
+    if age < timedelta(0) or age > timedelta(days=1):
+        return None
+    expires = item.expires_at
+    extension = measurement(extend_ttl_seconds, float) if extend_ttl_seconds is not None else 0.0
+    if extension > 0:
+        remaining = min(timedelta(days=1) - age, datetime.max.replace(tzinfo=UTC) - clock)
+        expires = max(expires, clock + timedelta(seconds=min(extension, remaining.total_seconds())))
+    if clock > expires:
+        return None
+    if salience is None:
+        salience = item.salience + (measurement(salience_delta, float) if salience_delta is not None else 0.0)
+    else:
+        salience = measurement(salience, float)
     return {
-        "item_id": _working_field(item_or_values, "item_id"),
-        "tenant_id": _working_field(item_or_values, "tenant_id"),
-        "session_id": _working_field(item_or_values, "session_id"),
-        "user_id": _working_field(item_or_values, "user_id"),
-        "agent_id": _working_field(item_or_values, "agent_id"),
-        "kind": _working_field(item_or_values, "kind"),
-        "task_id": _working_field(item_or_values, "task_id"),
-        "content": _working_field(item_or_values, "content"),
-        "created_at": created_at.isoformat() if isinstance(created_at, datetime) else created_at,
-        "expires_at": expires_at.isoformat() if isinstance(expires_at, datetime) else expires_at,
-        "evidence_ids": copy.deepcopy(list(_working_field(item_or_values, "evidence_ids", []))),
-        "trust_tier": _working_field(item_or_values, "trust_tier"),
-        "access_policy": copy.deepcopy(_working_field(item_or_values, "access_policy", {})),
-        "metadata": copy.deepcopy(_working_field(item_or_values, "metadata", {})),
-        "capability_tags": list(_working_field(item_or_values, "capability_tags", [])),
-        "sensitivity": _working_field(item_or_values, "sensitivity"),
-        "salience": float(_working_field(item_or_values, "salience", 0.5)),
-        "access_count": int(_working_field(item_or_values, "access_count", 0)),
-        "last_accessed_at": last_accessed_at.isoformat()
-        if isinstance(last_accessed_at, datetime)
-        else last_accessed_at,
+        "access_count": item.access_count + 1,
+        "last_accessed_at": max(item.last_accessed_at, clock) if item.last_accessed_at else clock,
+        "salience": min(1.0, max(0.0, salience)),
+        "expires_at": expires,
     }
+
+
+def working_touch_audit(
+    item: WorkingMemoryItem, updates: dict[str, Any], *, include_clock: bool = False,
+) -> tuple[dict[str, Any], str]:
+    """Preserve the existing audit IDs, which include the clock on PostgreSQL."""
+    key = {
+        "tenant_id": item.tenant_id, "session_id": item.session_id,
+        "item_id": item.item_id, "access_count": updates["access_count"],
+    }
+    clock = updates["last_accessed_at"].isoformat()
+    diff = {
+        **key, "last_accessed_at": clock, "salience": updates["salience"],
+        "expires_at": updates["expires_at"].isoformat(), "status": "active",
+    }
+    if include_clock:
+        key["clock"] = clock
+    return diff, content_cid("working_memory_audit", {**key, "op": "touch_working"})
+
+
+def working_snapshot(item_or_values: WorkingMemoryItem | Mapping[str, Any]) -> dict[str, Any]:
+    values = working_values(item_or_values) if isinstance(item_or_values, WorkingMemoryItem) else item_or_values
+    result = {name: values.get(name) for name in _WORKING_FIELDS if name not in _LIFECYCLE_FIELDS}
+    for name in ("created_at", "expires_at", "last_accessed_at"):
+        if isinstance(result[name], datetime):
+            result[name] = result[name].isoformat()
+    result["evidence_ids"] = list(values.get("evidence_ids", []))
+    result["capability_tags"] = list(values.get("capability_tags", []))
+    result["salience"] = float(values.get("salience", 0.5))
+    result["access_count"] = int(values.get("access_count", 0))
+    for name in ("access_policy", "metadata"):
+        result[name] = copy.deepcopy(values.get(name, {}))
+    return result
 
 
 def working_audit_diff(
@@ -499,29 +516,18 @@ def working_audit_diff(
     include_item_metadata: bool = True,
 ) -> dict[str, Any]:
     snapshot = working_snapshot(item_or_values)
-    evidence_ids = list(_working_field(item_or_values, "evidence_ids", []))
-    tenant_id = _working_field(item_or_values, "tenant_id")
-    session_id = _working_field(item_or_values, "session_id")
-    item_id = _working_field(item_or_values, "item_id")
-    expires_at = _working_field(item_or_values, "expires_at")
-    expires_iso = expires_at.isoformat() if isinstance(expires_at, datetime) else expires_at
-
+    evidence_ids = snapshot["evidence_ids"]
+    tenant_id, session_id, item_id = (snapshot[k] for k in ("tenant_id", "session_id", "item_id"))
     diff: dict[str, Any] = {
         digest_key: content_cid("working_memory", snapshot),
         "tenant_id": tenant_id,
         "session_id": session_id,
         "item_id": item_id,
-        "deadline": expires_iso,
+        "deadline": snapshot["expires_at"],
         "status": status,
     }
     if include_item_metadata:
-        created_at = _working_field(item_or_values, "created_at")
-        diff["task_id"] = _working_field(item_or_values, "task_id")
-        diff["kind"] = _working_field(item_or_values, "kind")
-        diff["created_at"] = (
-            created_at.isoformat() if isinstance(created_at, datetime) else created_at
-        )
-        diff["expires_at"] = expires_iso
+        diff.update((key, snapshot[key]) for key in ("task_id", "kind", "created_at", "expires_at"))
     if redact_evidence_ids:
         diff["evidence_ref_digest"] = content_cid(
             "working_memory_evidence_refs",
@@ -534,14 +540,14 @@ def working_audit_diff(
         )
         diff["evidence_count"] = len(evidence_ids)
     else:
-        diff["evidence_ids"] = copy.deepcopy(evidence_ids)
+        diff["evidence_ids"] = evidence_ids
     if sweep is not None:
         diff["sweep"] = sweep.isoformat()
     return diff
 
 
 def working_event_id(
-    item_or_values: WorkingMemoryItem | Mapping[str, Any], op: str
+    item_or_values: WorkingMemoryItem | Mapping[str, Any], op: str, **extra: Any,
 ) -> str:
     return content_cid(
         "working_memory_audit",
@@ -549,24 +555,51 @@ def working_event_id(
             "tenant_id": _working_field(item_or_values, "tenant_id"),
             "session_id": _working_field(item_or_values, "session_id"),
             "item_id": _working_field(item_or_values, "item_id"),
-            "op": op,
+            "op": op, **extra,
         },
     )
 
 
+def working_receipt(
+    item: WorkingMemoryItem, backend: Literal["local", "sqlite", "postgres"], *,
+    incoming: WorkingMemoryItem | None = None, evicted: bool = False,
+    superseded: list[str] | None = None,
+) -> dict[str, Any]:
+    """Keep persisted receipt identities and redaction formats stable across upgrades."""
+    postgres, sqlite = backend == "postgres", backend == "sqlite"
+    sweep = item.expired_at
+    diff = working_audit_diff(
+        item, status=item.status, sweep=sweep, redact_evidence_ids=postgres,
+        digest_key="working_digest" if sqlite else "working_item_digest",
+        include_item_metadata=not sqlite,
+    )
+    op = "expire_working" if sweep else "put_working"
+    actor = incoming.agent_id if incoming else item.agent_id
+    if evicted:
+        diff["reason"] = "capacity_eviction"
+        event_id = working_event_id(item, op, reason=diff["reason"])
+    elif item.superseded_by is not None:
+        diff["superseded_by"] = item.superseded_by
+        suffix = {"superseded_by": item.superseded_by} if postgres else {}
+        event_id = working_event_id(item, "replace_working_supersede", **suffix)
+    elif sqlite:
+        event_id = content_cid(op, {
+            k: diff[k] for k in ("tenant_id", "session_id", "item_id", "deadline", "sweep")
+        } if sweep else working_snapshot(item))
+    else:
+        if sweep and postgres:
+            actor = "working_memory_sweeper"
+        event_id = working_event_id(item, op)
+    if superseded:
+        diff["supersedes"] = superseded.copy()
+    return dict(actor=actor, op=op, target_id=item.item_id, diff=diff, source="working_memory",
+                trust_tier=item.trust_tier, capability_tags=item.capability_tags, event_id=event_id,
+                occurred_at=sweep or item.created_at)
+
+
 def working_from_payload(payload: dict[str, Any]) -> WorkingMemoryItem:
-    return WorkingMemoryItem.from_dict(copy.deepcopy(payload))
+    return WorkingMemoryItem.from_dict(payload)
 
 
 def working_from_values(values: dict[str, Any]) -> WorkingMemoryItem:
-    payload = working_snapshot(values)
-    payload.update(
-        {
-            "created_at": dt_to_json(values["created_at"]),
-            "expires_at": dt_to_json(values["expires_at"]),
-            "status": values["status"],
-            "expired_at": dt_to_json(values["expired_at"]),
-            "superseded_by": values.get("superseded_by"),
-        }
-    )
-    return WorkingMemoryItem.from_dict(payload)
+    return WorkingMemoryItem(**values)

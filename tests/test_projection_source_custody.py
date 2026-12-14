@@ -1,7 +1,7 @@
 """Facts cannot reveal text denied by their current evidence lineage."""
 
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 import os
 from typing import Any
 from uuid import uuid4
@@ -11,7 +11,7 @@ import pytest
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.models import Assertion, Evidence, Hit, Preference
 from mnemosyne.postgres_engine import PostgresEngine
-from mnemosyne.retrieval import projection_sources_readable
+from mnemosyne.retrieval import projection_sources_readable, read_evidence_for_context
 from mnemosyne.sqlite_engine import SqliteEngine
 from mnemosyne.text import hashing_embedding
 
@@ -149,20 +149,27 @@ def test_source_free_fact_keeps_existing_read_behavior(store):
     assert fact in {hit.id for hit in read(store, "lexical")}
 
 
-def test_source_expiry_invalidates_warm_candidates_and_results(store, monkeypatch):
+@pytest.mark.parametrize("field, invalid", [
+    ("cid", "different-source"), ("access_policy", ["invalid"]), ("trust_tier", float("inf")),
+])
+def test_full_evidence_read_rejects_mismatched_or_malformed_storage_rows(monkeypatch, field, invalid):
+    engine, tenant = LocalMemoryEngine(), "read-source"
+    cid = source((engine, tenant))
+    row = engine.get_evidence(tenant, cid)
+    monkeypatch.setattr(engine, "get_evidence", lambda *_: row)
+    assert read_evidence_for_context(engine, tenant, cid, access_context=context(tenant)).cid == cid
+    setattr(row, field, invalid)
+    assert read_evidence_for_context(engine, tenant, cid, access_context=context(tenant)) is None
+
+
+def test_source_expiry_invalidates_warm_candidates_and_results(store, expiry_clock):
     engine, _ = store
-    expires = datetime.now(UTC) + timedelta(days=1)
+    expires = expiry_clock[0] + timedelta(days=1)
     cited = source(store, access_policy={"expires_at": expires.isoformat()})
     fact = assertion(store, [cited])
     assert fact in {hit.id for hit in read(store, "retrieve")}
 
-    class AfterExpiry(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return (expires + timedelta(seconds=1)).astimezone(tz)
-
-    monkeypatch.setattr("mnemosyne.access_policy.datetime", AfterExpiry)
-    monkeypatch.setattr("mnemosyne.engine.utc_now", lambda: AfterExpiry.now(UTC))
+    expiry_clock[0] = expires
     assert fact not in {hit.id for hit in read(store, "retrieve")}
     assert fact not in {hit.id for hit in read(store, "vector")}
 
@@ -320,22 +327,16 @@ def test_shared_source_list_is_validated_once_per_candidate_scan(monkeypatch, th
     assert len(reads) == len(cids)
 
 
-def test_thin_canary_cached_projection_obeys_source_expiry(monkeypatch):
+def test_thin_canary_cached_projection_obeys_source_expiry(expiry_clock):
     engine = LocalMemoryEngine()
     store = engine, "canary-source-expiry"
-    expires = datetime.now(UTC) + timedelta(days=1)
+    expires = expiry_clock[0] + timedelta(days=1)
     cited = source(store, access_policy={"expires_at": expires.isoformat()})
     fact = assertion(store, [cited])
     engine.branch("canary-custody", kind="canary", tenant_id=store[1])
     filt = context(store[1], branch="canary-custody")
     assert fact in {hit.id for hit in engine.lexical_search(QUERY, 30, filt)}
 
-    class AfterExpiry(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return (expires + timedelta(seconds=1)).astimezone(tz)
-
-    monkeypatch.setattr("mnemosyne.access_policy.datetime", AfterExpiry)
-    monkeypatch.setattr("mnemosyne.engine.utc_now", lambda: AfterExpiry.now(UTC))
+    expiry_clock[0] = expires
     assert fact not in {hit.id for hit in engine.lexical_search(QUERY, 30, filt)}
     assert engine._overlays

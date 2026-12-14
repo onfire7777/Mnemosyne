@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from datetime import UTC, date, datetime
+from functools import lru_cache
 from typing import Any, Literal
 
-from mnemosyne.cid_lists import bump_evidence_epoch, evidence_tracked
-from mnemosyne.ids import new_id, validate_document_segment_id
+from mnemosyne.cid_lists import bump_evidence_epoch, evidence_tracked, shared_or_copy
+from mnemosyne.ids import evidence_cid, new_id, validate_document_segment_id
 
 Actor = Literal["user", "assistant", "tool", "system", "external"]
+HitKind = Literal[
+    "evidence", "assertion", "relation", "preference", "intention", "working", "observation", "knowledge_page"
+]
 AssertionStatus = Literal[
     "candidate",
     "active",
@@ -23,6 +27,42 @@ BeliefOperation = Literal["ADD", "UPDATE", "SUPERSEDE", "NOOP", "CONTEST", "CONT
 # Tool transcripts kept for custody but outside ordinary recall, indexes and anchors.
 OPERATIONAL_SOURCE_TYPES = frozenset({"learning_tool_result", "learning_host_amendment"})
 OPERATIONAL_SOURCE_TYPES_SQL = "('learning_tool_result', 'learning_host_amendment')"
+
+
+@lru_cache
+def _field_names(cls: type) -> tuple[str, ...]:
+    return tuple(f.name for f in fields(cls))
+
+
+@dataclass(slots=True)
+class _NestedValue:
+    value: Any
+
+
+_ATOMIC = frozenset((str, int, float, bool, type(None), bytes))
+
+
+def snapshot_value(value: Any) -> Any:
+    """Detach plain JSON quickly and retain asdict semantics for richer Python values."""
+    cls = type(value)
+    if cls in _ATOMIC:
+        return value
+    if cls is dict:
+        return {k if type(k) in _ATOMIC else snapshot_value(k): snapshot_value(v) for k, v in value.items()}
+    if cls is list:
+        snapshot = value.copy()
+        for index, item in enumerate(snapshot):
+            if type(item) not in _ATOMIC:
+                snapshot[index] = snapshot_value(item)
+        return snapshot
+    # Includes nested dataclasses, namedtuples, container subclasses, and custom copy protocols.
+    return asdict(_NestedValue(value))["value"]
+
+
+def record_dict(row: Any, /, **encoded: Any) -> dict[str, Any]:
+    """Preserve field order and skip the original values of pre-encoded fields."""
+    return {key: encoded[key] if key in encoded else snapshot_value(getattr(row, key))
+            for key in _field_names(type(row))}
 
 
 def utc_now() -> datetime:
@@ -43,6 +83,14 @@ def parse_dt(value: str | date | datetime | None) -> datetime | None:
     if parsed.tzinfo is None:
         return parsed.replace(tzinfo=UTC)
     return parsed.astimezone(UTC)
+
+
+def optional_dt(value: Any) -> datetime | None:
+    """Read a nonessential timestamp from metadata. Required fields use parse_dt directly."""
+    try:
+        return parse_dt(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def dt_to_json(value: datetime | str | None) -> str | None:
@@ -122,17 +170,41 @@ class Evidence:
         object.__setattr__(self, name, value)
         # A row that sits in an engine store changed: per-list caches over evidence are stale.
         if evidence_tracked(self):
+            bump_evidence_epoch(
+                visibility=name in {
+                    "erased", "retired_at", "access_policy", "trust_tier", "sensitivity",
+                    "embedding", "user_id", "document_segment_id", "metadata", "content",
+                }
+            )
+
+    def _mark_access(self, lifecycle: dict[str, Any]) -> None:
+        """Replace only access stamps without invalidating unrelated policy decisions."""
+        object.__setattr__(self, "metadata", {**self.metadata, "lifecycle": lifecycle})
+        if evidence_tracked(self):
             bump_evidence_epoch()
 
+    def computed_cid(self, *, segment_id: str | None = None) -> str:
+        """Use exactly the storage identity, optionally probing another segment."""
+        return evidence_cid(
+            self.content, tenant_id=self.tenant_id, user_id=self.user_id,
+            source_type=self.source_type, content_pointer=self.content_pointer,
+            modality=self.modality, sensitivity=int(self.sensitivity),
+            document_segment_id=self.document_segment_id if segment_id is None else segment_id,
+        )
+
     def to_dict(self) -> dict[str, Any]:
-        data = asdict(self)
-        data["created_at"] = dt_to_json(self.created_at)
+        encoded: dict[str, Any] = {"created_at": dt_to_json(self.created_at), "retired_at": dt_to_json(self.retired_at)}
+        if type(self.embedding) is list:
+            from mnemosyne.text import plain_float_snapshot
+
+            snapshot = plain_float_snapshot(self.embedding)
+            if snapshot is not None:
+                encoded["embedding"] = snapshot
+        data = record_dict(self, **encoded)
         if self.document_segment_id is None:
             data.pop("document_segment_id")
         if self.retired_at is None:
             data.pop("retired_at")
-        else:
-            data["retired_at"] = dt_to_json(self.retired_at)
         return data
 
     @classmethod
@@ -174,10 +246,8 @@ class Assertion:
         return f"{self.subject} {self.predicate} {self.object}"
 
     def to_dict(self) -> dict[str, Any]:
-        data = asdict(self)
-        for key in ("valid_from", "valid_to", "transaction_time", "expired_at", "last_accessed"):
-            data[key] = dt_to_json(getattr(self, key))
-        return data
+        dates = ("valid_from", "valid_to", "transaction_time", "expired_at", "last_accessed")
+        return record_dict(self, **{key: dt_to_json(getattr(self, key)) for key in dates})
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Assertion":
@@ -189,6 +259,14 @@ class Assertion:
         if copy.get("transaction_time") is None:
             copy["transaction_time"] = utc_now()
         return cls(**copy)
+
+
+# Older JSON records omit SQL-only history. Keep their wire shape on unchanged reads.
+RELATION_HISTORY = {"weight": 1.0, "recorded_at": None, "expired_at": None,
+                    "justification_id": None, "status": "active"}
+RELATION_COLUMNS = ["tenant_id", "branch", "id", "source", "predicate", "target", "confidence",
+                    "valid_from", "valid_to", "source_evidence_cids", "access_policy", *RELATION_HISTORY]
+_RELATION_DATES = ("valid_from", "valid_to", "recorded_at", "expired_at")
 
 
 @dataclass(slots=True)
@@ -204,18 +282,38 @@ class Relation:
     source_evidence_cids: list[str] = field(default_factory=list)
     access_policy: dict[str, Any] = field(default_factory=dict)
     id: str = field(default_factory=new_id)
+    weight: float = 1.0
+    recorded_at: datetime | None = None
+    expired_at: datetime | None = None
+    justification_id: str | None = None
+    status: Literal["active", "superseded", "retracted"] = "active"
+
+    @property
+    def effective_end(self) -> datetime | None:
+        end = parse_dt(self.valid_to)
+        if self.expired_at is None:
+            return end
+        expiry = parse_dt(self.expired_at)
+        return expiry if end is None else min(end, expiry)
+
+    def _encode(self, row):
+        for key, default in RELATION_HISTORY.items():
+            if row[key] == default:
+                del row[key]
+        for key in _RELATION_DATES:
+            if key in row:
+                row[key] = dt_to_json(row[key])
+        return row
 
     def to_dict(self) -> dict[str, Any]:
-        data = asdict(self)
-        data["valid_from"] = dt_to_json(self.valid_from)
-        data["valid_to"] = dt_to_json(self.valid_to)
-        return data
+        return self._encode(record_dict(self, **{k: getattr(self, k) for k in _RELATION_DATES}))
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Relation":
         copy = dict(data)
-        copy["valid_from"] = parse_dt(copy.get("valid_from")) or utc_now()
-        copy["valid_to"] = parse_dt(copy.get("valid_to"))
+        for key in _RELATION_DATES:
+            copy[key] = parse_dt(copy.get(key))
+        copy["valid_from"] = copy["valid_from"] or utc_now()
         return cls(**copy)
 
 
@@ -237,10 +335,7 @@ class Preference:
     id: str = field(default_factory=new_id)
 
     def to_dict(self) -> dict[str, Any]:
-        data = asdict(self)
-        data["valid_from"] = dt_to_json(self.valid_from)
-        data["valid_to"] = dt_to_json(self.valid_to)
-        return data
+        return record_dict(self, valid_from=dt_to_json(self.valid_from), valid_to=dt_to_json(self.valid_to))
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Preference":
@@ -254,7 +349,7 @@ class Preference:
 @dataclass(slots=True)
 class Hit:
     id: str
-    kind: Literal["evidence", "assertion", "relation", "preference", "intention", "working"]
+    kind: HitKind
     tenant_id: str
     branch: str
     text: str
@@ -266,7 +361,20 @@ class Hit:
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return record_dict(self)
+
+    def with_metadata(self, metadata: dict[str, Any], *, score: float | None = None, channel: str | None = None) -> Hit:
+        """Give a ranking pass its own hit with the supplied metadata and independent provenance."""
+        return Hit(
+            self.id, self.kind, self.tenant_id, self.branch, self.text,
+            self.score if score is None else score, self.channel if channel is None else channel,
+            shared_or_copy(self.provenance), self.trust_tier, self.sensitivity, metadata,
+        )
+
+
+def visible_tie_break(hit: Hit) -> tuple[int, str, str]:
+    """Prefer trusted sources. Use tenant-specific IDs only for indistinguishable visible text."""
+    return hit.trust_tier, hit.text, hit.id
 
 
 def is_passage(hit: Hit) -> bool:
@@ -295,16 +403,7 @@ class RetrievalResult:
     explain: dict[str, Any]
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "query": self.query,
-            "hits": [hit.to_dict() for hit in self.hits],
-            "confidence": self.confidence,
-            "abstained": self.abstained,
-            "uncertainty_note": self.uncertainty_note,
-            "token_budget": self.token_budget,
-            "used_tokens": self.used_tokens,
-            "explain": self.explain,
-        }
+        return record_dict(self, hits=[hit.to_dict() for hit in self.hits])
 
 
 @dataclass(slots=True)
@@ -326,7 +425,7 @@ class MergeReport:
     assertion_id_map: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return record_dict(self)
 
 
 @dataclass(slots=True)
@@ -341,7 +440,7 @@ class Resource:
     id: str = field(default_factory=new_id)
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return record_dict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Resource":
@@ -361,7 +460,7 @@ class Justification:
     id: str = field(default_factory=new_id)
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return record_dict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Justification":
@@ -379,9 +478,7 @@ class Contradiction:
     id: str = field(default_factory=new_id)
 
     def to_dict(self) -> dict[str, Any]:
-        data = asdict(self)
-        data["detected_at"] = dt_to_json(self.detected_at)
-        return data
+        return record_dict(self, detected_at=dt_to_json(self.detected_at))
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Contradiction":
@@ -403,4 +500,4 @@ class BeliefRevisionReport:
     atms_by_assertion_id: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return record_dict(self)

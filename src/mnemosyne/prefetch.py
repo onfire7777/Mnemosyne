@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from mnemosyne.engine import LocalMemoryEngine
-from mnemosyne.models import RetrievalResult
+from mnemosyne.models import RetrievalResult, record_dict
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,9 +28,7 @@ class PrefetchResult:
     retrieval: RetrievalResult | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        data = asdict(self)
-        data["retrieval"] = self.retrieval.to_dict() if self.retrieval else None
-        return data
+        return record_dict(self, retrieval=self.retrieval.to_dict() if self.retrieval else None)
 
 
 class PredictabilityGate:

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
@@ -16,31 +15,16 @@ from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.ingestion import IngestionPipeline
 from mnemosyne.mcp_tools import MemoryTools
 from mnemosyne.models import Hit
-from mnemosyne.postgres_engine import PostgresEngine
 from mnemosyne.queue import InProcessQueue
-from mnemosyne.sqlite_engine import SqliteEngine
 from mnemosyne.storage import LocalObjectStore
 
 SAID = "2025-03-10T12:00:00+00:00"
 
 
-@pytest.fixture(params=["local", "sqlite", "postgres"])
-def tools(request, tmp_path):
-    if request.param == "local":
-        engine = LocalMemoryEngine()
-    elif request.param == "sqlite":
-        engine = SqliteEngine(tmp_path / "db")
-    else:
-        dsn = os.environ.get("MNEMOSYNE_POSTGRES_DSN")
-        if not dsn:
-            pytest.skip("live PostgreSQL DSN not configured")
-        engine = PostgresEngine(dsn)
+@pytest.fixture
+def tools(engine, tmp_path):
     pipeline = IngestionPipeline(engine, LocalObjectStore(tmp_path / "objects"), queue=InProcessQueue())
-    yield MemoryTools(engine=engine, ingestion=pipeline)
-    if isinstance(engine, PostgresEngine):
-        engine.close_connections()
-    else:
-        engine.close()
+    return MemoryTools(engine=engine, ingestion=pipeline)
 
 
 def _tenant() -> str:
@@ -166,31 +150,23 @@ def test_owner_capture_schema_and_capture_batch_accept_mentioned_at(tmp_path) ->
     assert evidence["metadata"]["mentioned_at"] == SAID
 
 
-@pytest.mark.parametrize("projection", ["local", "postgres-projection"])
-def test_hits_expose_only_a_valid_unredacted_mentioned_at(projection) -> None:
+def test_hits_expose_only_a_valid_unredacted_mentioned_at(engine) -> None:
     from mnemosyne.models import Evidence
 
-    engine = LocalMemoryEngine()
+    tenant = _tenant()
     cases = [(SAID, False), ("garbage", False), ("2027-01-01T00:00:00+00:00", False), (SAID, True)]
     for index, (mentioned, redacted) in enumerate(cases):
         engine.append_evidence(Evidence(
-            tenant_id="t", user_id="u", actor="user", source_type="doc",
+            tenant_id=tenant, user_id="u", actor="user", source_type="doc",
             content=f"launch {index} yesterday code: Secret123", created_at=datetime(2026, 10, 22, 19, tzinfo=UTC),
             metadata={"mentioned_at": mentioned, "source_timezone": "UTC"},
             access_policy={"redact_fields": ["code"], "min_role_for_raw": "operator"} if redacted else {}))
-    filt = {"tenant_id": "t", "role": "reader"}
-    if projection == "local":
-        hits = engine.lexical_search("launch", 5, filt)
-    else:
-        ops = SimpleNamespace(policy=engine.policy, export_tenant_filtered=engine.export_tenant_filtered,
-                              knowledge_source_batch=engine.knowledge_source_batch)
-        hits = PostgresEngine.passage_candidates(ops, filt)
+    hits = engine.lexical_search("launch", 5, {"tenant_id": tenant, "role": "reader", "query_mode": "passages"})
     seen = {hit.text.split()[1]: (hit.metadata.get("mentioned_at"), hit.metadata.get("temporal_anchors")) for hit in hits}
     assert seen["0"] == (SAID, ["2025-03-09"])
     # Unreadable, later-than-recorded and redacted values fall back to the recorded day and are never echoed.
     for index in ("1", "2", "3"):
         assert seen[index] == (None, ["2026-10-21"])
-    engine.close()
 
 
 def test_observed_turn_keeps_the_hosts_turn_time_and_codex_sends_it() -> None:

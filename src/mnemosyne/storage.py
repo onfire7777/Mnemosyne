@@ -82,7 +82,7 @@ def _hex(value: str, length: int) -> str:
     return value
 
 
-def _atomic_write_bytes(path: Path, data: bytes) -> None:
+def _atomic_write_bytes(path: Path, data: bytes, *chunks: bytes) -> None:
     """Write ``data`` to ``path`` atomically via a per-writer unique temp file.
 
     The content-addressed object stores can be written concurrently by several
@@ -99,6 +99,8 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
+            if chunks:
+                handle.writelines(chunks)
         tmp.replace(path)
     finally:
         tmp.unlink(missing_ok=True)

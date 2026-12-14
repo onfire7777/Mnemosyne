@@ -15,7 +15,6 @@ from mnemosyne import cli
 from mnemosyne.engine import Intention, LocalMemoryEngine
 from mnemosyne.mcp_server import MnemosyneMcpServer
 from mnemosyne.mcp_tools import TOOL_SPEC, MemoryTools
-from mnemosyne.models import Evidence
 from mnemosyne.security import (
     OidcAuthorizationPolicy,
     PROSPECTIVE_SCHEDULER_CAPABILITY,
@@ -24,6 +23,7 @@ from mnemosyne.security import (
     TrustTier,
     WriteRole,
 )
+from tests.records import seed_evidence
 
 TENANT = "tenant-a"
 USER = "user-a"
@@ -69,16 +69,9 @@ def _seed_evidence(
     user_id: str = USER,
     content: str = "Call the customer",
 ) -> str:
-    return engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=user_id,
-            actor="user",
-            source_type="episode",
-            content=content,
-            trust_tier=1,
-            access_policy={"tenant": TENANT},
-        )
+    return seed_evidence(
+        engine, TENANT, user_id, content,
+        source_type="episode", trust_tier=1, access_policy={"tenant": TENANT},
     )
 
 

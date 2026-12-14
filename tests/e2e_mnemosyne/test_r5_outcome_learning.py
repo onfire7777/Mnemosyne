@@ -22,10 +22,10 @@ from mnemosyne.experience.sleep import activation_supported
 from mnemosyne.hosts.codex import CodexAdapter
 from mnemosyne.hosts.codex_learning import advance, learning_progress
 from mnemosyne.mcp_tools import MemoryTools
-from mnemosyne.models import Assertion, Evidence
 from mnemosyne.policy import OperatingPolicy
 from mnemosyne.retrieval import RetrievalAdapters
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.records import seed_assertion, seed_evidence
 from tests.e2e_mnemosyne.harness import (
     DeterministicEmbeddingProvider,
     DeterministicReranker,
@@ -314,15 +314,9 @@ def test_tier1_f14_memory_tools_end_to_end_and_codex_learning_advance(
     try:
         tools = MemoryTools(engine)
         tenant = "t-tools"
-        cid = engine.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id="u1",
-                actor="user",
-                source_type="chat",
-                content="The service health endpoint is /healthz on port 8080.",
-                access_policy={"tenant": tenant, "allow_principals": ["u1"]},
-            )
+        cid = seed_evidence(
+            engine, tenant, "u1", "The service health endpoint is /healthz on port 8080.",
+            access_policy={"tenant": tenant, "allow_principals": ["u1"]},
         )
         ctx = tools.prepare_context(tenant, "u1", "sess-tools", "Where is the service health endpoint?")
         receipt_id = ctx["receipt_id"]
@@ -503,15 +497,10 @@ def test_tier1_f14_schema_artifact_threshold_and_observed_memory_checks(
         exploration_off=True,
     )
     try:
-        cid = host.engine.append_evidence(
-            Evidence(
-                tenant_id=host.tenant_id,
-                user_id=host.user_id,
-                actor="tool",
-                source_type="test_observation",
-                content="python -m compileall src completed with exit 0",
-                access_policy={"tenant": host.tenant_id, "allow_principals": [host.user_id]},
-            )
+        cid = seed_evidence(
+            host.engine, host.tenant_id, host.user_id, "python -m compileall src completed with exit 0",
+            actor="tool", source_type="test_observation",
+            access_policy={"tenant": host.tenant_id, "allow_principals": [host.user_id]},
         )
         contract = {
             "kind": "command_observation",
@@ -520,18 +509,11 @@ def test_tier1_f14_schema_artifact_threshold_and_observed_memory_checks(
             "expected_exit_code": 0,
             "source_cid": cid,
         }
-        aid = host.engine.upsert_assertion(
-            Assertion(
-                tenant_id=host.tenant_id,
-                user_id=host.user_id,
-                subject="Atlas",
-                predicate="build_command",
-                object="python -m compileall src",
-                status="active",
-                source_evidence_cids=[cid],
-                calibration={"verification_contract": contract},
-                access_policy={"tenant": host.tenant_id, "allow_principals": [host.user_id]},
-            )
+        aid = seed_assertion(
+            host.engine, host.tenant_id, "Atlas", "build_command", "python -m compileall src",
+            user_id=host.user_id, status="active", source_evidence_cids=[cid],
+            calibration={"verification_contract": contract},
+            access_policy={"tenant": host.tenant_id, "allow_principals": [host.user_id]},
         )
         resp = host.event("UserPromptSubmit", session_id="s-cmd", turn_id="t-cmd", prompt="Atlas build command", cwd=str(tmp_path))
         ctx = _extract_context(resp)
@@ -596,15 +578,9 @@ def test_tier2_f14_unserved_wrong_receipt_graded_memory_use_and_duplicate_receip
         exploration_off=True,
     )
     try:
-        cid = host.engine.append_evidence(
-            Evidence(
-                tenant_id=host.tenant_id,
-                user_id=host.user_id,
-                actor="user",
-                source_type="chat",
-                content="Zephyr deployment port is 9090.",
-                access_policy={"tenant": host.tenant_id, "allow_principals": [host.user_id]},
-            )
+        cid = seed_evidence(
+            host.engine, host.tenant_id, host.user_id, "Zephyr deployment port is 9090.",
+            access_policy={"tenant": host.tenant_id, "allow_principals": [host.user_id]},
         )
         ctx = _extract_context(
             host.event("UserPromptSubmit", session_id="s1", turn_id="t1", prompt="Zephyr deployment port")
@@ -660,15 +636,9 @@ def test_tier2_f14_self_authored_signals_ignored_and_untargeted_verifier_never_v
     try:
         runtime = LearningRuntime(engine)
         tenant = "t-untargeted"
-        cid = engine.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id="u1",
-                actor="user",
-                source_type="chat",
-                content="Use port 7443 for staging ingress.",
-                access_policy={"tenant": tenant, "allow_principals": ["u1"]},
-            )
+        cid = seed_evidence(
+            engine, tenant, "u1", "Use port 7443 for staging ingress.",
+            access_policy={"tenant": tenant, "allow_principals": ["u1"]},
         )
         lesson = _seed_probation_lesson(runtime, tenant, "u1")
         ctx = runtime.prepare_context(tenant, "u1", "s1", "Format the build summary staging ingress")
@@ -703,15 +673,10 @@ def test_tier2_f14_diagnostic_checks_and_acceptance_only_feedback_boundaries(
         exploration_off=True,
     )
     try:
-        cid = host.engine.append_evidence(
-            Evidence(
-                tenant_id=host.tenant_id,
-                user_id=host.user_id,
-                actor="tool",
-                source_type="test_observation",
-                content="pytest -q passes",
-                access_policy={"tenant": host.tenant_id, "allow_principals": [host.user_id]},
-            )
+        cid = seed_evidence(
+            host.engine, host.tenant_id, host.user_id, "pytest -q passes",
+            actor="tool", source_type="test_observation",
+            access_policy={"tenant": host.tenant_id, "allow_principals": [host.user_id]},
         )
         contract = {
             "kind": "command_observation",
@@ -720,18 +685,11 @@ def test_tier2_f14_diagnostic_checks_and_acceptance_only_feedback_boundaries(
             "expected_exit_code": 0,
             "source_cid": cid,
         }
-        aid = host.engine.upsert_assertion(
-            Assertion(
-                tenant_id=host.tenant_id,
-                user_id=host.user_id,
-                subject="Atlas",
-                predicate="test_command",
-                object="pytest -q",
-                status="active",
-                source_evidence_cids=[cid],
-                calibration={"verification_contract": contract},
-                access_policy={"tenant": host.tenant_id, "allow_principals": [host.user_id]},
-            )
+        aid = seed_assertion(
+            host.engine, host.tenant_id, "Atlas", "test_command", "pytest -q",
+            user_id=host.user_id, status="active", source_evidence_cids=[cid],
+            calibration={"verification_contract": contract},
+            access_policy={"tenant": host.tenant_id, "allow_principals": [host.user_id]},
         )
 
         # 1. Diagnostic check only -> episode remains open, progress stays awaiting_task_outcomes.
@@ -825,15 +783,9 @@ def test_tier2_f14_below_threshold_probation_and_unbound_verification_rejected(
         exploration_off=True,
     )
     try:
-        cid = host.engine.append_evidence(
-            Evidence(
-                tenant_id=host.tenant_id,
-                user_id=host.user_id,
-                actor="user",
-                source_type="chat",
-                content="Service uses port 6379.",
-                access_policy={"tenant": host.tenant_id, "allow_principals": [host.user_id]},
-            )
+        cid = seed_evidence(
+            host.engine, host.tenant_id, host.user_id, "Service uses port 6379.",
+            access_policy={"tenant": host.tenant_id, "allow_principals": [host.user_id]},
         )
         ctx = _extract_context(
             host.event("UserPromptSubmit", session_id="s-ub", turn_id="t1", prompt="Service port")
@@ -869,15 +821,10 @@ def test_tier2_f14_superseded_erased_quarantine_and_eval_fail_closed(
         exploration_off=True,
     )
     try:
-        cid = host.engine.append_evidence(
-            Evidence(
-                tenant_id=host.tenant_id,
-                user_id=host.user_id,
-                actor="tool",
-                source_type="test_observation",
-                content="python -m compileall src ok",
-                access_policy={"tenant": host.tenant_id, "allow_principals": [host.user_id]},
-            )
+        cid = seed_evidence(
+            host.engine, host.tenant_id, host.user_id, "python -m compileall src ok",
+            actor="tool", source_type="test_observation",
+            access_policy={"tenant": host.tenant_id, "allow_principals": [host.user_id]},
         )
         contract = {
             "kind": "command_observation",
@@ -886,18 +833,11 @@ def test_tier2_f14_superseded_erased_quarantine_and_eval_fail_closed(
             "expected_exit_code": 0,
             "source_cid": cid,
         }
-        aid = host.engine.upsert_assertion(
-            Assertion(
-                tenant_id=host.tenant_id,
-                user_id=host.user_id,
-                subject="Atlas",
-                predicate="build_command",
-                object="python -m compileall src",
-                status="active",
-                source_evidence_cids=[cid],
-                calibration={"verification_contract": contract},
-                access_policy={"tenant": host.tenant_id, "allow_principals": [host.user_id]},
-            )
+        aid = seed_assertion(
+            host.engine, host.tenant_id, "Atlas", "build_command", "python -m compileall src",
+            user_id=host.user_id, status="active", source_evidence_cids=[cid],
+            calibration={"verification_contract": contract},
+            access_policy={"tenant": host.tenant_id, "allow_principals": [host.user_id]},
         )
         ctx = _extract_context(
             host.event("UserPromptSubmit", session_id="s-sup", turn_id="t1", prompt="Atlas build command", cwd=str(tmp_path))
@@ -1021,15 +961,9 @@ def test_tier3_r5_f14_f16_cross_engine_outcome_learning_and_progress_parity(
     tenant = unique_tenant_id(f"e2e_f14_{backend}")
     try:
         tools = MemoryTools(engine)
-        cid = engine.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id="u1",
-                actor="user",
-                source_type="chat",
-                content="Cross-engine outcome learning verifies advisory locks cleanly.",
-                access_policy={"tenant": tenant, "allow_principals": ["u1"]},
-            )
+        cid = seed_evidence(
+            engine, tenant, "u1", "Cross-engine outcome learning verifies advisory locks cleanly.",
+            access_policy={"tenant": tenant, "allow_principals": ["u1"]},
         )
         ctx = tools.prepare_context(tenant, "u1", "s-parity", "advisory locks outcome learning")
         rid = ctx["receipt_id"]

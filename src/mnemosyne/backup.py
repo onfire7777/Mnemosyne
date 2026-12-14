@@ -177,7 +177,7 @@ def _check_integrity(conn: sqlite3.Connection, path: Path) -> None:
 
 def sqlite_online_backup(source: Path, destination: Path, conn: sqlite3.Connection | None = None) -> None:
     """Copy a SQLite file through the online backup API: consistent while other processes write it."""
-    os.close(os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600))
+    os.close(os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
     reader = conn or sqlite3.connect(str(source), timeout=30.0)
     target = sqlite3.connect(str(destination), timeout=30.0)
     try:
@@ -200,12 +200,14 @@ def _write_manifest(directory: Path, manifest: dict[str, Any]) -> None:
 
 
 def _seal(directory: Path, backend: str, store: Path, owner: dict | None, created_at: datetime,
-          files: dict[str, str]) -> dict[str, Any]:
+          files: dict[str, str], *, partial: bool = False) -> dict[str, Any]:
     from mnemosyne.buildinfo import build_version
 
     _private(directory)
     manifest = {"schema": SCHEMA, "backend": backend, "store": str(store), "owner": owner,
                 "created_at": created_at.isoformat(), "mnemosyne_version": build_version(), "files": files}
+    if partial:
+        manifest["partial"] = True
     _write_manifest(directory, manifest)
     return {"backup": str(directory), "created_at": manifest["created_at"], "files": len(files)}
 
@@ -222,6 +224,20 @@ def backup_store(backend: str, store: Path, destination: Path | None = None, *,
               else store.parent / "backups" / created_at.strftime("%Y%m%dT%H%M%S%fZ"))
     if any(target == path or path in target.parents for path in paths):
         raise ValueError("Choose a backup location outside the memory store")
+    return _snapshot(backend, store, paths, target, owner, created_at)
+
+
+def backup_tenant_file(source: Path, stamp: str) -> Path:
+    """A pre-maintenance copy participates in erasure, never in whole-store restore."""
+    source = source.resolve()
+    store = source.parent
+    key = hashlib.sha256(os.fsencode(source)).hexdigest()[:16]
+    target = store.parent / "backups" / f"compact-{key}-{stamp}"
+    _snapshot("sqlite", store, [source], target, None, datetime.now(UTC), partial=True)
+    return target / store.name / source.name
+
+
+def _snapshot(backend, store, paths, target, owner, created_at, *, partial=False):
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     target.mkdir(mode=0o700)  # an existing backup is never overwritten
     files: dict[str, str] = {}
@@ -231,10 +247,10 @@ def backup_store(backend: str, store: Path, destination: Path | None = None, *,
     with exclusive_file_lock(target / _SCRUB_LOCK):
         try:
             _write_manifest(target, {"schema": SCHEMA, "backend": backend, "store": str(store),
-                                     "created_at": created_at.isoformat(), "files": {}})
+                                     "created_at": created_at.isoformat(), "files": {}, "partial": partial})
             _register(backend, store, target)
             for path in paths:
-                if path.name == "objects":
+                if not partial and path.name == "objects":
                     # Only what the store copy's live rows point at: a payload written after the store
                     # snapshot, or one an erasure left behind, would be a copy no forget can find.
                     keep = _live_object_cids(backend, target / store.name)
@@ -254,7 +270,9 @@ def backup_store(backend: str, store: Path, destination: Path | None = None, *,
                         copy.unlink(missing_ok=True)
                         continue
                     files[relative.as_posix()] = _sha256(copy)
-            return _seal(target, backend, store, owner, created_at, files)
+            if partial and not files:
+                raise FileNotFoundError(paths[0])
+            return _seal(target, backend, store, owner, created_at, files, partial=partial)
         except BaseException:
             shutil.rmtree(target, ignore_errors=True)
             raise
@@ -286,7 +304,7 @@ def _register(backend: str, store: Path, target: Path) -> None:
             _atomic_write_bytes(path, json.dumps([*entries, entry], indent=2).encode("utf-8"))
 
 
-def backup_locations(backend: str, store: Path) -> tuple[list[Path], list[str]]:
+def backup_locations(backend: str, store: Path, *, include_partial: bool = False) -> tuple[list[Path], list[str]]:
     """This store's backups, oldest first, and the registered ones that cannot be reached now.
 
     A backup is found beside the store (``backups/``) or through the registry, which also lists the
@@ -326,7 +344,8 @@ def backup_locations(backend: str, store: Path) -> tuple[list[Path], list[str]]:
         except (OSError, ValueError):
             continue
         if isinstance(data, dict) and data.get("backend") == backend and Path(str(data.get("store"))).name == store.name:
-            found.append((str(data.get("created_at")), directory))
+            if include_partial or not data.get("partial"):
+                found.append((str(data.get("created_at")), directory))
     return [path for _, path in sorted(found)], sorted(unreachable)
 
 
@@ -505,6 +524,8 @@ def restore_store(backend: str, store: Path, backup: Path, *, owner: dict | None
     try:
         with exclusive_file_lock(backup / _SCRUB_LOCK):
             manifest = verify_backup(backup)
+            if manifest.get("partial"):
+                raise ValueError("A single database snapshot cannot replace a whole memory store")
             if manifest.get("backend") != backend:
                 raise ValueError(f"This backup holds a {manifest.get('backend')} store, not {backend}")
             if owner is not None and manifest.get("owner") not in (None, owner):
@@ -596,7 +617,7 @@ def _engine_backups(engine: Any) -> tuple[str, Path, list[Path], list[str]] | No
     if store is None:
         return None
     store = Path(store).expanduser().resolve()
-    backups, unreachable = backup_locations(backend, store)
+    backups, unreachable = backup_locations(backend, store, include_partial=True)
     return (backend, store, backups, unreachable) if backups or unreachable else None
 
 
@@ -713,11 +734,9 @@ def scrub_discarded_objects(engine: Any, unneeded: Iterable[str] | None = None, 
 
     def gone(tenant: Any, branch: Any) -> bool:
         if tenant not in branches:
-            if known is not None:  # never _connect an unknown SQLite tenant: that would create its file
-                branches[tenant] = {"main", *(engine.list_branches(tenant) if tenant in known else ())}
-            else:  # Local lists every tenant's branches; a tenant-scoped discard only drops it from "tenants"
-                branches[tenant] = {"main"} | {name for name, meta in engine.branches.items()
-                                             if tenant in ((meta or {}).get("tenants") or [tenant])}
+            # Looking up an unknown SQLite tenant would create its database.
+            names = engine.list_branches(tenant) if known is None or tenant in known else ()
+            branches[tenant] = {"main", *names}
         return branch not in branches[tenant]
 
     count = 0

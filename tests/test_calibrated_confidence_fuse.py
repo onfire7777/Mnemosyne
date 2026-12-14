@@ -14,6 +14,7 @@ from mnemosyne.calibration import (
     fuse_calibrated_confidence_from_hit,
 )
 from mnemosyne.models import Hit
+from tests.records import sample_hit
 
 
 def test_fuse_weights_sum_to_one() -> None:
@@ -192,15 +193,8 @@ def test_local_standing_signals_use_fuse_not_identity_alias() -> None:
     }
     engine._hit_source_evidence_cids = lambda hit: []
 
-    hit = Hit(
-        id="h1",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text="x",
-        score=1.0,
-        channel="dense",
-        trust_tier=5,
+    hit = sample_hit(
+        "h1", "x", 1.0, channel="dense", trust_tier=5,
         metadata={
             "confidence": 0.95,
             "semantic_entropy": 0.9,
@@ -241,16 +235,8 @@ def test_local_standing_injects_computed_corroboration_into_fuse() -> None:
     }
     engine._hit_source_evidence_cids = lambda hit: ["e1", "e2"]
 
-    hit = Hit(
-        id="h2",
-        kind="assertion",
-        tenant_id="t",
-        branch="main",
-        text="y",
-        score=1.0,
-        channel="dense",
-        trust_tier=5,
-        metadata={"confidence": 0.7},
+    hit = sample_hit(
+        "h2", "y", 1.0, kind="assertion", channel="dense", trust_tier=5, metadata={"confidence": 0.7},
     )
     with_ic = LocalMemoryEngine._standing_signals_for_hit(engine, hit, "grounded")
     # Without IC injection, trust_tier=5 ⇒ provenance 0.0; with weight 0.85 fused is higher.

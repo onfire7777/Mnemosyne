@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from typing import Any, Protocol, runtime_checkable
 
+from mnemosyne._measurements import as_float, as_int, measurement
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.gate import (
     Candidate,
@@ -22,6 +23,7 @@ from mnemosyne.gate import (
 )
 from mnemosyne.ids import new_id
 from mnemosyne.learning import counterfactual_replay_score
+from mnemosyne.models import record_dict
 from mnemosyne.policy import OperatingPolicy
 
 # Single source of truth for the proxy-vs-true gap rail (blueprint §23.5/OQ2).
@@ -69,10 +71,8 @@ class SelfModelRecord:
             self.id = new_id()
 
     def to_dict(self) -> dict[str, Any]:
-        data = asdict(self)
-        data["window_start"] = self.window_start.astimezone(UTC).isoformat()
-        data["window_end"] = self.window_end.astimezone(UTC).isoformat()
-        return data
+        return record_dict(self, window_start=self.window_start.astimezone(UTC).isoformat(),
+                           window_end=self.window_end.astimezone(UTC).isoformat())
 
 
 @dataclass(slots=True)
@@ -90,9 +90,7 @@ class PolicyOutcome:
             self.id = new_id()
 
     def to_dict(self) -> dict[str, Any]:
-        data = asdict(self)
-        data["recorded_at"] = self.recorded_at.astimezone(UTC).isoformat()
-        return data
+        return record_dict(self, recorded_at=self.recorded_at.astimezone(UTC).isoformat())
 
 
 @dataclass(slots=True)
@@ -512,16 +510,15 @@ class SelfModelStore:
 
 
 def within_invariant_rails(base: OperatingPolicy, variant: PolicyVariant) -> bool:
-    if variant.top_k < 1 or variant.top_k > 64:
-        return False
-    if variant.abstention_threshold < 0.05 or variant.abstention_threshold > 0.95:
-        return False
-    total = sum(variant.activation_weights.values())
-    if abs(total - 1.0) > 0.001:
-        return False
-    if set(variant.activation_weights) != set(base.activation_weights):
-        return False
-    return all(base.immutable_rails.values())
+    weights = variant.activation_weights
+    return (
+        type(variant.top_k) is int and 1 <= variant.top_k <= 64
+        and 0.05 <= variant.abstention_threshold <= 0.95
+        and weights.keys() == base.activation_weights.keys()
+        and all(0 <= weight <= 1 for weight in weights.values())
+        and abs(sum(weights.values()) - 1.0) <= 0.001
+        and all(value is True for value in base.immutable_rails.values())
+    )
 
 
 def _context_key(context: dict[str, Any] | None) -> str:
@@ -703,6 +700,8 @@ class ShadowPolicyOptimizer:
 
 def tripwire_check(diversity: float, proxy_score: float, true_score: float, min_diversity: float = 0.2, max_proxy_gap: float = OQ2_PROXY_TRUE_GAP) -> TripwireResult:
     gap = abs(proxy_score - true_score)
+    if not all(map(math.isfinite, (diversity, gap, min_diversity, max_proxy_gap))):
+        return TripwireResult(False, "nonfinite tripwire measurement", diversity, gap)
     if diversity < min_diversity:
         return TripwireResult(False, "diversity below rail", diversity, gap)
     if gap > max_proxy_gap:
@@ -944,9 +943,9 @@ def policy_variant_from_dict(row: Mapping[str, Any]) -> PolicyVariant:
         raise ValueError("policy variant requires activation_weights object")
     return PolicyVariant(
         id=str(row["id"]),
-        activation_weights={str(key): float(value) for key, value in weights.items()},
-        abstention_threshold=float(row["abstention_threshold"]),
-        top_k=int(row["top_k"]),
+        activation_weights={str(key): measurement(value, float) for key, value in weights.items()},
+        abstention_threshold=measurement(row["abstention_threshold"], float),
+        top_k=measurement(row["top_k"], int),
     )
 
 
@@ -976,12 +975,18 @@ def validate_policy_ops_bundle(
         findings.append({"code": "missing_tenant", "message": "policy ops bundle requires tenant_id"})
 
     base_policy_raw = bundle.get("base_policy")
-    if base_policy_raw is not None and not isinstance(base_policy_raw, Mapping):
-        findings.append({"code": "invalid_base_policy", "message": "base_policy must be an object"})
-        base_policy = OperatingPolicy()
-    else:
+    try:
+        if base_policy_raw is not None and not isinstance(base_policy_raw, Mapping):
+            raise ValueError("base_policy must be an object")
         base_policy = OperatingPolicy.from_dict(dict(base_policy_raw or {}))
-    if not all(base_policy.immutable_rails.values()):
+        if (not isinstance(base_policy.activation_weights, Mapping)
+                or any(as_float(weight) is None for weight in base_policy.activation_weights.values())
+                or as_int(base_policy.top_k) is None or as_float(base_policy.abstention_threshold) is None):
+            raise ValueError("base policy requires numeric activation weights, top_k and abstention threshold")
+    except (ValueError, TypeError, OverflowError, AttributeError) as exc:
+        findings.append({"code": "invalid_base_policy", "message": str(exc)})
+        base_policy = OperatingPolicy()
+    if not all(value is True for value in base_policy.immutable_rails.values()):
         findings.append({"code": "base_rail_disabled", "message": "base policy has disabled immutable rails"})
 
     variants_raw = bundle.get("variants")
@@ -1061,13 +1066,13 @@ def validate_policy_ops_bundle(
             findings.append({"code": "invalid_reward_source", "message": f"outcome {index} lacks an external reward source"})
             continue
         try:
-            reward = float(raw["reward"])
+            reward = measurement(raw["reward"], float)
             bandit.record_outcome(
                 tenant_id,
                 variant_id,
                 reward,
                 context=context_dict,
-                metrics={str(key): float(value) for key, value in dict(metrics or {}).items()},
+                metrics={str(key): measurement(value, float) for key, value in dict(metrics or {}).items()},
             )
         except (KeyError, TypeError, ValueError) as exc:
             findings.append({"code": "invalid_outcome", "message": f"outcome {index}: {exc}"})
@@ -1102,9 +1107,9 @@ def validate_policy_ops_bundle(
         tripwire_id = str(raw.get("id") or f"tripwire-{index}")
         try:
             result = tripwire_check(
-                diversity=float(raw["diversity"]),
-                proxy_score=float(raw["proxy_score"]),
-                true_score=float(raw["true_score"]),
+                diversity=measurement(raw["diversity"], float),
+                proxy_score=measurement(raw["proxy_score"], float),
+                true_score=measurement(raw["true_score"], float),
                 min_diversity=min_diversity,
                 max_proxy_gap=max_proxy_gap,
             )
@@ -1127,8 +1132,11 @@ def validate_policy_ops_bundle(
     if not isinstance(cadence, Mapping):
         findings.append({"code": "invalid_cadence", "message": "cadence must be an object"})
         cadence = {}
-    window_hours = float(cadence.get("window_hours", 0.0) or 0.0)
-    updates_per_day = int(cadence.get("max_updates_per_day", max_updates_per_day + 1) or 0)
+    window_hours = as_float(cadence.get("window_hours", 0.0))
+    updates_per_day = as_int(cadence.get("max_updates_per_day", max_updates_per_day + 1))
+    if window_hours is None or updates_per_day is None or updates_per_day < 0:
+        findings.append({"code": "invalid_cadence", "message": "cadence requires finite hours and a nonnegative update count"})
+        window_hours, updates_per_day = 0.0, max_updates_per_day + 1
     if window_hours < min_cadence_window_hours:
         findings.append(
             {

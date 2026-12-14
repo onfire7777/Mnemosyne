@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 import json
-import math
 from pathlib import Path
 from typing import Any
+
+from mnemosyne._ranking_metrics import ndcg_at_k, recall_at_k
 
 
 _FROZEN_DATASET = Path(__file__).with_name("qa_hard_v2.json").resolve()
@@ -26,10 +27,7 @@ def load_dataset(path: Path, *, allow_frozen: bool = False) -> dict[str, Any]:
 
 
 def _retrieval_score(ranked: list[str], gold: list[str]) -> tuple[float, float]:
-    recall = len(set(ranked) & set(gold)) / len(gold)
-    dcg = sum(1 / math.log2(index + 2) for index, item in enumerate(ranked) if item in set(gold))
-    ideal = sum(1 / math.log2(index + 2) for index in range(min(5, len(gold))))
-    return recall, dcg / ideal
+    return recall_at_k(ranked, gold, 5), ndcg_at_k(ranked, gold, 5)
 
 
 def _jsonl(rows: list[dict[str, Any]]) -> str:

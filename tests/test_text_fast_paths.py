@@ -72,3 +72,57 @@ def test_tokenize_non_latin_scripts_and_accents() -> None:
     assert tokenize("القاهرة") == ["القاهرة"]
     assert tokenize("Zürich naïve wait…what") == ["zurich", "naive", "wait", "what"]
     assert tokenize("Hello, WORLD... v1.2.3 data-only") == ["hello", "world", "v1.2.3", "data-only", "data", "only"]
+
+
+def test_sparse_scan_does_not_retain_dense_vectors() -> None:
+    from mnemosyne.text import _hashing_embedding_cached, hashing_embedding
+
+    dims = 256
+    query = SparseCosine(hashing_embedding("sparse scan", dims))
+    before = _hashing_embedding_cached.cache_info()
+    scores = [query.hashing(f"sparse scan document {index}", dims) for index in range(100)]
+    assert max(scores) > 0
+    assert _hashing_embedding_cached.cache_info().misses == before.misses
+
+
+@pytest.mark.parametrize("dims", [0, -1])
+def test_invalid_embedding_width_fails_before_hashing(dims):
+    from mnemosyne.text import hashing_embedding
+
+    with pytest.raises(ValueError, match="positive"):
+        hashing_embedding("width", dims)
+    with pytest.raises(ValueError, match="positive"):
+        SparseCosine([1.0]).hashing("width", dims)
+
+
+def test_single_edit_match_is_exact_for_substitutions_gaps_and_transpositions():
+    from itertools import product
+    from mnemosyne.text import damerau_levenshtein_at_most_one
+
+    alphabet = "aß猫"
+    words = ["".join(chars) for n in range(4) for chars in product(alphabet, repeat=n)]
+    for word in words:
+        edits = {word}
+        for i in range(len(word) + 1):
+            left, right = word[:i], word[i:]
+            edits.add(left + right[1:])
+            edits.add(left + right[:2][::-1] + right[2:])
+            for letter in alphabet:
+                edits.add(left + letter + right)
+                edits.add(left + letter + right[1:])
+        assert {other for other in words if damerau_levenshtein_at_most_one(word, other)} == edits.intersection(words)
+
+
+def test_single_edit_match_stops_once_a_second_edit_is_certain():
+    from mnemosyne.text import damerau_levenshtein_at_most_one
+
+    class CountingText(str):
+        reads = 0
+
+        def __getitem__(self, pos):
+            self.reads += 1
+            return super().__getitem__(pos)
+
+    left = CountingText("abb" + "z" * 4096)
+    assert not damerau_levenshtein_at_most_one(left, "acc" + "z" * 4096)
+    assert left.reads < 12

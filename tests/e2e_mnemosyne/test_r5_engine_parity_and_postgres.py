@@ -32,7 +32,7 @@ from mnemosyne.knowledge_pages import (
     KnowledgePageConflict,
 )
 from mnemosyne.mcp_tools import MemoryTools
-from mnemosyne.models import Assertion, Evidence, Preference
+from mnemosyne.models import Evidence, Preference
 from mnemosyne.observations import Observation, ObservationConflict, ProofQuoteValidationError
 from mnemosyne.passages import OPENIE_PROMPT, PassageGraphIndex, PassageIndexStore
 import mnemosyne.postgres_engine as postgres_engine_mod
@@ -40,6 +40,7 @@ from mnemosyne.postgres_engine import PostgresEngine
 from mnemosyne.privacy import ErasureMode
 from mnemosyne.retrieval import LocalSimilarityReranker
 from mnemosyne.security import SystemPromptSinkError, TrustTier
+from tests.records import seed_assertion, seed_evidence
 import mnemosyne.sqlite_engine as sqlite_engine_mod
 from tests.e2e_mnemosyne.harness import (
     DeterministicEmbeddingProvider,
@@ -338,17 +339,10 @@ def test_tier1_f15_mental_model_guard_tenant_scoped_fencing_unblocked_for_other_
                     "Tenant B unblocked write",
                     embedding=[0.1] * 1024,
                 )
-            eng_b.upsert_assertion(
-                Assertion(
-                    tenant_id=tenant_b,
-                    user_id="user-1",
-                    subject="TenantB",
-                    predicate="status",
-                    object="unblocked",
-                    status="active",
-                    source_evidence_cids=[cid_b],
-                    access_policy={"tenant": tenant_b},
-                )
+            seed_assertion(
+                eng_b, tenant_b, "TenantB", "status", "unblocked",
+                user_id="user-1", status="active", source_evidence_cids=[cid_b],
+                access_policy={"tenant": tenant_b},
             )
             with eng_b.mental_model_guard(tenant_b):
                 assert eng_b.get_evidence(tenant_b, cid_b) is not None
@@ -470,30 +464,13 @@ def test_tier1_f15_live_pg_semantic_correction_and_hard_delete_audit_custody(
     secret_text = "Confidential coffee preference secret 9988"
     cid = _seed_live_evidence(pg_engine, e2e_tenant_id, secret_text)
 
-    first = pg_engine.upsert_assertion(
-        Assertion(
-            tenant_id=e2e_tenant_id,
-            user_id="user-1",
-            subject="user",
-            predicate="like",
-            object="coffee",
-            status="active",
-            valid_from=start,
-            source_evidence_cids=[cid],
-            trust_tier=0,
-        )
+    first = seed_assertion(
+        pg_engine, e2e_tenant_id, "user", "like", "coffee",
+        user_id="user-1", status="active", valid_from=start, source_evidence_cids=[cid], trust_tier=0,
     )
-    second = pg_engine.upsert_assertion(
-        Assertion(
-            tenant_id=e2e_tenant_id,
-            user_id="user-1",
-            subject="user",
-            predicate="do_not_like",
-            object="coffee",
-            status="active",
-            valid_from=start + timedelta(days=1),
-            trust_tier=0,
-        )
+    second = seed_assertion(
+        pg_engine, e2e_tenant_id, "user", "do_not_like", "coffee",
+        user_id="user-1", status="active", valid_from=start + timedelta(days=1), trust_tier=0,
     )
     rows = {r["id"]: r for r in pg_engine.export_tenant(e2e_tenant_id)["assertions"]}
     assert rows[first]["status"] == "superseded"
@@ -665,15 +642,9 @@ def test_tier1_f16_protocol_capabilities_reexports_and_lazy_import_guard(
         assert callable(getattr(eng, method_name))
 
     # Lightweight parity smoke invocation of the shared _EngineCommonMixin methods.
-    cid = eng.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id="user-1",
-            actor="user",
-            source_type="chat",
-            content="Mnemosyne protocol smoke deployment uses blue-green.",
-            access_policy={"tenant": tenant},
-        )
+    cid = seed_evidence(
+        eng, tenant, "user-1", "Mnemosyne protocol smoke deployment uses blue-green.",
+        access_policy={"tenant": tenant},
     )
     routed = eng.retrieve_with_route("blue-green deployment", tenant_id=tenant, record_access=False)
     assert any(h.id == cid for h in routed.hits)
@@ -807,45 +778,20 @@ def test_tier1_f16_structured_audit_log_write_and_erasure_parity(engine_bundle) 
     tenant = engine_bundle.tenant_id
     secret_content = "AUDIT_LOG_SECRET_EVIDENCE_5150"
 
-    cid = eng.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id="user-1",
-            actor="tool",
-            source_type="workflow-log",
-            source_identity="git:audit-source-truth.md",
-            content=secret_content,
-            trust_tier=2,
-            capability_tags=["tool-import", "signed"],
-            access_policy={"tenant": tenant},
-        )
+    cid = seed_evidence(
+        eng, tenant, "user-1", secret_content,
+        actor="tool", source_type="workflow-log", source_identity="git:audit-source-truth.md",
+        trust_tier=2, capability_tags=["tool-import", "signed"], access_policy={"tenant": tenant},
     )
-    corroborating_cid = eng.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id="user-1",
-            actor="tool",
-            source_type="workflow-log",
-            source_identity="git:audit-corroborator.md",
-            content="Corroborating audit contract evidence.",
-            trust_tier=2,
-            capability_tags=["tool-import", "signed"],
-            access_policy={"tenant": tenant},
-        )
+    corroborating_cid = seed_evidence(
+        eng, tenant, "user-1", "Corroborating audit contract evidence.",
+        actor="tool", source_type="workflow-log", source_identity="git:audit-corroborator.md",
+        trust_tier=2, capability_tags=["tool-import", "signed"], access_policy={"tenant": tenant},
     )
-    assertion_id = eng.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            user_id="user-1",
-            subject="audit contract",
-            predicate="records",
-            object="source tier and diff",
-            confidence=0.91,
-            source_evidence_cids=[cid, corroborating_cid],
-            status="active",
-            trust_tier=2,
-            access_policy={"tenant": tenant},
-        )
+    assertion_id = seed_assertion(
+        eng, tenant, "audit contract", "records", "source tier and diff",
+        user_id="user-1", confidence=0.91, source_evidence_cids=[cid, corroborating_cid], status="active",
+        trust_tier=2, access_policy={"tenant": tenant},
     )
     preference_id = eng.add_preference(
         Preference(
@@ -1105,28 +1051,15 @@ def test_tier1_f16_passage_graph_index_retrieve_and_forget_parity(
     try:
         cids: dict[str, str] = {}
         for text in passage_triples:
-            cids[text.split("\n")[0]] = eng.append_evidence(
-                Evidence(
-                    tenant_id=tenant,
-                    user_id="user-1",
-                    actor="user",
-                    source_type="document",
-                    content=text,
-                    embedding=embedder.embed(text),
-                    access_policy={"tenant": tenant},
-                )
+            cids[text.split("\n")[0]] = seed_evidence(
+                eng, tenant, "user-1", text,
+                source_type="document", embedding=embedder.embed(text), access_policy={"tenant": tenant},
             )
-        secret_cid = eng.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id="user-1",
-                actor="user",
-                source_type="document",
-                content="Secret ledger\nErmengarde of Tours kept a secret ledger.",
-                sensitivity=3,
-                embedding=embedder.embed("Secret ledger\nErmengarde of Tours kept a secret ledger."),
-                access_policy={"tenant": tenant},
-            )
+        secret_cid = seed_evidence(
+            eng, tenant, "user-1", "Secret ledger\nErmengarde of Tours kept a secret ledger.",
+            source_type="document", sensitivity=3,
+            embedding=embedder.embed("Secret ledger\nErmengarde of Tours kept a secret ledger."),
+            access_policy={"tenant": tenant},
         )
 
         candidates = eng.passage_candidates({"tenant_id": tenant, "branch": "main", "role": "reader"})
@@ -1409,11 +1342,13 @@ def test_tier2_f16_tainted_and_sensitive_fail_closed_parity(engine_bundle) -> No
         "High sensitivity private secret",
         sensitivity=3,
     )
+    allowed_cid = _seed_live_evidence(eng, tenant, "Visible at the sensitivity limit", sensitivity=1)
     filtered = eng.export_tenant_filtered(
         tenant,
         {"tenant_id": tenant, "user_id": "user-1", "max_sensitivity": 1},
     )
-    assert all(row["cid"] != secret_cid for row in filtered["evidence"])
+    exported = {row["cid"] for row in filtered["evidence"]}
+    assert allowed_cid in exported and secret_cid not in exported
 
 
 def test_tier2_f16_branch_merge_discard_boundary_parity(engine_bundle) -> None:

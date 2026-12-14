@@ -638,7 +638,9 @@ impl NativeQuantizedIndex {
                             }
                         }
                     };
-                    dists.select_nth_unstable_by(budget - 1, |a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+                    dists.select_nth_unstable_by(budget - 1, |a, b| {
+                        a.0.cmp(&b.0).then(a.1.cmp(&b.1))
+                    });
                     dists.truncate(budget);
                     pool = Some(dists.into_iter().map(|(_, idx)| idx).collect());
                     active_n = budget;
@@ -759,15 +761,12 @@ impl NativeQuantizedIndex {
             };
 
             if scored.len() > k {
-                scored.select_nth_unstable_by(k - 1, |a, b| {
-                    b.1.total_cmp(&a.1).then(a.0.cmp(&b.0))
-                });
+                scored
+                    .select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
                 let cutoff = scored[k - 1].1;
                 // Keep any exact-score ties at the boundary so Python can break ties by ID.
-                let mut kept: Vec<(usize, f32)> = scored
-                    .into_iter()
-                    .filter(|&(_, s)| s >= cutoff)
-                    .collect();
+                let mut kept: Vec<(usize, f32)> =
+                    scored.into_iter().filter(|&(_, s)| s >= cutoff).collect();
                 kept.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
                 kept
             } else {
@@ -808,7 +807,11 @@ mod tests {
     fn dot_i8_matches_scalar() {
         let a: Vec<i8> = (0..389).map(|i| ((i * 37) % 251) as i8).collect();
         let b: Vec<i8> = (0..389).map(|i| ((i * 53) % 251) as i8).collect();
-        let expected: i32 = a.iter().zip(b.iter()).map(|(&x, &y)| (x as i32) * (y as i32)).sum();
+        let expected: i32 = a
+            .iter()
+            .zip(b.iter())
+            .map(|(&x, &y)| (x as i32) * (y as i32))
+            .sum();
         assert_eq!(dot_i8(&a, &b), expected);
     }
 }

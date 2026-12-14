@@ -8,6 +8,7 @@ from mnemosyne.compiler_context import compile_retrieved_context
 from mnemosyne.ids import evidence_cid
 from mnemosyne.models import Evidence
 from mnemosyne.retrieval import RetrievalAdapters
+from tests.records import seed_evidence
 from tests.e2e_mnemosyne.harness import (
     DeterministicEmbeddingProvider,
     DeterministicReranker,
@@ -439,20 +440,14 @@ def test_tier2_f9_cross_tenant_isolation_and_redacted_access_policy(
         eng = engine_factory(backend)
         tenant_a = f"t_iso_a_{backend}"
         tenant_b = f"t_iso_b_{backend}"
-        cid_a = eng.append_evidence(
-            Evidence(
-                tenant_id=tenant_a,
-                user_id="user-1",
-                actor="user",
-                source_type="chat",
-                content="Rotated root token a week ago; secret: ultra-sensitive-token",
-                created_at=ts,
-                access_policy={
-                    "tenant": tenant_a,
-                    "redact_fields": ["secret"],
-                    "min_role_for_raw": "operator",
-                },
-            )
+        cid_a = seed_evidence(
+            eng, tenant_a, "user-1", "Rotated root token a week ago; secret: ultra-sensitive-token",
+            created_at=ts,
+            access_policy={
+                "tenant": tenant_a,
+                "redact_fields": ["secret"],
+                "min_role_for_raw": "operator",
+            },
         )
 
         hits_a = eng.lexical_search(

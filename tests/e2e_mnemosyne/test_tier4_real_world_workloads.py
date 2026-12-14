@@ -60,7 +60,7 @@ from mnemosyne.knowledge_maintenance import (
     read_knowledge_context,
 )
 from mnemosyne.knowledge_pages import KnowledgePage
-from mnemosyne.models import Assertion, Evidence, utc_now
+from mnemosyne.models import Assertion, utc_now
 from mnemosyne.observations import Observation
 from mnemosyne.policy import OperatingPolicy
 from mnemosyne.premise_verifier import PremiseConsistencyVerifier
@@ -70,6 +70,7 @@ from mnemosyne.quantized_vectors import discover_local_reranker
 from mnemosyne.queue import QueueWorker, SqliteQueue
 from mnemosyne.retrieval import RetrievalAdapters
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.records import seed_evidence
 from tests.e2e_mnemosyne.harness import (
     DeterministicCandidateExtractor,
     DeterministicEmbeddingProvider,
@@ -949,15 +950,9 @@ def test_tier4_scenario6_host_install_and_vector_space_migration_workflow(
 
     seed_eng = SqliteEngine(store_dir)
     try:
-        cid = seed_eng.append_evidence(
-            Evidence(
-                tenant_id="personal",
-                user_id="jake",
-                actor="user",
-                source_type="chat",
-                content="Migrated host workspace uses local 384-d MPS socket embeddings.",
-                embedding=[1.0] + [0.0] * 4095,
-            )
+        cid = seed_evidence(
+            seed_eng, "personal", "jake", "Migrated host workspace uses local 384-d MPS socket embeddings.",
+            embedding=[1.0] + [0.0] * 4095,
         )
     finally:
         close_engine_safely(seed_eng)

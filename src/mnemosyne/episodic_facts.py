@@ -1537,13 +1537,6 @@ def _singularize_tautology_token(token: str) -> str:
     return w
 
 
-def _canonical_tautology_phrase(phrase: str) -> str:
-    tokens = phrase.split()
-    if not tokens:
-        return ""
-    return " ".join([*(t.lower() for t in tokens[:-1]), _singularize_tautology_token(tokens[-1])])
-
-
 def _canonical_tautology_variants(phrase: str) -> set[str]:
     tokens = phrase.split()
     if not tokens:

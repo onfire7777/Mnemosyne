@@ -15,12 +15,12 @@ opinionated pass/fail policy.
 
 from __future__ import annotations
 
-import math
 import time
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from mnemosyne._ranking_metrics import ndcg_at_k, precision_at_returned, recall_at_k
 from mnemosyne.engine import LocalMemoryEngine
 
 
@@ -80,16 +80,6 @@ class RetrievalQualityBenchmarkResult:
         return asdict(self)
 
 
-def _dcg(retrieved: Sequence[str], relevant: set[str]) -> float:
-    """Binary-relevance discounted cumulative gain over a ranked id list."""
-
-    return sum(
-        1.0 / math.log2(rank + 1)
-        for rank, hit_id in enumerate(retrieved, start=1)
-        if hit_id in relevant
-    )
-
-
 def retrieval_quality_benchmark(
     engine: LocalMemoryEngine,
     tenant_id: str,
@@ -118,13 +108,10 @@ def retrieval_quality_benchmark(
         if not relevant:
             continue
         result = engine.retrieve(labeled.query, tenant_id=tenant_id, branch=branch, deep=deep)
-        retrieved = [hit.id for hit in result.hits][:k]
-        retrieved_relevant = sum(1 for hit_id in retrieved if hit_id in relevant)
-        recall = retrieved_relevant / len(relevant)
-        precision = retrieved_relevant / len(retrieved) if retrieved else 0.0
-        ideal = min(len(relevant), k)
-        idcg = sum(1.0 / math.log2(rank + 1) for rank in range(1, ideal + 1))
-        ndcg = (_dcg(retrieved, relevant) / idcg) if idcg else 0.0
+        retrieved = [hit.id for hit in result.hits[:k]]
+        recall = recall_at_k(retrieved, relevant, k)
+        precision = precision_at_returned(retrieved, relevant)
+        ndcg = ndcg_at_k(retrieved, relevant, k)
         reciprocal_rank = next(
             (1.0 / rank for rank, hit_id in enumerate(retrieved, start=1) if hit_id in relevant),
             0.0,

@@ -4,17 +4,16 @@ from __future__ import annotations
 
 import re
 import math
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from mnemosyne.consolidation import CONSOLIDATE_EVIDENCE_JOB, DEFAULT_CONSOLIDATION_PASSES
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.evidence_redaction import redact_secrets
 from mnemosyne.ids import evidence_cid
 from mnemosyne.media_limits import DEFAULT_MAX_INGEST_BYTES, enforce_byte_limit, validate_byte_limit
 from mnemosyne.media import MEDIA_EXTRACT_JOB, extract_derived_text
-from mnemosyne.models import Assertion, Evidence, Resource, strip_nul
+from mnemosyne.models import Assertion, Evidence, Resource, strip_nul, record_dict
 from mnemosyne.payloads import attach_object_store, write_payload
 from mnemosyne.privacy import (
     DOB_RE,
@@ -198,9 +197,7 @@ class IngestResult:
         return not self.quarantined
 
     def to_dict(self) -> dict[str, Any]:
-        data = asdict(self)
-        data["resource"] = self.resource.to_dict() if self.resource else None
-        return data
+        return record_dict(self, resource=self.resource.to_dict() if self.resource else None)
 
 
 class IngestionPipeline:
@@ -643,6 +640,8 @@ class IngestionPipeline:
     ) -> QueueJob:
         if self.queue is None:
             raise RuntimeError("consolidation queue is not configured")
+        from mnemosyne.consolidation import CONSOLIDATE_EVIDENCE_JOB, DEFAULT_CONSOLIDATION_PASSES
+
         return self.queue.enqueue(
             CONSOLIDATE_EVIDENCE_JOB,
             {

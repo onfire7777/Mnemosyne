@@ -322,11 +322,11 @@
       "lexical": 1,
       "working_memory": 0
     },
-    "confidence": "0x1.3333333333334p-6",
+    "confidence": "0x1.b36a9ab3425c5p-8",
     "confidence_block": {
-      "answer_score": "0x1.3333333333334p-6",
+      "answer_score": "0x1.b36a9ab3425c5p-8",
       "prediction_set_size": 1,
-      "score": "0x1.3333333333334p-6",
+      "score": "0x1.b36a9ab3425c5p-8",
       "source": "evidence_quality",
       "threshold": "0x1.ccccccccccccdp-2"
     },

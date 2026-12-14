@@ -1,4 +1,5 @@
 """Contract tests; no model, network, or database calls."""
+from importlib.util import find_spec
 import json
 from pathlib import Path
 import tempfile
@@ -6,16 +7,21 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from pydantic import BaseModel, ValidationError
-
-from eval.hindsight_adapter.codex_provider import CASE_RECEIPT_DIR, CodexCLIProvider
 from eval.hindsight_adapter.runner import candidate_text, digest, frozen_input, native_usage, timestamp, validate_case
 
+# Input and receipt tests run in the regular dev environment. In the adapter
+# environment, import errors in the installed provider must still fail the run.
+HAS_HINDSIGHT = find_spec("hindsight_api") is not None
+if HAS_HINDSIGHT:
+    from pydantic import BaseModel, ValidationError
 
-class Extracted(BaseModel):
-    facts: list[str]
+    from eval.hindsight_adapter.codex_provider import CASE_RECEIPT_DIR, CodexCLIProvider
+
+    class Extracted(BaseModel):
+        facts: list[str]
 
 
+@unittest.skipUnless(HAS_HINDSIGHT, "requires the separate Hindsight adapter environment")
 class ProviderTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

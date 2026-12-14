@@ -29,9 +29,10 @@ from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.gate import RegressionCase
 from mnemosyne.ids import evidence_cid
 from mnemosyne.jobs import RuntimeJobHandlers
-from mnemosyne.models import Assertion, Evidence
+from mnemosyne.models import Evidence
 from mnemosyne.policy import CONSOLIDATION_CADENCE_TIERS, OperatingPolicy
 from mnemosyne.queue import InProcessQueue, QueueWorker
+from tests.records import seed_assertion, seed_evidence
 
 TENANT = "tenant-timescales"
 OTHER_TENANT = "tenant-timescales-other"
@@ -769,19 +770,10 @@ def test_sleep_expiry_uses_valid_to_and_access_policy_at_exact_boundary() -> Non
         engine,
         "Assertion validity is half-open on valid_to, not a second freshness field.",
     )
-    engine.upsert_assertion(
-        Assertion(
-            tenant_id=TENANT,
-            user_id=USER,
-            subject="preferred database",
-            predicate="is",
-            object="Postgres",
-            valid_from=NOW - timedelta(hours=1),
-            valid_to=expires,
-            status="active",
-            source_evidence_cids=[assertion_cid],
-            access_policy={"tenant": TENANT},
-        )
+    seed_assertion(
+        engine, TENANT, "preferred database", "is", "Postgres",
+        user_id=USER, valid_from=NOW - timedelta(hours=1), valid_to=expires, status="active",
+        source_evidence_cids=[assertion_cid], access_policy={"tenant": TENANT},
     )
     worker = _worker(engine, consolidation_min_steps=0)
 
@@ -844,31 +836,15 @@ def test_sleep_clock_rollback_erasure_supersession_and_audit_fail_closed() -> No
 
     superseded_source = _append(engine, "The preferred database is MySQL.")
     replacement = _append(engine, "The preferred database is Postgres.")
-    first_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id=TENANT,
-            user_id=USER,
-            subject="preferred database",
-            predicate="is",
-            object="MySQL",
-            valid_from=NOW - timedelta(hours=2),
-            status="active",
-            source_evidence_cids=[superseded_source],
-            access_policy={"tenant": TENANT},
-        )
+    first_id = seed_assertion(
+        engine, TENANT, "preferred database", "is", "MySQL",
+        user_id=USER, valid_from=NOW - timedelta(hours=2), status="active",
+        source_evidence_cids=[superseded_source], access_policy={"tenant": TENANT},
     )
-    engine.upsert_assertion(
-        Assertion(
-            tenant_id=TENANT,
-            user_id=USER,
-            subject="preferred database",
-            predicate="is",
-            object="Postgres",
-            valid_from=NOW - timedelta(hours=1),
-            status="active",
-            source_evidence_cids=[replacement],
-            access_policy={"tenant": TENANT},
-        )
+    seed_assertion(
+        engine, TENANT, "preferred database", "is", "Postgres",
+        user_id=USER, valid_from=NOW - timedelta(hours=1), status="active",
+        source_evidence_cids=[replacement], access_policy={"tenant": TENANT},
     )
     superseded = next(
         row
@@ -1097,32 +1073,15 @@ def test_sleep_keeps_cid_when_another_assertion_still_supports_it() -> None:
     engine = _engine()
     cid = _append(engine, "Shared source still has an active supporting assertion.")
     other = _append(engine, "Replacement object uses the same source CID.")
-    engine.upsert_assertion(
-        Assertion(
-            tenant_id=TENANT,
-            user_id=USER,
-            subject="preferred database",
-            predicate="is",
-            object="MySQL",
-            valid_from=NOW - timedelta(hours=2),
-            valid_to=NOW - timedelta(hours=1),
-            status="active",
-            source_evidence_cids=[cid],
-            access_policy={"tenant": TENANT},
-        )
+    seed_assertion(
+        engine, TENANT, "preferred database", "is", "MySQL",
+        user_id=USER, valid_from=NOW - timedelta(hours=2), valid_to=NOW - timedelta(hours=1),
+        status="active", source_evidence_cids=[cid], access_policy={"tenant": TENANT},
     )
-    engine.upsert_assertion(
-        Assertion(
-            tenant_id=TENANT,
-            user_id=USER,
-            subject="preferred database",
-            predicate="is",
-            object="Postgres",
-            valid_from=NOW - timedelta(minutes=30),
-            status="active",
-            source_evidence_cids=[cid, other],
-            access_policy={"tenant": TENANT},
-        )
+    seed_assertion(
+        engine, TENANT, "preferred database", "is", "Postgres",
+        user_id=USER, valid_from=NOW - timedelta(minutes=30), status="active",
+        source_evidence_cids=[cid, other], access_policy={"tenant": TENANT},
     )
     worker = _worker(engine, consolidation_min_steps=0)
     result = worker.run_sleep_payload(_sleep_payload([cid], now=NOW))
@@ -1147,16 +1106,10 @@ def test_sleep_authorizes_allow_principals_matching_user_and_rejects_mismatch(tm
 
     for engine in (_engine(), SqliteEngine(tmp_path / "sleep_acl")):
         try:
-            cid = engine.append_evidence(
-                Evidence(
-                    tenant_id=TENANT,
-                    user_id="alice",
-                    actor="user",
-                    source_type="learning_turn",
-                    content="Apollo uses PostgreSQL for storage.",
-                    trust_tier=1,
-                    access_policy={"tenant": TENANT, "allow_principals": ["alice"]},
-                )
+            cid = seed_evidence(
+                engine, TENANT, "alice", "Apollo uses PostgreSQL for storage.",
+                source_type="learning_turn", trust_tier=1,
+                access_policy={"tenant": TENANT, "allow_principals": ["alice"]},
             )
             worker = _worker(engine, consolidation_min_steps=0)
             # 1. Payload without explicit user_id authorizes owning item.user_id ("alice").
@@ -1210,16 +1163,10 @@ def test_sleep_authorizes_allow_principals_matching_user_and_rejects_mismatch(tm
                 worker.run_sleep_payload(wrong_payload)
 
             # 4. Evidence owned by another principal in allow_principals fails closed.
-            other_cid = engine.append_evidence(
-                Evidence(
-                    tenant_id=TENANT,
-                    user_id="alice",
-                    actor="user",
-                    source_type="learning_turn",
-                    content="Private note restricted to bob.",
-                    trust_tier=1,
-                    access_policy={"tenant": TENANT, "allow_principals": ["bob"]},
-                )
+            other_cid = seed_evidence(
+                engine, TENANT, "alice", "Private note restricted to bob.",
+                source_type="learning_turn", trust_tier=1,
+                access_policy={"tenant": TENANT, "allow_principals": ["bob"]},
             )
             with pytest.raises(RuntimeError, match="unauthorized source"):
                 worker.run_sleep_payload(_sleep_payload([other_cid], now=NOW))
@@ -1250,16 +1197,10 @@ def test_sleep_audit_parity_across_local_sqlite_and_postgres(tmp_path) -> None:
 
     for kind, eng, tid in engines:
         try:
-            cid = eng.append_evidence(
-                Evidence(
-                    tenant_id=tid,
-                    user_id="alice",
-                    actor="user",
-                    source_type="learning_turn",
-                    content="Audit parity test evidence for sleep.",
-                    trust_tier=1,
-                    access_policy={"tenant": tid, "allow_principals": ["alice"]},
-                )
+            cid = seed_evidence(
+                eng, tid, "alice", "Audit parity test evidence for sleep.",
+                source_type="learning_turn", trust_tier=1,
+                access_policy={"tenant": tid, "allow_principals": ["alice"]},
             )
             worker = _worker(eng, consolidation_min_steps=0)
             payload = build_sleep_payload(
@@ -1279,16 +1220,10 @@ def test_sleep_audit_parity_across_local_sqlite_and_postgres(tmp_path) -> None:
             assert any((row.get("op") or row.get("operation")) == "sleep_consolidation" for row in audit_rows), kind
 
             # Verify engine._audit = _boom still stops sleep via record_audit_event delegation.
-            cid2 = eng.append_evidence(
-                Evidence(
-                    tenant_id=tid,
-                    user_id="alice",
-                    actor="user",
-                    source_type="learning_turn",
-                    content="Audit failure test evidence for sleep.",
-                    trust_tier=1,
-                    access_policy={"tenant": tid, "allow_principals": ["alice"]},
-                )
+            cid2 = seed_evidence(
+                eng, tid, "alice", "Audit failure test evidence for sleep.",
+                source_type="learning_turn", trust_tier=1,
+                access_policy={"tenant": tid, "allow_principals": ["alice"]},
             )
             before_count = len(eng.export_tenant(tid)["evidence"])
 
@@ -1323,27 +1258,13 @@ def test_sleep_rejects_user_mismatch_without_allow_principals_and_isolates_memo(
 
     for engine in (_engine(), SqliteEngine(tmp_path / "sleep_owner_memo")):
         try:
-            cid_bob = engine.append_evidence(
-                Evidence(
-                    tenant_id=TENANT,
-                    user_id="bob",
-                    actor="user",
-                    source_type="learning_turn",
-                    content="Bob private storage decision without allow_principals.",
-                    trust_tier=1,
-                    access_policy={"tenant": TENANT},
-                )
+            cid_bob = seed_evidence(
+                engine, TENANT, "bob", "Bob private storage decision without allow_principals.",
+                source_type="learning_turn", trust_tier=1, access_policy={"tenant": TENANT},
             )
-            cid_alice = engine.append_evidence(
-                Evidence(
-                    tenant_id=TENANT,
-                    user_id="alice",
-                    actor="user",
-                    source_type="learning_turn",
-                    content="Alice private storage decision without allow_principals.",
-                    trust_tier=1,
-                    access_policy={"tenant": TENANT},
-                )
+            cid_alice = seed_evidence(
+                engine, TENANT, "alice", "Alice private storage decision without allow_principals.",
+                source_type="learning_turn", trust_tier=1, access_policy={"tenant": TENANT},
             )
             worker = _worker(engine, consolidation_min_steps=0)
 

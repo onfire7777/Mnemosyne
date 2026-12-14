@@ -136,17 +136,18 @@ def test_mcp_forget_reads_only_the_erased_cid_across_branches(engine, monkeypatc
     tools = MemoryTools(engine)
     cid = _evidence(engine, "Vault code is 4471.")
     tools.branch("side", from_branch="main", tenant_id=TENANT, role="operator", source_trust_tier=0)
-    original = engine.export_tenant
+    original = engine._review_evidence
     calls = []
 
-    def keyed(tenant_id, ids=None):
-        calls.append(ids)
-        return original(tenant_id, ids)
+    def observe(tenant_id, review):
+        calls.append(review.cid)
+        yield from original(tenant_id, review)
 
-    monkeypatch.setattr(engine, "export_tenant", keyed)
+    monkeypatch.setattr(engine, "_review_evidence", observe)
     result = tools.forget(tenant_id=TENANT, cid=cid, role="operator", source_trust_tier=0)
     assert result["erased"] is True and set(result["branches_erased"]) == {"main", "side"}
-    assert calls and all(ids == {cid} for ids in calls)
+    assert calls and set(calls) == {cid}
+    assert all(engine.get_evidence(TENANT, cid, name) is None for name in ("main", "side"))
 
 
 def test_discard_removes_branch_observations_and_pages(engine):
@@ -191,3 +192,42 @@ def test_bookkeeping_metadata_patches_keep_automatic_pages(engine):
     engine.update_evidence_metadata(TENANT, cids[0], {"some_unknown_key": 1})
     assert read_knowledge_context(engine, context, "Atlas") == []
     assert [p.title for p in engine.knowledge_page_list(TENANT, status="stale")] == ["Unavailable topic"]
+
+
+def test_failed_retirement_restores_saved_answer(tmp_path, monkeypatch):
+    with LocalMemoryEngine(tmp_path / "store.json") as store:
+        cids = {name: _evidence(store, f"My {name} plan.") for name in ("launch", "travel")}
+        saved = {name: store.save_mental_model_record(TENANT, name, _model(name, cid)) for name, cid in cids.items()}
+
+        def fail():
+            raise OSError("receipt failed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "_persist", fail)
+            with pytest.raises(OSError, match="receipt failed"):
+                store.retire_evidence(TENANT, cids["launch"])
+        assert {key: store.get_mental_model_record(TENANT, key) for key in saved} == saved
+        assert store.retire_evidence(TENANT, cids["launch"])
+        assert store.get_mental_model_record(TENANT, "launch")["answer"] is None
+
+
+@pytest.mark.parametrize("legal_blind", [False, True])
+def test_reverse_chain_erasure_respects_surviving_support_and_does_not_rescan_lineage(legal_blind):
+    from mnemosyne._engine_custody import derived_evidence_forget_plan
+
+    class Parents(list):
+        scans = 0
+
+        def __iter__(self):
+            Parents.scans += 1
+            return super().__iter__()
+
+    path = [str(n) for n in range(1, 121)]
+    rows = [(key, {"source_evidence_cids": Parents([str(int(key) - 1)])}) for key in reversed(path)]
+    rows.extend([("mixed", {"source_evidence_cids": ["120", "kept"]}),
+                 ("digest", {"summary": {"kind": "session_digest", "source_evidence_cids": ["120", "kept"]}}),
+                 ("other", {"source_evidence_cids": ["kept"]})])
+    erased, retained = derived_evidence_forget_plan("0", rows, legal_blind=legal_blind)
+    assert erased == [*path, *(["mixed"] if legal_blind else []), "digest"]
+    assert retained == ({} if legal_blind else {"mixed": {"source_evidence_cids": ["kept"], "derived_source_custody": "incomplete"}})
+    assert Parents.scans <= 2 * len(path)

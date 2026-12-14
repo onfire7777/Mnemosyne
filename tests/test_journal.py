@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import builtins
 import hashlib
 import json
 from pathlib import Path
@@ -8,7 +7,6 @@ from pathlib import Path
 import pytest
 from hypothesis import given, settings, strategies as st
 
-import mnemosyne.journal as journal_module
 from mnemosyne.journal import CIDJournal, journal_filename
 
 
@@ -39,23 +37,11 @@ def test_append_writes_canonical_json_lines(tmp_path: Path):
     assert lines[0] == json.dumps(_rec("cid-1"), sort_keys=True, separators=(",", ":"))
 
 
-def test_append_and_rewrite_force_raw_lf_bytes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    real_open = builtins.open
-    write_newlines: list[str | None] = []
-
-    def tracking_open(*args: object, **kwargs: object):
-        if len(args) > 1 and args[1] in {"a", "w"}:
-            newline = kwargs.get("newline")
-            assert newline is None or isinstance(newline, str)
-            write_newlines.append(newline)
-        return real_open(*args, **kwargs)
-
-    monkeypatch.setattr(journal_module, "open", tracking_open, raising=False)
+def test_append_and_rewrite_force_raw_lf_bytes(tmp_path: Path) -> None:
     path = tmp_path / "t.journal"
     journal = CIDJournal(path)
     journal.append(_rec("cid-1"))
+    assert path.read_bytes() == (json.dumps(_rec("cid-1"), sort_keys=True, separators=(",", ":")) + "\n").encode()
     journal.tombstone(
         "cid-1", salted_hash="abc123", erased_at="2026-07-01T00:00:00Z"
     )
@@ -68,7 +54,6 @@ def test_append_and_rewrite_force_raw_lf_bytes(
         "salted_hash": "abc123",
         "tenant_id": "t-a",
     }
-    assert write_newlines == ["\n", "\n"]
     assert path.read_bytes() == (
         json.dumps(expected, sort_keys=True, separators=(",", ":")) + "\n"
     ).encode("utf-8")
@@ -153,6 +138,45 @@ def test_records_raises_on_corrupt_middle_line(tmp_path: Path):
     path.write_bytes(b"".join(lines))
     with pytest.raises(json.JSONDecodeError):
         list(j.records())
+
+
+def test_journal_preserves_unicode_lines_and_never_exposes_an_uncommitted_tail(tmp_path):
+    journal = CIDJournal(tmp_path / "source.journal")
+    record = {**_rec("first"), "content": "first\u0085second\u2028third\u2029last"}
+    first = (json.dumps(record, ensure_ascii=False) + "\n").encode()
+    journal.path.write_bytes(first + b'{"content":"' + b"x" * 200_000 + b"\xe2\x80")
+    assert list(journal.records()) == [record]
+    assert journal.verify_against({"first"}).torn_tail
+    journal.append(_rec("next"))
+    assert list(journal.records()) == [record, _rec("next")]
+    assert not journal.verify_against({"first", "next"}).diverged
+
+
+def test_failed_journal_rewrite_leaves_no_partial_second_copy(tmp_path):
+    journal = CIDJournal(tmp_path / "source.journal")
+    for cid in ("one", "two"):
+        journal.append(_rec(cid))
+    before = {p: p.read_bytes() for p in tmp_path.iterdir()}
+
+    def stop_after_first(record):
+        if record["cid"] == "two":
+            raise RuntimeError("interrupted rewrite")
+        return record
+
+    with pytest.raises(RuntimeError, match="interrupted rewrite"):
+        journal._rewrite(stop_after_first)
+    assert {p: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+
+def test_journal_iterator_ends_at_its_original_snapshot(tmp_path):
+    journal = CIDJournal(tmp_path / "source.journal")
+    journal.append(_rec("first"))
+    journal.append(_rec("second"))
+    rows = journal.records()
+    assert next(rows) == _rec("first")
+    journal.append(_rec("later"))
+    assert list(rows) == [_rec("second")]
+    assert not journal.verify_against({"first", "second", "later"}).diverged
 
 
 # --- repair-before-append (Phase-0 T8 handoff, first journal item) -----------

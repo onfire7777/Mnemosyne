@@ -41,11 +41,27 @@ def test_tool_result_trust_follows_its_origin(engine, monkeypatch):
     ("415 555 0134", "phone"), ("(415) 555-0134", "phone"), ("+1 415-555-0134", "phone"),
     ("12 Oak Street", "street-address"), ("SSN 123-45-6789", "ssn"),
     ("card 4111 1111 1111 1111", "payment-card"), ("mail synthetic.person@example.com", "email"),
+    ("(８００)\t５５５-０１００", "phone"), ("１２３.４５.６７.８９", "ip-address"),
+    ("BİRTHDAY: 01.01.1996", "date-of-birth"), ("bırthday 1/1/96", "date-of-birth"),
+    ("PAſſPORT ABCDEFG", "passport"), ("٤١١١- ١١١١- ١١١١- ١١١١", "payment-card"),
 ])
 def test_pii_detector_keeps_real_identifiers(text, tag):
-    from mnemosyne.privacy import detect_pii_tags
+    from mnemosyne.privacy import detect_pii_tags, redact_pii_text
 
-    assert tag in detect_pii_tags(text)
+    assert detect_pii_tags(text) == [tag]
+    prefix = {"ssn": "SSN ", "email": "mail "}.get(tag, "")
+    if text.startswith("card "):
+        prefix = "card "
+    assert redact_pii_text(text) == f"{prefix}[REDACTED:{tag}]"
+
+
+def test_overlapping_card_and_phone_are_fully_masked_without_hiding_invalid_candidates():
+    from mnemosyne.privacy import detect_pii_tags, redact_pii_text
+
+    suffix = " / 4111111111111110 / 999.2.3.4"
+    text = "411111 111 111 1111" + suffix
+    assert detect_pii_tags(text) == ["phone", "payment-card"]
+    assert redact_pii_text(text) == "[REDACTED:payment-card]" + suffix
 
 
 @pytest.mark.parametrize("text", ["Deploy timestamp 1733270400", "Running 3 workers the same way as before",

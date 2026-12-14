@@ -8,7 +8,10 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from typing import Any
 
-from mnemosyne.calibration import CalibrationSet, _has_valid_calibration, calibration_examples_from_rows, conformal_threshold, should_abstain, tune_calibration_set
+from mnemosyne._measurements import as_float, as_int, measurement
+from mnemosyne.calibration import (
+    CalibrationSet, abstain_at_threshold, calibration_examples_from_rows, tune_calibration_set, valid_conformal_threshold,
+)
 from mnemosyne.consolidation import (
     CONSOLIDATE_EVIDENCE_JOB,
     CONSOLIDATE_SLEEP_JOB,
@@ -175,21 +178,8 @@ class RuntimeJobHandlers:
                 )
                 queued_jobs.append(job.id)
         self._projection_recompute_memo.add(fingerprint)
-        if not memo_hit:
-            list_mm = getattr(self.engine, "list_mental_model_records", None)
-            if callable(list_mm):
-                try:
-                    if list_mm(tenant_id, branch):
-                        from mnemosyne.mental_model_refresh import trigger_on_consolidation
-                        trigger_on_consolidation(
-                            self.engine,
-                            new_evidence_cids=affected_cids,
-                            tenant_id=tenant_id,
-                            branch=branch,
-                            refresh_now=False,
-                        )
-                except Exception:
-                    pass
+        # Source revisions invalidate saved answers on read. A discarded dry-run
+        # preview here would rescan every model without publishing any result.
         self.metrics.increment("projection_recompute.completed")
         if memo_hit:
             self.metrics.increment("projection_recompute.memo_hit")
@@ -338,105 +328,69 @@ class RuntimeJobHandlers:
         )
 
     def run_calibration(self, payload: dict[str, Any]) -> RuntimeJobResult:
-        from mnemosyne.experience.retention import calibration_examples
-
-        learning_rows, folded_examples = {}, []
-        if payload.get("memory_type") == "learning" or ("examples" not in payload and "scores" not in payload):
-            learning_state = self.consolidator._learning_runtime().writer.read(str(payload["tenant_id"]))
-            learning_rows, folded_examples = learning_state["episodes"], calibration_examples(learning_state)
-        automatic_learning = "examples" not in payload and "scores" not in payload and (bool(folded_examples) or any(
-            row["status"] == "resolved" and any(signal["kind"] in {"verifier", "tests"} for signal in row["signals"])
-            for row in learning_rows.values()))
-        if payload.get("memory_type") == "learning" or automatic_learning:
-            runtime = self.consolidator._learning_runtime()
-            tenant_id = str(payload["tenant_id"])
-            state = runtime.writer.read(tenant_id)
-            examples = [{"confidence": row["prediction"],
-                         "correct": sum(signal["value"] * signal["weight"] for signal in row["signals"]
-                                        if signal["kind"] in {"verifier", "tests"}) > 0}
-                        for row in state["episodes"].values()
-                        if row["status"] == "resolved" and any(signal["kind"] in {"verifier", "tests"} for signal in row["signals"])]
-            examples.extend(calibration_examples(state))  # outcomes learning-history retention folded
-            tuning = tune_calibration_set(
-                tenant_id=tenant_id, memory_type="learning",
-                examples=calibration_examples_from_rows(examples),
-                target_coverage=float(payload.get("target_coverage", .9)),
-                min_examples=int(payload.get("min_examples", 20)),
-            )
-            # Read-only report: the live forecast calibrator is the runtime's outcome bins.
-            details = tuning.to_dict()
-            return RuntimeJobResult(CALIBRATE_JOB, "complete" if tuning.ok else "failed", details)
+        tenant = str(payload["tenant_id"])
+        kind = str(payload.get("memory_type", "fact"))
+        learning = kind == "learning"
         examples = payload.get("examples")
+        if learning or ("examples" not in payload and "scores" not in payload):
+            from mnemosyne.experience.retention import calibration_examples
+
+            # Discover and score the same snapshot, including retained outcomes.
+            state = self.consolidator._learning_runtime().writer.read(tenant)
+            external = []
+            for row in state["episodes"].values():
+                if row["status"] == "resolved":
+                    votes = [s["value"] * s["weight"] for s in row["signals"] if s["kind"] in {"verifier", "tests"}]
+                    if votes:
+                        external.append({"confidence": row["prediction"], "correct": sum(votes) > 0})
+            external.extend(calibration_examples(state))
+            if learning or external:
+                examples, kind, learning = external, "learning", True
+        coverage = as_float(payload.get("target_coverage", .9))
         if isinstance(examples, list):
+            options = {"min_examples": measurement(payload.get("min_examples", 20), int)}
+            if not learning:
+                for key in ("min_correct", "min_incorrect", "max_prediction_set_size"):
+                    if key in payload:
+                        options[key] = measurement(payload[key], int)
+                for key in ("min_empirical_coverage", "max_false_accept_rate"):
+                    if payload.get(key) is not None:
+                        options[key] = measurement(payload[key], float)
             tuning = tune_calibration_set(
-                tenant_id=str(payload["tenant_id"]),
-                memory_type=str(payload.get("memory_type", "fact")),
-                examples=calibration_examples_from_rows(examples),
-                target_coverage=float(payload.get("target_coverage", 0.9)),
-                min_examples=int(payload.get("min_examples", 20)),
-                min_correct=int(payload.get("min_correct", 1)),
-                min_incorrect=int(payload.get("min_incorrect", 1)),
-                min_empirical_coverage=(
-                    float(payload["min_empirical_coverage"])
-                    if payload.get("min_empirical_coverage") is not None
-                    else None
-                ),
-                max_false_accept_rate=float(payload.get("max_false_accept_rate", 0.1)),
-                max_prediction_set_size=int(payload.get("max_prediction_set_size", 3)),
+                tenant_id=tenant, memory_type=kind, examples=calibration_examples_from_rows(examples),
+                target_coverage=coverage, **options,
             )
-            self.metrics.gauge(f"calibration.{tuning.calibration.memory_type}.threshold", tuning.threshold)
-            self.metrics.increment("calibration.jobs")
-            if tuning.metrics["abstention_rate"] > 0:
-                self.metrics.increment("calibration.abstentions")
-            if tuning.ok and hasattr(self.engine, "set_calibration"):
-                self.engine.set_calibration(tuning.calibration)
             details = tuning.to_dict()
-            details["applied"] = bool(tuning.ok)
-            return RuntimeJobResult(
-                CALIBRATE_JOB,
-                "complete" if tuning.ok else "failed",
-                details,
+            # Learning is read-only. Its live forecast calibrator is the runtime's outcome bins.
+            if learning:
+                return RuntimeJobResult(CALIBRATE_JOB, "complete" if tuning.ok else "failed", details)
+            calibration = tuning.calibration if tuning.ok else None
+            threshold, abstain = tuning.threshold, tuning.metrics["abstention_rate"] > 0
+        else:
+            scores = payload.get("scores")
+            calibration = CalibrationSet(
+                tenant, kind, [as_float(score) for score in scores] if isinstance(scores, (list, tuple)) else [], coverage,
             )
-        calibration = CalibrationSet(
-            tenant_id=str(payload["tenant_id"]),
-            memory_type=str(payload.get("memory_type", "fact")),
-            scores=[float(score) for score in payload.get("scores", [])],
-            target_coverage=float(payload.get("target_coverage", 0.9)),
-        )
-        if not _has_valid_calibration(calibration):
-            # An empty or non-finite set would make every recall abstain; never install it implicitly.
-            return RuntimeJobResult(
-                CALIBRATE_JOB,
-                "skipped",
-                {
-                    "tenant_id": calibration.tenant_id,
-                    "memory_type": calibration.memory_type,
-                    "applied": False,
-                    "reason": "no_calibration_scores",
-                },
-            )
-        threshold = conformal_threshold(calibration)
-        confidence = float(payload.get("confidence", threshold))
-        prediction_set_size = int(payload.get("prediction_set_size", 1))
-        abstain = should_abstain(confidence, calibration, prediction_set_size=prediction_set_size)
-        if hasattr(self.engine, "set_calibration"):
+            threshold = valid_conformal_threshold(calibration)
+            if threshold is None or "examples" in payload:
+                return RuntimeJobResult(CALIBRATE_JOB, "skipped", {
+                    "tenant_id": tenant, "memory_type": kind, "applied": False, "reason": "no_calibration_scores",
+                })
+            confidence = measurement(payload.get("confidence", threshold), float)
+            abstain = abstain_at_threshold(confidence, threshold, as_int(payload.get("prediction_set_size", 1)))
+            details = {
+                "tenant_id": tenant, "memory_type": kind, "threshold": threshold,
+                "confidence": confidence, "abstain": abstain,
+            }
+        apply = calibration is not None and hasattr(self.engine, "set_calibration")
+        if apply:
             self.engine.set_calibration(calibration)
-        self.metrics.gauge(f"calibration.{calibration.memory_type}.threshold", threshold)
+        details["applied"] = apply
+        self.metrics.gauge(f"calibration.{kind}.threshold", threshold)
         self.metrics.increment("calibration.jobs")
         if abstain:
             self.metrics.increment("calibration.abstentions")
-        return RuntimeJobResult(
-            CALIBRATE_JOB,
-            "complete",
-            {
-                "tenant_id": calibration.tenant_id,
-                "memory_type": calibration.memory_type,
-                "threshold": threshold,
-                "confidence": confidence,
-                "abstain": abstain,
-                "applied": hasattr(self.engine, "set_calibration"),
-            },
-        )
+        return RuntimeJobResult(CALIBRATE_JOB, "complete" if calibration else "failed", details)
 
     def run_lifecycle_sweep(self, payload: dict[str, Any]) -> RuntimeJobResult:
         now = _parse_dt(payload.get("now")) or datetime.now(UTC)

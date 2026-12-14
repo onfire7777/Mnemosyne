@@ -139,8 +139,41 @@ def _store_shape() -> str:
 def test_local_store_shape_is_pinned_to_its_format_version():
     from mnemosyne.engine import STORE_FORMAT_VERSION
 
+    # Format 3 stores the model source revision and optional relation history.
     # A persisted field or store key changed: bump STORE_FORMAT_VERSION, then re-pin this hash.
-    assert (STORE_FORMAT_VERSION, _store_shape()) == (2, "03bb20077d1fce935ea02b80c7cf58d1091688a1a610e0ec34b3ce9e2b86e92f")
+    assert (STORE_FORMAT_VERSION, _store_shape()) == (3, "10ec6778a745a5213e6a7847dd8e8ad5eb76d2153a9b0cb4bc47be4d4228db04")
+
+
+def test_format_2_model_upgrades_only_on_write_and_never_reuses_a_source_revision(tmp_path, monkeypatch):
+    import json
+
+    import pytest
+
+    from mnemosyne import engine as local
+    from tests.test_mental_model_storage import record
+
+    store = tmp_path / "store.json"
+    old = {**record(), "source_revision": 17, "version": 1}
+    store.write_text(json.dumps({"format_version": 2, "mental_models": [old]}))
+    original = store.read_bytes()
+    with local.LocalMemoryEngine(store, read_only=True) as reader:
+        assert reader.get_mental_model_record("t", "m") == old
+        assert reader.mental_model_source_revision("t") > 17
+    assert store.read_bytes() == original
+
+    with local.LocalMemoryEngine(store) as writer:
+        writer.append_evidence(_evidence("Launch moved to November.", "move"))
+        revision = writer.mental_model_source_revision("t")
+    upgraded = store.read_bytes()
+    data = json.loads(upgraded)
+    assert data["format_version"] == 3 and data["model_source_revision"] == revision > 17
+    assert data["mental_models"] == [old] and "source_change_events" not in data
+    with local.LocalMemoryEngine(store) as reader:
+        assert reader.mental_model_source_revision("t") == revision
+    monkeypatch.setattr(local, "STORE_FORMAT_VERSION", 2)
+    with pytest.raises(RuntimeError, match=r"newer Mnemosyne \(format 3 > 2\)"):
+        local.LocalMemoryEngine(store)
+    assert store.read_bytes() == upgraded
 
 
 def test_format_1_store_upgrades_and_a_format_1_reader_refuses_it_cleanly(tmp_path):
@@ -169,14 +202,14 @@ def test_format_1_store_upgrades_and_a_format_1_reader_refuses_it_cleanly(tmp_pa
     engine.append_evidence(_evidence("Lunch with Ana tomorrow.", "other"))
     engine.close()
     upgraded = json.loads(store.read_text())
-    assert upgraded["format_version"] == STORE_FORMAT_VERSION == 2 and set(added) <= set(upgraded["policy"])
+    assert upgraded["format_version"] == STORE_FORMAT_VERSION and set(added) <= set(upgraded["policy"])
 
     # A format-1 reader gets the clean format refusal before it ever parses the new policy fields.
     import mnemosyne.engine as local
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(local, "STORE_FORMAT_VERSION", 1)
-        with pytest.raises(RuntimeError, match=r"newer Mnemosyne \(format 2 > 1\)"):
+        with pytest.raises(RuntimeError, match=rf"newer Mnemosyne \(format {STORE_FORMAT_VERSION} > 1\)"):
             LocalMemoryEngine(store_path=store)
 
 

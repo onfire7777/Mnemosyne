@@ -15,6 +15,7 @@ from mnemosyne.mental_models import MentalModelService
 from mnemosyne.models import Evidence
 from mnemosyne.providers.extractive_decomposer import ExtractiveQueryDecomposer
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.records import seed_evidence
 
 CTX = AnswerReadContext(tenant_id="t", user_id="u", role="agent", max_sensitivity=0)
 
@@ -404,15 +405,9 @@ def test_mental_model_refresh_grounds_assertion_and_preference_provenance_and_fa
 
     # Direct GroundedAnswerOrchestrator negative & positive checks for assertion/preference provenance.
     local = LocalMemoryEngine()
-    cid = local.append_evidence(
-        Evidence(
-            tenant_id="t",
-            user_id="u",
-            actor="user",
-            source_type="learning_turn",
-            content="Apollo uses PostgreSQL.",
-            access_policy={"tenant": "t", "allow_principals": ["u"]},
-        )
+    cid = seed_evidence(
+        local, "t", "u", "Apollo uses PostgreSQL.",
+        source_type="learning_turn", access_policy={"tenant": "t", "allow_principals": ["u"]},
     )
     local.upsert_assertion(
         Assertion(
@@ -445,3 +440,203 @@ def test_mental_model_refresh_grounds_assertion_and_preference_provenance_and_fa
         assert bad.abstained is True
         assert bad.failure_kind == "assembly_error"
     local.retrieve = orig_retrieve  # type: ignore[method-assign]
+
+
+def test_delta_hint_cannot_hide_an_unreported_correction(setup):
+    engine, service, provider, mid, _, _ = setup
+    first = service.refresh(CTX, mid)
+    assert first["answer"] == "Friday"
+    add_source(engine, "Correction: Project Zephyr launches Tuesday.")
+    other = add_source(engine, "Zebras roam the savannah.")
+    assert service.get(CTX, mid)["stale"]
+    preview = service.delta_refresh(CTX, mid, [other], refresh_now=False)
+    assert preview["affected"] and preview["stale"] and not preview["answer"]
+    assert "friday" not in str(preview).lower()
+    current = service.get(CTX, mid)
+    assert current["stale"] and current["version"] == first["version"] and provider.calls == 1
+    refreshed = service.delta_refresh(CTX, mid, [other])
+    assert refreshed["refreshed"] and refreshed["answer"] == "Tuesday"
+
+
+def test_failed_delta_preserves_only_current_answers(setup):
+    engine, service, provider, mid, cid, _ = setup
+    service.refresh(CTX, mid)
+    provider.fail = True
+    valid = service.delta_refresh(CTX, mid, [cid])
+    assert valid["preserved_previous_answer"] and valid["answer"] == "Friday"
+    correction = add_source(engine, "Correction: Project Zephyr launches Tuesday.")
+    failed = service.delta_refresh(CTX, mid, [correction])
+    assert not failed["preserved_previous_answer"] and not failed["refreshed"]
+    assert failed["status"] == "error" and not failed["answer"]
+    assert "friday" not in str(failed).lower() and not service.get(CTX, mid)["answer"]
+
+
+def test_delta_uses_only_authorized_evidence_and_does_not_write_previews(setup):
+    engine, service, provider, mid, _, _ = setup
+    first = service.refresh(CTX, mid)
+    hidden = engine.append_evidence(Evidence(
+        tenant_id="t", user_id="v", actor="user", source_type="chat",
+        content="Project Zephyr launches Wednesday.", access_policy={"tenant": "t", "allow_principals": ["v"]},
+    ))
+    unrelated = add_source(engine, "Zebras roam the savannah.")
+    for hint in ([unrelated], [hidden, hidden]):
+        result = service.delta_refresh(CTX, mid, hint, refresh_now=False)
+        assert result["skipped"] and not result["affected_cids"] and result["answer"] == "Friday"
+        assert result["version"] == first["version"]
+    assert service.delta_refresh(CTX, mid, [hidden])["skipped"] and provider.calls == 1
+
+
+def test_worker_consolidation_rechecks_authority_before_publication(setup):
+    _, service, provider, mid, cid, _ = setup
+
+    def validate():
+        if provider.calls:
+            raise PermissionError("authority revoked")
+
+    worker = MentalModelRefreshWorker(service, CTX, validate_authority=validate)
+    with pytest.raises(PermissionError, match="authority revoked"):
+        worker.trigger_on_consolidation([cid])
+    assert provider.calls == 1 and service.get(CTX, mid)["status"] == "pending"
+
+
+def test_named_delta_honors_tenant_branch_owner_and_batch_scope(setup):
+    _, service, provider, mid, cid, _ = setup
+    for overrides in ({"tenant_id": "other"}, {"branch": "other"}, {"user_id": "other"}):
+        with pytest.raises(LookupError):
+            service.delta_refresh(mid, [cid], **{"tenant_id": "t", **overrides})
+    assert provider.calls == 0
+    report = service.delta_refresh(tenant_id="t", user_id="u", new_evidence=[cid])
+    assert report["affected_model_ids"] == [mid] and report["refreshed"] == 1
+    assert service.get(CTX, mid)["answer"] == "Friday"
+
+
+@pytest.mark.parametrize("flag", ["refresh_now", "force"])
+def test_delta_rejects_string_flags_even_for_an_empty_batch(setup, flag):
+    _, service, provider, mid, cid, _ = setup
+    with pytest.raises(ValueError, match=flag):
+        service.delta_refresh(CTX, mid, [cid], **{flag: "false"})
+    with pytest.raises(ValueError, match=flag):
+        service.delta_refresh(replace(CTX, user_id="absent"), **{flag: "false"})
+    assert not provider.calls
+
+
+def test_replacing_question_drops_the_previous_answer_dependencies(setup):
+    engine, service, _, mid, cid, _ = setup
+    assert service.refresh(CTX, mid)["answer"] == "Friday"
+    service.update(CTX, mid, question="What is the shipment destination?")
+    saved = engine.get_mental_model_record("t", mid)
+    assert saved["status"] == "pending" and not saved["answer"]
+    assert "friday" not in str(saved).lower() and cid not in str(saved)
+
+
+def test_warm_list_checks_each_claim_once_against_one_source_snapshot(setup, monkeypatch):
+    engine, service, provider, mid, _, _ = setup
+    assert service.refresh(CTX, mid)["answer"] == "Friday"
+    second = service.create(CTX, "Other", "When does Project Zephyr launch?")["model_id"]
+    assert service.refresh(CTX, second)["answer"] == "Friday"
+    verified, watermarks = [], []
+    check, watermark = service._answer_valid, service._source_watermark
+
+    def verify(record, evidence):
+        verified.append(record["model_id"])
+        return check(record, evidence)
+
+    def inspect(context):
+        watermarks.append(context)
+        return watermark(context)
+
+    monkeypatch.setattr(service, "_answer_valid", verify)
+    monkeypatch.setattr(service, "_source_watermark", inspect)
+    assert [r["answer"] for r in service.list(CTX)] == ["Friday", "Friday"]
+    assert sorted(verified) == sorted([mid, second]) and watermarks == [CTX] and provider.calls == 2
+
+
+def test_batch_deduplicates_hints_and_reads_sources_once_in_scope(setup, monkeypatch):
+    engine, service, provider, mid, cid, _ = setup
+    other = service.create(CTX, "Launch date", "When does Project Zephyr launch?")["model_id"]
+    for target in (mid, other):
+        assert service.refresh(CTX, target)["answer"] == "Friday"
+    repeated = [cid] * 20
+    preview = service.delta_refresh(CTX, mid, repeated, refresh_now=False)
+    assert preview["affected_cids"] == [cid]
+    # Once warm, matching the same event across models should use the same
+    # authorized corpus as a normal list. No unscoped point reads are needed.
+    monkeypatch.setattr(engine, "get_evidence", lambda *args: pytest.fail("read raw evidence"))
+    batch = service.delta_refresh(CTX, repeated, refresh_now=False)
+    assert set(batch["affected_model_ids"]) == {mid, other} and batch["affected_count"] == 2
+    assert batch["failed"] == batch["refreshed"] == 0 and provider.calls == 2
+
+
+def test_consolidation_lists_models_once_and_requires_explicit_refresh(setup, monkeypatch):
+    from mnemosyne.consolidation import ConsolidationWorker
+
+    engine, service, provider, mid, cid, _ = setup
+    worker = ConsolidationWorker(engine, [], grounded_provider_factory=lambda: provider)
+    scans, original = [], engine.list_mental_model_records
+
+    def trace(*args):
+        scans.append(args)
+        return original(*args)
+
+    monkeypatch.setattr(engine, "list_mental_model_records", trace)
+    for option in ("false", False, True):
+        scans.clear()
+        report = worker._trigger_mental_models_on_consolidation(
+            "t", "main", [cid], {"user_id": "u", "refresh_mental_models": option})
+        assert provider.calls == int(option is True)
+        assert scans == [("t", "main")]
+        assert report["affected_model_ids"] == [mid] and report["refreshed"] == provider.calls
+    assert service.get(CTX, mid)["answer"] == "Friday"
+
+
+def test_local_restart_cannot_treat_new_events_as_complete_history(tmp_path):
+    store = tmp_path / "restart.json"
+    with LocalMemoryEngine(store) as engine:
+        service = MentalModelService(engine, Provider)
+        add_source(engine)
+        mid = service.create(CTX, "Launch", "When does Project Zephyr launch?")["model_id"]
+        assert service.refresh(CTX, mid)["answer"] == "Friday"
+        add_source(engine, "Correction: Project Zephyr launches Tuesday.")
+        assert service.get(CTX, mid)["stale"]
+    with LocalMemoryEngine(store) as reopened:
+        service = MentalModelService(reopened, Provider)
+        for n in range(5):
+            add_source(reopened, f"Zebras roam the savannah in herd {n}.")
+        assert service.get(CTX, mid)["stale"]
+        assert service.refresh(CTX, mid)["answer"] == "Tuesday"
+
+
+def test_batch_replays_each_source_interval_once_but_checks_each_question(setup, monkeypatch):
+    engine, service, provider, mid, _, _ = setup
+    mids = [mid] + [service.create(CTX, f"model {n}", "When does Project Zephyr launch?")["model_id"]
+                    for n in range(8)]
+    for key in mids:
+        assert service.refresh(CTX, key)["answer"] == "Friday"
+    unrelated = add_source(engine, "Zebras roam the savannah.")
+    assert not service.get(CTX, mid)["stale"]  # warm the updated source snapshot
+    replay, intervals = engine.mental_model_source_changes, []
+
+    def changes(tenant, branch, after):
+        intervals.append((tenant, branch, after))
+        return replay(tenant, branch, after)
+
+    monkeypatch.setattr(engine, "mental_model_source_changes", changes)
+    preview = service.delta_refresh(CTX, [unrelated], refresh_now=False)
+    assert set(preview["skipped_model_ids"]) == set(mids)
+    assert len(intervals) == 1
+    add_source(engine, "Correction: Project Zephyr launches Tuesday.")
+    views = service.list(CTX)
+    assert len(views) == len(mids) and all(v["stale"] and not v["answer"] for v in views)
+    assert provider.calls == len(mids)
+
+
+def test_local_restart_keeps_clean_answer_after_unrelated_changes(tmp_path):
+    store = tmp_path / "clean.json"
+    with LocalMemoryEngine(store) as engine:
+        service = MentalModelService(engine, Provider)
+        add_source(engine)
+        mid = service.create(CTX, "Launch", "When does Project Zephyr launch?")["model_id"]
+        assert service.refresh(CTX, mid)["answer"] == "Friday"
+    with LocalMemoryEngine(store) as reopened:
+        add_source(reopened, "Zebras roam the savannah.")
+        assert MentalModelService(reopened).get(CTX, mid)["answer"] == "Friday"

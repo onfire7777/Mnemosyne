@@ -72,6 +72,8 @@ def test_split_entity_support_keeps_answerable(query: str, needles: tuple[str, .
         ("Did I pay 1200 for the couch?", "I paid $1,200 for the new couch."),
         ("Did I pay $1,200 for the couch?", "I paid 1200 for the new couch."),
         ("Is the rate limit 100k requests?", "The rate limit is 100,000 requests."),
+        ("Is the rate limit 9007199254740993k?", "The rate limit is 9007199254740993000."),
+        ("Did I pay 1.2345k?", "I paid 1234.5."),
         ("Did I run 5 miles?", "I ran five miles on Saturday."),
         ("Is the standup at 3pm?", "The standup is at 3 pm."),
         ("Is the standup at 3 pm?", "The standup is at 3pm."),
@@ -91,6 +93,9 @@ def test_numerals_match_across_formats(query: str, hit_text: str) -> None:
     [
         ("Did I pay 1300 for the couch?", "I paid $1,200 for the new couch."),
         ("Is the rate limit 200k requests?", "The rate limit is 100,000 requests."),
+        ("Is the rate limit 9007199254740993k?", "The rate limit is 9007199254740992000."),
+        ("Is the rate limit 1.2345k?", "The rate limit is 1234."),
+        ("Is the standup at 3:73pm?", "The standup is at 15:73."),
         ("Did I run 6 miles?", "I ran five miles on Saturday."),
         ("Is the standup at 4pm?", "The standup is at 3 pm."),
         ("Is the standup at 16:00?", "The standup is at 3 pm."),
@@ -101,6 +106,11 @@ def test_numerals_keep_different_values_missing(query: str, hit_text: str) -> No
     report = query_support(query, _hits(hit_text))
     assert not report["anchor_grounding"]["satisfied"]
     assert report["score"] < QUERY_SUPPORT_THRESHOLD
+
+
+def test_oversized_numeric_token_does_not_hide_a_valid_answer():
+    report = query_support("Is the standup at 3pm?", _hits("The standup is at 15:00. Ref " + "9" * 310 + "k."))
+    assert report["anchor_grounding"]["satisfied"]
 
 
 @pytest.mark.parametrize(
@@ -194,8 +204,36 @@ def test_cjk_near_miss_abstains_end_to_end() -> None:
 def test_support_ab_variants_neutralise_exactly_one_family() -> None:
     from eval.support_ab import FAMILIES, variant_query_support
 
-    assert all(callable(variant_query_support(family)) for family in FAMILIES)
+    variants = {family: variant_query_support(family) for family in FAMILIES}
+    assert all(map(callable, variants.values()))
     query, hits = "Which port does the auth service use?", _pick("billing service", "auth service")
     assert query_support(query, hits)["score"] < QUERY_SUPPORT_THRESHOLD
-    assert variant_query_support("split_entity_support")(query, hits)["score"] >= QUERY_SUPPORT_THRESHOLD
-    assert variant_query_support("conjunctions")(query, hits)["score"] < QUERY_SUPPORT_THRESHOLD
+    assert variants["split_entity_support"](query, hits)["score"] >= QUERY_SUPPORT_THRESHOLD
+    assert variants["conjunctions"](query, hits)["score"] < QUERY_SUPPORT_THRESHOLD
+
+    # The shared comparison check and the multi-date path must both be disabled,
+    # while independent reasons to abstain remain in effect.
+    comparison = _hits("Clara walked to bolder paths in February 2026.", "David walked to timid paths in February 2026.")
+    for query, hits, should_answer in [
+        ("Did Clara walk to bolder paths than David?", comparison, True),
+        ("Did Clara walk to bolder paths in February 2026 than David?", comparison, True),
+        ("Did Alice buy a book in May 2025 and read in July 2025?", _hits("Alice bought a book in May 2025."), False),
+    ]:
+        original = query_support(query, hits)
+        variant = variants["date_entity_co_support"](query, hits)
+        assert original["anchor_grounding"]["missing_arguments"] == ["date_entity_co_support"]
+        assert variant["anchor_grounding"]["missing_arguments"] == []
+        assert (variant["score"] >= QUERY_SUPPORT_THRESHOLD) == should_answer
+
+
+@pytest.mark.parametrize(("question", "evidence", "supported"), [
+    ("What does the current vacation approval rule require?",
+     "The current vacation approval rule requires a supervisor signature.", True),
+    ("What does the current archive rotation policy require?",
+     "The current archive rotation policy requires monthly reviews.", True),
+    ("What does the current archive rotation policy require?",
+     "The current archive rotation policy defines how to rotate the archive.", False),
+])
+def test_compound_subject_keeps_its_actual_predicate(question, evidence, supported):
+    result = query_support(question, _hits(evidence))
+    assert (result["score"] >= QUERY_SUPPORT_THRESHOLD) == supported

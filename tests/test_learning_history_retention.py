@@ -24,7 +24,9 @@ from mnemosyne.experience.runtime import LearningRuntime, _calibration_bins
 from mnemosyne.experience.store import _to_plain
 from mnemosyne.experience.utility import pooled_randomized_counts
 from mnemosyne.hosts.codex_learning import learning_progress
+from mnemosyne.mcp_tools import MemoryTools
 from mnemosyne.models import Evidence
+from mnemosyne.security import SessionIdentity
 from mnemosyne.sqlite_engine import SqliteEngine
 
 TENANT = "t"
@@ -253,6 +255,13 @@ def test_retained_store_keeps_serving_and_learning(engine, monkeypatch):
                                   f"tool {index % 5}", observation_id=f"turn-{index}")
     assert replay == {"episode_id": replay_id, "already_observed": True, "erased": False,
                       "memory_formation": [], "retained": True}
+    identity = SessionIdentity(TENANT, "u", "agent", 1, session_id=dropped_session, agent_id="host")
+    delivered = MemoryTools(engine).observe_turn(
+        TENANT, "u", dropped_session, f"which tool builds project {index % 7}", f"tool {index % 5}",
+        observation_id=f"turn-{index}", session_identity=identity,
+    )
+    assert delivered == {**replay, "working_item_ids": []}
+    assert replay_id not in runtime.writer.read(TENANT)["episodes"]
     # A resumed folded session continues its turn numbering.
     receipt = runtime.prepare_context(TENANT, "u", dropped_session, "which tool builds project 0")
     observed = runtime.observe_turn(TENANT, "u", dropped_session, "which tool builds project 0", "tool 0",

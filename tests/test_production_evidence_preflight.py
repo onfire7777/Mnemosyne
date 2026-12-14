@@ -2,15 +2,17 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 import time
 from hashlib import sha256
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Callable
 
 import pytest
+
+from tests.production_soak_stub import DUMMY_JWT, install_soak_stub
 
 from mnemosyne.cli import (
     PRODUCTION_RELEASE_REQUIRED_COMMANDS,
@@ -55,6 +57,23 @@ def _runtime_lock_custody(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
                 if time.monotonic() >= deadline:
                     raise
         time.sleep(0.05)
+
+
+def _capture(
+    *args: Path | str, cwd: Path = REPO, env: dict[str, str] | None = None, check: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["/bin/bash", str(CAPTURE_SCRIPT), *map(str, args)],
+        cwd=cwd, env=env, capture_output=True, text=True, check=check,
+    )
+
+
+def _manifest_check(payload: dict[str, Any], command: str) -> dict[str, Any]:
+    return next(item for item in payload["checks"] if item["command"] == command)
+
+
+def _read_artifact(out_root: Path, name: str) -> dict[str, Any]:
+    return json.loads((out_root / name).read_text(encoding="utf-8"))
 
 
 def _preflight_rows_by_lane(payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
@@ -144,11 +163,7 @@ def _minimal_production_manifest(
         ],
     }
     if include_default_custody:
-        provenance_check = next(
-            item
-            for item in manifest["checks"]
-            if item["command"] == "provenance-trust-check"
-        )
+        provenance_check = _manifest_check(manifest, "provenance-trust-check")
         provenance_check["args"] = ["--suite", str(suite)]
     if mutate is not None:
         mutate(manifest)
@@ -263,28 +278,12 @@ def test_capture_production_evidence_preflight_only_stops_before_soak(
     out_root = tmp_path / "capture"
     _minimal_production_manifest(manifest)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root, check=True)
 
     stdout = json.loads(proc.stdout)
-    preflight = json.loads((out_root / "preflight.json").read_text(encoding="utf-8"))
-    redaction_scan = json.loads(
-        (out_root / "redaction-scan.json").read_text(encoding="utf-8")
-    )
-    copied_manifest = json.loads(
-        (out_root / "operator-soak-manifest.json").read_text(encoding="utf-8")
-    )
+    preflight = _read_artifact(out_root, "preflight.json")
+    redaction_scan = _read_artifact(out_root, "redaction-scan.json")
+    copied_manifest = _read_artifact(out_root, "operator-soak-manifest.json")
 
     assert stdout["ok"] is True
     assert stdout["preflight_only"] is True
@@ -310,19 +309,7 @@ def test_capture_production_evidence_preflight_rejects_skeletal_manifest(
     out_root = tmp_path / "capture"
     _minimal_production_manifest(manifest, include_default_custody=False)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "requires at least one retained production input artifact" in proc.stderr
@@ -336,17 +323,7 @@ def test_capture_production_evidence_full_capture_requires_explicit_output_root(
     manifest = tmp_path / "production-soak.json"
     _minimal_production_manifest(manifest)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            str(manifest),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _capture(manifest)
 
     assert proc.returncode == 64
     assert "production evidence output root is required" in proc.stderr
@@ -360,18 +337,7 @@ def test_capture_production_evidence_full_capture_requires_fingerprint_record_ou
     out_root = tmp_path / "capture"
     _minimal_production_manifest(manifest)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _capture(manifest, out_root)
 
     assert proc.returncode == 64
     assert "full production capture requires --fingerprint-record-output" in proc.stderr
@@ -385,18 +351,7 @@ def test_capture_production_evidence_preflight_requires_explicit_output_root(
     manifest = tmp_path / "production-soak.json"
     _minimal_production_manifest(manifest)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _capture("--preflight-only", manifest)
 
     assert proc.returncode == 64
     assert "production evidence output root is required" in proc.stderr
@@ -412,20 +367,12 @@ def test_capture_production_evidence_rejects_preflight_fingerprint_record_output
     fingerprint_record = tmp_path / "mnemosyne-production-bundle-fingerprint.json"
     _minimal_production_manifest(manifest)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            "--fingerprint-record-output",
-            str(fingerprint_record),
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-        check=False,
+    proc = _capture(
+        "--preflight-only",
+        "--fingerprint-record-output",
+        fingerprint_record,
+        manifest,
+        out_root,
     )
 
     assert proc.returncode == 64
@@ -443,19 +390,11 @@ def test_capture_production_evidence_rejects_bundle_local_fingerprint_record(
     out_root = tmp_path / "capture"
     _minimal_production_manifest(manifest)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--fingerprint-record-output",
-            str(out_root / "bundle-fingerprint.json"),
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-        check=False,
+    proc = _capture(
+        "--fingerprint-record-output",
+        out_root / "bundle-fingerprint.json",
+        manifest,
+        out_root,
     )
 
     assert proc.returncode == 65
@@ -472,19 +411,7 @@ def test_capture_production_evidence_rejects_relative_manifest_path(
     out_root = tmp_path / "capture"
     _minimal_production_manifest(manifest)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            manifest.name,
-            str(out_root),
-        ],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _capture("--preflight-only", manifest.name, out_root, cwd=tmp_path)
 
     assert proc.returncode == 65
     assert "production soak manifest path must be absolute" in proc.stderr
@@ -497,19 +424,7 @@ def test_capture_production_evidence_rejects_relative_output_root(
     manifest = tmp_path / "production-soak.json"
     _minimal_production_manifest(manifest)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            "capture",
-        ],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _capture("--preflight-only", manifest, "capture", cwd=tmp_path)
 
     assert proc.returncode == 65
     assert "production evidence output root must be absolute" in proc.stderr
@@ -521,19 +436,7 @@ def test_capture_production_evidence_rejects_malformed_manifest(tmp_path: Path) 
     out_root = tmp_path / "capture"
     manifest.write_text("{", encoding="utf-8", newline="\n")
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "ERROR: production soak manifest is not valid JSON" in proc.stderr
@@ -544,33 +447,16 @@ def test_capture_production_evidence_rejects_repo_local_output_root(
     tmp_path: Path,
 ) -> None:
     manifest = tmp_path / "production-soak.json"
-    out_root = REPO / ".tmp-production-evidence-repo-local"
     _minimal_production_manifest(manifest)
-    if out_root.exists():
-        shutil.rmtree(out_root)
-
-    try:
-        proc = subprocess.run(
-            [
-                "/bin/bash",
-                str(CAPTURE_SCRIPT),
-                "--preflight-only",
-                str(manifest),
-                str(out_root),
-            ],
-            cwd=REPO,
-            capture_output=True,
-            text=True,
-        )
+    with TemporaryDirectory(dir=REPO) as directory:
+        out_root = Path(directory) / "capture"
+        proc = _capture("--preflight-only", manifest, out_root)
 
         assert proc.returncode == 65
         assert (
             "refusing to write production evidence inside the repository" in proc.stderr
         )
         assert not out_root.exists()
-    finally:
-        if out_root.exists():
-            shutil.rmtree(out_root)
 
 
 def test_capture_production_evidence_rejects_symlinked_output_root(
@@ -586,18 +472,7 @@ def test_capture_production_evidence_rejects_symlinked_output_root(
         pytest.skip(f"symlink setup unavailable: {exc}")
     _minimal_production_manifest(manifest)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "production evidence output root cannot be a symlink" in proc.stderr
@@ -607,23 +482,11 @@ def test_capture_production_evidence_rejects_symlinked_output_root(
 def test_capture_production_evidence_rejects_repo_local_soak_manifest(
     tmp_path: Path,
 ) -> None:
-    manifest = REPO / ".tmp-production-soak-manifest.json"
     out_root = tmp_path / "capture"
-    _minimal_production_manifest(manifest)
-
-    try:
-        proc = subprocess.run(
-            [
-                "/bin/bash",
-                str(CAPTURE_SCRIPT),
-                "--preflight-only",
-                str(manifest),
-                str(out_root),
-            ],
-            cwd=REPO,
-            capture_output=True,
-            text=True,
-        )
+    with TemporaryDirectory(dir=REPO) as directory:
+        manifest = Path(directory) / "production-soak.json"
+        _minimal_production_manifest(manifest)
+        proc = _capture("--preflight-only", manifest, out_root)
 
         assert proc.returncode == 65
         assert (
@@ -631,9 +494,6 @@ def test_capture_production_evidence_rejects_repo_local_soak_manifest(
             in proc.stderr
         )
         assert not out_root.exists()
-    finally:
-        if manifest.exists():
-            manifest.unlink()
 
 
 def test_capture_production_evidence_preflight_rejects_unrendered_template(
@@ -647,18 +507,7 @@ def test_capture_production_evidence_preflight_rejects_unrendered_template(
         encoding="utf-8",
      newline="\n")
     out_root = tmp_path / "capture"
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "unresolved production placeholders" in proc.stderr
@@ -674,18 +523,7 @@ def test_capture_production_evidence_rejects_existing_output_root(
     (out_root / "stale.txt").write_text("stale previous evidence", encoding="utf-8", newline="\n")
     _minimal_production_manifest(manifest)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "output root must not already exist" in proc.stderr
@@ -704,18 +542,7 @@ def test_capture_production_evidence_preflight_rejects_secret_option_name(
 
     _minimal_production_manifest(manifest, mutate=add_secret_option)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "secret-bearing option --access-token" in proc.stderr
@@ -733,18 +560,7 @@ def test_capture_production_evidence_preflight_rejects_secret_option_equals_form
 
     _minimal_production_manifest(manifest, mutate=add_secret_option)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "secret-bearing option --api-token" in proc.stderr
@@ -762,18 +578,7 @@ def test_capture_production_evidence_preflight_rejects_dsn_secret_option(
 
     _minimal_production_manifest(manifest, mutate=add_secret_option)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "secret-bearing option --postgres-dsn" in proc.stderr
@@ -793,18 +598,7 @@ def test_capture_production_evidence_preflight_rejects_url_userinfo(
 
     _minimal_production_manifest(manifest, mutate=add_url_userinfo)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "url_userinfo" in proc.stderr
@@ -825,18 +619,7 @@ def test_capture_production_evidence_preflight_rejects_repo_local_artifact_path(
 
     _minimal_production_manifest(manifest, mutate=add_repo_local_artifact_path)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "points inside the repository" in proc.stderr
@@ -854,18 +637,7 @@ def test_capture_production_evidence_preflight_rejects_relative_artifact_path(
 
     _minimal_production_manifest(manifest, mutate=add_relative_artifact_path)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "contains relative production artifact path" in proc.stderr
@@ -886,24 +658,10 @@ def test_capture_production_evidence_preflight_records_input_artifacts(
 
     _minimal_production_manifest(manifest, mutate=add_external_artifact_path)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root, check=True)
 
     stdout = json.loads(proc.stdout)
-    redaction_scan = json.loads(
-        (out_root / "redaction-scan.json").read_text(encoding="utf-8")
-    )
+    redaction_scan = _read_artifact(out_root, "redaction-scan.json")
 
     input_artifacts = stdout["required_input_artifacts"]
     artifact_record = next(
@@ -937,9 +695,7 @@ def test_capture_production_evidence_preflight_records_input_artifacts(
     )
     assert artifact_record["files"][0]["sha256"].startswith("sha256:")
     assert artifact_record["files"][0]["size_bytes"] == artifact.stat().st_size
-    copied_manifest = json.loads(
-        (out_root / "operator-soak-manifest.json").read_text(encoding="utf-8")
-    )
+    copied_manifest = _read_artifact(out_root, "operator-soak-manifest.json")
     assert copied_manifest["checks"][0]["args"] == [
         "--cases",
         artifact_record["snapshot_path"],
@@ -985,18 +741,7 @@ def test_capture_production_evidence_preflight_rejects_symlinked_argument_artifa
 
     _minimal_production_manifest(manifest, mutate=add_external_artifact_path)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "symlinked input artifact path" in proc.stderr
@@ -1022,18 +767,7 @@ def test_capture_production_evidence_preflight_rejects_symlinked_manifest_artifa
 
     _minimal_production_manifest(manifest, mutate=add_manifest_input_artifact)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "symlinked input artifact path" in proc.stderr
@@ -1047,9 +781,7 @@ def test_capture_production_evidence_preflight_rejects_ops_report_package_output
     out_root = tmp_path / "capture"
 
     def add_ops_report_package_output(payload: dict[str, Any]) -> None:
-        check = next(
-            item for item in payload["checks"] if item["command"] == "ops-report"
-        )
+        check = _manifest_check(payload, "ops-report")
         check["args"] = [
             "--tenant",
             "tenant-prod",
@@ -1059,18 +791,7 @@ def test_capture_production_evidence_preflight_rejects_ops_report_package_output
 
     _minimal_production_manifest(manifest, mutate=add_ops_report_package_output)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "ops-report output option --dashboard-package-dir" in proc.stderr
@@ -1087,9 +808,7 @@ def test_capture_production_evidence_preflight_rejects_ops_report_html_output(
     dashboard_html = tmp_path / "production-inputs" / "ops-dashboard.html"
 
     def add_ops_report_html_output(payload: dict[str, Any]) -> None:
-        check = next(
-            item for item in payload["checks"] if item["command"] == "ops-report"
-        )
+        check = _manifest_check(payload, "ops-report")
         check["args"] = ["--tenant", "tenant-prod"]
         if option_style == "split":
             check["args"].extend(["--dashboard-html", str(dashboard_html)])
@@ -1098,18 +817,7 @@ def test_capture_production_evidence_preflight_rejects_ops_report_html_output(
 
     _minimal_production_manifest(manifest, mutate=add_ops_report_html_output)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "ops-report output option --dashboard-html" in proc.stderr
@@ -1130,27 +838,11 @@ def test_capture_production_evidence_preflight_records_manifest_input_artifacts(
 
     _minimal_production_manifest(manifest, mutate=add_manifest_input_artifact)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root, check=True)
 
     stdout = json.loads(proc.stdout)
-    copied_manifest = json.loads(
-        (out_root / "operator-soak-manifest.json").read_text(encoding="utf-8")
-    )
-    redaction_scan = json.loads(
-        (out_root / "redaction-scan.json").read_text(encoding="utf-8")
-    )
+    copied_manifest = _read_artifact(out_root, "operator-soak-manifest.json")
+    redaction_scan = _read_artifact(out_root, "redaction-scan.json")
     input_artifacts = stdout["required_input_artifacts"]
     input_artifact = next(
         item for item in input_artifacts if item["path"] == str(artifact)
@@ -1192,24 +884,10 @@ def test_capture_production_evidence_preflight_records_equals_form_input_artifac
 
     _minimal_production_manifest(manifest, mutate=add_external_artifact_path)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root, check=True)
 
     stdout = json.loads(proc.stdout)
-    copied_manifest = json.loads(
-        (out_root / "operator-soak-manifest.json").read_text(encoding="utf-8")
-    )
+    copied_manifest = _read_artifact(out_root, "operator-soak-manifest.json")
     input_artifact = next(
         item
         for item in stdout["required_input_artifacts"]
@@ -1248,36 +926,16 @@ def test_capture_production_evidence_preflight_snapshots_and_rewrites_tool_execu
 
     def add_tool_path(payload: dict[str, Any]) -> None:
         payload["checks"][0]["input_artifacts"] = [str(artifact)]
-        check = next(
-            item
-            for item in payload["checks"]
-            if item["command"] == "provenance-trust-check"
-        )
+        check = _manifest_check(payload, "provenance-trust-check")
         check["args"] = ["--c2pa-tool", str(tool)]
 
     _minimal_production_manifest(manifest, mutate=add_tool_path)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root, check=True)
 
     stdout = json.loads(proc.stdout)
-    copied_manifest = json.loads(
-        (out_root / "operator-soak-manifest.json").read_text(encoding="utf-8")
-    )
-    redaction_scan = json.loads(
-        (out_root / "redaction-scan.json").read_text(encoding="utf-8")
-    )
+    copied_manifest = _read_artifact(out_root, "operator-soak-manifest.json")
+    redaction_scan = _read_artifact(out_root, "redaction-scan.json")
 
     assert len(stdout["executable_tool_references"]) == 1
     reference = stdout["executable_tool_references"][0]
@@ -1303,11 +961,7 @@ def test_capture_production_evidence_preflight_snapshots_and_rewrites_tool_execu
         str(out_root / "operator-soak-manifest.json") in redaction_scan["scanned_files"]
     )
     assert str(manifest) not in redaction_scan["scanned_files"]
-    provenance_check = next(
-        item
-        for item in copied_manifest["checks"]
-        if item["command"] == "provenance-trust-check"
-    )
+    provenance_check = _manifest_check(copied_manifest, "provenance-trust-check")
     assert provenance_check["args"] == ["--c2pa-tool", str(retained_tool)]
     assert str(tool) not in redaction_scan["scanned_files"]
     assert str(retained_tool) not in redaction_scan["scanned_files"]
@@ -1331,29 +985,14 @@ def test_capture_production_evidence_records_provider_command_executable_digest(
      newline="\n")
 
     def add_provider_manifest(payload: dict[str, Any]) -> None:
-        check = next(
-            item for item in payload["checks"] if item["command"] == "provider-check"
-        )
+        check = _manifest_check(payload, "provider-check")
         check["args"] = ["--provider-manifest", str(provider_manifest)]
 
     _minimal_production_manifest(manifest, mutate=add_provider_manifest)
     env = os.environ.copy()
     env["MNEMOSYNE_TEST_PROVIDER_COMMAND"] = str(tool)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root, env=env, check=True)
 
     stdout = json.loads(proc.stdout)
 
@@ -1419,31 +1058,14 @@ def test_capture_production_evidence_env_file_supplies_provider_command(
     env_file.chmod(0o600)
 
     def add_provider_manifest(payload: dict[str, Any]) -> None:
-        check = next(
-            item for item in payload["checks"] if item["command"] == "provider-check"
-        )
+        check = _manifest_check(payload, "provider-check")
         check["args"] = ["--provider-manifest", str(provider_manifest)]
 
     _minimal_production_manifest(manifest, mutate=add_provider_manifest)
     env = os.environ.copy()
     env.pop("MNEMOSYNE_SESSION_SECRET_COMMAND", None)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--env-file",
-            str(env_file),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    proc = _capture("--env-file", env_file, "--preflight-only", manifest, out_root, env=env, check=True)
 
     stdout = json.loads(proc.stdout)
     reference = next(
@@ -1467,21 +1089,7 @@ def test_capture_production_evidence_env_file_rejects_unallowlisted_keys(
     env_file.chmod(0o600)
     _minimal_production_manifest(manifest)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--env-file",
-            str(env_file),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _capture("--env-file", env_file, "--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "unexpected dotenv key 'PYTHONPATH'" in proc.stderr
@@ -1490,13 +1098,7 @@ def test_capture_production_evidence_env_file_rejects_unallowlisted_keys(
 
 
 def test_capture_production_evidence_env_file_requires_path() -> None:
-    proc = subprocess.run(
-        ["/bin/bash", str(CAPTURE_SCRIPT), "--env-file"],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _capture("--env-file")
 
     assert proc.returncode == 64
     assert "--env-file requires an absolute external path" in proc.stderr
@@ -1521,39 +1123,20 @@ def test_capture_production_evidence_rewrites_env_c2pa_tool_to_retained_snapshot
      newline="\n")
 
     def add_suite_without_tool(payload: dict[str, Any]) -> None:
-        check = next(
-            item
-            for item in payload["checks"]
-            if item["command"] == "provenance-trust-check"
-        )
+        check = _manifest_check(payload, "provenance-trust-check")
         check["args"] = ["--suite", str(suite)]
 
     _minimal_production_manifest(manifest, mutate=add_suite_without_tool)
     env = os.environ.copy()
     env["MNEMOSYNE_C2PA_TOOL"] = str(tool)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root, env=env, check=True)
 
     stdout = json.loads(proc.stdout)
     reference = stdout["executable_tool_references"][0]
     retained_tool = Path(reference["snapshot_path"])
     tool_env = out_root / "tool-env.sh"
-    redaction_scan = json.loads(
-        (out_root / "redaction-scan.json").read_text(encoding="utf-8")
-    )
+    redaction_scan = _read_artifact(out_root, "redaction-scan.json")
 
     assert reference["option"] == "MNEMOSYNE_C2PA_TOOL"
     assert reference["path"] == str(tool)
@@ -1579,29 +1162,14 @@ def test_capture_production_evidence_rejects_relative_provider_command_executabl
      newline="\n")
 
     def add_provider_manifest(payload: dict[str, Any]) -> None:
-        check = next(
-            item for item in payload["checks"] if item["command"] == "provider-check"
-        )
+        check = _manifest_check(payload, "provider-check")
         check["args"] = ["--provider-manifest", str(provider_manifest)]
 
     _minimal_production_manifest(manifest, mutate=add_provider_manifest)
     env = os.environ.copy()
     env["MNEMOSYNE_TEST_PROVIDER_COMMAND"] = "session-secret-provider --json"
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _capture("--preflight-only", manifest, out_root, env=env)
 
     assert proc.returncode == 65
     assert "relative executable path for provider-manifest.command" in proc.stderr
@@ -1623,29 +1191,14 @@ def test_capture_production_evidence_rejects_provider_command_argument(
      newline="\n")
 
     def add_provider_manifest(payload: dict[str, Any]) -> None:
-        check = next(
-            item for item in payload["checks"] if item["command"] == "provider-check"
-        )
+        check = _manifest_check(payload, "provider-check")
         check["args"] = ["--provider-manifest", str(provider_manifest)]
 
     _minimal_production_manifest(manifest, mutate=add_provider_manifest)
     env = os.environ.copy()
     env["MNEMOSYNE_TEST_PROVIDER_COMMAND"] = f"{tool} -m unretained_provider"
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    proc = _capture("--preflight-only", manifest, out_root, env=env)
 
     assert proc.returncode == 65
     assert (
@@ -1668,29 +1221,14 @@ def _run_preflight_with_provider_manifest(
     provider_manifest.write_text(json.dumps(provider_payload), encoding="utf-8", newline="\n")
 
     def add_provider_manifest(payload: dict[str, Any]) -> None:
-        check = next(
-            item for item in payload["checks"] if item["command"] == "provider-check"
-        )
+        check = _manifest_check(payload, "provider-check")
         check["args"] = ["--provider-manifest", str(provider_manifest)]
 
     _minimal_production_manifest(manifest, mutate=add_provider_manifest)
     env = os.environ.copy()
     env["MNEMOSYNE_TEST_PROVIDER_COMMAND"] = str(tool)
 
-    return subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    return _capture("--preflight-only", manifest, out_root, env=env)
 
 
 def test_capture_production_evidence_preflight_rejects_provider_manifest_without_forbid_local(
@@ -1736,27 +1274,12 @@ def test_capture_production_evidence_preflight_rejects_relative_tool_executable(
     out_root = tmp_path / "capture"
 
     def add_relative_tool_path(payload: dict[str, Any]) -> None:
-        check = next(
-            item
-            for item in payload["checks"]
-            if item["command"] == "provenance-trust-check"
-        )
+        check = _manifest_check(payload, "provenance-trust-check")
         check["args"] = ["--c2pa-tool", "c2patool"]
 
     _minimal_production_manifest(manifest, mutate=add_relative_tool_path)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "relative executable path for --c2pa-tool" in proc.stderr
@@ -1779,27 +1302,12 @@ def test_capture_production_evidence_preflight_rejects_symlinked_tool_executable
         pytest.skip(f"symlink setup unavailable: {exc}")
 
     def add_symlinked_tool_path(payload: dict[str, Any]) -> None:
-        check = next(
-            item
-            for item in payload["checks"]
-            if item["command"] == "provenance-trust-check"
-        )
+        check = _manifest_check(payload, "provenance-trust-check")
         check["args"] = ["--c2pa-tool", str(link)]
 
     _minimal_production_manifest(manifest, mutate=add_symlinked_tool_path)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "points through a symlink or non-canonical path" in proc.stderr
@@ -1816,27 +1324,12 @@ def test_capture_production_evidence_preflight_rejects_non_executable_tool(
     tool.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8", newline="\n")
 
     def add_non_executable_tool_path(payload: dict[str, Any]) -> None:
-        check = next(
-            item
-            for item in payload["checks"]
-            if item["command"] == "provenance-trust-check"
-        )
+        check = _manifest_check(payload, "provenance-trust-check")
         check["args"] = [f"--c2pa-tool={tool}"]
 
     _minimal_production_manifest(manifest, mutate=add_non_executable_tool_path)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "executable path for --c2pa-tool is not executable" in proc.stderr
@@ -1851,27 +1344,12 @@ def test_capture_production_evidence_preflight_rejects_missing_tool_executable(
     tool = tmp_path / "bin" / "missing-c2patool"
 
     def add_missing_tool_path(payload: dict[str, Any]) -> None:
-        check = next(
-            item
-            for item in payload["checks"]
-            if item["command"] == "provenance-trust-check"
-        )
+        check = _manifest_check(payload, "provenance-trust-check")
         check["args"] = ["--c2pa-tool", str(tool)]
 
     _minimal_production_manifest(manifest, mutate=add_missing_tool_path)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "executable path for --c2pa-tool does not exist" in proc.stderr
@@ -1885,11 +1363,7 @@ def test_capture_production_evidence_preflight_rejects_repo_local_tool_executabl
     out_root = tmp_path / "capture"
 
     def add_repo_local_tool_path(payload: dict[str, Any]) -> None:
-        check = next(
-            item
-            for item in payload["checks"]
-            if item["command"] == "provenance-trust-check"
-        )
+        check = _manifest_check(payload, "provenance-trust-check")
         check["args"] = [
             "--c2pa-tool",
             str(REPO / "infra" / "c2pa" / "c2pa-verify-host.sh"),
@@ -1897,18 +1371,7 @@ def test_capture_production_evidence_preflight_rejects_repo_local_tool_executabl
 
     _minimal_production_manifest(manifest, mutate=add_repo_local_tool_path)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "executable path points inside the repository" in proc.stderr
@@ -1922,27 +1385,12 @@ def test_capture_production_evidence_preflight_rejects_url_tool_executable(
     out_root = tmp_path / "capture"
 
     def add_url_tool_path(payload: dict[str, Any]) -> None:
-        check = next(
-            item
-            for item in payload["checks"]
-            if item["command"] == "provenance-trust-check"
-        )
+        check = _manifest_check(payload, "provenance-trust-check")
         check["args"] = ["--c2pa-tool=https://tools.example.invalid/c2patool"]
 
     _minimal_production_manifest(manifest, mutate=add_url_tool_path)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "URL executable path for --c2pa-tool" in proc.stderr
@@ -1981,38 +1429,16 @@ def test_capture_production_evidence_preflight_snapshots_provenance_suite_assets
      newline="\n")
 
     def add_suite_path(payload: dict[str, Any]) -> None:
-        check = next(
-            item
-            for item in payload["checks"]
-            if item["command"] == "provenance-trust-check"
-        )
+        check = _manifest_check(payload, "provenance-trust-check")
         check["args"] = ["--suite", str(suite)]
 
     _minimal_production_manifest(manifest, mutate=add_suite_path)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root, check=True)
 
     stdout = json.loads(proc.stdout)
-    copied_manifest = json.loads(
-        (out_root / "operator-soak-manifest.json").read_text(encoding="utf-8")
-    )
-    provenance_check = next(
-        item
-        for item in copied_manifest["checks"]
-        if item["command"] == "provenance-trust-check"
-    )
+    copied_manifest = _read_artifact(out_root, "operator-soak-manifest.json")
+    provenance_check = _manifest_check(copied_manifest, "provenance-trust-check")
     suite_snapshot = Path(provenance_check["args"][1])
     rewritten_suite = json.loads(suite_snapshot.read_text(encoding="utf-8"))
     rewritten_asset_path = rewritten_suite["cases"][0]["asset_path"]
@@ -2101,27 +1527,12 @@ def test_capture_production_evidence_preflight_rejects_symlinked_provenance_suit
         pytest.skip(f"symlink setup unavailable: {exc}")
 
     def add_suite_path(payload: dict[str, Any]) -> None:
-        check = next(
-            item
-            for item in payload["checks"]
-            if item["command"] == "provenance-trust-check"
-        )
+        check = _manifest_check(payload, "provenance-trust-check")
         check["args"] = ["--suite", str(linked_suite)]
 
     _minimal_production_manifest(manifest, mutate=add_suite_path)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "symlinked input artifact path" in proc.stderr
@@ -2158,27 +1569,12 @@ def test_capture_production_evidence_preflight_rejects_symlinked_suite_asset(
      newline="\n")
 
     def add_suite_path(payload: dict[str, Any]) -> None:
-        check = next(
-            item
-            for item in payload["checks"]
-            if item["command"] == "provenance-trust-check"
-        )
+        check = _manifest_check(payload, "provenance-trust-check")
         check["args"] = ["--suite", str(suite)]
 
     _minimal_production_manifest(manifest, mutate=add_suite_path)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "symlinked input artifact path" in proc.stderr
@@ -2210,38 +1606,16 @@ def test_capture_production_evidence_preflight_rewrites_equals_form_suite_path(
      newline="\n")
 
     def add_equals_form_suite_path(payload: dict[str, Any]) -> None:
-        check = next(
-            item
-            for item in payload["checks"]
-            if item["command"] == "provenance-trust-check"
-        )
+        check = _manifest_check(payload, "provenance-trust-check")
         check["args"] = [f"--suite={suite}"]
 
     _minimal_production_manifest(manifest, mutate=add_equals_form_suite_path)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root, check=True)
 
     stdout = json.loads(proc.stdout)
-    copied_manifest = json.loads(
-        (out_root / "operator-soak-manifest.json").read_text(encoding="utf-8")
-    )
-    provenance_check = next(
-        item
-        for item in copied_manifest["checks"]
-        if item["command"] == "provenance-trust-check"
-    )
+    copied_manifest = _read_artifact(out_root, "operator-soak-manifest.json")
+    provenance_check = _manifest_check(copied_manifest, "provenance-trust-check")
     rewritten_arg = provenance_check["args"][0]
     suite_snapshot = Path(rewritten_arg.split("=", 1)[1])
     rewritten_suite = json.loads(suite_snapshot.read_text(encoding="utf-8"))
@@ -2285,27 +1659,12 @@ def test_capture_production_evidence_preflight_rejects_suite_json(
     out_root = tmp_path / "capture"
 
     def add_suite_json(payload: dict[str, Any]) -> None:
-        check = next(
-            item
-            for item in payload["checks"]
-            if item["command"] == "provenance-trust-check"
-        )
+        check = _manifest_check(payload, "provenance-trust-check")
         check["args"] = ["--suite-json", '{"cases": []}']
 
     _minimal_production_manifest(manifest, mutate=add_suite_json)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "uses --suite-json" in proc.stderr
@@ -2319,27 +1678,12 @@ def test_capture_production_evidence_preflight_rejects_bare_suite_json(
     out_root = tmp_path / "capture"
 
     def add_bare_suite_json(payload: dict[str, Any]) -> None:
-        check = next(
-            item
-            for item in payload["checks"]
-            if item["command"] == "provenance-trust-check"
-        )
+        check = _manifest_check(payload, "provenance-trust-check")
         check["args"] = ["--suite-json"]
 
     _minimal_production_manifest(manifest, mutate=add_bare_suite_json)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "option --suite-json requires a non-empty value" in proc.stderr
@@ -2358,27 +1702,12 @@ def test_capture_production_evidence_preflight_rejects_bare_suite_option(
     tool.chmod(0o755)
 
     def add_bare_suite(payload: dict[str, Any]) -> None:
-        check = next(
-            item
-            for item in payload["checks"]
-            if item["command"] == "provenance-trust-check"
-        )
+        check = _manifest_check(payload, "provenance-trust-check")
         check["args"] = ["--suite", "--c2pa-tool", str(tool)]
 
     _minimal_production_manifest(manifest, mutate=add_bare_suite)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "option --suite requires a non-empty value" in proc.stderr
@@ -2397,27 +1726,12 @@ def test_capture_production_evidence_preflight_rejects_relative_suite_path(
     tool.chmod(0o755)
 
     def add_relative_suite(payload: dict[str, Any]) -> None:
-        check = next(
-            item
-            for item in payload["checks"]
-            if item["command"] == "provenance-trust-check"
-        )
+        check = _manifest_check(payload, "provenance-trust-check")
         check["args"] = ["--suite", "suite", "--c2pa-tool", str(tool)]
 
     _minimal_production_manifest(manifest, mutate=add_relative_suite)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "contains relative provenance trust suite path suite" in proc.stderr
@@ -2431,27 +1745,12 @@ def test_capture_production_evidence_preflight_rejects_invalid_suite_path_bytes(
     out_root = tmp_path / "capture"
 
     def add_invalid_suite_path(payload: dict[str, Any]) -> None:
-        check = next(
-            item
-            for item in payload["checks"]
-            if item["command"] == "provenance-trust-check"
-        )
+        check = _manifest_check(payload, "provenance-trust-check")
         check["args"] = ["--suite", f"{tmp_path}\u0000suite.json"]
 
     _minimal_production_manifest(manifest, mutate=add_invalid_suite_path)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "contains invalid path" in proc.stderr
@@ -2466,27 +1765,12 @@ def test_capture_production_evidence_preflight_rejects_invalid_direct_tool_path_
     out_root = tmp_path / "capture"
 
     def add_invalid_tool_path(payload: dict[str, Any]) -> None:
-        check = next(
-            item
-            for item in payload["checks"]
-            if item["command"] == "provenance-trust-check"
-        )
+        check = _manifest_check(payload, "provenance-trust-check")
         check["args"] = ["--c2pa-tool", f"{tmp_path}\u0000c2patool"]
 
     _minimal_production_manifest(manifest, mutate=add_invalid_tool_path)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "contains invalid path" in proc.stderr
@@ -2515,27 +1799,12 @@ def test_capture_production_evidence_preflight_rejects_suite_repo_local_tool(
      newline="\n")
 
     def add_suite_path(payload: dict[str, Any]) -> None:
-        check = next(
-            item
-            for item in payload["checks"]
-            if item["command"] == "provenance-trust-check"
-        )
+        check = _manifest_check(payload, "provenance-trust-check")
         check["args"] = ["--suite", str(suite)]
 
     _minimal_production_manifest(manifest, mutate=add_suite_path)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "executable path points inside the repository" in proc.stderr
@@ -2570,27 +1839,12 @@ def test_capture_production_evidence_preflight_rejects_suite_repo_local_asset(
      newline="\n")
 
     def add_suite_path(payload: dict[str, Any]) -> None:
-        check = next(
-            item
-            for item in payload["checks"]
-            if item["command"] == "provenance-trust-check"
-        )
+        check = _manifest_check(payload, "provenance-trust-check")
         check["args"] = ["--suite", str(suite)]
 
     _minimal_production_manifest(manifest, mutate=add_suite_path)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "suite cases[0].asset_path points inside the repository" in proc.stderr
@@ -2618,27 +1872,12 @@ def test_capture_production_evidence_preflight_rejects_invalid_suite_tool_path_b
      newline="\n")
 
     def add_suite_path(payload: dict[str, Any]) -> None:
-        check = next(
-            item
-            for item in payload["checks"]
-            if item["command"] == "provenance-trust-check"
-        )
+        check = _manifest_check(payload, "provenance-trust-check")
         check["args"] = ["--suite", str(suite)]
 
     _minimal_production_manifest(manifest, mutate=add_suite_path)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "contains invalid path" in proc.stderr
@@ -2671,27 +1910,12 @@ def test_capture_production_evidence_preflight_rejects_invalid_suite_asset_path_
      newline="\n")
 
     def add_suite_path(payload: dict[str, Any]) -> None:
-        check = next(
-            item
-            for item in payload["checks"]
-            if item["command"] == "provenance-trust-check"
-        )
+        check = _manifest_check(payload, "provenance-trust-check")
         check["args"] = ["--suite", str(suite)]
 
     _minimal_production_manifest(manifest, mutate=add_suite_path)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "contains invalid path" in proc.stderr
@@ -2717,27 +1941,12 @@ def test_capture_production_evidence_preflight_rejects_suite_in_global_args(
      newline="\n")
 
     def add_suite_global_args(payload: dict[str, Any]) -> None:
-        check = next(
-            item
-            for item in payload["checks"]
-            if item["command"] == "provenance-trust-check"
-        )
+        check = _manifest_check(payload, "provenance-trust-check")
         check["global_args"] = ["--suite", str(suite)]
 
     _minimal_production_manifest(manifest, mutate=add_suite_global_args)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "global_args contains provenance-trust-check command options" in proc.stderr
@@ -2761,28 +1970,13 @@ def test_capture_production_evidence_preflight_rejects_c2pa_tool_in_global_args(
      newline="\n")
 
     def add_global_tool(payload: dict[str, Any]) -> None:
-        check = next(
-            item
-            for item in payload["checks"]
-            if item["command"] == "provenance-trust-check"
-        )
+        check = _manifest_check(payload, "provenance-trust-check")
         check["args"] = ["--suite", str(suite)]
         check["global_args"] = ["--c2pa-tool", str(tool)]
 
     _minimal_production_manifest(manifest, mutate=add_global_tool)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "global_args contains provenance-trust-check command options" in proc.stderr
@@ -2801,18 +1995,7 @@ def test_capture_production_evidence_preflight_rejects_missing_input_artifact(
 
     _minimal_production_manifest(manifest, mutate=add_missing_artifact_path)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "required production input artifact does not exist" in proc.stderr
@@ -2827,33 +2010,14 @@ def test_capture_production_evidence_preflight_rejects_secret_input_artifact(
     out_root = tmp_path / "capture"
     artifact = tmp_path / "production-inputs" / "cases.json"
     artifact.parent.mkdir()
-    artifact.write_text(
-        (
-            '{"token": "'
-            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
-            "eyJzdWIiOiJvcGVyYXRvciIsImlhdCI6MTcwMDAwMDAwMH0."
-            'MDEyMzQ1Njc4OWFiY2RlZg"}'
-        ),
-        encoding="utf-8",
-     newline="\n")
+    artifact.write_text(json.dumps({"token": DUMMY_JWT}), encoding="utf-8")
 
     def add_secret_artifact_path(payload: dict[str, Any]) -> None:
         payload["checks"][0]["args"] = ["--cases", str(artifact)]
 
     _minimal_production_manifest(manifest, mutate=add_secret_artifact_path)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "production input artifacts" in proc.stderr
@@ -2875,18 +2039,7 @@ def test_capture_production_evidence_preflight_rejects_unscanned_input_artifact(
 
     _minimal_production_manifest(manifest, mutate=add_binary_artifact_path)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "production input artifacts include unscanned files" in proc.stderr
@@ -2907,18 +2060,7 @@ def test_capture_production_evidence_preflight_rejects_empty_input_directory(
 
     _minimal_production_manifest(manifest, mutate=add_empty_artifact_dir)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "production input artifacts include unscanned files" in proc.stderr
@@ -2940,18 +2082,7 @@ def test_capture_production_evidence_preflight_rejects_symlinked_input_artifact(
 
     _minimal_production_manifest(manifest, mutate=add_symlinked_artifact_dir)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "production input artifacts include unscanned files" in proc.stderr
@@ -2970,18 +2101,7 @@ def test_capture_production_evidence_preflight_rejects_duplicate_commands(
 
     _minimal_production_manifest(manifest, mutate=duplicate_command)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "duplicate production release commands" in proc.stderr
@@ -3010,85 +2130,13 @@ def test_capture_production_evidence_uses_staged_input_snapshot_after_source_mut
         payload["checks"][0]["args"] = ["--cases", str(manifest_artifact)]
 
     _minimal_production_manifest(manifest, mutate=add_external_artifact_path)
-    fake_python.write_text(
-        f"""#!/usr/bin/env bash
-set -euo pipefail
-REAL_PYTHON={json.dumps(sys.executable)}
-if [ "${{1:-}}" = "-" ]; then
-  exec "$REAL_PYTHON" "$@"
-fi
-if [ "${{1:-}}" = "-m" ] && [ "${{2:-}}" = "mnemosyne.cli" ]; then
-  shift 2
-  while [ "$#" -gt 0 ]; do
-    case "$1" in
-      --store)
-        shift 2
-        ;;
-      deployment-soak)
-        shift
-        evidence_dir=""
-        soak_manifest=""
-        while [ "$#" -gt 0 ]; do
-          case "$1" in
-            --soak-manifest)
-              soak_manifest="$2"
-              shift 2
-              ;;
-            --evidence-dir)
-              evidence_dir="$2"
-              shift 2
-              ;;
-            *)
-              shift
-              ;;
-          esac
-        done
-        mkdir -p "$evidence_dir"
-        artifact_path="$("$REAL_PYTHON" - "$soak_manifest" <<'PY'
-import json
-import sys
-from pathlib import Path
-manifest = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-args = manifest["checks"][0]["args"]
-print(args[args.index("--cases") + 1])
-PY
-)"
-        printf '%s\n' '{{"value": "mutated"}}' > "$SOURCE_ARTIFACT"
-        cp "$artifact_path" "$evidence_dir/used-input.json"
-        cat > "$evidence_dir/manifest.json" <<'JSON'
-{{"ok": true, "validation_scope": {{"production_validated": true, "target_environment": "production", "operator_asserted": true}}, "checks": []}}
-JSON
-        printf '%s\\n' '{{"ok": true}}'
-        exit 0
-        ;;
-      release-audit)
-        printf '%s\\n' '{{"ok": true, "fingerprint": "fake-fingerprint", "findings": []}}'
-        exit 0
-        ;;
-      *)
-        shift
-        ;;
-    esac
-  done
-fi
-exec "$REAL_PYTHON" "$@"
-""",
-        encoding="utf-8",
-     newline="\n")
-    fake_python.chmod(0o755)
+    install_soak_stub(fake_python, "mutate")
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--fingerprint-record-output",
-            str(fingerprint_record),
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
+    proc = _capture(
+        "--fingerprint-record-output",
+        fingerprint_record,
+        manifest,
+        out_root,
         env={
             **os.environ,
             "MNEMOSYNE_PYTHON": str(fake_python),
@@ -3097,10 +2145,8 @@ exec "$REAL_PYTHON" "$@"
         check=True,
     )
 
-    copied_manifest = json.loads(
-        (out_root / "operator-soak-manifest.json").read_text(encoding="utf-8")
-    )
-    preflight = json.loads((out_root / "preflight.json").read_text(encoding="utf-8"))
+    copied_manifest = _read_artifact(out_root, "operator-soak-manifest.json")
+    preflight = _read_artifact(out_root, "preflight.json")
     used_input = (out_root / "evidence" / "used-input.json").read_text(encoding="utf-8")
     snapshot_path = copied_manifest["checks"][0]["args"][1]
     input_artifact = next(
@@ -3134,18 +2180,7 @@ def test_capture_production_evidence_preflight_rejects_unknown_commands(
 
     _minimal_production_manifest(manifest, mutate=add_unknown_command)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "unknown production release commands" in proc.stderr
@@ -3160,29 +2195,11 @@ def test_capture_production_evidence_preflight_rejects_jwt_in_manifest_args(
     out_root = tmp_path / "capture"
 
     def add_jwt_argument(payload: dict[str, Any]) -> None:
-        payload["checks"][0]["args"] = [
-            "--operator-evidence-token",
-            (
-                "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
-                "eyJzdWIiOiJvcGVyYXRvciIsImlhdCI6MTcwMDAwMDAwMH0."
-                "MDEyMzQ1Njc4OWFiY2RlZg"
-            ),
-        ]
+        payload["checks"][0]["args"] = ["--operator-evidence-token", DUMMY_JWT]
 
     _minimal_production_manifest(manifest, mutate=add_jwt_argument)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "high-confidence secret material" in proc.stderr
@@ -3204,18 +2221,7 @@ def test_capture_production_evidence_preflight_rejects_private_key_in_manifest_a
 
     _minimal_production_manifest(manifest, mutate=add_private_key_argument)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--preflight-only",
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
-    )
+    proc = _capture("--preflight-only", manifest, out_root)
 
     assert proc.returncode == 65
     assert "high-confidence secret material" in proc.stderr
@@ -3231,94 +2237,17 @@ def test_capture_production_evidence_fails_if_generated_bundle_contains_secret(
     fingerprint_record = tmp_path / "mnemosyne-production-bundle-fingerprint.json"
     fake_python = tmp_path / "fake-python"
     _minimal_production_manifest(manifest)
-    fake_python.write_text(
-        f"""#!/usr/bin/env bash
-set -euo pipefail
-REAL_PYTHON={json.dumps(sys.executable)}
-if [ "${{1:-}}" = "-" ]; then
-  exec "$REAL_PYTHON" "$@"
-fi
-if [ "${{1:-}}" = "-m" ] && [ "${{2:-}}" = "mnemosyne.cli" ]; then
-  shift 2
-  mode=""
-  while [ "$#" -gt 0 ]; do
-    case "$1" in
-      --store)
-        shift 2
-        ;;
-      deployment-soak)
-        mode="soak"
-        shift
-        break
-        ;;
-      release-audit)
-        mode="audit"
-        shift
-        break
-        ;;
-      *)
-        shift
-        ;;
-    esac
-  done
-  if [ "$mode" = "soak" ]; then
-    evidence_dir=""
-    soak_manifest=""
-    while [ "$#" -gt 0 ]; do
-      case "$1" in
-        --soak-manifest)
-          soak_manifest="$2"
-          shift 2
-          ;;
-        --evidence-dir)
-          evidence_dir="$2"
-          shift 2
-          ;;
-        *)
-          shift
-          ;;
-      esac
-    done
-    mkdir -p "$evidence_dir"
-    printf '%s\n' "$soak_manifest" > "$evidence_dir/soak-manifest-path.txt"
-    cat > "$evidence_dir/manifest.json" <<'JSON'
-{{"ok": true, "validation_scope": {{"production_validated": true, "target_environment": "production", "operator_asserted": true}}, "checks": []}}
-JSON
-    cat > "$evidence_dir/leaked-token.json" <<'JSON'
-{{"token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJvcGVyYXRvciIsImlhdCI6MTcwMDAwMDAwMH0.MDEyMzQ1Njc4OWFiY2RlZg"}}
-JSON
-    printf '%s\\n' '{{"ok": true}}'
-    exit 0
-  fi
-  if [ "$mode" = "audit" ]; then
-    printf '%s\\n' '{{"ok": true, "fingerprint": "fake-fingerprint", "findings": []}}'
-    exit 0
-  fi
-fi
-exec "$REAL_PYTHON" "$@"
-""",
-        encoding="utf-8",
-     newline="\n")
-    fake_python.chmod(0o755)
+    install_soak_stub(fake_python, "token")
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--fingerprint-record-output",
-            str(fingerprint_record),
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
+    proc = _capture(
+        "--fingerprint-record-output",
+        fingerprint_record,
+        manifest,
+        out_root,
         env={**os.environ, "MNEMOSYNE_PYTHON": str(fake_python)},
     )
 
-    redaction_scan = json.loads(
-        (out_root / "redaction-scan.json").read_text(encoding="utf-8")
-    )
+    redaction_scan = _read_artifact(out_root, "redaction-scan.json")
     assert proc.returncode == 65
     assert (
         "high-confidence secret material found in the production evidence bundle"
@@ -3339,88 +2268,17 @@ def test_capture_production_evidence_scans_nested_redaction_scan_artifact(
     fingerprint_record = tmp_path / "mnemosyne-production-bundle-fingerprint.json"
     fake_python = tmp_path / "fake-python"
     _minimal_production_manifest(manifest)
-    fake_python.write_text(
-        f"""#!/usr/bin/env bash
-set -euo pipefail
-REAL_PYTHON={json.dumps(sys.executable)}
-if [ "${{1:-}}" = "-" ]; then
-  exec "$REAL_PYTHON" "$@"
-fi
-if [ "${{1:-}}" = "-m" ] && [ "${{2:-}}" = "mnemosyne.cli" ]; then
-  shift 2
-  mode=""
-  while [ "$#" -gt 0 ]; do
-    case "$1" in
-      --store)
-        shift 2
-        ;;
-      deployment-soak)
-        mode="soak"
-        shift
-        break
-        ;;
-      release-audit)
-        mode="audit"
-        shift
-        break
-        ;;
-      *)
-        shift
-        ;;
-    esac
-  done
-  if [ "$mode" = "soak" ]; then
-    evidence_dir=""
-    while [ "$#" -gt 0 ]; do
-      case "$1" in
-        --evidence-dir)
-          evidence_dir="$2"
-          shift 2
-          ;;
-        *)
-          shift
-          ;;
-      esac
-    done
-    mkdir -p "$evidence_dir"
-    cat > "$evidence_dir/manifest.json" <<'JSON'
-{{"ok": true, "validation_scope": {{"production_validated": true, "target_environment": "production", "operator_asserted": true}}, "checks": []}}
-JSON
-    cat > "$evidence_dir/redaction-scan.json" <<'JSON'
-{{"token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJvcGVyYXRvciIsImlhdCI6MTcwMDAwMDAwMH0.MDEyMzQ1Njc4OWFiY2RlZg"}}
-JSON
-    printf '%s\\n' '{{"ok": true}}'
-    exit 0
-  fi
-  if [ "$mode" = "audit" ]; then
-    printf '%s\\n' '{{"ok": true, "fingerprint": "fake-fingerprint", "findings": []}}'
-    exit 0
-  fi
-fi
-exec "$REAL_PYTHON" "$@"
-""",
-        encoding="utf-8",
-     newline="\n")
-    fake_python.chmod(0o755)
+    install_soak_stub(fake_python, "nested-token")
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--fingerprint-record-output",
-            str(fingerprint_record),
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
+    proc = _capture(
+        "--fingerprint-record-output",
+        fingerprint_record,
+        manifest,
+        out_root,
         env={**os.environ, "MNEMOSYNE_PYTHON": str(fake_python)},
     )
 
-    redaction_scan = json.loads(
-        (out_root / "redaction-scan.json").read_text(encoding="utf-8")
-    )
+    redaction_scan = _read_artifact(out_root, "redaction-scan.json")
     assert proc.returncode == 65
     assert (
         "high-confidence secret material found in the production evidence bundle"
@@ -3451,92 +2309,17 @@ def test_capture_production_evidence_fails_if_generated_bundle_contains_symlink(
     except OSError as exc:
         pytest.skip(f"symlink setup unavailable: {exc}")
     _minimal_production_manifest(manifest)
-    fake_python.write_text(
-        f"""#!/usr/bin/env bash
-set -euo pipefail
-REAL_PYTHON={json.dumps(sys.executable)}
-if [ "${{1:-}}" = "-" ]; then
-  exec "$REAL_PYTHON" "$@"
-fi
-if [ "${{1:-}}" = "-m" ] && [ "${{2:-}}" = "mnemosyne.cli" ]; then
-  shift 2
-  mode=""
-  while [ "$#" -gt 0 ]; do
-    case "$1" in
-      --store)
-        shift 2
-        ;;
-      deployment-soak)
-        mode="soak"
-        shift
-        break
-        ;;
-      release-audit)
-        mode="audit"
-        shift
-        break
-        ;;
-      *)
-        shift
-        ;;
-    esac
-  done
-  if [ "$mode" = "soak" ]; then
-    evidence_dir=""
-    soak_manifest=""
-    while [ "$#" -gt 0 ]; do
-      case "$1" in
-        --soak-manifest)
-          soak_manifest="$2"
-          shift 2
-          ;;
-        --evidence-dir)
-          evidence_dir="$2"
-          shift 2
-          ;;
-        *)
-          shift
-          ;;
-      esac
-    done
-    mkdir -p "$evidence_dir"
-    printf '%s\n' "$soak_manifest" > "$evidence_dir/soak-manifest-path.txt"
-    cat > "$evidence_dir/manifest.json" <<'JSON'
-{{"ok": true, "validation_scope": {{"production_validated": true, "target_environment": "production", "operator_asserted": true}}, "checks": []}}
-JSON
-    ln -s {json.dumps(str(outside))} "$evidence_dir/escaped-generated-artifact.txt"
-    printf '%s\\n' '{{"ok": true}}'
-    exit 0
-  fi
-  if [ "$mode" = "audit" ]; then
-    printf '%s\\n' '{{"ok": true, "fingerprint": "fake-fingerprint", "findings": []}}'
-    exit 0
-  fi
-fi
-exec "$REAL_PYTHON" "$@"
-""",
-        encoding="utf-8",
-     newline="\n")
-    fake_python.chmod(0o755)
+    install_soak_stub(fake_python, "symlink", target=outside)
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--fingerprint-record-output",
-            str(fingerprint_record),
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
+    proc = _capture(
+        "--fingerprint-record-output",
+        fingerprint_record,
+        manifest,
+        out_root,
         env={**os.environ, "MNEMOSYNE_PYTHON": str(fake_python)},
     )
 
-    redaction_scan = json.loads(
-        (out_root / "redaction-scan.json").read_text(encoding="utf-8")
-    )
+    redaction_scan = _read_artifact(out_root, "redaction-scan.json")
     assert proc.returncode == 65
     assert "production evidence bundle contains unscanned files" in proc.stderr
     assert "escaped-generated-artifact.txt" in proc.stderr
@@ -3561,92 +2344,17 @@ def test_capture_production_evidence_fails_if_generated_bundle_contains_unscanne
     fingerprint_record = tmp_path / "mnemosyne-production-bundle-fingerprint.json"
     fake_python = tmp_path / "fake-python"
     _minimal_production_manifest(manifest)
-    fake_python.write_text(
-        f"""#!/usr/bin/env bash
-set -euo pipefail
-REAL_PYTHON={json.dumps(sys.executable)}
-if [ "${{1:-}}" = "-" ]; then
-  exec "$REAL_PYTHON" "$@"
-fi
-if [ "${{1:-}}" = "-m" ] && [ "${{2:-}}" = "mnemosyne.cli" ]; then
-  shift 2
-  mode=""
-  while [ "$#" -gt 0 ]; do
-    case "$1" in
-      --store)
-        shift 2
-        ;;
-      deployment-soak)
-        mode="soak"
-        shift
-        break
-        ;;
-      release-audit)
-        mode="audit"
-        shift
-        break
-        ;;
-      *)
-        shift
-        ;;
-    esac
-  done
-  if [ "$mode" = "soak" ]; then
-    evidence_dir=""
-    soak_manifest=""
-    while [ "$#" -gt 0 ]; do
-      case "$1" in
-        --soak-manifest)
-          soak_manifest="$2"
-          shift 2
-          ;;
-        --evidence-dir)
-          evidence_dir="$2"
-          shift 2
-          ;;
-        *)
-          shift
-          ;;
-      esac
-    done
-    mkdir -p "$evidence_dir"
-    printf '%s\n' "$soak_manifest" > "$evidence_dir/soak-manifest-path.txt"
-    cat > "$evidence_dir/manifest.json" <<'JSON'
-{{"ok": true, "validation_scope": {{"production_validated": true, "target_environment": "production", "operator_asserted": true}}, "checks": []}}
-JSON
-    printf '\\xff\\xfe\\xfd' > "$evidence_dir/unscanned.bin"
-    printf '%s\\n' '{{"ok": true}}'
-    exit 0
-  fi
-  if [ "$mode" = "audit" ]; then
-    printf '%s\\n' '{{"ok": true, "fingerprint": "fake-fingerprint", "findings": []}}'
-    exit 0
-  fi
-fi
-exec "$REAL_PYTHON" "$@"
-""",
-        encoding="utf-8",
-     newline="\n")
-    fake_python.chmod(0o755)
+    install_soak_stub(fake_python, "binary")
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--fingerprint-record-output",
-            str(fingerprint_record),
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
+    proc = _capture(
+        "--fingerprint-record-output",
+        fingerprint_record,
+        manifest,
+        out_root,
         env={**os.environ, "MNEMOSYNE_PYTHON": str(fake_python)},
     )
 
-    redaction_scan = json.loads(
-        (out_root / "redaction-scan.json").read_text(encoding="utf-8")
-    )
+    redaction_scan = _read_artifact(out_root, "redaction-scan.json")
     assert proc.returncode == 65
     assert "production evidence bundle contains unscanned files" in proc.stderr
     assert "unscanned.bin" in proc.stderr
@@ -3665,136 +2373,21 @@ def test_capture_production_evidence_writes_bundle_manifest(
     fingerprint_record = tmp_path / "mnemosyne-production-bundle-fingerprint.json"
     fake_python = tmp_path / "fake-python"
     _minimal_production_manifest(manifest)
-    fake_python.write_text(
-        f"""#!/usr/bin/env bash
-set -euo pipefail
-REAL_PYTHON={json.dumps(sys.executable)}
-if [ "${{1:-}}" = "-" ]; then
-  exec "$REAL_PYTHON" "$@"
-fi
-if [ "${{1:-}}" = "-m" ] && [ "${{2:-}}" = "mnemosyne.cli" ]; then
-  shift 2
-  mode=""
-  while [ "$#" -gt 0 ]; do
-    case "$1" in
-      --store)
-        shift 2
-        ;;
-      deployment-soak)
-        mode="soak"
-        shift
-        break
-        ;;
-      release-audit)
-        mode="audit"
-        shift
-        break
-        ;;
-      *)
-        shift
-        ;;
-    esac
-  done
-  if [ "$mode" = "soak" ]; then
-    evidence_dir=""
-    soak_manifest=""
-    while [ "$#" -gt 0 ]; do
-      case "$1" in
-        --soak-manifest)
-          soak_manifest="$2"
-          shift 2
-          ;;
-        --evidence-dir)
-          evidence_dir="$2"
-          shift 2
-          ;;
-        *)
-          shift
-        ;;
-    esac
-  done
-  EVIDENCE_DIR="$evidence_dir" SOAK_MANIFEST="$soak_manifest" REPO_DIR={json.dumps(str(REPO))} "$REAL_PYTHON" - <<'PY'
-import importlib.util
-import json
-import os
-import shutil
-from hashlib import sha256
-from pathlib import Path
+    install_soak_stub(fake_python, "release")
 
-repo_dir = Path(os.environ["REPO_DIR"])
-spec = importlib.util.spec_from_file_location(
-    "mnemosyne_test_cli_runtime_tools",
-    repo_dir / "tests" / "test_cli_runtime_tools.py",
-)
-helpers = importlib.util.module_from_spec(spec)
-assert spec.loader is not None
-spec.loader.exec_module(helpers)
-
-evidence_dir = Path(os.environ["EVIDENCE_DIR"])
-soak_manifest = Path(os.environ["SOAK_MANIFEST"])
-fixture_root = evidence_dir.parent / "release-fixture"
-if fixture_root.exists():
-    shutil.rmtree(fixture_root)
-_report_path, manifest_path = helpers.write_release_report(fixture_root)
-if evidence_dir.exists():
-    shutil.rmtree(evidence_dir)
-shutil.copytree(manifest_path.parent, evidence_dir)
-
-report_path = evidence_dir / "deployment-soak-report.json"
-report = json.loads(report_path.read_text(encoding="utf-8"))
-report["manifest"] = {{
-    **report.get("manifest", {{}}),
-    "path": str(soak_manifest),
-    "check_count": len(helpers.PRODUCTION_RELEASE_REQUIRED_COMMANDS),
-}}
-report_path.write_text(json.dumps(report, indent=2, sort_keys=True), encoding="utf-8")
-
-evidence_manifest_path = evidence_dir / "manifest.json"
-evidence_manifest = json.loads(evidence_manifest_path.read_text(encoding="utf-8"))
-evidence_manifest["source_manifest"] = str(soak_manifest)
-evidence_manifest["files"]["report_sha256"] = (
-    "sha256:" + sha256(report_path.read_bytes()).hexdigest()
-)
-evidence_manifest_path.write_text(
-    json.dumps(evidence_manifest, indent=2, sort_keys=True),
-    encoding="utf-8",
-)
-print(json.dumps(report))
-PY
-  exit 0
-  fi
-  if [ "$mode" = "audit" ]; then
-    exec "$REAL_PYTHON" -m mnemosyne.cli release-audit "$@"
-  fi
-fi
-exec "$REAL_PYTHON" "$@"
-""",
-        encoding="utf-8",
-     newline="\n")
-    fake_python.chmod(0o755)
-
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--fingerprint-record-output",
-            str(fingerprint_record),
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
+    proc = _capture(
+        "--fingerprint-record-output",
+        fingerprint_record,
+        manifest,
+        out_root,
         check=True,
         env={**os.environ, "MNEMOSYNE_PYTHON": str(fake_python)},
     )
 
     stdout = json.loads(proc.stdout)
-    summary = json.loads((out_root / "summary.json").read_text(encoding="utf-8"))
-    preflight = json.loads((out_root / "preflight.json").read_text(encoding="utf-8"))
-    bundle_manifest = json.loads(
-        (out_root / "bundle-manifest.json").read_text(encoding="utf-8")
-    )
+    summary = _read_artifact(out_root, "summary.json")
+    preflight = _read_artifact(out_root, "preflight.json")
+    bundle_manifest = _read_artifact(out_root, "bundle-manifest.json")
     bundle_paths = {item["path"] for item in bundle_manifest["files"]}
 
     assert stdout == summary
@@ -3881,9 +2474,7 @@ exec "$REAL_PYTHON" "$@"
     assert all(
         item["sha256"].startswith("sha256:") for item in bundle_manifest["files"]
     )
-    deployment_soak = json.loads(
-        (out_root / "deployment-soak.stdout.json").read_text(encoding="utf-8")
-    )
+    deployment_soak = _read_artifact(out_root, "deployment-soak.stdout.json")
     evidence_manifest = json.loads(
         (out_root / "evidence" / "manifest.json").read_text(encoding="utf-8")
     )
@@ -3957,92 +2548,18 @@ def test_capture_production_evidence_binary_provenance_asset_is_binary_custody(
 
     _minimal_production_manifest(manifest)
 
-    fake_python.write_text(
-        f"""#!/usr/bin/env bash
-set -euo pipefail
-REAL_PYTHON={json.dumps(sys.executable)}
-if [ "${{1:-}}" = "-" ]; then
-  exec "$REAL_PYTHON" "$@"
-fi
-if [ "${{1:-}}" = "-m" ] && [ "${{2:-}}" = "mnemosyne.cli" ]; then
-  shift 2
-  mode=""
-  while [ "$#" -gt 0 ]; do
-    case "$1" in
-      --store)
-        shift 2
-        ;;
-      deployment-soak)
-        mode="soak"
-        shift
-        break
-        ;;
-      release-audit)
-        mode="audit"
-        shift
-        break
-        ;;
-      *)
-        shift
-        ;;
-    esac
-  done
-  if [ "$mode" = "soak" ]; then
-    evidence_dir=""
-    soak_manifest=""
-    while [ "$#" -gt 0 ]; do
-      case "$1" in
-        --soak-manifest)
-          soak_manifest="$2"
-          shift 2
-          ;;
-        --evidence-dir)
-          evidence_dir="$2"
-          shift 2
-          ;;
-        *)
-          shift
-          ;;
-      esac
-    done
-    mkdir -p "$evidence_dir"
-    printf '%s\\n' "$soak_manifest" > "$evidence_dir/soak-manifest-path.txt"
-    cat > "$evidence_dir/manifest.json" <<'JSON'
-{{"ok": true, "validation_scope": {{"production_validated": true, "target_environment": "production", "operator_asserted": true}}, "checks": []}}
-JSON
-    printf '%s\\n' '{{"ok": true}}'
-    exit 0
-  fi
-  if [ "$mode" = "audit" ]; then
-    printf '%s\\n' '{{"ok": true, "fingerprint": "fake-fingerprint", "findings": []}}'
-    exit 0
-  fi
-fi
-exec "$REAL_PYTHON" "$@"
-""",
-        encoding="utf-8",
-     newline="\n")
-    fake_python.chmod(0o755)
+    install_soak_stub(fake_python, "clean")
 
-    proc = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--fingerprint-record-output",
-            str(fingerprint_record),
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
+    proc = _capture(
+        "--fingerprint-record-output",
+        fingerprint_record,
+        manifest,
+        out_root,
         env={**os.environ, "MNEMOSYNE_PYTHON": str(fake_python)},
     )
 
     assert proc.returncode == 0, proc.stderr
-    redaction_scan = json.loads(
-        (out_root / "redaction-scan.json").read_text(encoding="utf-8")
-    )
+    redaction_scan = _read_artifact(out_root, "redaction-scan.json")
     assert redaction_scan["ok"] is True
     assert redaction_scan["skipped_files"] == []
     assert redaction_scan["findings"] == []
@@ -4079,7 +2596,7 @@ exec "$REAL_PYTHON" "$@"
     assert all(path.resolve() not in binary_custody_files for path in text_snapshots)
 
     # Capture and the offline verifier compute the SAME binary-custody set.
-    preflight = json.loads((out_root / "preflight.json").read_text(encoding="utf-8"))
+    preflight = _read_artifact(out_root, "preflight.json")
     expected = _production_evidence_binary_custody_paths(preflight, bundle_dir=out_root)
     recorded = {
         Path(item).resolve().relative_to(out_root.resolve()).as_posix()
@@ -4138,116 +2655,6 @@ def test_production_evidence_binary_custody_paths_only_exempts_binary_input_arti
     assert "input-artifacts/nested/deep/notes.txt" not in custody
 
 
-def _release_capture_fake_python() -> str:
-    # A stand-in `python` that stubs the production deployment-soak and release-audit
-    # subcommands (writing a valid release-report fixture) while delegating every other
-    # invocation -- including the real preflight and final redaction scans -- to the real
-    # interpreter, so a full capture + offline verify can run without production creds.
-    return f"""#!/usr/bin/env bash
-set -euo pipefail
-REAL_PYTHON={json.dumps(sys.executable)}
-if [ "${{1:-}}" = "-" ]; then
-  exec "$REAL_PYTHON" "$@"
-fi
-if [ "${{1:-}}" = "-m" ] && [ "${{2:-}}" = "mnemosyne.cli" ]; then
-  shift 2
-  mode=""
-  while [ "$#" -gt 0 ]; do
-    case "$1" in
-      --store)
-        shift 2
-        ;;
-      deployment-soak)
-        mode="soak"
-        shift
-        break
-        ;;
-      release-audit)
-        mode="audit"
-        shift
-        break
-        ;;
-      *)
-        shift
-        ;;
-    esac
-  done
-  if [ "$mode" = "soak" ]; then
-    evidence_dir=""
-    soak_manifest=""
-    while [ "$#" -gt 0 ]; do
-      case "$1" in
-        --soak-manifest)
-          soak_manifest="$2"
-          shift 2
-          ;;
-        --evidence-dir)
-          evidence_dir="$2"
-          shift 2
-          ;;
-        *)
-          shift
-        ;;
-    esac
-  done
-  EVIDENCE_DIR="$evidence_dir" SOAK_MANIFEST="$soak_manifest" REPO_DIR={json.dumps(str(REPO))} "$REAL_PYTHON" - <<'PY'
-import importlib.util
-import json
-import os
-import shutil
-from hashlib import sha256
-from pathlib import Path
-
-repo_dir = Path(os.environ["REPO_DIR"])
-spec = importlib.util.spec_from_file_location(
-    "mnemosyne_test_cli_runtime_tools",
-    repo_dir / "tests" / "test_cli_runtime_tools.py",
-)
-helpers = importlib.util.module_from_spec(spec)
-assert spec.loader is not None
-spec.loader.exec_module(helpers)
-
-evidence_dir = Path(os.environ["EVIDENCE_DIR"])
-soak_manifest = Path(os.environ["SOAK_MANIFEST"])
-fixture_root = evidence_dir.parent / "release-fixture"
-if fixture_root.exists():
-    shutil.rmtree(fixture_root)
-_report_path, manifest_path = helpers.write_release_report(fixture_root)
-if evidence_dir.exists():
-    shutil.rmtree(evidence_dir)
-shutil.copytree(manifest_path.parent, evidence_dir)
-
-report_path = evidence_dir / "deployment-soak-report.json"
-report = json.loads(report_path.read_text(encoding="utf-8"))
-report["manifest"] = {{
-    **report.get("manifest", {{}}),
-    "path": str(soak_manifest),
-    "check_count": len(helpers.PRODUCTION_RELEASE_REQUIRED_COMMANDS),
-}}
-report_path.write_text(json.dumps(report, indent=2, sort_keys=True), encoding="utf-8")
-
-evidence_manifest_path = evidence_dir / "manifest.json"
-evidence_manifest = json.loads(evidence_manifest_path.read_text(encoding="utf-8"))
-evidence_manifest["source_manifest"] = str(soak_manifest)
-evidence_manifest["files"]["report_sha256"] = (
-    "sha256:" + sha256(report_path.read_bytes()).hexdigest()
-)
-evidence_manifest_path.write_text(
-    json.dumps(evidence_manifest, indent=2, sort_keys=True),
-    encoding="utf-8",
-)
-print(json.dumps(report))
-PY
-  exit 0
-  fi
-  if [ "$mode" = "audit" ]; then
-    exec "$REAL_PYTHON" -m mnemosyne.cli release-audit "$@"
-  fi
-fi
-exec "$REAL_PYTHON" "$@"
-"""
-
-
 def test_cli_production_evidence_verify_accepts_binary_provenance_asset(
     tmp_path: Path,
 ) -> None:
@@ -4273,28 +2680,18 @@ def test_cli_production_evidence_verify_accepts_binary_provenance_asset(
         binary_asset.read_text(encoding="utf-8")
 
     _minimal_production_manifest(manifest)
-    fake_python.write_text(_release_capture_fake_python(), encoding="utf-8", newline="\n")
-    fake_python.chmod(0o755)
+    install_soak_stub(fake_python, "release")
 
-    capture = subprocess.run(
-        [
-            "/bin/bash",
-            str(CAPTURE_SCRIPT),
-            "--fingerprint-record-output",
-            str(fingerprint_record),
-            str(manifest),
-            str(out_root),
-        ],
-        cwd=REPO,
-        capture_output=True,
-        text=True,
+    capture = _capture(
+        "--fingerprint-record-output",
+        fingerprint_record,
+        manifest,
+        out_root,
         env={**os.environ, "MNEMOSYNE_PYTHON": str(fake_python)},
     )
     assert capture.returncode == 0, capture.stderr
 
-    redaction_scan = json.loads(
-        (out_root / "redaction-scan.json").read_text(encoding="utf-8")
-    )
+    redaction_scan = _read_artifact(out_root, "redaction-scan.json")
     assert redaction_scan["ok"] is True
     retained_binary = [
         path

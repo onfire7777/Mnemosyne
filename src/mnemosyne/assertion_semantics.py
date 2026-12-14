@@ -74,6 +74,12 @@ def predicate_group_spellings(predicate: str, spellings: Iterable[str]) -> list[
             if item == predicate or assertion_predicate_key(item)[0] == group]
 
 
+def indexed_predicate_spellings(predicate: str, variants: Iterable[str]) -> list[str]:
+    """Probe normalized spellings and aliases directly. Only unusual spellings need a scan."""
+    group = assertion_predicate_key(predicate)[0]
+    return predicate_group_spellings(predicate, (group, *_PREDICATE_ALIASES, *_SENTIMENT, *variants))
+
+
 def sentiment_degree(predicate: str) -> int | None:
     """Signed strength of a sentiment predicate (love 2 ... hate -2), ignoring negation; None otherwise."""
     key = _NEGATION.sub("", re.sub(r"\s+", "_", predicate.strip().casefold()))

@@ -25,6 +25,8 @@ import argparse
 import json
 import random
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -180,18 +182,19 @@ class OracleReader:
         return {"claims": claims, "unresolved": not claims}
 
 
-def _store(ctx: Any, tenant: str, cases: list[dict[str, Any]], pool: list[str], size: int) -> Any:
+@contextmanager
+def _store(ctx: Any, tenant: str, cases: list[dict[str, Any]], pool: list[str], size: int) -> Iterator[tuple[Any, str]]:
     from eval.run_quality_gate import _ingest_turn
 
-    engine = ctx.make_engine(tenant, OperatingPolicy())
-    turns = [turn for case in cases for turn in case["turns"]]
-    filler = pool[:max(0, size - len(turns))]
-    start = datetime.fromisoformat("2026-01-01T09:00:00+00:00")
-    for index, text in enumerate(filler):
-        _ingest_turn(engine, tenant, USER, "user", text, start + timedelta(hours=index), f"filler-{index}")
-    for index, turn in enumerate(turns):
-        _ingest_turn(engine, tenant, USER, "user", turn["text"], datetime.fromisoformat(turn["at"]), f"turn-{index}")
-    return engine
+    with ctx.case(tenant, OperatingPolicy()) as (engine, tenant):
+        turns = [turn for case in cases for turn in case["turns"]]
+        filler = pool[:max(0, size - len(turns))]
+        start = datetime.fromisoformat("2026-01-01T09:00:00+00:00")
+        for index, text in enumerate(filler):
+            _ingest_turn(engine, tenant, USER, "user", text, start + timedelta(hours=index), f"filler-{index}")
+        for index, turn in enumerate(turns):
+            _ingest_turn(engine, tenant, USER, "user", turn["text"], datetime.fromisoformat(turn["at"]), f"turn-{index}")
+        yield engine, tenant
 
 
 def _share(found: list[str], text: str) -> float | None:
@@ -246,16 +249,16 @@ def run(seed: int, ctx: Any) -> dict[str, Any]:
         row: dict[str, Any] = {"id": case["id"], "family": case["family"], "reflect": {}}
         for size in REFLECT_SIZES[:-1]:
             tenant = f"asg_{seed}_{size}_{case['id']}"
-            engine = _store(ctx, tenant, [case], pool, size)
-            if size == DIGEST_STORE_SIZE:
-                row["digest"] = _score_digest(case, engine, tenant)
-            row["reflect"][str(size)] = _score_reflect(case, engine, tenant)
+            with _store(ctx, tenant, [case], pool, size) as (engine, tenant):
+                if size == DIGEST_STORE_SIZE:
+                    row["digest"] = _score_digest(case, engine, tenant)
+                row["reflect"][str(size)] = _score_reflect(case, engine, tenant)
         rows.append(row)
     # The largest store is shared by every case to bound runtime.
     tenant = f"asg_{seed}_{REFLECT_SIZES[-1]}_shared"
-    shared = _store(ctx, tenant, cases, pool, REFLECT_SIZES[-1])
-    for case, row in zip(cases, rows, strict=True):
-        row["reflect"][str(REFLECT_SIZES[-1])] = _score_reflect(case, shared, tenant)
+    with _store(ctx, tenant, cases, pool, REFLECT_SIZES[-1]) as (engine, tenant):
+        for case, row in zip(cases, rows, strict=True):
+            row["reflect"][str(REFLECT_SIZES[-1])] = _score_reflect(case, engine, tenant)
 
     families: dict[str, Any] = {}
     for family in sorted({row["family"] for row in rows}):

@@ -1,25 +1,19 @@
 import pytest
 
 from mnemosyne.engine import LocalMemoryEngine
-from mnemosyne.models import Evidence
 from mnemosyne.experience.runtime import LearningRuntime
 from mnemosyne.experience.guards import LearningGuardError
 from mnemosyne.experience.signals import tool_signals, user_signals
 from mnemosyne.experience.stats import Posterior, contingency_lower_bound
 from mnemosyne.experience.traces import trace
+from tests.records import seed_evidence
 
 
 def engine_with_fact(path=None):
     engine = LocalMemoryEngine(store_path=path)
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id="t",
-            user_id="u",
-            actor="user",
-            source_type="note",
-            content="The Zephyr launch code is cobalt.",
-            access_policy={"tenant": "t"},
-        )
+    cid = seed_evidence(
+        engine, "t", "u", "The Zephyr launch code is cobalt.",
+        source_type="note", access_policy={"tenant": "t"},
     )
     return engine, cid
 
@@ -193,15 +187,9 @@ def test_engine_erasure_cascades_learning_in_native_transaction(tmp_path, backen
         from mnemosyne.sqlite_engine import SqliteEngine
 
         engine = SqliteEngine(tmp_path / "sqlite")
-        cid = engine.append_evidence(
-            Evidence(
-                tenant_id="t",
-                user_id="u",
-                actor="user",
-                source_type="note",
-                content="The Zephyr launch code is cobalt.",
-                access_policy={"tenant": "t"},
-            )
+        cid = seed_evidence(
+            engine, "t", "u", "The Zephyr launch code is cobalt.",
+            source_type="note", access_policy={"tenant": "t"},
         )
     else:
         engine, cid = engine_with_fact(tmp_path / "local.json")

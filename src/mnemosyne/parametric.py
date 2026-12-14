@@ -16,6 +16,7 @@ from mnemosyne.command_line import split_command
 from mnemosyne.gate import GATING_CASE_ORIGINS, GateResult, RegressionCase
 from mnemosyne.ids import new_id
 from mnemosyne.learning import Lesson, Procedure
+from mnemosyne.models import record_dict
 from mnemosyne.security import INSTRUCTION_SINKS
 
 
@@ -59,9 +60,7 @@ class ParametricPromotionDecision:
     gate_report: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        data = asdict(self)
-        data["artifact"] = self.artifact.to_dict()
-        return data
+        return record_dict(self, artifact=self.artifact.to_dict())
 
 
 def protected_suite_report(cases: Sequence[RegressionCase]) -> dict[str, Any]:

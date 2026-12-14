@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from eval import run_quality_gate as gate
 from mnemosyne.policy import OperatingPolicy
 from tests.test_quality_gate_provenance import source_repo, synthetic_gate  # noqa: F401
@@ -33,6 +35,23 @@ def test_every_backend_gets_the_same_explicit_policy():
                 getattr(engine, "close", lambda: None)()
 
 
+def test_each_qa_case_releases_its_engine_even_on_bad_input(monkeypatch):
+    with gate.QualityGateEngineContext("sqlite", None, 42) as ctx:
+        closed = []
+        close = ctx.sqlite_engine_cls.close
+
+        def record_close(engine):
+            close(engine)
+            closed.append(engine)
+
+        monkeypatch.setattr(ctx.sqlite_engine_cls, "close", record_close)
+        gate._evaluate_qa_item(SESSION_ITEM, ctx)
+        assert len(closed) == 1
+        with pytest.raises(ValueError, match="zip"):
+            gate._evaluate_qa_item({**SESSION_ITEM, "haystack_dates": []}, ctx)
+        assert len(closed) == 2
+
+
 def test_default_policy_lane_ingests_rounds_and_reports_delivery():
     with gate.QualityGateEngineContext("local", None, 42) as ctx:
         wide = gate._evaluate_qa_item(SESSION_ITEM, ctx)
@@ -55,6 +74,10 @@ def test_dev_run_never_parses_held_out_and_reports_both_lanes(source_repo, synth
     output, markdown = tmp_path / "dev.json", tmp_path / "dev.md"
     assert synthetic_gate.main(["--split", "dev", "--report", str(output), "--summary-md", str(markdown)]) == 0
     report = json.loads(output.read_text())
+    # The synthetic fixture omits the safety and integrity runs. None may pass.
+    verdicts = {v["check"]: v["passed"] for v in report["verdicts"]}
+    for check in ("cognitive_integrity", "poison_block_rate", "benign_false_positive_rate"):
+        assert verdicts[check] is False
     assert report["default_policy"]["policy"] == {
         "top_k": OperatingPolicy().top_k, "token_budget": OperatingPolicy().token_budget}
     assert report["default_policy"]["ingest"] == "round"
@@ -86,7 +109,6 @@ def _row(**changes):
 
 
 def test_lane_verdicts_catch_ranking_delivery_and_abstention_regressions():
-    import pytest
 
     def lanes(rows):
         return {name: gate._lane_block(OperatingPolicy(), "round", rows) for name in ("wide_policy", "default_policy")}

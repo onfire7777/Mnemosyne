@@ -12,8 +12,8 @@ from mnemosyne.credentials import (
     compute_domain_credentials,
 )
 from mnemosyne.engine import LocalMemoryEngine
-from mnemosyne.models import Evidence
 from mnemosyne.standing import EVIDENCE_DOMINANCE_GAP, SELF_GENERATED_CEILING, standing
+from tests.records import seed_evidence
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -90,26 +90,19 @@ def test_local_retrieval_consumes_earned_autonomy_metadata_without_authority_pro
     birth = birth_groundedness_for_domain("ops", credentials)
     engine = LocalMemoryEngine()
     tenant = "earned-autonomy-retrieval"
-    engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id="test",
-            actor="system",
-            source_type="workspace-reflection",
-            source_identity="test:earned-autonomy",
-            content="Earned autonomy hypothesis for ops incident triage.",
-            metadata={
-                "reality_class": "self_generated",
-                "confidence": 1.0,
-                "earned_autonomy": {
-                    "domain": "ops",
-                    "credential_fn_version": CREDENTIAL_FN_VERSION,
-                    "birth_groundedness": birth,
-                },
+    seed_evidence(
+        engine, tenant, "test", "Earned autonomy hypothesis for ops incident triage.",
+        actor="system", source_type="workspace-reflection", source_identity="test:earned-autonomy",
+        metadata={
+            "reality_class": "self_generated",
+            "confidence": 1.0,
+            "earned_autonomy": {
+                "domain": "ops",
+                "credential_fn_version": CREDENTIAL_FN_VERSION,
+                "birth_groundedness": birth,
             },
-            trust_tier=5,
-            access_policy={"tenant": tenant},
-        )
+        },
+        trust_tier=5, access_policy={"tenant": tenant},
     )
 
     result = engine.retrieve("Earned autonomy hypothesis ops incident triage", tenant, filt={"max_trust_tier": 5})

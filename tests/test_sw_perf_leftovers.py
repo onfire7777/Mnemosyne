@@ -44,7 +44,8 @@ def test_deferred_receipt_does_not_wait_on_a_foreign_write_lock(tmp_path):
     engine.close()
 
 
-def test_deferred_receipt_is_not_written_after_its_source_was_forgotten(tmp_path, monkeypatch):
+@pytest.mark.parametrize("withdraw", ["forget", "retire_evidence"])
+def test_deferred_receipt_requires_a_live_source_at_commit(tmp_path, monkeypatch, withdraw):
     engine = _sqlite_fact(tmp_path)
     runtime = LearningRuntime(engine)
     queued = []
@@ -54,7 +55,7 @@ def test_deferred_receipt_is_not_written_after_its_source_was_forgotten(tmp_path
                                      task_type="lookup", defer_writes=True)
     (tenant, operation, mutation), = queued
     cid = next(hit["id"] for hit in served["hits"])
-    engine.forget("t", cid)
+    getattr(engine, withdraw)("t", cid)
     runtime.writer.apply(tenant, operation, mutation)  # the background writer runs late
     assert served["receipt_id"] not in runtime.writer.read("t")["receipts"]
     engine.close()
@@ -193,7 +194,7 @@ def test_local_lexical_search_owns_its_bm25_stats_and_forget_purges_them(monkeyp
     assert calls == ["tomatoes garden"]
     monkeypatch.undo()
     engine.forget("t", cids[0])
-    assert not any("plot 0" in key for key in engine._bm25_stats_cache)
+    assert not any("plot 0" in key for key in engine._bm25_stats_cache.counts)
 
 
 @pytest.mark.parametrize("backend", ["local", "sqlite"])

@@ -45,6 +45,7 @@ from mnemosyne.runtime_state import RuntimeState
 from mnemosyne.sqlite_engine import SqliteEngine
 from mnemosyne.storage import LocalObjectStore
 from mnemosyne.text import hashing_embedding
+from tests.records import sample_hit, seed_assertion, seed_evidence, seed_relation, trace_sql
 
 
 def _live_dsn() -> str | None:
@@ -211,18 +212,10 @@ class _ForgedGraphRetriever:
         filt: dict[str, object] | None = None,
     ) -> list[Hit]:
         return [
-            Hit(
-                id="forged-graph-evidence",
-                kind="evidence",
-                tenant_id=tenant_id,
-                branch=branch,
-                text="forged graph evidence claims custody without backing evidence",
-                score=1.0,
-                channel="forged_graph",
-                provenance=[],
-                trust_tier=0,
-                sensitivity=0,
-                metadata={"reality_class": "grounded", "source_evidence_cids": []},
+            sample_hit(
+                "forged-graph-evidence", "forged graph evidence claims custody without backing evidence", 1.0,
+                tenant_id=tenant_id, branch=branch, channel="forged_graph", provenance=[], trust_tier=0,
+                sensitivity=0, metadata={"reality_class": "grounded", "source_evidence_cids": []},
             )
         ][:k]
 
@@ -253,12 +246,7 @@ def engine_capabilities(engine: Any) -> frozenset[str]:
     if isinstance(engine, PostgresEngine):
         return frozenset({"sql_fts", "graph_ppr_cache_table", "rls", "live_db"})
     if isinstance(engine, SqliteEngine):
-        # sqlite_file = one-file-per-tenant store lane (direct-insert seed path);
-        # fts5 = lexical prefilter surface. Deliberately WITHOUT
-        # graph_ppr_cache_table / live_db so the Postgres-materialization and
-        # live-DB gated tests skip (SqliteEngine's cached-PPR lives in its own
-        # projection-registry suite, not the Postgres cache-table contract).
-        return frozenset({"sqlite_file", "fts5"})
+        return frozenset({"sqlite_file", "fts5", "graph_ppr_cache_table"})
     return frozenset({"in_memory"})
 
 
@@ -320,18 +308,11 @@ def _prospective_context(
 
 
 def _prospective_evidence(engine: Any, tenant: str, user: str, agent: str) -> str:
-    return engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="assistant",
-            source_type="episode",
-            source_identity="conversation:shared-prospective-memory-contract",
-            content="Remind me to submit the report.",
-            trust_tier=2,
-            capability_tags=["prospective-memory"],
-            access_policy={"tenant": tenant},
-        )
+    return seed_evidence(
+        engine, tenant, user, "Remind me to submit the report.",
+        actor="assistant", source_type="episode",
+        source_identity="conversation:shared-prospective-memory-contract", trust_tier=2,
+        capability_tags=["prospective-memory"], access_policy={"tenant": tenant},
     )
 
 
@@ -367,6 +348,59 @@ def _prospective_intention(
 
 def _prospective_audit_log(engine: Any, tenant: str) -> list[dict[str, Any]]:
     return engine.export_tenant(tenant)["audit_log"]
+
+
+def test_shared_reminders_apply_indirect_redaction_and_recheck_the_reader(engine_bundle):
+    from mnemosyne.retrieval import prospective_memory_hits
+
+    engine, tenant, user = engine_bundle
+    now = _PROSPECTIVE_EVALUATED_AT
+    secret = seed_evidence(
+        engine, tenant, user, "Submit the report.", trust_tier=2, sensitivity=1, capability_tags=["private-input"],
+        access_policy={"tenant": tenant, "min_role_for_raw": "operator", "redact_fields": ["message"]},
+    )
+    source = seed_evidence(engine, tenant, user, "An earlier request", metadata={"source_evidence_cids": [secret]})
+    engine.schedule_intention(_prospective_intention(
+        intention_id="derived", tenant=tenant, user=user, agent="reader", evidence_id=source,
+        trigger_type="exact_time", trigger_expression={"at": now.isoformat()}, due_at=now,
+    ))
+
+    def read(role):
+        owner = {"user_id": user, "agent_id": "reader"}
+        [hit] = prospective_memory_hits(engine, "report", 4, {
+            "tenant_id": tenant, "role": role, "prospective_owner": owner, **owner,
+        }, as_of=now)
+        return hit
+
+    assert "Submit the report" in read("operator").text
+    limited = read("agent")
+    assert "Submit the report" not in limited.text and "[REDACTED:message]" in limited.text
+    assert (limited.trust_tier, limited.sensitivity) == (2, 1)
+    assert "private-input" in limited.metadata["capability_tags"]
+    assert "Submit the report" in read("operator").text
+
+
+def test_shared_reminder_delivery_batches_sources_and_preserves_deadlines(engine_bundle):
+    from mnemosyne.retrieval import prospective_memory_hits
+
+    engine, tenant, user = engine_bundle
+    now = _PROSPECTIVE_EVALUATED_AT + timedelta(microseconds=1)
+    sources = [_append_evidence(engine, tenant, user, f"Reporter {i}") for i in range(4)]
+    for i in range(14):
+        due = now + timedelta(microseconds=i - 10)
+        engine.schedule_intention(_prospective_intention(
+            intention_id=f"reminder-{i}", tenant=tenant, user=user, agent="reader", evidence_id=sources[i % 4],
+            trigger_type="exact_time", trigger_expression={"at": due.isoformat()}, due_at=due,
+        ))
+    owner = {"user_id": user, "agent_id": "reader"}
+    scope = {"tenant_id": tenant, "role": "agent", "prospective_owner": owner, **owner}
+    with trace_sql(engine, tenant) as queries:
+        hits = prospective_memory_hits(engine, "report", 20, scope, as_of=now)
+    assert [h.id for h in hits] == [f"reminder-{i}" for i in range(11)]
+    assert [h.provenance for h in hits] == [[sources[i % 4]] for i in range(11)]
+    if not isinstance(engine, LocalMemoryEngine):
+        reads = [q for q in queries if "from evidence" in " ".join(q.lower().split())]
+        assert 1 <= len(reads) <= 2
 
 
 def test_shared_prospective_update_replay_and_recurrence(
@@ -1078,16 +1112,9 @@ def test_shared_prospective_evaluation_requires_explicit_operating_point(
 
 def test_shared_engine_contract_retrieves_and_exports_evidence(engine_bundle: tuple[Any, str, str]) -> None:
     engine, tenant, user = engine_bundle
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="chat",
-            content="Shared engine contract stores the orchid retrieval fact.",
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    cid = seed_evidence(
+        engine, tenant, user, "Shared engine contract stores the orchid retrieval fact.",
+        trust_tier=0, access_policy={"tenant": tenant},
     )
 
     recalled = engine.get_evidence(tenant, cid)
@@ -1106,16 +1133,9 @@ def test_shared_engine_contract_working_memory_is_scoped_detached_and_non_durabl
     engine, tenant, user = engine_bundle
     created_at = datetime(2026, 7, 18, 12, 0, tzinfo=UTC)
     expires_at = created_at + timedelta(minutes=10)
-    source_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            session_id="shared-session",
-            actor="user",
-            source_type="shared-contract",
-            content="Working-memory provenance source.",
-            access_policy={"tenant": tenant},
-        )
+    source_cid = seed_evidence(
+        engine, tenant, user, "Working-memory provenance source.",
+        session_id="shared-session", source_type="shared-contract", access_policy={"tenant": tenant},
     )
     item = WorkingMemoryItem(
         item_id="shared-working-item",
@@ -1170,16 +1190,10 @@ def test_shared_engine_contract_working_expiry_is_subject_scoped(
     expires_at = created_at + timedelta(minutes=10)
 
     def add_item(item_id: str, scoped_user: str, agent: str, task: str, branch: str) -> None:
-        source_cid = engine.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id=scoped_user,
-                session_id="shared-subject-session",
-                actor="user",
-                source_type="shared-contract",
-                content=f"Provenance for {item_id}.",
-                access_policy={"tenant": tenant},
-            )
+        source_cid = seed_evidence(
+            engine, tenant, scoped_user, f"Provenance for {item_id}.",
+            session_id="shared-subject-session", source_type="shared-contract",
+            access_policy={"tenant": tenant},
         )
         engine.put_working(
             WorkingMemoryItem(
@@ -1236,25 +1250,10 @@ def test_shared_engine_contract_working_hit_cannot_collide_with_or_mark_durable_
 ) -> None:
     engine, tenant, user = engine_bundle
     cid = _append_evidence(engine, tenant, user, "Durable collision sentinel.")
-    durable = Hit(
-        id=cid,
-        kind="evidence",
-        tenant_id=tenant,
-        branch="main",
-        text="Durable collision sentinel.",
-        score=1.0,
-        channel="lexical",
-    )
-    working = Hit(
-        id=cid,
-        kind="working",
-        tenant_id=tenant,
-        branch="main",
-        text="Transient collision sentinel.",
-        score=1.0,
-        channel="working_memory",
-        provenance=[cid],
-        metadata={"memory_type": "working"},
+    durable = sample_hit(cid, "Durable collision sentinel.", 1.0, tenant_id=tenant)
+    working = sample_hit(
+        cid, "Transient collision sentinel.", 1.0, kind="working", tenant_id=tenant,
+        channel="working_memory", provenance=[cid], metadata={"memory_type": "working"},
     )
 
     fused = engine._rrf([[durable], [working]], k=10)
@@ -1267,6 +1266,21 @@ def test_shared_engine_contract_working_hit_cannot_collide_with_or_mark_durable_
     assert after.metadata == before.metadata
 
 
+def test_access_batches_count_repeated_assertions_once_per_hit_and_sources_once_per_batch(engine_bundle):
+    engine, tenant, user = engine_bundle
+    cid = _append_evidence(engine, tenant, user, "Archive visits")
+    aid = seed_assertion(engine, tenant, "archive", "tracks", "visits", user_id=user,
+                         source_evidence_cids=[cid], trust_tier=0, status="active")
+    hit = sample_hit(aid, "Archive visits", 1., tenant_id=tenant, kind="assertion")
+    # A merged async batch can contain the same assertion twice, without inline provenance.
+    assert engine._record_retrieval_access([hit, hit]) == {"assertions": 2, "evidence": 1}
+    assert _exported_assertion(engine, tenant, aid)["access_count"] == 2
+    assert engine.get_evidence(tenant, cid).metadata["lifecycle"]["access_count"] == 1
+    engine.forget(tenant, cid)
+    stale = sample_hit(cid, "Archive visits", 1., tenant_id=tenant)
+    assert engine._record_retrieval_access([stale]) == {"assertions": 0, "evidence": 0}
+
+
 def test_shared_engine_read_without_access_telemetry_is_store_immutable_cached_and_uncached(
     engine_bundle: tuple[Any, str, str],
     monkeypatch: pytest.MonkeyPatch,
@@ -1275,15 +1289,9 @@ def test_shared_engine_read_without_access_telemetry_is_store_immutable_cached_a
     from mnemosyne import pipeline
 
     engine, tenant, user = engine_bundle
-    engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="chat",
-            content="Read-only answer contract remembers the amber lighthouse.",
-            access_policy={"tenant": tenant},
-        )
+    seed_evidence(
+        engine, tenant, user, "Read-only answer contract remembers the amber lighthouse.",
+        access_policy={"tenant": tenant},
     )
     monkeypatch.setenv("MNEMOSYNE_RETRIEVAL_RESULT_CACHE_SIZE", "8")
     with pipeline._RESULT_CACHE_LOCK:
@@ -1359,83 +1367,46 @@ def test_shared_engine_contract_filtered_export_discloses_omissions_and_masks_ra
     engine_bundle: tuple[Any, str, str],
 ) -> None:
     engine, tenant, user = engine_bundle
-    secret_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="shared-filtered-export",
-            content=json.dumps({"case": "shared-filtered-export", "profile": {"ssn": "123-45-6789"}}),
-            sensitivity=2,
-            access_policy={
-                "tenant": tenant,
-                "redact_fields": ["profile.ssn"],
-                "min_role_for_raw": "operator",
-            },
-        )
+    secret_cid = seed_evidence(
+        engine, tenant, user,
+        json.dumps({"case": "shared-filtered-export", "profile": {"ssn": "123-45-6789"}}),
+        source_type="shared-filtered-export", sensitivity=2,
+        access_policy={
+            "tenant": tenant,
+            "redact_fields": ["profile.ssn"],
+            "min_role_for_raw": "operator",
+        },
     )
-    denied_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="shared-filtered-export",
-            content="denied source evidence should not leak",
-            sensitivity=3,
-            access_policy={"tenant": tenant},
-        )
+    denied_cid = seed_evidence(
+        engine, tenant, user, "denied source evidence should not leak",
+        source_type="shared-filtered-export", sensitivity=3, access_policy={"tenant": tenant},
     )
-    assertion_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            subject="shared filtered assertion",
-            predicate="stores",
-            object="MRN-ASSERTION-SECRET",
-            source_evidence_cids=[secret_cid],
-            status="active",
-            sensitivity=2,
-            access_policy={
-                "tenant": tenant,
-                "redact_fields": ["object"],
-                "min_role_for_raw": "operator",
-            },
-        )
+    assertion_id = seed_assertion(
+        engine, tenant, "shared filtered assertion", "stores", "MRN-ASSERTION-SECRET",
+        source_evidence_cids=[secret_cid], status="active", sensitivity=2,
+        access_policy={
+            "tenant": tenant,
+            "redact_fields": ["object"],
+            "min_role_for_raw": "operator",
+        },
     )
-    denied_assertion_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            subject="denied filtered assertion",
-            predicate="stores",
-            object="DENIED-ASSERTION-SECRET",
-            source_evidence_cids=[denied_cid],
-            status="active",
-            sensitivity=3,
-            access_policy={"tenant": tenant},
-        )
+    denied_assertion_id = seed_assertion(
+        engine, tenant, "denied filtered assertion", "stores", "DENIED-ASSERTION-SECRET",
+        source_evidence_cids=[denied_cid], status="active", sensitivity=3,
+        access_policy={"tenant": tenant},
     )
-    engine.add_relation(
-        Relation(
-            tenant_id=tenant,
-            source="shared filtered relation",
-            predicate="points_to",
-            target="RELATION-TARGET-SECRET",
-            source_evidence_cids=[secret_cid],
-            access_policy={
-                "tenant": tenant,
-                "redact_fields": ["target"],
-                "min_role_for_raw": "operator",
-            },
-        )
+    seed_relation(
+        engine, tenant, "shared filtered relation", "points_to", "RELATION-TARGET-SECRET",
+        source_evidence_cids=[secret_cid],
+        access_policy={
+            "tenant": tenant,
+            "redact_fields": ["target"],
+            "min_role_for_raw": "operator",
+        },
     )
-    engine.add_relation(
-        Relation(
-            tenant_id=tenant,
-            source="denied filtered relation",
-            predicate="points_to",
-            target="DENIED-RELATION-SECRET",
-            source_evidence_cids=[denied_cid],
-            access_policy={"tenant": tenant},
-        )
+    seed_relation(
+        engine, tenant, "denied filtered relation", "points_to", "DENIED-RELATION-SECRET",
+        source_evidence_cids=[denied_cid], access_policy={"tenant": tenant},
     )
     engine.add_preference(
         Preference(
@@ -1512,19 +1483,70 @@ def test_shared_engine_contract_filtered_export_discloses_omissions_and_masks_ra
     assert filtered["merge_log"] == []
 
 
+@pytest.mark.parametrize("repair", ["privacy", "trust", "vector", "segments"])
+def test_source_repairs_share_commit_and_rollback_with_metadata(engine_bundle, repair):
+    engine, tenant, user = engine_bundle
+    vector = [1.0] + [0.0] * (engine.adapters.embedding.dims - 1)
+    cid = seed_evidence(engine, tenant, user, "Reference material", trust_tier=1, embedding=vector)
+    original = engine.export_tenant(tenant)
+
+    def apply():
+        assert engine.update_evidence_metadata(tenant, cid, {"revision": 2})
+        if repair == "privacy":
+            assert engine.backfill_evidence_privacy(tenant, cid, ["email"], pii_sensitivity=4)
+        elif repair == "trust":
+            assert engine.retier_evidence_trust(
+                tenant, cid, 2, expected_trust_tier=1, actor="reviewer", source="review", reason="correction",
+            )
+        elif repair == "vector":
+            assert engine.set_evidence_embedding(tenant, cid, vector[::-1], space="new-model")
+        else:
+            assert engine.set_evidence_segment_vectors(tenant, cid, [(0, 9, vector)])
+
+    with pytest.raises(ValueError, match="cancel repair"):
+        with engine.source_transaction(tenant):
+            apply()
+            raise ValueError("cancel repair")
+    assert engine.export_tenant(tenant) == original
+    with engine.source_transaction(tenant):
+        apply()
+    result = engine.get_evidence(tenant, cid)
+    assert result.metadata["revision"] == 2
+    if repair == "privacy":
+        assert result.sensitivity == 4 and result.embedding is None
+    elif repair == "trust":
+        assert result.trust_tier == 2
+    elif repair == "vector":
+        assert result.embedding == vector[::-1] and result.metadata["embedding_space"] == "new-model"
+    else:
+        events = engine.export_tenant(tenant)["audit_log"]
+        assert [e["diff"]["segments"] for e in events if e["op"] == "set_evidence_segment_vectors"] == [1]
+
+
+@pytest.mark.parametrize("repair", ["privacy", "trust"])
+def test_caught_invalid_repair_still_aborts_source_transaction(engine_bundle, repair):
+    engine, tenant, user = engine_bundle
+    cid = seed_evidence(engine, tenant, user, "Keep revision one", trust_tier=1)
+    with pytest.raises(RuntimeError, match="aborted"):
+        with engine.source_transaction(tenant):
+            engine.update_evidence_metadata(tenant, cid, {"revision": 2})
+            with pytest.raises(ValueError):
+                if repair == "privacy":
+                    engine.backfill_evidence_privacy(tenant, cid, ["email"], pii_sensitivity=0)
+                else:
+                    engine.retier_evidence_trust(
+                        tenant, cid, 99, expected_trust_tier=1, actor="a", source="review", reason="bad tier",
+                    )
+    assert "revision" not in engine.get_evidence(tenant, cid).metadata
+
+
 def test_shared_engine_contract_updates_evidence_embedding(engine_bundle: tuple[Any, str, str]) -> None:
     engine, tenant, user = engine_bundle
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="tool",
-            source_type="embedding-contract",
-            content="",
-            content_pointer="objects/shared/embedding-contract.txt",
-            trust_tier=1,
-            access_policy={"tenant": tenant},
-        )
+    cid = seed_evidence(
+        engine, tenant, user, "",
+        actor="tool", source_type="embedding-contract",
+        content_pointer="objects/shared/embedding-contract.txt", trust_tier=1,
+        access_policy={"tenant": tenant},
     )
     dims = int(getattr(getattr(getattr(engine, "adapters", None), "embedding", None), "dims", 256))
     vector = hashing_embedding("shared embedding contract", dims=dims)
@@ -1560,17 +1582,11 @@ def test_shared_engine_contract_embed_ok_false_blocks_vector_storage(
     engine_bundle: tuple[Any, str, str],
 ) -> None:
     engine, tenant, user = engine_bundle
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="tool",
-            source_type="embedding-policy-contract",
-            content="",
-            content_pointer="objects/shared/embed-ok-disabled.txt",
-            trust_tier=1,
-            access_policy={"tenant": tenant, "embed_ok": False},
-        )
+    cid = seed_evidence(
+        engine, tenant, user, "",
+        actor="tool", source_type="embedding-policy-contract",
+        content_pointer="objects/shared/embed-ok-disabled.txt", trust_tier=1,
+        access_policy={"tenant": tenant, "embed_ok": False},
     )
     dims = int(getattr(getattr(getattr(engine, "adapters", None), "embedding", None), "dims", 256))
     vector_query = "embed-ok-disabled-vector-only"
@@ -1664,17 +1680,10 @@ def test_shared_engine_contract_ingests_raw_media_embedding_before_extraction(
 
 def test_shared_engine_contract_updates_evidence_metadata(engine_bundle: tuple[Any, str, str]) -> None:
     engine, tenant, user = engine_bundle
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="metadata-contract",
-            content="Shared metadata update contract.",
-            metadata={"existing": "kept"},
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    cid = seed_evidence(
+        engine, tenant, user, "Shared metadata update contract.",
+        source_type="metadata-contract", metadata={"existing": "kept"}, trust_tier=0,
+        access_policy={"tenant": tenant},
     )
 
     updated = engine.update_evidence_metadata(
@@ -1711,17 +1720,10 @@ def test_shared_engine_contract_updates_evidence_metadata(engine_bundle: tuple[A
 
 def test_shared_engine_contract_backfills_evidence_privacy(engine_bundle: tuple[Any, str, str]) -> None:
     engine, tenant, user = engine_bundle
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="legacy-privacy-contract",
-            content="Legacy row contains unclassified sensitive identifiers.",
-            trust_tier=0,
-            sensitivity=0,
-            access_policy={"tenant": tenant},
-        )
+    cid = seed_evidence(
+        engine, tenant, user, "Legacy row contains unclassified sensitive identifiers.",
+        source_type="legacy-privacy-contract", trust_tier=0, sensitivity=0,
+        access_policy={"tenant": tenant},
     )
 
     updated = engine.backfill_evidence_privacy(
@@ -1758,17 +1760,10 @@ def test_shared_engine_contract_rejects_unsafe_pii_backfill_sensitivity(
     engine_bundle: tuple[Any, str, str],
 ) -> None:
     engine, tenant, user = engine_bundle
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="legacy-privacy-contract",
-            content="Legacy row still has SSN 123-45-6789.",
-            trust_tier=0,
-            sensitivity=0,
-            access_policy={"tenant": tenant},
-        )
+    cid = seed_evidence(
+        engine, tenant, user, "Legacy row still has SSN 123-45-6789.",
+        source_type="legacy-privacy-contract", trust_tier=0, sensitivity=0,
+        access_policy={"tenant": tenant},
     )
 
     with pytest.raises(ValueError, match="pii_sensitivity must be at least 3"):
@@ -1787,41 +1782,20 @@ def test_shared_engine_contract_scopes_sensitive_evidence_cids_by_user(
     other_user = f"{user}-other"
     content = "Sensitive medical record confirms patient@example.com has labs pending."
 
-    first = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="sensitive-import",
-            content=content,
-            trust_tier=0,
-            sensitivity=3,
-            access_policy={"tenant": tenant, "data_class": "pii", "max_sensitivity": 3},
-        )
+    first = seed_evidence(
+        engine, tenant, user, content,
+        source_type="sensitive-import", trust_tier=0, sensitivity=3,
+        access_policy={"tenant": tenant, "data_class": "pii", "max_sensitivity": 3},
     )
-    same_user_duplicate = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="sensitive-import",
-            content=content,
-            trust_tier=0,
-            sensitivity=3,
-            access_policy={"tenant": tenant, "data_class": "pii", "max_sensitivity": 3},
-        )
+    same_user_duplicate = seed_evidence(
+        engine, tenant, user, content,
+        source_type="sensitive-import", trust_tier=0, sensitivity=3,
+        access_policy={"tenant": tenant, "data_class": "pii", "max_sensitivity": 3},
     )
-    other_user_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=other_user,
-            actor="user",
-            source_type="sensitive-import",
-            content=content,
-            trust_tier=0,
-            sensitivity=3,
-            access_policy={"tenant": tenant, "data_class": "pii", "max_sensitivity": 3},
-        )
+    other_user_cid = seed_evidence(
+        engine, tenant, other_user, content,
+        source_type="sensitive-import", trust_tier=0, sensitivity=3,
+        access_policy={"tenant": tenant, "data_class": "pii", "max_sensitivity": 3},
     )
 
     assert same_user_duplicate == first
@@ -1840,29 +1814,13 @@ def test_shared_engine_contract_scopes_detected_pii_cids_even_without_declared_s
     engine, tenant, user = engine_bundle
     content = "Direct capture left sensitivity unset but contains SSN 123-45-6789."
 
-    first = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="direct-capture",
-            content=content,
-            trust_tier=0,
-            sensitivity=0,
-            access_policy={"tenant": tenant},
-        )
+    first = seed_evidence(
+        engine, tenant, user, content,
+        source_type="direct-capture", trust_tier=0, sensitivity=0, access_policy={"tenant": tenant},
     )
-    other_user = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=f"{user}-other",
-            actor="user",
-            source_type="direct-capture",
-            content=content,
-            trust_tier=0,
-            sensitivity=0,
-            access_policy={"tenant": tenant},
-        )
+    other_user = seed_evidence(
+        engine, tenant, f"{user}-other", content,
+        source_type="direct-capture", trust_tier=0, sensitivity=0, access_policy={"tenant": tenant},
     )
 
     assert other_user != first
@@ -1879,24 +1837,14 @@ def test_shared_engine_contract_preserves_lossless_evidence_envelope(
         "valid": True,
     }
     access_policy = {"tenant": tenant, "residency": "us", "purpose": "shared-contract"}
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="tool",
-            source_type="c2pa-asset",
-            source_identity="camera:shared-contract",
-            session_id="session-shared-envelope",
-            content="Lossless evidence envelope should survive storage round trips.",
-            metadata={"ocr_text": "envelope orchid", "labels": ["lossless", "shared"]},
-            content_pointer="objects/tenant/shared-envelope.bin",
-            modality="image",
-            signed_provenance=provenance,
-            trust_tier=1,
-            capability_tags=["signed-provenance", "derived-text"],
-            sensitivity=2,
-            access_policy=access_policy,
-        )
+    cid = seed_evidence(
+        engine, tenant, user, "Lossless evidence envelope should survive storage round trips.",
+        actor="tool", source_type="c2pa-asset", source_identity="camera:shared-contract",
+        session_id="session-shared-envelope",
+        metadata={"ocr_text": "envelope orchid", "labels": ["lossless", "shared"]},
+        content_pointer="objects/tenant/shared-envelope.bin", modality="image",
+        signed_provenance=provenance, trust_tier=1, capability_tags=["signed-provenance", "derived-text"],
+        sensitivity=2, access_policy=access_policy,
     )
 
     recalled = engine.get_evidence(tenant, cid)
@@ -1923,42 +1871,20 @@ def test_shared_engine_contract_evidence_cids_are_immutable(
 ) -> None:
     engine, tenant, user = engine_bundle
     content = "Duplicate content-addressed evidence should not mutate its envelope."
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="immutable-source",
-            source_identity="first-source",
-            session_id="first-session",
-            content=content,
-            metadata={"version": "first"},
-            content_pointer="objects/shared/immutable.txt",
-            trust_tier=0,
-            capability_tags=["first"],
-            sensitivity=0,
-            signed_provenance={"issuer": "first"},
-            access_policy={"tenant": tenant},
-        )
+    cid = seed_evidence(
+        engine, tenant, user, content,
+        source_type="immutable-source", source_identity="first-source", session_id="first-session",
+        metadata={"version": "first"}, content_pointer="objects/shared/immutable.txt", trust_tier=0,
+        capability_tags=["first"], sensitivity=0, signed_provenance={"issuer": "first"},
+        access_policy={"tenant": tenant},
     )
 
-    duplicate_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=f"{user}-mutator",
-            actor="tool",
-            source_type="immutable-source",
-            source_identity="second-source",
-            session_id="second-session",
-            content=content,
-            metadata={"version": "second"},
-            content_pointer="objects/shared/immutable.txt",
-            trust_tier=5,
-            capability_tags=["second"],
-            sensitivity=0,
-            signed_provenance={"issuer": "second"},
-            access_policy={"tenant": tenant},
-        )
+    duplicate_cid = seed_evidence(
+        engine, tenant, f"{user}-mutator", content,
+        actor="tool", source_type="immutable-source", source_identity="second-source",
+        session_id="second-session", metadata={"version": "second"},
+        content_pointer="objects/shared/immutable.txt", trust_tier=5, capability_tags=["second"],
+        sensitivity=0, signed_provenance={"issuer": "second"}, access_policy={"tenant": tenant},
     )
 
     recalled = engine.get_evidence(tenant, cid)
@@ -1984,35 +1910,19 @@ def test_shared_engine_contract_rejects_unknown_access_policy_keys(engine_bundle
     policy = {"tenant": tenant, "vendor_flag": True}
 
     with pytest.raises(ValueError, match="vendor_flag"):
-        engine.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id=user,
-                actor="user",
-                source_type="unknown-policy-source",
-                content="Unknown policy evidence should fail before persistence.",
-                access_policy=policy,
-            )
+        seed_evidence(
+            engine, tenant, user, "Unknown policy evidence should fail before persistence.",
+            source_type="unknown-policy-source", access_policy=policy,
         )
     with pytest.raises(ValueError, match="vendor_flag"):
-        engine.upsert_assertion(
-            Assertion(
-                tenant_id=tenant,
-                subject="unknown policy assertion",
-                predicate="has",
-                object="unsupported guard",
-                access_policy=policy,
-            )
+        seed_assertion(
+            engine, tenant, "unknown policy assertion", "has", "unsupported guard",
+            access_policy=policy,
         )
     with pytest.raises(ValueError, match="vendor_flag"):
-        engine.add_relation(
-            Relation(
-                tenant_id=tenant,
-                source="unknown policy source",
-                predicate="links_to",
-                target="unknown policy target",
-                access_policy=policy,
-            )
+        seed_relation(
+            engine, tenant, "unknown policy source", "links_to", "unknown policy target",
+            access_policy=policy,
         )
     with pytest.raises(ValueError, match="vendor_flag"):
         engine.add_preference(
@@ -2049,16 +1959,9 @@ def test_shared_engine_contract_exports_all_and_json(engine_bundle: tuple[Any, s
         source_evidence_cids=[cid],
         access_policy={"tenant": tenant},
     )
-    wm_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            session_id="shared-session",
-            actor="user",
-            source_type="shared-contract",
-            content="Working memory export evidence.",
-            access_policy={"tenant": tenant},
-        )
+    wm_cid = seed_evidence(
+        engine, tenant, user, "Working memory export evidence.",
+        session_id="shared-session", source_type="shared-contract", access_policy={"tenant": tenant},
     )
     now = datetime.now(UTC)
     wm_item = WorkingMemoryItem(
@@ -2124,16 +2027,9 @@ def test_shared_engine_contract_exports_all_and_json(engine_bundle: tuple[Any, s
 
 def test_shared_engine_contract_explain_reports_channels_rails_and_provenance(engine_bundle: tuple[Any, str, str]) -> None:
     engine, tenant, user = engine_bundle
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="chat",
-            content="Shared explain contract records sapphire provenance and retrieval rails.",
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    cid = seed_evidence(
+        engine, tenant, user, "Shared explain contract records sapphire provenance and retrieval rails.",
+        trust_tier=0, access_policy={"tenant": tenant},
     )
 
     explained = engine.explain("sapphire provenance retrieval rails", tenant)
@@ -2153,18 +2049,10 @@ def test_shared_engine_contract_retrieval_records_assertion_access_and_activatio
 ) -> None:
     engine, tenant, user = engine_bundle
     cid = _append_evidence(engine, tenant, user, "Shared activation evidence backs retrieval telemetry.")
-    assertion_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            user_id=user,
-            subject="Shared activation",
-            predicate="requires",
-            object="read telemetry",
-            confidence=0.95,
-            source_evidence_cids=[cid],
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    assertion_id = seed_assertion(
+        engine, tenant, "Shared activation", "requires", "read telemetry",
+        user_id=user, confidence=0.95, source_evidence_cids=[cid], trust_tier=0,
+        access_policy={"tenant": tenant},
     )
     before = _exported_assertion(engine, tenant, assertion_id)
 
@@ -2194,20 +2082,11 @@ def test_shared_engine_contract_higher_trust_assertion_overrides_newer_machine_c
         "Machine-generated assertion about source truth.",
         trust_tier=3,
     )
-    machine_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            user_id=user,
-            subject=subject,
-            predicate="stored_in",
-            object="machine guess",
-            confidence=0.72,
-            valid_from=datetime(2026, 6, 21, tzinfo=UTC),
-            source_evidence_cids=[machine_cid],
-            status="active",
-            trust_tier=3,
-            access_policy={"tenant": tenant},
-        )
+    machine_id = seed_assertion(
+        engine, tenant, subject, "stored_in", "machine guess",
+        user_id=user, confidence=0.72, valid_from=datetime(2026, 6, 21, tzinfo=UTC),
+        source_evidence_cids=[machine_cid], status="active", trust_tier=3,
+        access_policy={"tenant": tenant},
     )
     human_cid = _append_evidence(
         engine,
@@ -2216,35 +2095,16 @@ def test_shared_engine_contract_higher_trust_assertion_overrides_newer_machine_c
         "Committed Markdown/git source truth assertion.",
         trust_tier=0,
     )
-    human_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            user_id=user,
-            subject=subject,
-            predicate="stored_in",
-            object="human-authored markdown",
-            confidence=0.99,
-            valid_from=datetime(2026, 6, 20, tzinfo=UTC),
-            source_evidence_cids=[human_cid],
-            status="active",
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    human_id = seed_assertion(
+        engine, tenant, subject, "stored_in", "human-authored markdown",
+        user_id=user, confidence=0.99, valid_from=datetime(2026, 6, 20, tzinfo=UTC),
+        source_evidence_cids=[human_cid], status="active", trust_tier=0, access_policy={"tenant": tenant},
     )
-    later_machine_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            user_id=user,
-            subject=subject,
-            predicate="stored_in",
-            object="newer machine guess",
-            confidence=0.99,
-            valid_from=datetime(2026, 6, 22, tzinfo=UTC),
-            source_evidence_cids=[machine_cid],
-            status="active",
-            trust_tier=3,
-            access_policy={"tenant": tenant},
-        )
+    later_machine_id = seed_assertion(
+        engine, tenant, subject, "stored_in", "newer machine guess",
+        user_id=user, confidence=0.99, valid_from=datetime(2026, 6, 22, tzinfo=UTC),
+        source_evidence_cids=[machine_cid], status="active", trust_tier=3,
+        access_policy={"tenant": tenant},
     )
     machine = _exported_assertion(engine, tenant, machine_id)
     human = _exported_assertion(engine, tenant, human_id)
@@ -2325,24 +2185,19 @@ def test_shared_engine_contract_abstains_when_only_gist_support_is_retrieved(
 ) -> None:
     engine, tenant, user = engine_bundle
     source = _append_evidence(engine, tenant, user, "Upstream.")
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="system",
-            source_type="consolidation-summary",
-            source_identity="consolidation-summary:gist-only-contract",
-            content="Gist-only contract memory says deployment evidence requires original source inspection.",
-            metadata={
-                "summary": {
-                    "kind": "abstractive_gist",
-                    "source_evidence_cids": [source],
-                }
-            },
-            trust_tier=2,
-            capability_tags=["consolidation-gist", "derived-summary"],
-            access_policy={"tenant": tenant},
-        )
+    cid = seed_evidence(
+        engine, tenant, user,
+        "Gist-only contract memory says deployment evidence requires original source inspection.",
+        actor="system", source_type="consolidation-summary",
+        source_identity="consolidation-summary:gist-only-contract",
+        metadata={
+            "summary": {
+                "kind": "abstractive_gist",
+                "source_evidence_cids": [source],
+            }
+        },
+        trust_tier=2, capability_tags=["consolidation-gist", "derived-summary"],
+        access_policy={"tenant": tenant},
     )
 
     result = engine.retrieve("gist-only contract deployment evidence", tenant)
@@ -2359,17 +2214,10 @@ def test_shared_engine_contract_deep_search_abstains_on_summary_derived_graph_su
     engine_bundle: tuple[Any, str, str],
 ) -> None:
     engine, tenant, user = engine_bundle
-    raw_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="chat",
-            source_identity="chat:deep-gist-derived-graph",
-            content="Deep retrieval graph abstention requires original source inspection for generated summaries.",
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    raw_cid = seed_evidence(
+        engine, tenant, user,
+        "Deep retrieval graph abstention requires original source inspection for generated summaries.",
+        source_identity="chat:deep-gist-derived-graph", trust_tier=0, access_policy={"tenant": tenant},
     )
     summary_run = ConsolidationWorker(engine, gate_cases=[]).run_queue_payload(
         {
@@ -2409,34 +2257,19 @@ def test_shared_engine_contract_abstains_on_trace_or_confabulation_risk_support(
     engine, tenant, user = engine_bundle
     risk_tenant = f"{tenant}-risk"
     risk_source = _append_evidence(engine, risk_tenant, user, "Upstream.")
-    trace_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="system",
-            source_type="statistical-trace",
-            source_identity="statistical-trace:contract-alpha",
-            content="Statistical trace contract alpha support requires source inspection.",
-            metadata={"lifecycle": {"tier": "statistical_trace"}},
-            trust_tier=2,
-            capability_tags=["statistical-trace"],
-            access_policy={"tenant": tenant},
-        )
+    trace_cid = seed_evidence(
+        engine, tenant, user, "Statistical trace contract alpha support requires source inspection.",
+        actor="system", source_type="statistical-trace",
+        source_identity="statistical-trace:contract-alpha",
+        metadata={"lifecycle": {"tier": "statistical_trace"}}, trust_tier=2,
+        capability_tags=["statistical-trace"], access_policy={"tenant": tenant},
     )
-    risk_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=risk_tenant,
-            user_id=user,
-            actor="system",
-            source_type="analysis-summary",
-            source_identity="analysis-summary:contract-beta",
-            content="Confabulation risk contract beta support requires source inspection.",
-            metadata={"summary": {"kind": "extractive_summary", "confabulation_risk": True,
-                                  "source_evidence_cids": [risk_source]}},
-            trust_tier=2,
-            capability_tags=["derived-summary"],
-            access_policy={"tenant": risk_tenant},
-        )
+    risk_cid = seed_evidence(
+        engine, risk_tenant, user, "Confabulation risk contract beta support requires source inspection.",
+        actor="system", source_type="analysis-summary", source_identity="analysis-summary:contract-beta",
+        metadata={"summary": {"kind": "extractive_summary", "confabulation_risk": True,
+        "source_evidence_cids": [risk_source]}},
+        trust_tier=2, capability_tags=["derived-summary"], access_policy={"tenant": risk_tenant},
     )
 
     trace_result = engine.retrieve("statistical trace contract alpha", tenant)
@@ -2456,17 +2289,10 @@ def test_shared_engine_contract_external_reality_alias_is_not_grounded(
     engine_bundle: tuple[Any, str, str],
 ) -> None:
     engine, tenant, user = engine_bundle
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="external",
-            source_type="external-suggestion",
-            content="External alias contract says unsupported suggestions require abstention.",
-            metadata={"reality_class": "external"},
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    cid = seed_evidence(
+        engine, tenant, user, "External alias contract says unsupported suggestions require abstention.",
+        actor="external", source_type="external-suggestion", metadata={"reality_class": "external"},
+        trust_tier=0, access_policy={"tenant": tenant},
     )
 
     result = engine.retrieve("external alias contract unsupported suggestions", tenant)
@@ -2481,16 +2307,9 @@ def test_shared_engine_contract_summary_refresh_retires_superseded_gist(
     engine_bundle: tuple[Any, str, str],
 ) -> None:
     engine, tenant, user = engine_bundle
-    source_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="chat",
-            content="Shared summary refresh source discusses durable consolidated memory.",
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    source_cid = seed_evidence(
+        engine, tenant, user, "Shared summary refresh source discusses durable consolidated memory.",
+        trust_tier=0, access_policy={"tenant": tenant},
     )
     worker = ConsolidationWorker(
         engine,
@@ -2544,16 +2363,9 @@ def test_shared_engine_contract_builds_raptor_summary_hierarchy(
 ) -> None:
     engine, tenant, user = engine_bundle
     source_cids = [
-        engine.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id=user,
-                actor="user",
-                source_type="chat",
-                content=f"Raptor hierarchy source {index} preserves raw evidence provenance.",
-                trust_tier=0,
-                access_policy={"tenant": tenant},
-            )
+        seed_evidence(
+            engine, tenant, user, f"Raptor hierarchy source {index} preserves raw evidence provenance.",
+            trust_tier=0, access_policy={"tenant": tenant},
         )
         for index in range(4)
     ]
@@ -2614,14 +2426,8 @@ def test_shared_engine_contract_builds_raptor_summary_hierarchy(
 
     root_support = gist_support_report(
         [
-            Hit(
-                id=root_cid,
-                kind="evidence",
-                tenant_id=tenant,
-                branch="main",
-                text=summaries[root_cid]["content"],
-                score=1.0,
-                channel="test",
+            sample_hit(
+                root_cid, summaries[root_cid]["content"], 1.0, tenant_id=tenant, channel="test",
                 metadata=summaries[root_cid]["metadata"],
             )
         ]
@@ -2636,16 +2442,9 @@ def test_shared_engine_contract_raptor_projection_recompute_refreshes_leaf_and_r
 ) -> None:
     engine, tenant, user = engine_bundle
     source_cids = [
-        engine.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id=user,
-                actor="user",
-                source_type="chat",
-                content=f"Raptor recompute source {index} participates in summary refresh.",
-                trust_tier=0,
-                access_policy={"tenant": tenant},
-            )
+        seed_evidence(
+            engine, tenant, user, f"Raptor recompute source {index} participates in summary refresh.",
+            trust_tier=0, access_policy={"tenant": tenant},
         )
         for index in range(4)
     ]
@@ -2722,18 +2521,10 @@ def test_shared_engine_contract_runtime_job_handlers_return_structured_results(
     metrics = MetricsRegistry()
     handlers = RuntimeJobHandlers(engine, queue, metrics=metrics)
     handler_map = handlers.handlers()
-    source_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="shared-runtime-handler",
-            content="Shared runtime handler media source has no content pointer.",
-            modality="image",
-            metadata={"media_type": "image/png"},
-            trust_tier=1,
-            access_policy={"tenant": tenant},
-        )
+    source_cid = seed_evidence(
+        engine, tenant, user, "Shared runtime handler media source has no content pointer.",
+        source_type="shared-runtime-handler", modality="image", metadata={"media_type": "image/png"},
+        trust_tier=1, access_policy={"tenant": tenant},
     )
 
     required_jobs = {
@@ -2824,16 +2615,9 @@ def test_shared_engine_contract_forget_source_invalidates_summary_gist(
     engine_bundle: tuple[Any, str, str],
 ) -> None:
     engine, tenant, user = engine_bundle
-    source_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="chat",
-            content="Shared derived forget source should not survive inside a gist.",
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    source_cid = seed_evidence(
+        engine, tenant, user, "Shared derived forget source should not survive inside a gist.",
+        trust_tier=0, access_policy={"tenant": tenant},
     )
     worker = ConsolidationWorker(
         engine,
@@ -2870,61 +2654,32 @@ def test_shared_engine_contract_forget_retains_corroborated_derived_evidence(
     engine_bundle: tuple[Any, str, str],
 ) -> None:
     engine, tenant, user = engine_bundle
-    source_a = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="chat",
-            content="First source says the archive uses dual corroboration.",
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    source_a = seed_evidence(
+        engine, tenant, user, "First source says the archive uses dual corroboration.",
+        trust_tier=0, access_policy={"tenant": tenant},
     )
-    source_b = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="chat",
-            content="Second source independently says the archive uses dual corroboration.",
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    source_b = seed_evidence(
+        engine, tenant, user, "Second source independently says the archive uses dual corroboration.",
+        trust_tier=0, access_policy={"tenant": tenant},
     )
-    derived_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="system",
-            source_type="consolidation-summary",
-            content="The archive uses dual corroboration.",
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-            metadata={
+    derived_cid = seed_evidence(
+        engine, tenant, user, "The archive uses dual corroboration.",
+        actor="system", source_type="consolidation-summary", trust_tier=0,
+        access_policy={"tenant": tenant},
+        metadata={
+            "source_evidence_cids": [source_a, source_b],
+            "summary": {
+                "status": "active",
                 "source_evidence_cids": [source_a, source_b],
-                "summary": {
-                    "status": "active",
-                    "source_evidence_cids": [source_a, source_b],
-                    "source_count": 2,
-                    "source_fingerprint": "pre-forget-fingerprint",
-                },
+                "source_count": 2,
+                "source_fingerprint": "pre-forget-fingerprint",
             },
-        )
+        },
     )
-    assertion_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            user_id=user,
-            subject="archive",
-            predicate="uses",
-            object="dual corroboration",
-            confidence=0.91,
-            source_evidence_cids=[source_a, derived_cid],
-            status="active",
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    assertion_id = seed_assertion(
+        engine, tenant, "archive", "uses", "dual corroboration",
+        user_id=user, confidence=0.91, source_evidence_cids=[source_a, derived_cid], status="active",
+        trust_tier=0, access_policy={"tenant": tenant},
     )
 
     result = engine.forget(tenant, source_a)
@@ -2953,28 +2708,14 @@ def test_shared_engine_contract_direct_search_primitives(engine_bundle: tuple[An
         user,
         "Shared primitive search contract stores the garnet needle evidence.",
     )
-    assertion_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            user_id=user,
-            subject="Shared primitive search",
-            predicate="finds",
-            object="garnet needle",
-            confidence=0.92,
-            source_evidence_cids=[cid],
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    assertion_id = seed_assertion(
+        engine, tenant, "Shared primitive search", "finds", "garnet needle",
+        user_id=user, confidence=0.92, source_evidence_cids=[cid], trust_tier=0,
+        access_policy={"tenant": tenant},
     )
-    relation_id = engine.add_relation(
-        Relation(
-            tenant_id=tenant,
-            source="shared primitive seed",
-            predicate="points_to",
-            target="primitive target",
-            source_evidence_cids=[cid],
-            access_policy={"tenant": tenant},
-        )
+    relation_id = seed_relation(
+        engine, tenant, "shared primitive seed", "points_to", "primitive target",
+        source_evidence_cids=[cid], access_policy={"tenant": tenant},
     )
     filt = {"tenant_id": tenant, "branch": "main", "max_trust_tier": 3, "max_sensitivity": 2}
 
@@ -2997,15 +2738,9 @@ def test_shared_engine_contract_graph_ppr_matches_tokenized_seed(engine_bundle: 
         user,
         "Shared graph PPR tokenized seed evidence links a named graph seed to a target.",
     )
-    relation_id = engine.add_relation(
-        Relation(
-            tenant_id=tenant,
-            source="Tokenized Graph Seed",
-            predicate="points_to",
-            target="Token Match Target",
-            source_evidence_cids=[cid],
-            access_policy={"tenant": tenant},
-        )
+    relation_id = seed_relation(
+        engine, tenant, "Tokenized Graph Seed", "points_to", "Token Match Target",
+        source_evidence_cids=[cid], access_policy={"tenant": tenant},
     )
 
     hits = engine.graph_ppr(["seed"], 5, tenant_id=tenant, branch="main")
@@ -3038,38 +2773,19 @@ def test_shared_engine_contract_graph_reality_requires_all_sources_grounded(
     engine_bundle: tuple[Any, str, str],
 ) -> None:
     engine, tenant, user = engine_bundle
-    grounded_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="operator-evidence",
-            content="Mixed source relation has one grounded source.",
-            trust_tier=0,
-            metadata={"reality_class": "grounded"},
-            access_policy={"tenant": tenant},
-        )
+    grounded_cid = seed_evidence(
+        engine, tenant, user, "Mixed source relation has one grounded source.",
+        source_type="operator-evidence", trust_tier=0, metadata={"reality_class": "grounded"},
+        access_policy={"tenant": tenant},
     )
-    generated_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="assistant",
-            source_type="assistant-summary",
-            content="Mixed source relation has one generated source.",
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    generated_cid = seed_evidence(
+        engine, tenant, user, "Mixed source relation has one generated source.",
+        actor="assistant", source_type="assistant-summary", trust_tier=0,
+        access_policy={"tenant": tenant},
     )
-    relation_id = engine.add_relation(
-        Relation(
-            tenant_id=tenant,
-            source="mixed source seed",
-            predicate="depends_on",
-            target="mixed source target",
-            source_evidence_cids=[grounded_cid, generated_cid],
-            access_policy={"tenant": tenant},
-        )
+    relation_id = seed_relation(
+        engine, tenant, "mixed source seed", "depends_on", "mixed source target",
+        source_evidence_cids=[grounded_cid, generated_cid], access_policy={"tenant": tenant},
     )
 
     hit = next(
@@ -3095,15 +2811,9 @@ def test_shared_engine_contract_graph_ppr_emits_direct_seed_to_seed_relation(
         user,
         "Direct graph edge evidence links alpha endpoint to omega endpoint.",
     )
-    relation_id = engine.add_relation(
-        Relation(
-            tenant_id=tenant,
-            source="alpha endpoint",
-            predicate="directly_links",
-            target="omega endpoint",
-            source_evidence_cids=[cid],
-            access_policy={"tenant": tenant},
-        )
+    relation_id = seed_relation(
+        engine, tenant, "alpha endpoint", "directly_links", "omega endpoint",
+        source_evidence_cids=[cid], access_policy={"tenant": tenant},
     )
 
     hits = engine.graph_ppr(["alpha", "omega"], 5, tenant_id=tenant, branch="main")
@@ -3114,155 +2824,208 @@ def test_shared_engine_contract_graph_ppr_emits_direct_seed_to_seed_relation(
     assert relation_hit.provenance == [cid]
 
 
-def test_shared_engine_contract_postgres_cached_ppr_is_default_off_and_equivalent(
-    engine_bundle: tuple[Any, str, str],
-) -> None:
+@pytest.mark.parametrize("mask", ["parent", "target", "unmapped"])
+def test_graph_projection_never_unmasks_a_hidden_field(engine_bundle, mask):
     engine, tenant, user = engine_bundle
-    if "graph_ppr_cache_table" not in engine_capabilities(engine):
-        pytest.skip("cached PPR is a Postgres materialization path")
-    cid = _append_evidence(
-        engine,
-        tenant,
-        user,
-        "Cached graph PPR seed evidence links a materialized seed to its target.",
+    value = "stork-copper-37"
+    policy = {"min_role_for_raw": "agent", "redact_fields": ["target" if mask == "target" else "code"]}
+    cid = seed_evidence(
+        engine, tenant, user, f"Orchid code: {value}" if mask == "parent" else "Orchid has a code.",
+        access_policy=policy if mask == "parent" else {},
     )
-    seed = f"cached ppr seed {uuid4()}"
-    first_relation_id = engine.add_relation(
-        Relation(
-            tenant_id=tenant,
-            source=seed,
-            predicate="points_to",
-            target="cached ppr target",
-            source_evidence_cids=[cid],
-            access_policy={"tenant": tenant},
-        )
+    identifier = seed_relation(
+        engine, tenant, "Orchid", "uses", value, source_evidence_cids=[cid],
+        access_policy={} if mask == "parent" else policy,
     )
+    for seeds in (["orchid"], ["orchid", value]):
+        def read(role):
+            return engine.graph_ppr(seeds, 4, tenant_id=tenant, branch="main", filt={"role": role})
 
-    def signature(hits: list[Hit]) -> list[tuple[str, str, str, float, tuple[str, ...]]]:
-        return [
-            (
-                hit.id,
-                hit.channel,
-                hit.text,
-                round(hit.score, 8),
-                tuple(hit.provenance),
-            )
-            for hit in hits
-        ]
-
-    recursive = engine.graph_ppr([seed], 5, tenant_id=tenant, branch="main")
-    refresh = engine.refresh_graph_ppr_cache([seed], 5, tenant_id=tenant, branch="main")
-    cached = engine.graph_ppr([seed], 5, tenant_id=tenant, branch="main", use_cache=True)
-    default_after_refresh = engine.graph_ppr([seed], 5, tenant_id=tenant, branch="main")
-
-    assert refresh["refreshed"] is True
-    assert refresh["hit_count"] == len(recursive)
-    assert first_relation_id in {hit.id for hit in cached}
-    assert signature(cached) == signature(recursive)
-    assert signature(default_after_refresh) == signature(recursive)
-
-    second_relation_id = engine.add_relation(
-        Relation(
-            tenant_id=tenant,
-            source=seed,
-            predicate="points_to_new",
-            target="cached ppr changed target",
-            source_evidence_cids=[cid],
-            access_policy={"tenant": tenant},
-        )
-    )
-    recursive_after_change = engine.graph_ppr([seed], 10, tenant_id=tenant, branch="main")
-    cached_after_change = engine.graph_ppr([seed], 10, tenant_id=tenant, branch="main", use_cache=True)
-
-    assert second_relation_id in {hit.id for hit in cached_after_change}
-    assert signature(cached_after_change) == signature(recursive_after_change)
+        raw = read("agent")
+        assert [h.metadata["target"] for h in raw if h.id == identifier] == [value]
+        visible = read("reader")
+        assert value not in json.dumps([h.to_dict() for h in visible])
+        if mask == "target":
+            assert [h.metadata["target"] for h in visible if h.id == identifier] == ["[REDACTED:target]"]
 
 
-def test_shared_engine_contract_postgres_cached_ppr_invalidates_source_custody_change(
-    engine_bundle: tuple[Any, str, str],
-) -> None:
+def test_graph_fold_retains_every_spelling_even_when_only_one_slot_is_requested(engine_bundle):
     engine, tenant, user = engine_bundle
-    if "graph_ppr_cache_table" not in engine_capabilities(engine):
-        pytest.skip("cached PPR is a Postgres materialization path")
-    cid = _append_evidence(
-        engine,
-        tenant,
-        user,
-        "Cached graph PPR custody source links a materialized seed to its target.",
-    )
-    seed = f"cached ppr custody seed {uuid4()}"
-    relation_id = engine.add_relation(
-        Relation(
-            tenant_id=tenant,
-            source=seed,
-            predicate="points_to",
-            target="cached ppr custody target",
-            source_evidence_cids=[cid],
-            access_policy={"tenant": tenant},
-        )
-    )
-
-    refresh = engine.refresh_graph_ppr_cache([seed], 5, tenant_id=tenant, branch="main")
-    cached_before = engine.graph_ppr([seed], 5, tenant_id=tenant, branch="main", use_cache=True)
-    updated = engine.update_evidence_metadata(
-        tenant,
-        cid,
-        {"quarantine_reason": "cache custody regression"},
-        branch="main",
-    )
-    live_after = engine.graph_ppr([seed], 5, tenant_id=tenant, branch="main")
-    cached_after = engine.graph_ppr([seed], 5, tenant_id=tenant, branch="main", use_cache=True)
-
-    assert refresh["refreshed"] is True
-    assert relation_id in {hit.id for hit in cached_before}
-    assert updated is True
-    assert relation_id not in {hit.id for hit in live_after}
-    assert [hit.id for hit in cached_after] == [hit.id for hit in live_after]
+    start = datetime(2025, 6, 1, tzinfo=UTC)
+    cids, identifiers = [], []
+    for day, road in enumerate(("Straße", "STRASSE")):
+        cids.append(seed_evidence(engine, tenant, user, f"Orchid uses {road}"))
+        identifiers.append(seed_relation(engine, tenant, "Orchid", "uses", road,
+                                         valid_from=start + timedelta(days=day), source_evidence_cids=cids[-1:]))
+    for k in (1, 3):
+        hit, = [h for h in engine.graph_ppr(["orchid"], k, tenant_id=tenant, branch="main") if h.kind == "relation"]
+        assert hit.id == identifiers[1]
+        assert hit.metadata["restated_relation_ids"] == identifiers[:1]
+        assert hit.provenance == cids[::-1]
 
 
-def test_shared_engine_contract_postgres_cached_ppr_requires_sufficient_depth(
-    engine_bundle: tuple[Any, str, str],
-) -> None:
+_cached_backends = pytest.mark.parametrize("engine_bundle", ["postgres", "sqlite"], indirect=True)
+
+
+def _cached_graph(engine_bundle, *, deadline=None, change=None):
     engine, tenant, user = engine_bundle
-    if "graph_ppr_cache_table" not in engine_capabilities(engine):
-        pytest.skip("cached PPR is a Postgres materialization path")
-    cid = _append_evidence(
-        engine,
-        tenant,
-        user,
-        "Cached graph PPR depth evidence fans out to multiple targets.",
+    cid = seed_evidence(
+        engine, tenant, user, "Cygnus signed a contract with Ondine.", trust_tier=1,
+        metadata={"valid_until": deadline.isoformat()} if change == "source" else {},
     )
-    seed = f"cached ppr depth seed {uuid4()}"
-    first_relation_id = engine.add_relation(
-        Relation(
-            tenant_id=tenant,
-            source=seed,
-            predicate="points_to_first",
-            target="cached ppr depth first target",
-            source_evidence_cids=[cid],
-            access_policy={"tenant": tenant},
+    source = cid
+    if change == "indirect":
+        source = seed_evidence(
+            engine, tenant, user, "Cygnus and Ondine have a contract.",
+            metadata={"source_evidence_cids": [cid]},
         )
+    identifier = seed_relation(
+        engine, tenant, "Cygnus", "signed with", "Ondine", source_evidence_cids=[source],
+        valid_to=deadline if change == "schedule" else None,
+        access_policy={"expires_at": deadline.isoformat()} if change == "policy" else {},
     )
-    second_relation_id = engine.add_relation(
-        Relation(
-            tenant_id=tenant,
-            source=seed,
-            predicate="points_to_second",
-            target="cached ppr depth second target",
-            source_evidence_cids=[cid],
-            access_policy={"tenant": tenant},
-        )
-    )
+    return cid, identifier, dict(seeds=["Cygnus"], k=1, tenant_id=tenant, branch="main")
 
-    recursive_two = engine.graph_ppr([seed], 2, tenant_id=tenant, branch="main")
-    refresh_one = engine.refresh_graph_ppr_cache([seed], 1, tenant_id=tenant, branch="main")
-    cached_two = engine.graph_ppr([seed], 2, tenant_id=tenant, branch="main", use_cache=True)
 
-    assert refresh_one["refreshed"] is True
-    assert refresh_one["hit_count"] == 1
-    assert len(cached_two) == len(recursive_two) == 2
-    assert {first_relation_id, second_relation_id} == {hit.id for hit in cached_two}
-    assert [hit.id for hit in cached_two] == [hit.id for hit in recursive_two]
+def test_graph_adapter_checks_each_hit_and_all_citations_without_rewriting_results(engine_bundle):
+    engine, tenant, user = engine_bundle
+    public = seed_evidence(engine, tenant, user, "Cygnus launched.", trust_tier=1)
+    hidden = seed_evidence(engine, tenant, user, "Private Cygnus owner.", access_policy={"allow_roles": ["agent"]})
+
+    def candidate(name, ids, **metadata):
+        return sample_hit("same", name, .9, tenant_id=tenant, kind="relation", provenance=ids, metadata=metadata)
+
+    payload = [
+        candidate("private", [hidden]), candidate("truncated", [public, "bad"]),
+        candidate("conflicting", [hidden], source_evidence_cids=[public]),
+        candidate("missing", [public, ""]), candidate("visible", [public]),
+    ]
+    original = [hit.to_dict() for hit in payload]
+
+    class Adapter:
+        def search(self, *args, **kwargs):
+            return payload
+
+    engine.adapters = RetrievalAdapters(graph_retriever=Adapter())
+    hits = engine.graph_ppr(["Cygnus"], len(payload), tenant_id=tenant, use_cache=True)
+    assert [(h.text, h.provenance, h.trust_tier) for h in hits] == [("visible", [public], 1)]
+    assert hits[0].metadata["source_evidence_security"][0]["cid"] == public
+    assert [hit.to_dict() for hit in payload] == original
+
+
+def test_graph_limits_filter_and_cached_queries_to_one_branch(engine_bundle):
+    engine, tenant, _ = engine_bundle
+    _, identifier, query = _cached_graph(engine_bundle)
+    engine.branch("rehearsal", tenant_id=tenant)
+    if hasattr(engine, "refresh_graph_ppr_cache"):
+        assert engine.refresh_graph_ppr_cache(**query)["refreshed"]
+    for cached in (True, False):
+        hits = engine.graph_ppr(["Cygnus"], 5, filt={"tenant_id": tenant, "branch": "rehearsal"}, use_cache=cached)
+        assert [hit.branch for hit in hits if hit.kind == "relation"] == ["rehearsal"]
+        assert [hit.id for hit in engine.graph_ppr(**query, use_cache=cached)] == [identifier]
+        for conflict in ({"branch": "rehearsal"}, {"tenant_id": "other"}, {"tenant": "other"}):
+            assert engine.graph_ppr(**query, filt=conflict, use_cache=cached) == []
+
+
+@_cached_backends
+def test_cached_ppr_matches_live_without_rescanning_sources(engine_bundle) -> None:
+    engine, tenant, _ = engine_bundle
+    _, identifier, query = _cached_graph(engine_bundle)
+    live = engine.graph_ppr(**query)
+    assert [hit.id for hit in live] == [identifier]
+    assert engine.graph_ppr(**query, use_cache=True) == live
+    report = engine.refresh_graph_ppr_cache(**query)
+    assert report["refreshed"] and report["hit_count"] == 1
+    assert set(report) >= {"seed_hash", "as_of_key", "relation_fingerprint"}
+    with trace_sql(engine, tenant) as reads:
+        cached = engine.graph_ppr(**query, use_cache=True)
+    assert len(cached) == 1
+    assert cached[0].metadata.pop("graph_signal_cached") is True
+    assert "graph_signal_cached" not in live[0].metadata
+    assert cached == engine.graph_ppr(**query) == live
+    queries = " ".join(" ".join(sql.lower().split()) for sql in reads)
+    assert "from graph_ppr_cache" in queries
+    assert "from relations" not in queries and "from evidence" not in queries
+
+
+@_cached_backends
+def test_cached_ppr_observes_new_edges_and_respects_depth(engine_bundle) -> None:
+    engine, tenant, _ = engine_bundle
+    cid, first, query = _cached_graph(engine_bundle)
+    # A new direct match displaces an indirect match at the *same* depth.
+    query["seeds"].append("Nova")
+    assert engine.refresh_graph_ppr_cache(**query)["hit_count"] == 1
+    assert [h.id for h in engine.graph_ppr(**query, use_cache=True)] == [first]
+    second = seed_relation(engine, tenant, "Cygnus", "signed with", "Nova", source_evidence_cids=[cid])
+    assert [h.id for h in engine.graph_ppr(**query, use_cache=True)] == [second]
+    assert engine.refresh_graph_ppr_cache(**query)["hit_count"] == 1
+    query["k"] = 2
+    assert [h.id for h in engine.graph_ppr(**query, use_cache=True)] == [second, first]
+    assert engine.refresh_graph_ppr_cache(**query)["hit_count"] == 2
+    assert engine.update_evidence_metadata(tenant, cid, {"quarantine_reason": "withdrawn"})
+    assert engine.graph_ppr(**query, use_cache=True) == engine.graph_ppr(**query) == []
+
+
+@_cached_backends
+def test_graph_cache_is_scoped_to_the_default_reader(engine_bundle):
+    engine, tenant, _ = engine_bundle
+    _, identifier, query = _cached_graph(engine_bundle)
+    assert engine.refresh_graph_ppr_cache(**query)["refreshed"]
+    # An admin label alone grants no content access.
+    assert engine.graph_ppr(**query, use_cache=True, filt={"role": "admin"}) == []
+    for context, cached in (({"tenant_id": tenant}, True), ({"role": "agent"}, False),
+                            ({"include_quarantined": True}, False), ({"user_id": "other"}, False)):
+        hit, = engine.graph_ppr(**query, use_cache=True, filt=context)
+        assert hit.id == identifier
+        assert hit.metadata.get("graph_signal_cached", False) is cached
+
+
+@pytest.mark.parametrize("change", ["policy", "source", "schedule", "trust", "indirect"])
+def test_graph_keeps_authorization_current_during_historical_recall(engine_bundle, change, monkeypatch):
+    engine, tenant, _ = engine_bundle
+    deadline = datetime.now(UTC) + timedelta(hours=1)
+    cid, identifier, query = _cached_graph(engine_bundle, deadline=deadline, change=change)
+    if change != "schedule":
+        query["as_of"] = datetime.now(UTC)
+    if hasattr(engine, "refresh_graph_ppr_cache"):
+        assert engine.refresh_graph_ppr_cache(**query)["hit_count"] == 1
+    assert [hit.id for hit in engine.graph_ppr(**query, use_cache=True)] == [identifier]
+
+    if change == "trust":
+        engine.policy.max_trust_tier = 0
+    elif change == "indirect":
+        assert engine.retire_evidence(tenant, cid)
+    else:
+        class Later(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return deadline.astimezone(tz)
+
+        monkeypatch.setattr("mnemosyne.access_policy.datetime", Later)
+        for module in ("models", "engine", "sqlite_engine", "postgres_engine", "retrieval", "_engine_common"):
+            monkeypatch.setattr(f"mnemosyne.{module}.utc_now", lambda: deadline, raising=False)
+    assert engine.graph_ppr(**query, use_cache=True) == []
+    assert engine.graph_ppr(**query) == []
+
+
+@_cached_backends
+def test_ppr_refresh_does_not_publish_withdrawn_custody(engine_bundle, monkeypatch):
+    engine, tenant, _ = engine_bundle
+    cid, identifier, query = _cached_graph(engine_bundle)
+    compute = "_compute_graph_ppr" if hasattr(engine, "_compute_graph_ppr") else "graph_ppr"
+    traversal = getattr(engine, compute)
+
+    def withdraw_after_read(*args, **kwargs):
+        hits = traversal(*args, **kwargs)
+        assert [hit.id for hit in hits] == [identifier]
+        assert engine.retire_evidence(tenant, cid)
+        return hits
+
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, compute, withdraw_after_read)
+        report = engine.refresh_graph_ppr_cache(**query)
+    assert engine.graph_ppr(**query, use_cache=True) == engine.graph_ppr(**query) == []
+    assert not report["refreshed"] and report["hit_count"] == 0
 
 
 def test_shared_engine_contract_direct_primitives_honor_k_limit(engine_bundle: tuple[Any, str, str]) -> None:
@@ -3277,31 +3040,17 @@ def test_shared_engine_contract_direct_primitives_honor_k_limit(engine_bundle: t
         for idx in range(3)
     ]
     assertion_ids = [
-        engine.upsert_assertion(
-            Assertion(
-                tenant_id=tenant,
-                user_id=user,
-                subject=f"shared primitive budget subject {idx}",
-                predicate="mentions",
-                object="jasper needle",
-                confidence=0.9,
-                source_evidence_cids=[cids[idx]],
-                trust_tier=0,
-                access_policy={"tenant": tenant},
-            )
+        seed_assertion(
+            engine, tenant, f"shared primitive budget subject {idx}", "mentions", "jasper needle",
+            user_id=user, confidence=0.9, source_evidence_cids=[cids[idx]], trust_tier=0,
+            access_policy={"tenant": tenant},
         )
         for idx in range(3)
     ]
     relation_ids = [
-        engine.add_relation(
-            Relation(
-                tenant_id=tenant,
-                source="shared primitive budget seed",
-                predicate=f"points_to_{idx}",
-                target=f"primitive budget target {idx}",
-                source_evidence_cids=[cids[idx]],
-                access_policy={"tenant": tenant},
-            )
+        seed_relation(
+            engine, tenant, "shared primitive budget seed", f"points_to_{idx}", f"primitive budget target {idx}",
+            source_evidence_cids=[cids[idx]], access_policy={"tenant": tenant},
         )
         for idx in range(3)
     ]
@@ -3333,28 +3082,14 @@ def test_shared_engine_contract_graph_ppr_skips_expired_relations_by_default(eng
     seed = f"temporal seed {uuid4()}"
     expired_cid = _append_evidence(engine, tenant, user, "Expired graph relation backing evidence.")
     active_cid = _append_evidence(engine, tenant, user, "Active graph relation backing evidence.")
-    expired_id = engine.add_relation(
-        Relation(
-            tenant_id=tenant,
-            source=seed,
-            predicate="expired_edge",
-            target="expired graph target",
-            valid_from=expired_from,
-            valid_to=expired_to,
-            source_evidence_cids=[expired_cid],
-            access_policy={"tenant": tenant},
-        )
+    expired_id = seed_relation(
+        engine, tenant, seed, "expired_edge", "expired graph target",
+        valid_from=expired_from, valid_to=expired_to, source_evidence_cids=[expired_cid],
+        access_policy={"tenant": tenant},
     )
-    active_id = engine.add_relation(
-        Relation(
-            tenant_id=tenant,
-            source=seed,
-            predicate="active_edge",
-            target="active graph target",
-            valid_from=active_from,
-            source_evidence_cids=[active_cid],
-            access_policy={"tenant": tenant},
-        )
+    active_id = seed_relation(
+        engine, tenant, seed, "active_edge", "active graph target",
+        valid_from=active_from, source_evidence_cids=[active_cid], access_policy={"tenant": tenant},
     )
 
     current_graph = engine.graph_ppr([seed], 10, tenant_id=tenant, branch="main")
@@ -3369,31 +3104,15 @@ def test_shared_engine_contract_graph_ppr_skips_expired_relations_by_default(eng
 def test_shared_engine_contract_justifications_and_contradictions(engine_bundle: tuple[Any, str, str]) -> None:
     engine, tenant, user = engine_bundle
     cid = _append_evidence(engine, tenant, user, "Shared justification evidence supports conflict tracking.")
-    first_assertion = engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            user_id=user,
-            subject="Shared conflict subject",
-            predicate="has_answer",
-            object="alpha",
-            confidence=0.7,
-            source_evidence_cids=[cid],
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    first_assertion = seed_assertion(
+        engine, tenant, "Shared conflict subject", "has_answer", "alpha",
+        user_id=user, confidence=0.7, source_evidence_cids=[cid], trust_tier=0,
+        access_policy={"tenant": tenant},
     )
-    second_assertion = engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            user_id=user,
-            subject="Shared conflict subject",
-            predicate="has_answer",
-            object="beta",
-            confidence=0.6,
-            source_evidence_cids=[cid],
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    second_assertion = seed_assertion(
+        engine, tenant, "Shared conflict subject", "has_answer", "beta",
+        user_id=user, confidence=0.6, source_evidence_cids=[cid], trust_tier=0,
+        access_policy={"tenant": tenant},
     )
 
     justification_id = engine.add_justification(
@@ -3550,16 +3269,9 @@ def test_shared_engine_contract_memory_tools_propose_confirm_facades(
 ) -> None:
     engine, tenant, user = engine_bundle
     tools = MemoryTools(engine)
-    source_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="shared-facade-propose-confirm",
-            content="Shared propose confirm facade promotes candidate memory to main.",
-            trust_tier=1,
-            access_policy={"tenant": tenant},
-        )
+    source_cid = seed_evidence(
+        engine, tenant, user, "Shared propose confirm facade promotes candidate memory to main.",
+        source_type="shared-facade-propose-confirm", trust_tier=1, access_policy={"tenant": tenant},
     )
 
     proposal = tools.propose(
@@ -3621,16 +3333,9 @@ def test_shared_engine_contract_memory_tools_propose_confirm_facades(
 def test_shared_engine_contract_memory_tools_write_facades(engine_bundle: tuple[Any, str, str]) -> None:
     engine, tenant, user = engine_bundle
     tools = MemoryTools(engine)
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="shared-facade-write",
-            content="Shared facade write coverage preserves source evidence.",
-            trust_tier=1,
-            access_policy={"tenant": tenant},
-        )
+    cid = seed_evidence(
+        engine, tenant, user, "Shared facade write coverage preserves source evidence.",
+        source_type="shared-facade-write", trust_tier=1, access_policy={"tenant": tenant},
     )
 
     asserted = tools.assert_fact(
@@ -3705,16 +3410,9 @@ def test_shared_engine_contract_memory_tools_correct_prefetch_facades(
 ) -> None:
     engine, tenant, user = engine_bundle
     tools = MemoryTools(engine)
-    prefetch_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="shared-facade-prefetch",
-            content="Shared prefetch warms correction context before the next task.",
-            trust_tier=1,
-            access_policy={"tenant": tenant},
-        )
+    prefetch_cid = seed_evidence(
+        engine, tenant, user, "Shared prefetch warms correction context before the next task.",
+        source_type="shared-facade-prefetch", trust_tier=1, access_policy={"tenant": tenant},
     )
 
     corrected = tools.correct(
@@ -3785,41 +3483,19 @@ def test_shared_engine_contract_memory_tools_profile_graph_learning_facades(
     tools = MemoryTools(engine)
     subject = f"Shared facade {uuid4()}"
     target = f"Wrapper behavior {uuid4()}"
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="shared-facade-profile-graph-learning",
-            content=f"{subject} links profile, graph, and learning wrappers.",
-            trust_tier=1,
-            access_policy={"tenant": tenant},
-        )
+    cid = seed_evidence(
+        engine, tenant, user, f"{subject} links profile, graph, and learning wrappers.",
+        source_type="shared-facade-profile-graph-learning", trust_tier=1,
+        access_policy={"tenant": tenant},
     )
-    assertion_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            user_id=user,
-            subject=subject,
-            predicate="covers",
-            object=target,
-            confidence=0.92,
-            source_evidence_cids=[cid],
-            status="active",
-            trust_tier=1,
-            access_policy={"tenant": tenant},
-        )
+    assertion_id = seed_assertion(
+        engine, tenant, subject, "covers", target,
+        user_id=user, confidence=0.92, source_evidence_cids=[cid], status="active", trust_tier=1,
+        access_policy={"tenant": tenant},
     )
-    engine.add_relation(
-        Relation(
-            tenant_id=tenant,
-            source=subject,
-            predicate="related_to",
-            target=target,
-            confidence=0.88,
-            source_evidence_cids=[cid],
-            access_policy={"tenant": tenant},
-        )
+    seed_relation(
+        engine, tenant, subject, "related_to", target,
+        confidence=0.88, source_evidence_cids=[cid], access_policy={"tenant": tenant},
     )
 
     recorded = tools.profile_record_explicit(
@@ -4284,16 +3960,9 @@ def test_shared_engine_contract_discard_prunes_orphaned_tms_dependencies(
 ) -> None:
     engine, tenant, user = engine_bundle
     main_cid = _append_evidence(engine, tenant, user, "Main assertion survives discarded dependency branch.")
-    main_assertion = engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            user_id=user,
-            subject=f"surviving main assertion {uuid4()}",
-            predicate="is",
-            object="durable",
-            source_evidence_cids=[main_cid],
-            status="active",
-        )
+    main_assertion = seed_assertion(
+        engine, tenant, f"surviving main assertion {uuid4()}", "is", "durable",
+        user_id=user, source_evidence_cids=[main_cid], status="active",
     )
     branch = f"shared-discard-dependency-{uuid4()}"
     _branch(engine, branch, tenant)
@@ -4342,60 +4011,27 @@ def test_shared_engine_contract_discard_prunes_orphaned_tms_dependencies(
 def test_shared_engine_contract_bitemporal_assertion_as_of(engine_bundle: tuple[Any, str, str]) -> None:
     engine, tenant, user = engine_bundle
     now = datetime.now(UTC)
-    first_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="chat",
-            content="Shared bitemporal preference starts as alpha.",
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    first_cid = seed_evidence(
+        engine, tenant, user, "Shared bitemporal preference starts as alpha.",
+        trust_tier=0, access_policy={"tenant": tenant},
     )
-    second_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="chat",
-            content="Shared bitemporal preference changes to beta.",
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    second_cid = seed_evidence(
+        engine, tenant, user, "Shared bitemporal preference changes to beta.",
+        trust_tier=0, access_policy={"tenant": tenant},
     )
     subject = f"shared-user-{uuid4()}"
     # "status" is single-valued, so the later value supersedes the earlier one;
     # an additive predicate such as "prefers" would keep both current.
-    engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            user_id=user,
-            subject=subject,
-            predicate="status",
-            object="alpha",
-            confidence=0.9,
-            valid_from=now,
-            source_evidence_cids=[first_cid],
-            status="active",
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    seed_assertion(
+        engine, tenant, subject, "status", "alpha",
+        user_id=user, confidence=0.9, valid_from=now, source_evidence_cids=[first_cid], status="active",
+        trust_tier=0, access_policy={"tenant": tenant},
     )
-    engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            user_id=user,
-            subject=subject,
-            predicate="status",
-            object="beta",
-            confidence=0.92,
-            valid_from=now + timedelta(minutes=5),
-            source_evidence_cids=[second_cid],
-            status="active",
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    seed_assertion(
+        engine, tenant, subject, "status", "beta",
+        user_id=user, confidence=0.92, valid_from=now + timedelta(minutes=5),
+        source_evidence_cids=[second_cid], status="active", trust_tier=0,
+        access_policy={"tenant": tenant},
     )
 
     past = engine.as_of(subject, "status", now + timedelta(minutes=1), tenant_id=tenant)
@@ -4403,6 +4039,125 @@ def test_shared_engine_contract_bitemporal_assertion_as_of(engine_bundle: tuple[
 
     assert [item.object for item in past] == ["alpha"]
     assert [item.object for item in current] == ["beta"]
+
+
+def test_preference_replay_and_revision_keep_the_owner_and_the_correct_start(engine_bundle):
+    engine, tenant, user = engine_bundle
+    created = datetime(2026, 1, 1, tzinfo=UTC)
+    revised = created + timedelta(days=3)
+    old = engine.add_preference(Preference(tenant, user, "format", "Weekly", valid_from=created))
+    replay = Preference(tenant, user, "format", "Weekly", explicit=True, valid_from=revised)
+    assert engine.add_preference(replay) == old
+    row = engine._get_projection_for_adapter(tenant, "main", "preference", old)
+    assert row.explicit and row.valid_from == created and replay.id != old
+    updated = Preference(tenant, user, "workflow", "Daily", id=old, valid_from=revised, scope={"area": "work"})
+    assert engine.add_preference(updated) == old
+    row = engine._get_projection_for_adapter(tenant, "main", "preference", old)
+    assert (row.statement, row.category, row.scope, row.valid_from) == ("Daily", "workflow", updated.scope, revised)
+    another = engine.add_preference(Preference(tenant, user, "format", "Weekly"))
+    assert another != old
+    assert engine.add_preference(Preference(tenant, user, "format", "Weekly")) == another
+
+
+@pytest.mark.parametrize("alias", [False, True])
+def test_preference_id_cannot_reassign_another_users_record(engine_bundle, alias):
+    engine, tenant, user = engine_bundle
+    key = engine.add_preference(Preference(tenant, user, "tone", "Friendly"))
+    other = _stable_uuid("user", user) if alias else "other"
+    engine.add_preference(Preference(tenant, other, "tone", "Formal"))
+    before = engine.export_tenant(tenant)
+    for statement in ("Reserved", "Formal"):  # Neither an insert nor a replay can claim the id.
+        with pytest.raises(ValueError, match="owner"):
+            engine.add_preference(Preference(tenant, other, "tone", statement, id=key))
+    after = engine.export_tenant(tenant)
+    for section in ("preferences", "audit_log"):
+        assert after[section] == before[section]
+
+
+def test_matching_preferences_do_not_replay_across_storage_aliases(engine_bundle):
+    engine, tenant, user = engine_bundle
+    owners = (user, _stable_uuid("user", user))
+    ids = [engine.add_preference(Preference(tenant, name, "tone", "Formal")) for name in owners]
+    assert ids[0] != ids[1]
+    for name, key in zip(owners, ids, strict=True):
+        [source] = engine.knowledge_source_batch(tenant, collection="preferences", user_id=name)
+        assert (source["id"], source["user_id"]) == (key, name)
+
+
+@pytest.mark.parametrize("collection", ["preferences", "assertions", "evidence"])
+def test_owner_filter_distinguishes_a_user_name_from_their_storage_uuid(engine_bundle, collection):
+    engine, tenant, user = engine_bundle
+    key = {
+        "preferences": lambda: engine.add_preference(Preference(tenant, user, "tone", "Friendly")),
+        "assertions": lambda: seed_assertion(engine, tenant, "owner", "uses", "vim", user_id=user),
+        "evidence": lambda: seed_evidence(engine, tenant, user, "Uses vim"),
+    }[collection]()
+    scan = engine.knowledge_source_batch
+    assert scan(tenant, collection=collection, user_id=_stable_uuid("user", user)) == []
+    [row] = scan(tenant, collection=collection, user_id=user)
+    assert row.get("id", row.get("cid")) == key
+
+
+def test_reinforcement_cannot_combine_owners_with_the_same_storage_uuid(engine_bundle):
+    engine, tenant, user = engine_bundle
+    owners = (user, _stable_uuid("user", user))
+    first, second = [
+        seed_assertion(engine, tenant, "user", "likes", "jazz", user_id=name, confidence=0.7)
+        for name in owners
+    ]
+    assert first != second
+    assert seed_assertion(engine, tenant, "user", "likes", "jazz", user_id=user, confidence=0.95) == first
+    rows = {r["user_id"]: r for r in engine.export_tenant(tenant)["assertions"]}
+    assert rows[user]["id"] == first and rows[user]["confidence"] == pytest.approx(0.95)
+    assert rows[owners[1]]["id"] == second and rows[owners[1]]["confidence"] == pytest.approx(0.7)
+
+
+@pytest.mark.parametrize("alias", [None, False, True], ids=["unowned", "different", "storage-id"])
+def test_assertion_id_cannot_reassign_another_users_record(engine_bundle, alias):
+    engine, tenant, user = engine_bundle
+    key = seed_assertion(engine, tenant, "user", "uses", "vim", user_id=user)
+    other = _stable_uuid("user", user) if alias else ("other" if alias is False else None)
+    before = engine.export_tenant(tenant)
+    with pytest.raises(ValueError, match="owner"):
+        seed_assertion(engine, tenant, "user", "uses", "emacs", user_id=other, id=key)
+    after = engine.export_tenant(tenant)
+    for section in ("assertions", "audit_log"):
+        assert after[section] == before[section]
+
+
+def test_unlinked_preference_matches_normalized_text_for_one_owner(engine_bundle):
+    engine, tenant, user = engine_bundle
+    tools = MemoryTools(engine)
+    first, second = [engine.add_preference(Preference(tenant, name, "format", "\tStraße names.\u2003"))
+                     for name in (user, _stable_uuid("user", user))]
+    entry = tools.profile_add(tenant, user, kind="explicit_preference", statement="STRASSE names.")
+    assert tools.profile_retire(tenant, user, entry["id"])["preference_ids"] == [first]
+    statuses = {row["id"]: row["status"] for row in engine.export_tenant(tenant)["preferences"]}
+    assert statuses == {first: "retracted", second: "active"}
+
+
+def test_profile_link_does_not_grant_authority_over_another_owners_preference(engine_bundle):
+    engine, tenant, user = engine_bundle
+    alias = _stable_uuid("user", user)
+    tools = MemoryTools(engine)
+    key = engine.add_preference(Preference(tenant, user, "format", "Tables"))
+    entry = tools.profile_add(tenant, alias, kind="explicit_preference", statement="Tables",
+                              scope={"_preference_id": key})
+    result = tools.profile_retire(tenant, alias, entry["id"])
+    assert result["preference_ids"] == []
+    assert engine._get_projection_for_adapter(tenant, "main", "preference", key).status == "active"
+
+
+def test_projection_owner_survives_without_any_evidence(engine_bundle):
+    engine, tenant, user = engine_bundle
+    aid = seed_assertion(engine, tenant, "owner", "destination", "Seoul", user_id=user)
+    pid = engine.add_preference(Preference(tenant, user, "format", "Plain text"))
+    export = engine.export_tenant(tenant)
+    for name, key in (("assertions", aid), ("preferences", pid)):
+        [source] = engine.knowledge_source_batch(tenant, collection=name, ids=[key])
+        assert source["user_id"] == user
+        assert export[name] == [source]
+        assert engine._get_projection_for_adapter(tenant, "main", name[:-1], key).user_id == user
 
 
 def test_shared_engine_contract_exports_relations_and_preferences(engine_bundle: tuple[Any, str, str]) -> None:
@@ -4413,16 +4168,9 @@ def test_shared_engine_contract_exports_relations_and_preferences(engine_bundle:
         user,
         "Shared graph contract links source alpha to target beta.",
     )
-    relation_id = engine.add_relation(
-        Relation(
-            tenant_id=tenant,
-            source="shared source alpha",
-            predicate="connects_to",
-            target="shared target beta",
-            confidence=0.91,
-            source_evidence_cids=[cid],
-            access_policy={"tenant": tenant},
-        )
+    relation_id = seed_relation(
+        engine, tenant, "shared source alpha", "connects_to", "shared target beta",
+        confidence=0.91, source_evidence_cids=[cid], access_policy={"tenant": tenant},
     )
     preference_id = engine.add_preference(
         Preference(
@@ -4439,7 +4187,11 @@ def test_shared_engine_contract_exports_relations_and_preferences(engine_bundle:
     exported = engine.export_tenant(tenant)
 
     assert any(item["id"] == relation_id and item["source_evidence_cids"] == [cid] for item in exported["relations"])
-    assert any(item["id"] == preference_id and item["source_evidence_cids"] == [cid] for item in exported["preferences"])
+    [pref] = engine.knowledge_source_batch(tenant, collection="preferences", ids=["unknown", preference_id])
+    assert pref["id"] == preference_id and pref["source_evidence_cids"] == [cid]
+    assert pref in exported["preferences"]
+    assert engine.knowledge_source_batch(tenant, collection="preferences", user_id=user) == [pref]
+    assert engine.knowledge_source_batch(tenant, collection="preferences", user_id="different-owner") == []
 
 
 def test_shared_engine_contract_correct_adds_evidence_backed_assertion(engine_bundle: tuple[Any, str, str]) -> None:
@@ -4471,19 +4223,10 @@ def test_shared_engine_contract_forget_propagates_projection_erasure(engine_bund
     engine, tenant, user = engine_bundle
     erased_cid = _append_evidence(engine, tenant, user, "Shared erasure source that must be removed.")
     surviving_cid = _append_evidence(engine, tenant, user, "Shared erasure source that must survive.")
-    assertion_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            user_id=user,
-            subject=f"shared erasure subject {uuid4()}",
-            predicate="keeps",
-            object="surviving source only",
-            confidence=0.9,
-            source_evidence_cids=[erased_cid, surviving_cid],
-            status="active",
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    assertion_id = seed_assertion(
+        engine, tenant, f"shared erasure subject {uuid4()}", "keeps", "surviving source only",
+        user_id=user, confidence=0.9, source_evidence_cids=[erased_cid, surviving_cid], status="active",
+        trust_tier=0, access_policy={"tenant": tenant},
     )
     preference_id = engine.add_preference(
         Preference(
@@ -4495,15 +4238,9 @@ def test_shared_engine_contract_forget_propagates_projection_erasure(engine_bund
             source_evidence_cids=[erased_cid],
         )
     )
-    relation_id = engine.add_relation(
-        Relation(
-            tenant_id=tenant,
-            source="shared erasure source",
-            predicate="supports",
-            target="shared erasure target",
-            source_evidence_cids=[erased_cid],
-            access_policy={"tenant": tenant},
-        )
+    relation_id = seed_relation(
+        engine, tenant, "shared erasure source", "supports", "shared erasure target",
+        source_evidence_cids=[erased_cid], access_policy={"tenant": tenant},
     )
     entity_canonical = f"shared-erasure-entity-{uuid4()}"
     engine.register_entity(
@@ -4752,19 +4489,10 @@ def test_shared_engine_contract_assertion_merge_reinforces_and_preserves_source(
     subject = f"shared assertion source {uuid4()}"
     first_cid = "3" * 64
     second_cid = "4" * 64
-    engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            user_id=user,
-            subject=subject,
-            predicate="reinforces",
-            object="shared assertion target",
-            confidence=0.7,
-            source_evidence_cids=[first_cid],
-            status="active",
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        )
+    seed_assertion(
+        engine, tenant, subject, "reinforces", "shared assertion target",
+        user_id=user, confidence=0.7, source_evidence_cids=[first_cid], status="active", trust_tier=0,
+        access_policy={"tenant": tenant},
     )
     _branch(engine, branch, tenant)
     engine.upsert_assertion(
@@ -5019,17 +4747,10 @@ def test_shared_engine_contract_relation_merge_reinforces_overlapping_fact(
     second_cid = "b" * 64
     initial_valid_from = datetime(2026, 1, 1, tzinfo=UTC)
 
-    engine.add_relation(
-        Relation(
-            tenant_id=tenant,
-            source=source,
-            predicate=predicate,
-            target=target,
-            confidence=0.7,
-            valid_from=initial_valid_from,
-            source_evidence_cids=[first_cid],
-            access_policy={"tenant": tenant, "allow_roles": ["reader", "agent"]},
-        )
+    seed_relation(
+        engine, tenant, source, predicate, target,
+        confidence=0.7, valid_from=initial_valid_from, source_evidence_cids=[first_cid],
+        access_policy={"tenant": tenant, "allow_roles": ["reader", "agent"]},
     )
     _branch(engine, branch, tenant)
     engine.add_relation(
@@ -5085,17 +4806,10 @@ def test_shared_engine_contract_relation_merge_preserves_disjoint_validity(
     expired_at = datetime(2026, 2, 1, tzinfo=UTC)
     fresh_from = datetime(2026, 3, 1, tzinfo=UTC)
 
-    engine.add_relation(
-        Relation(
-            tenant_id=tenant,
-            source=source,
-            predicate=predicate,
-            target=target,
-            valid_from=datetime(2026, 1, 1, tzinfo=UTC),
-            valid_to=expired_at,
-            source_evidence_cids=[expired_cid],
-            access_policy={"tenant": tenant},
-        )
+    seed_relation(
+        engine, tenant, source, predicate, target,
+        valid_from=datetime(2026, 1, 1, tzinfo=UTC), valid_to=expired_at,
+        source_evidence_cids=[expired_cid], access_policy={"tenant": tenant},
     )
     _branch(engine, branch, tenant)
     engine.add_relation(
@@ -5163,44 +4877,21 @@ def test_shared_engine_contract_relation_merge_collapses_bridged_overlap_compone
     transitive_to = datetime(2026, 7, 1, tzinfo=UTC)
 
     _branch(engine, branch, tenant)
-    engine.add_relation(
-        Relation(
-            tenant_id=tenant,
-            source=source,
-            predicate=predicate,
-            target=target,
-            confidence=0.6,
-            valid_from=first_from,
-            valid_to=first_to,
-            source_evidence_cids=[first_cid],
-            access_policy={"tenant": tenant, "allow_roles": ["reader", "agent"]},
-        )
+    seed_relation(
+        engine, tenant, source, predicate, target,
+        confidence=0.6, valid_from=first_from, valid_to=first_to, source_evidence_cids=[first_cid],
+        access_policy={"tenant": tenant, "allow_roles": ["reader", "agent"]},
     )
-    engine.add_relation(
-        Relation(
-            tenant_id=tenant,
-            source=source,
-            predicate=predicate,
-            target=target,
-            confidence=0.7,
-            valid_from=second_from,
-            valid_to=second_to,
-            source_evidence_cids=[second_cid],
-            access_policy={"tenant": tenant, "allow_roles": ["reader", "auditor"]},
-        )
+    seed_relation(
+        engine, tenant, source, predicate, target,
+        confidence=0.7, valid_from=second_from, valid_to=second_to, source_evidence_cids=[second_cid],
+        access_policy={"tenant": tenant, "allow_roles": ["reader", "auditor"]},
     )
-    engine.add_relation(
-        Relation(
-            tenant_id=tenant,
-            source=source,
-            predicate=predicate,
-            target=target,
-            confidence=0.8,
-            valid_from=transitive_from,
-            valid_to=transitive_to,
-            source_evidence_cids=[transitive_cid],
-            access_policy={"tenant": tenant, "allow_roles": ["reader"]},
-        )
+    seed_relation(
+        engine, tenant, source, predicate, target,
+        confidence=0.8, valid_from=transitive_from, valid_to=transitive_to,
+        source_evidence_cids=[transitive_cid],
+        access_policy={"tenant": tenant, "allow_roles": ["reader"]},
     )
     engine.add_relation(
         Relation(
@@ -5262,25 +4953,13 @@ def test_shared_engine_contract_deep_graph_respects_tenant_and_branch(engine_bun
         ),
         branch=branch,
     )
-    main_relation_id = engine.add_relation(
-        Relation(
-            tenant_id=tenant,
-            source="shared graph seed",
-            predicate="links",
-            target="main-only target",
-            source_evidence_cids=[main_cid],
-            access_policy={"tenant": tenant},
-        )
+    main_relation_id = seed_relation(
+        engine, tenant, "shared graph seed", "links", "main-only target",
+        source_evidence_cids=[main_cid], access_policy={"tenant": tenant},
     )
-    other_relation_id = engine.add_relation(
-        Relation(
-            tenant_id=other_tenant,
-            source="shared graph seed",
-            predicate="links",
-            target="other-tenant target",
-            source_evidence_cids=[other_cid],
-            access_policy={"tenant": other_tenant},
-        )
+    other_relation_id = seed_relation(
+        engine, other_tenant, "shared graph seed", "links", "other-tenant target",
+        source_evidence_cids=[other_cid], access_policy={"tenant": other_tenant},
     )
     branch_relation_id = engine.add_relation(
         Relation(
@@ -5324,16 +5003,10 @@ def test_shared_engine_contract_hard_delete_records_audit_and_deletion_log(engin
     # found leaking the plaintext cid past the top-level evidence_cid swap.
     cid = _append_evidence(engine, tenant, user, "Shared hard-delete contract evidence.")
     surviving_cid = _append_evidence(engine, tenant, user, "Shared unaffected custody evidence.")
-    summary_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="derived-note",
-            content="Derived summary of the hard-delete target.",
-            metadata={"source_evidence_cids": [cid, surviving_cid]},
-            access_policy={"tenant": tenant},
-        )
+    summary_cid = seed_evidence(
+        engine, tenant, user, "Derived summary of the hard-delete target.",
+        source_type="derived-note", metadata={"source_evidence_cids": [cid, surviving_cid]},
+        access_policy={"tenant": tenant},
     )
 
     result = engine.forget(tenant, cid, requested_by="legal", erasure_mode=ErasureMode.HARD_DELETE_LEGAL)
@@ -5402,45 +5075,21 @@ def test_shared_audit_log_records_actor_source_tier_and_diff_for_every_write(
     engine_bundle: tuple[Any, str, str],
 ) -> None:
     engine, tenant, user = engine_bundle
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="tool",
-            source_type="workflow-log",
-            source_identity="git:memory-source-truth.md",
-            content="Shared audit contract records source tier and diff.",
-            trust_tier=2,
-            capability_tags=["tool-import", "signed"],
-            access_policy={"tenant": tenant},
-        )
+    cid = seed_evidence(
+        engine, tenant, user, "Shared audit contract records source tier and diff.",
+        actor="tool", source_type="workflow-log", source_identity="git:memory-source-truth.md",
+        trust_tier=2, capability_tags=["tool-import", "signed"], access_policy={"tenant": tenant},
     )
-    corroborating_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="tool",
-            source_type="workflow-log",
-            source_identity="git:memory-source-truth-corroborator.md",
-            content="Independent corroborator for shared audit contract deletion.",
-            trust_tier=2,
-            capability_tags=["tool-import", "signed"],
-            access_policy={"tenant": tenant},
-        )
+    corroborating_cid = seed_evidence(
+        engine, tenant, user, "Independent corroborator for shared audit contract deletion.",
+        actor="tool", source_type="workflow-log",
+        source_identity="git:memory-source-truth-corroborator.md", trust_tier=2,
+        capability_tags=["tool-import", "signed"], access_policy={"tenant": tenant},
     )
-    assertion_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            user_id=user,
-            subject="audit contract",
-            predicate="records",
-            object="source tier and diff",
-            confidence=0.91,
-            source_evidence_cids=[cid, corroborating_cid],
-            status="active",
-            trust_tier=2,
-            access_policy={"tenant": tenant},
-        )
+    assertion_id = seed_assertion(
+        engine, tenant, "audit contract", "records", "source tier and diff",
+        user_id=user, confidence=0.91, source_evidence_cids=[cid, corroborating_cid], status="active",
+        trust_tier=2, access_policy={"tenant": tenant},
     )
     preference_id = engine.add_preference(
         Preference(
@@ -5765,55 +5414,163 @@ def test_memory_engine_protocol_conformance(
     engine.close()
 
 
-def test_shared_knowledge_source_batch_returns_external_user_id(
-    engine_bundle: tuple[Any, str, str],
-) -> None:
-    engine, tenant, _ = engine_bundle
-    external_user = "user-1"
-    ev_cid = _append_evidence(engine, tenant, external_user, "Alice prefers dark roast coffee.")
-    cited_assertion = Assertion(
-        tenant_id=tenant,
-        user_id=external_user,
-        branch="main",
-        subject="Alice",
-        predicate="coffee_preference",
-        object="dark roast",
-        confidence=0.95,
-        source_evidence_cids=[ev_cid],
-        status="active",
-        access_policy={"tenant": tenant},
-    )
-    uncited_assertion = Assertion(
-        tenant_id=tenant,
-        user_id=external_user,
-        branch="main",
-        subject="Alice",
-        predicate="tea_preference",
-        object="matcha",
-        confidence=0.9,
-        source_evidence_cids=[],
-        status="active",
-        access_policy={"tenant": tenant},
-    )
-    cited_id = engine.upsert_assertion(cited_assertion)
-    uncited_id = engine.upsert_assertion(uncited_assertion)
+def test_citation_lookup_preserves_owner_across_sources(engine_bundle):
+    engine, tenant, user = engine_bundle
+    earlier = _append_evidence(engine, tenant, "colleague", "Suggested the Friday meeting.")
+    own = [_append_evidence(engine, tenant, user, f"Friday meeting confirmation {i}") for i in range(3)]
+    fact = seed_assertion(engine, tenant, "user", "availability", "Friday", user_id=user,
+                          source_evidence_cids=[earlier, *own], status="active")
+    for refs in ([earlier], [own[0]], [own[-1], *own, earlier]):
+        (row,) = engine.assertions_citing(tenant, refs)
+        assert (row.id, row.user_id, set(row.source_evidence_cids)) == (fact, user, {earlier, *own})
+        row.source_evidence_cids.clear()
+    assert engine.assertions_citing(tenant, []) == []
+    assert engine.assertions_citing(tenant, ["0" * 64]) == []
+    assert engine.knowledge_source_batch(tenant, ids=[fact])[0]["user_id"] == user
+    assert engine.export_tenant(tenant)["assertions"][0]["user_id"] == user
 
-    ev_rows = engine.knowledge_source_batch(tenant, "main", collection="evidence")
-    assert len(ev_rows) == 1
-    assert ev_rows[0]["cid"] == ev_cid
-    assert ev_rows[0]["user_id"] == external_user
 
-    assertion_rows = engine.knowledge_source_batch(tenant, "main", collection="assertions")
-    by_id = {row["id"]: row for row in assertion_rows}
-    assert cited_id in by_id
-    assert uncited_id in by_id
-    assert by_id[cited_id]["user_id"] == external_user
-    assert by_id[uncited_id]["user_id"] == external_user
+def test_shared_source_selection_respects_scope_citations_and_exact_keys(engine_bundle):
+    engine, tenant, user = engine_bundle
+    source, other = [_append_evidence(engine, tenant, user, text) for text in ("Payment plan", "Incident report")]
+    first, second = sorted(seed_assertion(engine, tenant, "user", predicate, "Tokyo", user_id=user,
+                                         source_evidence_cids=[other, source], status="active")
+                           for predicate in ("residence", "destination"))
+    read = engine.knowledge_source_batch
+    ids = ["bad", second, first, second, first.replace("-", "")]
+    assert [r["id"] for r in read(tenant, ids=ids, after=first)] == [second]
+    assert [r["id"] for r in read(tenant, ids=ids, citing=source, limit=1)] == [first]
+    assert read(tenant, ids=ids, user_id="missing-user") == []
+    assert read(tenant, ids=[]) == []
+    for field, group, keys in (("cid", "evidence", sorted([source, other])), ("id", "assertions", [first, second])):
+        for cursor in (keys[0], keys[1][:7], "z"):
+            assert [r[field] for r in read(tenant, collection=group, after=cursor)] == [k for k in keys if k > cursor]
+    assert read(tenant, ids=[first.replace("-", ""), "abc"]) == []
+    assert read(tenant, ids=[other.upper(), "cidv1:" + source], collection="evidence") == []
+    assert [r["cid"] for r in read(tenant, collection="evidence", ids=["bad", other, other])] == [other]
+    link = seed_relation(engine, tenant, "user", "visits", "Tokyo", source_evidence_cids=[other, source])
+    seed_relation(engine, tenant, "user", "leaves", "Rome", source_evidence_cids=[other])
+    assert [r["id"] for r in read(tenant, collection="relations", citing=source)] == [link]
+    assert [r["id"] for r in read(tenant, collection="relations", ids=[link])] == [link]
+    with pytest.raises(ValueError, match="knowledge source scan"):
+        read(tenant, collection="relations", user_id=user)
 
-    if "live_db" in engine_capabilities(engine):
-        mm_rows = engine.mental_model_source_rows(
-            tenant,
-            [("assertions", "main", cited_id), ("assertions", "main", uncited_id)],
-        )
-        assert [row["record"]["user_id"] for row in mm_rows] == [external_user, external_user]
+
+def test_projection_owner_is_independent_of_the_first_cited_person(engine_bundle):
+    engine, tenant, user = engine_bundle
+    colleague = _append_evidence(engine, tenant, "colleague", "The cafe has a new menu.")
+    own = _append_evidence(engine, tenant, user, "I prefer dark roast coffee.")
+    cited = seed_assertion(engine, tenant, "Alice", "coffee_preference", "dark roast",
+                           user_id=user, source_evidence_cids=[colleague, own], status="active")
+    uncited = seed_assertion(engine, tenant, "Alice", "tea_preference", "matcha",
+                             user_id=user, status="active")
+    pref = engine.add_preference(Preference(tenant, user, "domain", "Prefer coffee.", explicit=True,
+                                            source_evidence_cids=[colleague, own]))
+    expected = {"assertions": {cited, uncited}, "preferences": {pref}}
+    export = engine.export_tenant(tenant)
+    evidence = engine.knowledge_source_batch(tenant, collection="evidence")
+    assert {r["cid"]: r["user_id"] for r in evidence} == {colleague: "colleague", own: user}
+    for collection, ids in expected.items():
+        rows = engine.knowledge_source_batch(tenant, collection=collection)
+        for records in (rows, export[collection]):
+            assert {r["id"]: r["user_id"] for r in records} == dict.fromkeys(ids, user)
+        for key in ids:
+            assert engine._get_projection_for_adapter(tenant, "main", collection[:-1], key).user_id == user
+        changes = engine.mental_model_source_rows(tenant, [(collection, "main", key) for key in ids])
+        assert {r["record"]["id"]: r["record"]["user_id"] for r in changes} == dict.fromkeys(ids, user)
     engine.close()
+
+
+def test_model_source_changes_match_export_order_and_read_once_per_collection(engine_bundle):
+    engine, tenant, user = engine_bundle
+    sources = [_append_evidence(engine, tenant, user, f"Agenda for session {i}") for i in range(12)]
+    facts = [seed_assertion(engine, tenant, "user", f"session_{i}", "confirmed", user_id=user,
+                            source_evidence_cids=[cid], status="active") for i, cid in enumerate(sources)]
+    engine.forget(tenant, sources[-1])
+    export = engine.export_tenant(tenant)
+    expected = {(name, "main", row[field]): row for name, field in (("evidence", "cid"), ("assertions", "id"))
+                for row in export[name] if not row.get("erased")}
+    changes = [(kind, "main", key) for cid, fact in zip(sources, facts, strict=True)
+               for kind, key in (("evidence", cid), ("assertions", fact))]
+    changes += [changes[0], ("evidence", "main", "0" * 64)]
+    with trace_sql(engine, tenant) as statements:
+        result = engine.mental_model_source_rows(tenant, changes)
+    assert result == [{"key": key, "record": expected.get(key)} for key in changes]
+    result[0]["record"]["metadata"]["touched"] = True
+    assert "touched" not in result[-2]["record"]["metadata"]
+    reads = [q for q in statements if "FROM evidence" in q or "FROM assertions" in q]
+    assert len(reads) <= 2
+
+
+def test_filtered_read_cannot_reveal_redacted_source_via_metadata_or_unmasked_fact(engine_bundle):
+    engine, tenant, user = engine_bundle
+    private = "winter-saffron-37"
+    cid = seed_evidence(
+        engine, tenant, user, f"label: open, code: {private}",
+        metadata={"note": {"text": private}, "event_time": private},
+        access_policy={"redact_fields": ["code"], "min_role_for_raw": "agent"},
+    )
+    fact_id = seed_assertion(engine, tenant, "sample", "code", private, source_evidence_cids=[cid])
+    tools = MemoryTools(engine)
+    raw = tools.export(tenant, user_id=user, role="agent")
+    assert [row["id"] for row in raw["assertions"]] == [fact_id]
+    assert raw["evidence"][0]["metadata"]["note"]["text"] == private
+    filtered = tools.export(tenant, user_id=user)
+    assert filtered["evidence"][0]["content"] == "label: open, code: [REDACTED:code]"
+    assert private not in json.dumps(filtered)
+    assert private not in json.dumps(tools.list_memories(tenant, user_id=user))
+    with pytest.raises(KeyError):
+        tools.get(tenant, fact_id, user_id=user)
+    assert tools.get(tenant, fact_id, user_id=user, role="agent")["record"]["object"] == private
+
+
+def test_stored_ranking_keeps_projections_of_same_record_separate(monkeypatch, engine_bundle):
+    from dataclasses import replace
+    from mnemosyne import _engine_common, postgres_engine
+    from mnemosyne.text import _hashing_vector
+
+    engine, tenant, user = engine_bundle
+    monkeypatch.setenv("MNEMOSYNE_PG_MMR_SPACE", "stored")
+    marker = "raincloud"
+    captured = []
+    select = _engine_common.mmr_from_vectors
+
+    def ranked(hits, k, query_vec, vectors, weight):
+        captured.extend(vectors)
+        return select(hits, k, query_vec, vectors, weight)
+
+    for module in (_engine_common, postgres_engine):
+        monkeypatch.setattr(module, "mmr_from_vectors", ranked)
+    vector = [0.5] * engine.adapters.embedding.dims
+    seed_evidence(engine, tenant, user, f"{marker} code: private token", embedding=vector)
+    [raw] = engine.lexical_search(marker, 2, {"tenant_id": tenant})
+    assert raw.metadata["privacy"]["redacted"] is False
+    masked = replace(raw, text=f"{marker} code: [REDACTED]", metadata={"privacy": {"redacted": True}})
+    blocked = replace(raw, metadata={"embedding_partition": "none"})
+    foreign = replace(raw, branch="no-such-branch")
+    for hits in ([masked, raw, foreign, blocked], [raw, blocked, foreign, masked]):
+        captured.clear()
+        ranked_hits = engine._mmr(marker, hits, 4, {"tenant_id": tenant})
+        assert {id(hit) for hit in ranked_hits} == {id(hit) for hit in hits}
+        assert captured[hits.index(raw)] == vector
+        assert captured[hits.index(masked)] == _hashing_vector(masked.text, 256)
+        assert captured[hits.index(foreign)] != vector
+        assert captured[hits.index(blocked)] is None
+
+
+def test_owner_filtered_projection_workers_read_only_the_named_account(engine_bundle):
+    engine, tenant, user = engine_bundle
+    alias = _stable_uuid("user", user)
+    seed_evidence(engine, tenant, user, "Launch", metadata={"tag": "yellow"})
+    fact = seed_assertion(engine, tenant, "owner", "uses", "vim", user_id=user)
+    pref = engine.add_preference(Preference(tenant, user, "tone", "Formal"))
+    # Some backends embed immediately. A model change makes both records due everywhere.
+    def pending(owner):
+        return engine.list_unembedded_targets(tenant, _user_id=owner, space="new-model", restamp_unstamped=True)
+
+    ids = pending(user)
+    assert [(r["id"], r["user_id"]) for r in ids["assertions"]] == [(fact, user)]
+    assert [(r["id"], r["user_id"]) for r in ids["preferences"]] == [(pref, user)]
+    assert not any(pending(alias).values())
+    assert engine.evidence_metadata_values(tenant, user, ["tag"]) == {"yellow"}
+    assert engine.evidence_metadata_values(tenant, alias, ["tag"]) == set()

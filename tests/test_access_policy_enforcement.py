@@ -5,13 +5,17 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from mnemosyne.access_policy import AccessDecision, apply_text_redactions, merge_access_policies
+from mnemosyne.access_policy import (
+    AccessDecision, apply_text_redactions, filter_export_for_context, may_read_item, may_use_stored_embedding,
+    merge_access_policies, vector_partition_for_item,
+)
 from mnemosyne.consolidation import ConsolidationJob, ConsolidationWorker
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.mcp_tools import MemoryTools
-from mnemosyne.models import Assertion, Evidence, Preference, Relation
+from mnemosyne.models import Assertion, Preference, Relation
 from mnemosyne.prefetch import AnticipatoryPrefetcher, PrefetchCandidate
 from mnemosyne.workspace import ShadowWorkspaceController, WorkspaceItem
+from tests.records import seed_assertion, seed_evidence, seed_relation
 
 
 TENANT = "tenant-access-policy"
@@ -26,18 +30,33 @@ def _append(
     access_policy: dict[str, object] | None = None,
     trust_tier: int = 0,
 ) -> str:
-    return engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="policy-test",
-            content=content,
-            trust_tier=trust_tier,
-            sensitivity=sensitivity,
-            access_policy=access_policy or {"tenant": TENANT},
-        )
+    return seed_evidence(
+        engine, TENANT, USER, content,
+        source_type="policy-test", trust_tier=trust_tier, sensitivity=sensitivity,
+        access_policy=access_policy or {"tenant": TENANT},
     )
+
+
+def test_local_writes_take_ownership_of_nested_policy_values() -> None:
+    engine = LocalMemoryEngine()
+    principals = [USER]
+    policy = {"allow_principals": principals}
+    cid = _append(engine, "Project Solstice uses Rust.", access_policy=policy)
+    engine.upsert_assertion(Assertion(
+        TENANT, "Solstice", "uses", "Rust", status="active", user_id=USER,
+        source_evidence_cids=[cid], access_policy=policy,
+    ))
+    engine.add_relation(Relation(
+        TENANT, "Solstice", "uses", "Rust", source_evidence_cids=[cid], access_policy=policy,
+    ))
+
+    principals.append("later-reader")
+    assert engine.retrieve("Solstice", TENANT, filt={"principal": USER}).hits
+    assert not engine.retrieve("Solstice", TENANT, filt={"principal": "later-reader"}).hits
+    snapshot = engine.export_tenant(TENANT)
+    for kind in ("evidence", "assertions", "relations"):
+        [record] = snapshot[kind]
+        assert record["access_policy"]["allow_principals"] == [USER]
 
 
 def test_role_ceiling_defaults_to_reader_and_agent_reads_s2() -> None:
@@ -266,20 +285,14 @@ def test_redact_fields_missing_json_path_fails_closed() -> None:
 
 def test_assertion_structured_field_masking_hides_object() -> None:
     engine = LocalMemoryEngine()
-    engine.upsert_assertion(
-        Assertion(
-            tenant_id=TENANT,
-            subject="structured assertion",
-            predicate="stores",
-            object="MRN 12345",
-            status="active",
-            sensitivity=2,
-            access_policy={
-                "tenant": TENANT,
-                "redact_fields": ["object"],
-                "min_role_for_raw": "operator",
-            },
-        )
+    seed_assertion(
+        engine, TENANT, "structured assertion", "stores", "MRN 12345",
+        status="active", sensitivity=2,
+        access_policy={
+            "tenant": TENANT,
+            "redact_fields": ["object"],
+            "min_role_for_raw": "operator",
+        },
     )
 
     result = engine.retrieve("structured assertion", TENANT, filt={"role": "agent"})
@@ -293,19 +306,14 @@ def test_assertion_structured_field_masking_hides_object() -> None:
 def test_relation_structured_field_masking_hides_text_and_metadata() -> None:
     engine = LocalMemoryEngine()
     cid = _append(engine, "Relation masking source evidence.")
-    engine.add_relation(
-        Relation(
-            tenant_id=TENANT,
-            source="relation masking subject",
-            predicate="links_to",
-            target="MRN 888 target",
-            source_evidence_cids=[cid],
-            access_policy={
-                "tenant": TENANT,
-                "redact_fields": ["target"],
-                "min_role_for_raw": "operator",
-            },
-        )
+    seed_relation(
+        engine, TENANT, "relation masking subject", "links_to", "MRN 888 target",
+        source_evidence_cids=[cid],
+        access_policy={
+            "tenant": TENANT,
+            "redact_fields": ["target"],
+            "min_role_for_raw": "operator",
+        },
     )
 
     [hit] = engine.graph_ppr(
@@ -338,25 +346,13 @@ def test_required_redaction_without_fields_fails_closed() -> None:
 def test_denied_relation_policy_does_not_bridge_graph_traversal() -> None:
     engine = LocalMemoryEngine()
     cid = _append(engine, "Denied relation bridge source evidence.")
-    engine.add_relation(
-        Relation(
-            tenant_id=TENANT,
-            source="denied bridge alpha",
-            predicate="links_to",
-            target="denied bridge beta",
-            source_evidence_cids=[cid],
-            access_policy={"tenant": TENANT, "allow_roles": ["operator"]},
-        )
+    seed_relation(
+        engine, TENANT, "denied bridge alpha", "links_to", "denied bridge beta",
+        source_evidence_cids=[cid], access_policy={"tenant": TENANT, "allow_roles": ["operator"]},
     )
-    engine.add_relation(
-        Relation(
-            tenant_id=TENANT,
-            source="denied bridge beta",
-            predicate="links_to",
-            target="denied bridge gamma",
-            source_evidence_cids=[cid],
-            access_policy={"tenant": TENANT},
-        )
+    seed_relation(
+        engine, TENANT, "denied bridge beta", "links_to", "denied bridge gamma",
+        source_evidence_cids=[cid], access_policy={"tenant": TENANT},
     )
 
     hits = engine.graph_ppr(["denied bridge alpha"], 5, tenant_id=TENANT, filt={"role": "agent"})
@@ -384,15 +380,9 @@ def test_public_export_get_and_timeline_are_filtered_by_default() -> None:
     engine = LocalMemoryEngine()
     tools = MemoryTools(engine)
     cid = _append(engine, "Filtered export public facade S2 secret.", sensitivity=2)
-    engine.add_relation(
-        Relation(
-            tenant_id=TENANT,
-            source="filtered facade subject",
-            predicate="mentions",
-            target="filtered facade target",
-            source_evidence_cids=[cid],
-            access_policy={"tenant": TENANT},
-        )
+    seed_relation(
+        engine, TENANT, "filtered facade subject", "mentions", "filtered facade target",
+        source_evidence_cids=[cid], access_policy={"tenant": TENANT},
     )
 
     reader_export = tools.export(TENANT)
@@ -585,24 +575,14 @@ def test_unknown_access_policy_keys_are_rejected_at_write_time() -> None:
     with pytest.raises(ValueError, match="vendor_flag"):
         _append(engine, "Unknown evidence policy key.", sensitivity=1, access_policy=policy)
     with pytest.raises(ValueError, match="vendor_flag"):
-        engine.upsert_assertion(
-            Assertion(
-                tenant_id=TENANT,
-                subject="unknown policy assertion",
-                predicate="has",
-                object="unsupported guard",
-                access_policy=policy,
-            )
+        seed_assertion(
+            engine, TENANT, "unknown policy assertion", "has", "unsupported guard",
+            access_policy=policy,
         )
     with pytest.raises(ValueError, match="vendor_flag"):
-        engine.add_relation(
-            Relation(
-                tenant_id=TENANT,
-                source="unknown policy source",
-                predicate="links_to",
-                target="unknown policy target",
-                access_policy=policy,
-            )
+        seed_relation(
+            engine, TENANT, "unknown policy source", "links_to", "unknown policy target",
+            access_policy=policy,
         )
     with pytest.raises(ValueError, match="vendor_flag"):
         engine.add_preference(
@@ -628,24 +608,13 @@ def test_metadata_shadow_access_policy_is_rejected() -> None:
 
 def test_assertion_reinforcement_merges_access_policy_restrictively() -> None:
     engine = LocalMemoryEngine()
-    first_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id=TENANT,
-            subject="policy reinforcement",
-            predicate="has",
-            object="same object",
-            access_policy={"tenant": TENANT},
-        )
+    first_id = seed_assertion(
+        engine, TENANT, "policy reinforcement", "has", "same object",
+        access_policy={"tenant": TENANT},
     )
-    second_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id=TENANT,
-            subject="policy reinforcement",
-            predicate="has",
-            object="same object",
-            confidence=0.95,
-            access_policy={"tenant": TENANT, "allow_roles": ["consolidator"]},
-        )
+    second_id = seed_assertion(
+        engine, TENANT, "policy reinforcement", "has", "same object",
+        confidence=0.95, access_policy={"tenant": TENANT, "allow_roles": ["consolidator"]},
     )
     [stored] = list(engine.assertions.values())
 
@@ -767,3 +736,196 @@ def test_derived_access_policy_merge_is_most_restrictive() -> None:
     assert merged["min_role_for_raw"] == "operator"
     assert merged["expires_at"] == "2026-01-01T00:00:00Z"
     assert "break_glass" not in merged
+
+
+def _read(policy, **context):
+    return may_read_item(
+        item_tenant_id=TENANT, sensitivity=1, access_policy=policy,
+        context=context, policy_max_sensitivity=3,
+    )
+
+
+@pytest.mark.parametrize(("left", "right", "context"), [
+    ({"allow_roles": "reader"}, {"allow_roles": "agent"}, {"role": "reader"}),
+    ({"allow_principals": ["ada"]}, {"allow_principals": ["bea"]}, {"user_id": "ada"}),
+    ({"purposes": ["review"]}, {"purpose": "audit"}, {"purpose": "review"}),
+    ({"lawful_basis": ["consent"]}, {"lawful_basis": ["contract"]}, {"lawful_basis": "consent"}),
+    ({"residencies": ["eu"]}, {"region": "us"}, {"residency": "eu"}),
+    ({"runtime_residency": "us"}, {"allowed_residencies": ["us", "eu"]}, {"residency": "eu"}),
+    ({"scopes": ["internal"]}, {"scope": ["public"]}, {"scope": ["public"]}),
+    ({"scope": {"org": "A"}}, {"scopes": {"org": "B"}}, {"scope": {"org": "A"}}),
+    ({"hold:review": True}, {"tenant": TENANT}, {}),
+    ({"expires_at": "bad"}, {"expires_at": "2099-01-01"}, {}),
+    ({"min_role_for_raw": "agent"}, {"redact_fields": ["email"]}, {}),
+])
+def test_derived_item_cannot_reopen_a_denied_source(left, right, context):
+    assert not (_read(left, **context).allowed and _read(right, **context).allowed)
+    for pair in ((left, right), (right, left)):
+        assert not _read(merge_access_policies(pair), **context).allowed
+
+
+def test_policy_merge_preserves_compatible_constraints_and_earliest_instant():
+    merged = merge_access_policies([
+        {"scope": {"org": "A"}, "expires_at": "2090-01-01T00:00:00-08:00"},
+        {"scopes": {"team": "B"}, "expires_at": "2090-01-01T03:00:00Z"},
+    ])
+    assert _read(merged, scope={"org": "A", "team": "B", "extra": 1}).allowed
+    assert not _read(merged, scope={"org": "A"}).allowed
+    assert not _read(merged, scope={"team": "B"}).allowed
+    assert merged["expires_at"] == "2090-01-01T03:00:00Z"
+
+
+def test_merged_scope_and_residency_aliases_narrow_but_keep_authorized_readers():
+    policy = merge_access_policies([
+        {"scope": ["pay", "hr"], "regions": ["us", "eu"]},
+        {"scopes": ["hr"], "allowed_residencies": ["eu"]},
+    ])
+    assert _read(policy, scope="HR", residency="eu").allowed
+    assert not _read(policy, scope="pay", residency="eu").allowed
+    assert not _read(policy, scope="hr", residency="us").allowed
+
+
+def test_missing_identity_and_scope_do_not_match_literal_values():
+    assert not _read({"allow_principals": ["none"]}, user_id="sam").allowed
+    assert _read({"allow_principals": ["none"]}, user_id="None").allowed
+    assert not _read({"scope": {"team": None}}, scope={"other": "value"}).allowed
+    assert _read({"scope": {"team": None}}, scope={"team": None}).allowed
+
+
+@pytest.mark.parametrize("policy", [
+    {"tenant": TENANT, "tenant_id": "foreign"}, {"expires_at": 0}, {"expires_at": False},
+    {"max_sensitivity": float("inf")}, ["tenant"],
+])
+def test_malformed_policy_cannot_widen_reads_or_break_other_results(policy):
+    assert not _read(policy).allowed
+
+
+@pytest.mark.parametrize(("item_flag", "options"), [
+    (True, {"break_glass": True, "max_sensitivity": 1}),
+    (True, {"break_glass": "false"}),
+    ("false", {"break_glass": True}),
+])
+def test_operator_get_respects_explicit_ceiling_and_requires_real_consent(item_flag, options):
+    engine = LocalMemoryEngine()
+    cid = _append(engine, "Operator cap.", sensitivity=2, access_policy={"break_glass": item_flag})
+    tools = MemoryTools(engine)
+    if item_flag is True:
+        assert tools.get(TENANT, cid, role="operator", break_glass=True)["record"]["content"] == "Operator cap."
+    with pytest.raises(KeyError):
+        tools.get(TENANT, cid, role="operator", **options)
+
+
+@pytest.mark.parametrize("policy", [{"min_role_for_raw": "agent", "redact_fields": ["email"]}, {"embed_ok": False}])
+def test_current_policy_precedes_stale_public_embedding_label(policy):
+    assert not may_use_stored_embedding(
+        decision=_read(policy), sensitivity=1, access_policy=policy, embedding_partition="public",
+    )
+
+
+def test_mixed_personal_data_keeps_private_vector_partition():
+    merged = merge_access_policies([{"data_class": "pii"}, {"data_class": "billing"}])
+    assert vector_partition_for_item(sensitivity=1, access_policy=merged) == "private"
+
+
+def test_redaction_field_is_a_literal_even_in_replacement():
+    policy = {"redact_fields": [r"name\2"], "min_role_for_raw": "agent"}
+    content, _ = apply_text_redactions(r"name\2: confidential, age: 30", policy, _read(policy))
+    assert content == r"name\2: [REDACTED:name\2], age: 30"
+
+
+@pytest.mark.parametrize("other", [{}, None, {"break_glass": "false"}])
+def test_derived_operator_consent_needs_each_source(other):
+    policy = merge_access_policies([{"break_glass": True}, other])
+    assert not may_read_item(
+        item_tenant_id=TENANT, sensitivity=2, access_policy=policy,
+        context={"role": "operator", "break_glass": True}, policy_max_sensitivity=3,
+    ).allowed
+
+
+def test_role_requirement_survives_merge_with_a_redactable_source():
+    policy = merge_access_policies([
+        {"min_role_for_raw": "agent"},
+        {"min_role_for_raw": "operator", "redact_fields": ["email"]},
+    ])
+    assert not _read(policy, role="reader").allowed
+    agent = _read(policy, role="agent")
+    assert agent.allowed and agent.redacted
+    operator = _read(policy, role="operator")
+    assert operator.allowed and not operator.redacted
+
+
+@pytest.mark.parametrize("bad_field", [
+    {"access_policy": ["restricted"]}, {"sensitivity": "broken"}, {"sensitivity": float("inf")},
+])
+def test_malformed_export_row_does_not_authorize_its_derivatives_or_hide_good_rows(bad_field):
+    raw = {
+        "tenant_id": TENANT,
+        "evidence": [{"cid": "a", "content": "closed", **bad_field}, {"cid": "b", "content": "open"}],
+        "assertions": [{"id": key, "source_evidence_cids": [key]} for key in ("a", "b")],
+    }
+    filtered = filter_export_for_context(raw, {}, policy_max_sensitivity=3)
+    assert [row["content"] for row in filtered["evidence"]] == ["open"]
+    assert [row["id"] for row in filtered["assertions"]] == ["b"]
+
+
+@pytest.mark.parametrize("cids", [None, [""], [" abc "], {"abc": True}, "abc"])
+def test_filtered_export_rejects_malformed_references(cids):
+    filtered = filter_export_for_context({
+        "tenant_id": TENANT, "evidence": [{"cid": "abc"}],
+        "assertions": [{"id": "linked", "source_evidence_cids": cids}, {"id": "source-free"}],
+    }, {}, policy_max_sensitivity=3)
+    assert [row["id"] for row in filtered["assertions"]] == ["source-free"]
+
+
+def test_explicit_branch_applies_to_branch_bound_entities_and_preferences():
+    rows = [{"id": "red", "branch": "red"}, {"id": "blue", "branch": "blue"}, {"id": "shared"}]
+    filtered = filter_export_for_context(
+        {"tenant_id": TENANT, "preferences": rows, "entities": rows}, {"branch": "red"}, policy_max_sensitivity=3,
+    )
+    for collection in ("preferences", "entities"):
+        assert [r["id"] for r in filtered[collection]] == ["red", "shared"]
+
+
+@pytest.mark.parametrize("policy", [
+    {"hold:case": True}, {"expires_at": "2000-01-01"}, {"restricted": True}, {"future_rule": True},
+])
+def test_cache_label_cannot_authorize_an_unusable_vector(policy):
+    assert vector_partition_for_item(sensitivity=1, access_policy=policy) == "none"
+    assert not may_use_stored_embedding(
+        decision=_read({}), sensitivity=1, access_policy=policy, embedding_partition="public",
+    )
+
+
+@pytest.mark.parametrize("match_first", [True, False])
+def test_conflicting_rows_on_one_branch_never_authorize_derivatives(match_first):
+    public = {"cid": "dup", "content": "plain"}
+    closed = {"cid": "dup", "access_policy": {"restricted": True}}
+    raw = {
+        "tenant_id": TENANT,
+        "evidence": [public, closed] if match_first else [closed, public],
+        "assertions": [{"id": "conflict", "source_evidence_cids": ["dup"]}],
+    }
+    filtered = filter_export_for_context(raw, {}, policy_max_sensitivity=3)
+    assert [row["content"] for row in filtered["evidence"]] == ["plain"]
+    assert filtered["assertions"] == []
+
+
+@pytest.mark.parametrize("value", ['"Row, six; box 42"', '["Row", "box 42"]', '{"shelf": 9, "box": 42}'])
+def test_label_redaction_keeps_following_field_without_trailing_fragments(value):
+    policy = {"min_role_for_raw": "agent", "redact_fields": ["address"]}
+    text = f"address: {value}, city: Rome"
+    shown, _ = apply_text_redactions(text, policy, _read(policy))
+    assert shown == "address: [REDACTED:address], city: Rome"
+
+
+@pytest.mark.parametrize(("fields", "text"), [
+    (["address", "pin"], "address: here, access pin is 3821"),
+    (["pin"], 'pin: "first part, private suffix'),
+    (["pin"], "pin: 'part, private suffix'"),
+    (["pin"], "pin: 3821, private suffix"),
+])
+def test_partial_or_ambiguous_masks_hide_the_whole_record(fields, text):
+    policy = {"min_role_for_raw": "agent", "redact_fields": fields}
+    shown, privacy = apply_text_redactions(text, policy, _read(policy))
+    assert privacy["redaction_mode"] == "placeholder" and privacy["redacted"]
+    assert shown == f"[REDACTED fields: {', '.join(sorted(fields))}]"

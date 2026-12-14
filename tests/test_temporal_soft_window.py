@@ -3,8 +3,9 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from mnemosyne.engine import LocalMemoryEngine
-from mnemosyne.models import Evidence, parse_dt
+from mnemosyne.models import parse_dt
 from mnemosyne.retrieval import query_time_window
+from tests.records import seed_evidence
 
 
 NOW = datetime(2026, 10, 15, 12, 0, 0, tzinfo=UTC)
@@ -53,17 +54,10 @@ def test_source_time_fallback_for_non_happen_event_queries() -> None:
     engine = LocalMemoryEngine()
     try:
         # Passage without explicit event_start, but created in May 2026
-        engine.append_evidence(
-            Evidence(
-                tenant_id="t1",
-                branch="main",
-                user_id="u",
-                actor="user",
-                source_type="conversation",
-                content="I finished reading Neuromancer and loved the ending.",
-                created_at=parse_dt("2026-05-15T14:00:00Z"),
-                metadata={},
-            )
+        seed_evidence(
+            engine, "t1", "u", "I finished reading Neuromancer and loved the ending.",
+            branch="main", source_type="conversation", created_at=parse_dt("2026-05-15T14:00:00Z"),
+            metadata={},
         )
         # Non-happen event query: falls back to created_at
         res = engine.retrieve(
@@ -82,17 +76,10 @@ def test_bare_happen_does_not_fall_back_to_created_at() -> None:
     engine = LocalMemoryEngine()
     try:
         # Passage without event_start, created in May 2026
-        engine.append_evidence(
-            Evidence(
-                tenant_id="t1",
-                branch="main",
-                user_id="u",
-                actor="user",
-                source_type="conversation",
-                content="I recorded some casual notes about my week.",
-                created_at=parse_dt("2026-05-15T14:00:00Z"),
-                metadata={},
-            )
+        seed_evidence(
+            engine, "t1", "u", "I recorded some casual notes about my week.",
+            branch="main", source_type="conversation", created_at=parse_dt("2026-05-15T14:00:00Z"),
+            metadata={},
         )
         # Bare happen query: should NOT fall back to created_at
         res = engine.retrieve(
@@ -110,20 +97,13 @@ def test_soft_temporal_fallback_when_hard_window_empty() -> None:
     engine = LocalMemoryEngine()
     try:
         # Conference event occurred on June 3, 2026 (outside May 2026)
-        c_id = engine.append_evidence(
-            Evidence(
-                tenant_id="t1",
-                branch="main",
-                user_id="u",
-                actor="user",
-                source_type="conversation",
-                content="I attended the PyCon AI Conference keynote in Pittsburgh.",
-                created_at=parse_dt("2026-06-03T18:00:00Z"),
-                metadata={
-                    "event_start": "2026-06-03T09:00:00Z",
-                    "event_end": "2026-06-03T17:00:00Z",
-                },
-            )
+        c_id = seed_evidence(
+            engine, "t1", "u", "I attended the PyCon AI Conference keynote in Pittsburgh.",
+            branch="main", source_type="conversation", created_at=parse_dt("2026-06-03T18:00:00Z"),
+            metadata={
+                "event_start": "2026-06-03T09:00:00Z",
+                "event_end": "2026-06-03T17:00:00Z",
+            },
         )
         # Query specifies May 2026; 0 hits inside hard window
         res = engine.retrieve(
@@ -142,41 +122,20 @@ def test_soft_temporal_fallback_when_hard_window_empty() -> None:
 def test_sequence_chronological_ordering_without_window() -> None:
     engine = LocalMemoryEngine()
     try:
-        h1 = engine.append_evidence(
-            Evidence(
-                tenant_id="t1",
-                branch="main",
-                user_id="u",
-                actor="user",
-                source_type="conversation",
-                content="I toured the Pemaquid lighthouse.",
-                created_at=parse_dt("2025-01-10T10:00:00Z"),
-                metadata={"event_start": "2025-01-10T10:00:00Z"},
-            )
+        h1 = seed_evidence(
+            engine, "t1", "u", "I toured the Pemaquid lighthouse.",
+            branch="main", source_type="conversation", created_at=parse_dt("2025-01-10T10:00:00Z"),
+            metadata={"event_start": "2025-01-10T10:00:00Z"},
         )
-        h2 = engine.append_evidence(
-            Evidence(
-                tenant_id="t1",
-                branch="main",
-                user_id="u",
-                actor="user",
-                source_type="conversation",
-                content="I toured the Split Rock lighthouse.",
-                created_at=parse_dt("2025-06-20T10:00:00Z"),
-                metadata={"event_start": "2025-06-20T10:00:00Z"},
-            )
+        h2 = seed_evidence(
+            engine, "t1", "u", "I toured the Split Rock lighthouse.",
+            branch="main", source_type="conversation", created_at=parse_dt("2025-06-20T10:00:00Z"),
+            metadata={"event_start": "2025-06-20T10:00:00Z"},
         )
-        h3 = engine.append_evidence(
-            Evidence(
-                tenant_id="t1",
-                branch="main",
-                user_id="u",
-                actor="user",
-                source_type="conversation",
-                content="I toured the Heceta Head lighthouse.",
-                created_at=parse_dt("2024-11-05T10:00:00Z"),
-                metadata={"event_start": "2024-11-05T10:00:00Z"},
-            )
+        h3 = seed_evidence(
+            engine, "t1", "u", "I toured the Heceta Head lighthouse.",
+            branch="main", source_type="conversation", created_at=parse_dt("2024-11-05T10:00:00Z"),
+            metadata={"event_start": "2024-11-05T10:00:00Z"},
         )
 
         # Earliest to latest

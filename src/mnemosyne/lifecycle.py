@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import math
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 from hashlib import sha256
 from typing import Any
 from collections.abc import Mapping
+
+from mnemosyne.models import record_dict
 
 
 class FidelityTier(str, Enum):
@@ -51,20 +53,14 @@ class LifecycleState:
     demoted_at: datetime | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        data = asdict(self)
-        data["tier"] = self.tier.value
-        data["last_accessed"] = self.last_accessed.astimezone(UTC).isoformat() if self.last_accessed else None
-        data["next_rehearsal_at"] = (
-            self.next_rehearsal_at.astimezone(UTC).isoformat() if self.next_rehearsal_at else None
-        )
-        data["last_rehearsed_at"] = (
-            self.last_rehearsed_at.astimezone(UTC).isoformat() if self.last_rehearsed_at else None
-        )
-        data["last_outcome_at"] = self.last_outcome_at.isoformat() if self.last_outcome_at else None
-        # Only demoted rows carry the key, so never-demoted lifecycle records keep their shape.
-        if self.demoted_at:
-            data["demoted_at"] = self.demoted_at.astimezone(UTC).isoformat()
-        else:
+        dates = ("last_accessed", "next_rehearsal_at", "last_rehearsed_at", "demoted_at")
+        encoded = {key: value.astimezone(UTC).isoformat() if (value := getattr(self, key)) else None
+                   for key in dates}
+        # Historical outcomes retain their supplied offset, other clocks use UTC.
+        data = record_dict(self, tier=self.tier.value,
+                           last_outcome_at=self.last_outcome_at.isoformat() if self.last_outcome_at else None,
+                           **encoded)
+        if not self.demoted_at:
             data.pop("demoted_at")
         data["rehearsal_interval_days"] = next_rehearsal_days(self.successful_rehearsals)
         return data

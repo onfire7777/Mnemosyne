@@ -5,7 +5,8 @@ from datetime import UTC, datetime
 from mnemosyne.belief import BeliefRevisionCore
 from mnemosyne.calibration import CalibrationSet, conformal_threshold, should_abstain
 from mnemosyne.engine import LocalMemoryEngine
-from mnemosyne.models import Assertion, Evidence
+from mnemosyne.models import Assertion
+from tests.records import seed_evidence
 
 
 TENANT = "tenant-c"
@@ -100,16 +101,9 @@ def test_conformal_calibration_threshold_and_abstention() -> None:
 def test_justifications_are_exported_with_evidence_links() -> None:
     engine = LocalMemoryEngine()
     core = BeliefRevisionCore(engine)
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="test",
-            content="Evidence for a justified assertion.",
-            trust_tier=3,
-            access_policy={"tenant": TENANT},
-        )
+    cid = seed_evidence(
+        engine, TENANT, USER, "Evidence for a justified assertion.",
+        source_type="test", trust_tier=3, access_policy={"tenant": TENANT},
     )
     claim = assertion("justified claim", "has", "evidence")
     claim.source_evidence_cids = [cid]

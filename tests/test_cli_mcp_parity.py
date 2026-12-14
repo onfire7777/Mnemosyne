@@ -1,162 +1,231 @@
-"""Every MCP tool has a CLI command, and every argument of it a CLI route.
-
-``mcp_tools.TOOL_SPEC`` is what an MCP client can call; ``mneme`` is what an
-operator can type. These tests pin the two together, so a tool or a tool
-argument added to the MCP surface without a CLI route fails here by name:
-
-* each tool is a command under its own hyphenated name (``assert_fact`` is
-  ``mneme assert-fact``), alongside any older command name that runs it;
-* that command's handler calls that very tool, not a sibling that happens to
-  share an implementation today;
-* every parameter of the tool is passed by the handler, from the command line.
-
-The structural checks read ``cli.py`` rather than run it, so they cover all 60
-tools in a few milliseconds. The behavioural tests below them drive the routes
-that were missing until this file was written.
-"""
+"""Exercise each advertised MCP route through the CLI parser and its actual command handler."""
 
 from __future__ import annotations
 
 import argparse
-import ast
 import gc
 import inspect
 import json
-from functools import lru_cache
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 import mnemosyne.cli as cli
 from mnemosyne.mcp_tools import TOOL_SPEC, MemoryTools
+from mnemosyne.security import SessionIdentity, SessionTokenVerifier
 
-TOOL_NAMES: list[str] = sorted(tool["name"] for tool in TOOL_SPEC)
-
-#: Parameters that are not tool arguments: ``session_identity`` is the verified
-#: token, which the CLI takes from ``--session-token`` for every command.
-NOT_ARGUMENTS = {"self", "session_identity"}
-
-#: How a handler names the ``MemoryTools`` it calls.
-RECEIVERS = {"tools", "load_tools(args)"}
-
-#: Arguments a handler builds from flags before the call, so the value passed is
-#: a local name: ``ingest`` reads ``--file`` into ``data`` and checks ``--content``;
-#: ``working-promote`` parses each ``--regression-case`` into ``cases``.
-BUILT_FROM_FLAGS = {("ingest", "content"), ("ingest", "data"), ("working_promote", "cases")}
-
-#: MCP-only arguments: ``ingest`` ``path`` is the local stdio server's form of the CLI's ``--file``.
-MCP_ONLY = {("ingest", "path")}
-
+TOOL_NAMES = sorted(tool["name"] for tool in TOOL_SPEC)
 TENANT = "tenant-parity"
 USER = "user-parity"
 
+# Independent spelling and decoding expectations at the boundary of MemoryTools.
+_FLAGS = {
+    "tenant_id": "tenant", "user_id": "user", "agent_id": "agent", "session_id": "session",
+    "source_evidence_cids": "evidence_cid", "evidence_ids": "evidence_cid", "object_value": "object",
+    "capability_tags": "capability_tag", "protected_regressions": "protected_regression", "seeds": "seed",
+    "command": "memory_command", "correction_text": "correction", "dependencies": "dependency",
+    "item_ids": "item_id", "kinds": "kind",
+}
+_NEGATED = {
+    "dry_run": "confirm_token", "enabled": "disable", "gate_promoted": "gate_failed",
+    "include_frontmatter": "no_frontmatter", "include_citations_ledger": "no_citations_ledger",
+}
+_OBJECTS = {
+    "action", "metadata", "access_policy", "signed_provenance", "scope", "trigger_context", "operating_point",
+    "recurrence_policy", "trigger_expression", "delivery_envelope", "new", "context", "exceptions", "disposition",
+}
+_ARRAYS = {"proof_quotes", "candidates", "reschedule_history", "steps", "cases"}
 
-@lru_cache(maxsize=1)
-def _cli_functions() -> dict[str, ast.FunctionDef]:
-    tree = ast.parse(Path(cli.__file__).read_text(encoding="utf-8"))
-    return {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
 
-
-@lru_cache(maxsize=1)
-def _handler_by_command() -> dict[str, str]:
+@pytest.fixture(scope="module")
+def routes():
     parser = cli.build_parser()
-    sub = next(action for action in parser._actions if isinstance(action, argparse._SubParsersAction))
-    return {command: sub_parser.get_default("func").__name__ for command, sub_parser in sub.choices.items()}
+    return next(a.choices for a in parser._actions if isinstance(a, argparse._SubParsersAction))
 
 
-def _command(tool: str) -> str:
-    return tool.replace("_", "-")
+def _flags(route, file, variant):
+    for index, action in enumerate(route._actions):
+        key = action.dest
+        if key in {"help", "signed_provenance_file", "run_consolidation_once", "wait"}:
+            continue
+        if action.nargs == 0:
+            if isinstance(action, argparse.BooleanOptionalAction):
+                yield action.option_strings[variant]
+            elif variant or key == "no_enqueue_consolidation":
+                yield action.option_strings[0]
+            continue
+        if action.option_strings:
+            yield action.option_strings[0]
+        marker = f"{key}-{variant}"
+        if action.choices:
+            yield list(action.choices)[variant % len(action.choices)]
+        elif action.type in (int, float):
+            for i in range(action.nargs or 1):
+                yield str(index + variant + i)
+        elif key == "file":
+            yield str(file)
+        elif key == "query_timezone":
+            yield ("UTC", "Asia/Tokyo")[variant]
+        elif key in _OBJECTS or key == "regression_case":
+            yield json.dumps({"field": marker})
+        elif key in _ARRAYS or action.type == json.loads:
+            yield json.dumps([marker])
+        else:
+            yield marker
 
 
-def _parameters(tool: str) -> list[str]:
-    return [name for name in inspect.signature(getattr(MemoryTools, tool)).parameters if name not in NOT_ARGUMENTS]
-
-
-def _tool_calls(tool: str) -> list[ast.Call]:
-    """The calls of ``tools.<tool>`` inside the handler bound to the tool's command."""
-
-    handler = _cli_functions()[_handler_by_command()[_command(tool)]]
-    return [
-        node
-        for node in ast.walk(handler)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == tool
-        and ast.unparse(node.func.value) in RECEIVERS
-    ]
-
-
-def _expansion_keys(expr: ast.expr) -> list[str]:
-    """The keys a ``**helper(args)`` passes: the helper must return a dict literal."""
-
-    assert isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name), ast.unparse(expr)
-    helper = _cli_functions()[expr.func.id]
-    for node in ast.walk(helper):
-        if isinstance(node, ast.Return) and isinstance(node.value, ast.Dict):
-            return [key.value for key in node.value.keys if isinstance(key, ast.Constant)]
-    raise AssertionError(f"{expr.func.id} does not return a dict literal")
-
-
-def _passed(tool: str) -> dict[str, str | None]:
-    """Each argument the handler passes, with the expression it passes (None inside a helper)."""
-
-    parameters = _parameters(tool)
-    passed: dict[str, str | None] = {}
-    for call in _tool_calls(tool):
-        for index, value in enumerate(call.args):
-            passed[parameters[index]] = ast.unparse(value)
-        for keyword in call.keywords:
-            if keyword.arg is None:
-                passed.update(dict.fromkeys(_expansion_keys(keyword.value)))
-            else:
-                passed[keyword.arg] = ast.unparse(keyword.value)
-    return passed
-
-
-# --- structure: every MCP tool --------------------------------------------------
+def _expected(key, args, file):
+    if key == "data":
+        return file.read_bytes()
+    if key == "success":
+        return args.success == "true"
+    if key in _NEGATED:
+        return not getattr(args, _NEGATED[key])
+    if key == "cases" and hasattr(args, "regression_case"):
+        return [json.loads(x) for x in args.regression_case]
+    dest = _FLAGS.get(key, key)
+    value = getattr(args, dest if hasattr(args, dest) and (key == "command" or not hasattr(args, key)) else key)
+    if key in _OBJECTS | _ARRAYS and isinstance(value, str):
+        value = json.loads(value)
+    if key == "metadata" and hasattr(args, "turn_index"):
+        value["episode"] = {field: getattr(args, field) for field in ("session_id", "source_identity", "turn_index")}
+    return value
 
 
 @pytest.mark.parametrize("tool", TOOL_NAMES)
-def test_every_mcp_tool_is_a_cli_command_under_its_own_name(tool: str) -> None:
-    assert _command(tool) in _handler_by_command(), f"no `mneme {_command(tool)}` command for MCP tool {tool}"
+def test_each_tool_routes_real_flags_to_its_own_signature(tool, routes, tmp_path, monkeypatch):
+    command = tool.replace("_", "-")
+    route = routes[command]
+    signature = inspect.signature(getattr(MemoryTools, tool))
+    keys = signature.parameters.keys() - {"self", "session_identity"}
+    if tool == "ingest":
+        keys.remove("path")  # stdio-only, the CLI reads --file into data
+    file = tmp_path / "input.txt"
+    if tool == "ingest":
+        file.write_bytes(b"ingested bytes")
+    calls = []
+
+    def receive(*values, **kw):
+        bound = signature.bind(None, *values, **kw).arguments
+        bound.pop("self")
+        calls.append(bound)
+        return {"status": "ready"}
+
+    target = SimpleNamespace(**{tool: receive})
+    monkeypatch.setattr(cli, "load_tools", lambda *a, **kw: target)
+    monkeypatch.setattr(cli, "load_runtime_state", lambda args: None)
+    monkeypatch.setattr(cli, "emit", lambda value: None)
+    for variant in (0, 1):
+        args = route.parse_args(list(_flags(route, file, variant)))
+        expected = {key: _expected(key, args, file) for key in keys}
+        args.command = command
+        args.c2pa_tool = None
+        args.max_ingest_bytes = 1024
+        if "session_identity" in signature.parameters:
+            identity = SessionIdentity(
+                expected.get("tenant_id", TENANT), expected.get("user_id", USER),
+                expected.get("role", "agent"), expected.get("source_trust_tier", 1),
+                agent_id=expected.get("agent_id", "agent"), session_id=expected.get("session_id", "session"),
+            )
+            if "cancelled_by" in expected:
+                identity = SessionIdentity(identity.tenant_id, expected["cancelled_by"], "agent", 1)
+            args.session_identity = expected["session_identity"] = identity
+            if "trust_tier" in expected:
+                expected["trust_tier"] = identity.source_trust_tier
+            if tool in {"capture", "ingest"}:
+                expected["metadata"]["agent_id"] = identity.agent_id
+        args.func(args)
+        assert calls == [expected]
+        calls.clear()
 
 
-@pytest.mark.parametrize("tool", TOOL_NAMES)
-def test_the_command_runs_its_own_tool(tool: str) -> None:
-    handler = _handler_by_command()[_command(tool)]
-    assert _tool_calls(tool), f"`mneme {_command(tool)}` runs {handler}, which never calls tools.{tool}"
-
-
-@pytest.mark.parametrize("tool", TOOL_NAMES)
-def test_every_tool_argument_is_reachable_from_the_command(tool: str) -> None:
-    missing = [name for name in _parameters(tool) if name not in _passed(tool) and (tool, name) not in MCP_ONLY]
-    assert not missing, f"`mneme {_command(tool)}` cannot set {missing} of MCP tool {tool}"
-
-
-@pytest.mark.parametrize("tool", TOOL_NAMES)
-def test_tool_arguments_come_from_the_command_line(tool: str) -> None:
-    """A handler that passes a constant has an argument in name only."""
-
-    fixed = [
-        f"{name}={expression}"
-        for name, expression in _passed(tool).items()
-        if name not in NOT_ARGUMENTS
-        and expression is not None
-        and "args" not in expression
-        and (tool, name) not in BUILT_FROM_FLAGS
-    ]
-    assert not fixed, f"`mneme {_command(tool)}` passes a fixed value for {fixed}"
-
-
-def test_renamed_commands_keep_working_and_share_one_handler() -> None:
-    handlers = _handler_by_command()
+def test_renamed_commands_keep_working_and_share_one_handler(routes):
     for command, alias in cli.MCP_TOOL_COMMAND_ALIASES.items():
-        assert handlers[command] == handlers[alias]
-    assert {alias.replace("-", "_") for alias in cli.MCP_TOOL_COMMAND_ALIASES.values()} <= set(TOOL_NAMES)
+        assert alias.replace("-", "_") in TOOL_NAMES
+        assert routes[command].get_default("func") is routes[alias].get_default("func")
 
 
-# --- behaviour: the routes that were missing ----------------------------------
+def _signed_cli(tmp_path, *, role="agent"):
+    identity = SessionIdentity(TENANT, USER, role, 1, agent_id="agent-a", session_id="active")
+    token = SessionTokenVerifier("cli-fixture").sign(identity)
+    return ["--store", str(tmp_path / "store.json"), "--session-secret", "cli-fixture", "--session-token", token]
+
+
+def test_signed_learning_command_checks_session_before_finishing_an_episode(tmp_path):
+    prefix = _signed_cli(tmp_path) + ["end-session", "--tenant-id", TENANT, "--user-id", USER, "--session-id"]
+    with pytest.raises(PermissionError, match="session.*mismatch"):
+        cli.main([*prefix, "unrelated"])
+    assert cli.main([*prefix, "active"]) == 0
+
+
+def test_signed_skill_export_checks_authority_before_opening_the_library(tmp_path, monkeypatch):
+    def unexpected(_):
+        pytest.fail("reader reached the library before the operator check")
+
+    monkeypatch.setattr(MemoryTools, "_skills", unexpected)
+    with pytest.raises(PermissionError, match="skill_export"):
+        cli.main([*_signed_cli(tmp_path, role="reader"), "skill-export", "--skill-id", "draft",
+                  "--path", str(tmp_path / "output")])
+    assert not (tmp_path / "output").exists()
+
+
+@pytest.mark.parametrize("name", ["capture", "ingest"])
+def test_signed_cli_preserves_the_authenticated_writer(name, tmp_path, capsys):
+    from mnemosyne.engine import LocalMemoryEngine
+
+    argv = [*_signed_cli(tmp_path), name, "--tenant", TENANT, "--user", USER, "--source-type", "cli",
+            "--content", "Garden plans", "--trust-tier", "0", "--metadata"]
+    with pytest.raises(PermissionError, match="agent.*mismatch"):
+        cli.main([*argv, '{"agent_id":"agent-b"}'])
+    assert cli.main([*argv, '{"project":"garden"}']) == 0
+    result = json.loads(capsys.readouterr().out)
+    with LocalMemoryEngine(store_path=tmp_path / "store.json") as engine:
+        [item] = engine.export_tenant(TENANT)["evidence"]
+    assert item["cid"] == result["cid"]
+    assert item["trust_tier"] == 1
+    assert item["metadata"]["agent_id"] == "agent-a"
+    assert item["metadata"]["project"] == "garden"
+
+
+@pytest.mark.parametrize("command, row", [
+    ("capture-batch", {"tenant": "other", "user": USER, "content": "Plans", "source_type": "cli"}),
+    ("eval-query-batch", {"tenant": TENANT, "user": "other", "question_id": "q", "query": "Plans"}),
+    ("eval-answer-batch", {"question_id": "q", "question": "Plans", "context": {"tenant_id": "other"}}),
+    ("answer", {"tenant_id": TENANT, "user_id": "other"}),
+])
+def test_signed_inline_and_batch_scopes_are_checked_before_opening_a_store(command, row, tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "load_tools", lambda *_: pytest.fail("opened a store for a mismatched identity"))
+    flags = _signed_cli(tmp_path)
+    if command != "capture-batch":
+        flags.append("--evaluation-read-only")
+    if command == "answer":
+        flags.extend([command, "--question", "Plans", "--context-json", json.dumps(row)])
+    else:
+        source = tmp_path / "rows.jsonl"
+        source.write_text(json.dumps(row) + "\n", encoding="utf-8")
+        flags.extend([command, "--input-jsonl", str(source)])
+    with pytest.raises(PermissionError, match="session (tenant|user) mismatch"):
+        cli.main(flags)
+    assert not (tmp_path / "store.json").exists()
+
+
+def test_signed_batch_uses_verified_trust_and_agent_and_rejects_reader_writes(tmp_path):
+    from mnemosyne.engine import LocalMemoryEngine
+
+    source = tmp_path / "rows.jsonl"
+    row = {"tenant": TENANT, "user": USER, "content": "Plans", "source_type": "cli", "trust_tier": 0}
+    source.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    batch = ["capture-batch", "--input-jsonl", str(source)]
+    store = tmp_path / "store.json"
+    with pytest.raises(PermissionError, match="reader"):
+        cli.main([*_signed_cli(tmp_path, role="reader"), *batch])
+    assert not store.exists()
+    assert cli.main([*_signed_cli(tmp_path), *batch]) == 0
+    with LocalMemoryEngine(store_path=store) as engine:
+        [item] = engine.export_tenant(TENANT)["evidence"]
+    assert (item["trust_tier"], item["metadata"]["agent_id"]) == (1, "agent-a")
 
 
 def _run(capsys: pytest.CaptureFixture[str], store: Path, *args: str) -> dict[str, Any]:

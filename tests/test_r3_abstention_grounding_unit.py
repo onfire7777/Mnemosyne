@@ -39,6 +39,7 @@ from mnemosyne.retrieval import (
     window_support_query,
 )
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.records import sample_hit, seed_evidence
 
 
 def _hit(
@@ -48,17 +49,7 @@ def _hit(
     score: float = 0.8,
     metadata: dict[str, Any] | None = None,
 ) -> Hit:
-    return Hit(
-        id=hit_id,
-        kind="evidence",
-        tenant_id="t-unit-f8",
-        branch="main",
-        text=text,
-        score=score,
-        channel="lexical",
-        trust_tier=0,
-        metadata=dict(metadata or {}),
-    )
+    return sample_hit(hit_id, text, score, tenant_id="t-unit-f8", trust_tier=0, metadata=dict(metadata or {}))
 
 
 class _ScopedNeuralReranker(Reranker):
@@ -84,16 +75,9 @@ class _ScopedNeuralReranker(Reranker):
             else:
                 sig = 0.9
             out.append(
-                Hit(
-                    id=h.id,
-                    kind=h.kind,
-                    tenant_id=h.tenant_id,
-                    branch=h.branch,
-                    text=h.text,
-                    score=sig,
-                    channel=f"{h.channel}+rerank",
-                    provenance=list(h.provenance),
-                    trust_tier=h.trust_tier,
+                sample_hit(
+                    h.id, h.text, sig, kind=h.kind, tenant_id=h.tenant_id, branch=h.branch,
+                    channel=f"{h.channel}+rerank", provenance=list(h.provenance), trust_tier=h.trust_tier,
                     sensitivity=h.sensitivity,
                     metadata={
                         **h.metadata,
@@ -442,25 +426,11 @@ def test_cross_backend_negative_margin_isotonic_and_forged_confidence_parity(
             tenant,
             IsotonicCalibrator.fit([0.05, 0.15, 0.80, 0.95], [False, False, True, True]),
         )
-        eng.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id="u1",
-                actor="user",
-                source_type="chat",
-                content="I walked past a bicycle brand showroom on my way to get coffee.",
-                metadata={"calibrated_confidence": 0.99, "verbalized_confidence": 0.99},
-            )
+        seed_evidence(
+            eng, tenant, "u1", "I walked past a bicycle brand showroom on my way to get coffee.",
+            metadata={"calibrated_confidence": 0.99, "verbalized_confidence": 0.99},
         )
-        eng.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id="u1",
-                actor="user",
-                source_type="chat",
-                content="I brew Blue Bottle espresso every morning.",
-            )
-        )
+        seed_evidence(eng, tenant, "u1", "I brew Blue Bottle espresso every morning.")
 
         trap_res = eng.retrieve("What is my favorite bicycle brand?", tenant_id=tenant, record_access=False)
         assert trap_res.abstained is True
@@ -667,16 +637,9 @@ class _OmittedRawLogitReranker(Reranker):
 
     def rerank(self, query: str, hits: list[Hit], k: int = 5) -> list[Hit]:
         return [
-            Hit(
-                id=h.id,
-                kind=h.kind,
-                tenant_id=h.tenant_id,
-                branch=h.branch,
-                text=h.text,
-                score=0.05,
-                channel=f"{h.channel}+rerank",
-                provenance=list(h.provenance),
-                trust_tier=h.trust_tier,
+            sample_hit(
+                h.id, h.text, 0.05, kind=h.kind, tenant_id=h.tenant_id, branch=h.branch,
+                channel=f"{h.channel}+rerank", provenance=list(h.provenance), trust_tier=h.trust_tier,
                 sensitivity=h.sensitivity,
                 metadata={
                     **h.metadata,
@@ -698,16 +661,9 @@ class _NonFiniteHitScoreReranker(Reranker):
 
     def rerank(self, query: str, hits: list[Hit], k: int = 5) -> list[Hit]:
         return [
-            Hit(
-                id=h.id,
-                kind=h.kind,
-                tenant_id=h.tenant_id,
-                branch=h.branch,
-                text=h.text,
-                score=self.bad_score,
-                channel=f"{h.channel}+rerank",
-                provenance=list(h.provenance),
-                trust_tier=h.trust_tier,
+            sample_hit(
+                h.id, h.text, self.bad_score, kind=h.kind, tenant_id=h.tenant_id, branch=h.branch,
+                channel=f"{h.channel}+rerank", provenance=list(h.provenance), trust_tier=h.trust_tier,
                 sensitivity=h.sensitivity,
                 metadata={
                     **h.metadata,
@@ -775,16 +731,9 @@ class _PositiveOmittedRawLogitReranker(Reranker):
 
     def rerank(self, query: str, hits: list[Hit], k: int = 5) -> list[Hit]:
         return [
-            Hit(
-                id=h.id,
-                kind=h.kind,
-                tenant_id=h.tenant_id,
-                branch=h.branch,
-                text=h.text,
-                score=0.98,
-                channel=f"{h.channel}+rerank",
-                provenance=list(h.provenance),
-                trust_tier=h.trust_tier,
+            sample_hit(
+                h.id, h.text, 0.98, kind=h.kind, tenant_id=h.tenant_id, branch=h.branch,
+                channel=f"{h.channel}+rerank", provenance=list(h.provenance), trust_tier=h.trust_tier,
                 sensitivity=h.sensitivity,
                 metadata={
                     **h.metadata,
@@ -968,14 +917,8 @@ def test_iter3_cross_backend_c1_to_c6_d4_ce_and_minors_parity(backend: str, tmp_
     eng_pos_ce = _make_backend_engine(backend, tmp_path, reranker=_PositiveOmittedRawLogitReranker())
     t_c4 = f"t_c4_pos_{backend}_{uuid4().hex[:8]}"
     try:
-        eng_pos_ce.append_evidence(
-            Evidence(
-                tenant_id=t_c4,
-                user_id="u1",
-                actor="user",
-                source_type="chat",
-                content="I adopted an orange tabby named Mango from the downtown shelter.",
-            )
+        seed_evidence(
+            eng_pos_ce, t_c4, "u1", "I adopted an orange tabby named Mango from the downtown shelter.",
         )
         r_c4 = eng_pos_ce.retrieve("Which feline companion did I adopt?", tenant_id=t_c4, record_access=False)
         assert r_c4.abstained is False
@@ -1328,9 +1271,7 @@ def test_iter5_cross_backend_f1_to_f8_and_neural_ce_parity(backend: str, tmp_pat
             ("will_buy_a_plate", "Nora will buy a plate and empty cups in February 2026."),
         ]:
             t_iso = f"t_f1_iso_{iso_label}_{backend}_{uuid4().hex[:8]}"
-            eng_neg_ce.append_evidence(
-                Evidence(tenant_id=t_iso, user_id="u1", actor="user", source_type="chat", content=iso_doc, created_at=d_feb)
-            )
+            seed_evidence(eng_neg_ce, t_iso, "u1", iso_doc, created_at=d_feb)
             r_iso = eng_neg_ce.retrieve("Did Nora empty the cups in February 2026?", tenant_id=t_iso, record_access=False)
             assert r_iso.abstained is True, (backend, iso_label, r_iso)
     finally:
@@ -1339,15 +1280,9 @@ def test_iter5_cross_backend_f1_to_f8_and_neural_ce_parity(backend: str, tmp_pat
     eng_pos_ce = _make_backend_engine(backend, tmp_path, reranker=_PositiveOmittedRawLogitReranker())
     try:
         t_pos = f"t_f1_iso_pos_{backend}_{uuid4().hex[:8]}"
-        eng_pos_ce.append_evidence(
-            Evidence(
-                tenant_id=t_pos,
-                user_id="u1",
-                actor="user",
-                source_type="chat",
-                content="Nora will wash plates and empty cups in February 2026.",
-                created_at=d_feb,
-            )
+        seed_evidence(
+            eng_pos_ce, t_pos, "u1", "Nora will wash plates and empty cups in February 2026.",
+            created_at=d_feb,
         )
         r_pos = eng_pos_ce.retrieve("Did Nora empty the cups in February 2026?", tenant_id=t_pos, record_access=False)
         assert r_pos.abstained is False, (backend, r_pos)
@@ -1519,9 +1454,7 @@ def test_iter6_cross_backend_g1_to_g6_and_g4_option2_neural_ce_parity(backend: s
             ("g4_caveat2_rain", "Did Liam rain on the parade in February 2026?", "Liam felt rain in February 2026."),
         ]:
             t_iso = f"t_g4_iso_{iso_label}_{backend}_{uuid4().hex[:8]}"
-            eng_neg_ce.append_evidence(
-                Evidence(tenant_id=t_iso, user_id="u1", actor="user", source_type="chat", content=iso_doc, created_at=d_feb)
-            )
+            seed_evidence(eng_neg_ce, t_iso, "u1", iso_doc, created_at=d_feb)
             r_iso = eng_neg_ce.retrieve(iso_q, tenant_id=t_iso, record_access=False)
             assert r_iso.abstained is True, (backend, iso_label, r_iso)
     finally:
@@ -1530,15 +1463,9 @@ def test_iter6_cross_backend_g1_to_g6_and_g4_option2_neural_ce_parity(backend: s
     eng_pos_ce = _make_backend_engine(backend, tmp_path, reranker=_PositiveOmittedRawLogitReranker())
     try:
         t_pos = f"t_g4_iso_pos_{backend}_{uuid4().hex[:8]}"
-        eng_pos_ce.append_evidence(
-            Evidence(
-                tenant_id=t_pos,
-                user_id="u1",
-                actor="user",
-                source_type="chat",
-                content="Nora watched the clock wind down in February 2026.",
-                created_at=d_feb,
-            )
+        seed_evidence(
+            eng_pos_ce, t_pos, "u1", "Nora watched the clock wind down in February 2026.",
+            created_at=d_feb,
         )
         r_pos = eng_pos_ce.retrieve("Did Nora wind the clock in February 2026?", tenant_id=t_pos, record_access=False)
         assert r_pos.abstained is False, (backend, r_pos)
@@ -1752,9 +1679,7 @@ def test_iter7_cross_backend_h1_to_h6_and_h6_option2_neural_ce_parity(backend: s
         ]:
             t_iso = f"t_h6_iso_{iso_label}_{backend}_{uuid4().hex[:8]}"
             eng_neg_ce.set_isotonic_calibrator(t_iso, iso_cal)
-            eng_neg_ce.append_evidence(
-                Evidence(tenant_id=t_iso, user_id="u1", actor="user", source_type="chat", content=iso_doc, created_at=d_feb)
-            )
+            seed_evidence(eng_neg_ce, t_iso, "u1", iso_doc, created_at=d_feb)
             r_iso = eng_neg_ce.retrieve("Did Nora wind the clock in February 2026?", tenant_id=t_iso, record_access=False)
             assert r_iso.abstained is True, (backend, iso_label, r_iso)
     finally:
@@ -1764,15 +1689,9 @@ def test_iter7_cross_backend_h1_to_h6_and_h6_option2_neural_ce_parity(backend: s
     try:
         t_pos = f"t_h6_iso_pos_{backend}_{uuid4().hex[:8]}"
         eng_pos_ce.set_isotonic_calibrator(t_pos, iso_cal)
-        eng_pos_ce.append_evidence(
-            Evidence(
-                tenant_id=t_pos,
-                user_id="u1",
-                actor="user",
-                source_type="chat",
-                content="Nora watched the big clock wind down in February 2026.",
-                created_at=d_feb,
-            )
+        seed_evidence(
+            eng_pos_ce, t_pos, "u1", "Nora watched the big clock wind down in February 2026.",
+            created_at=d_feb,
         )
         r_pos = eng_pos_ce.retrieve("Did Nora wind the clock in February 2026?", tenant_id=t_pos, record_access=False)
         assert r_pos.abstained is False, (backend, r_pos)
@@ -1958,15 +1877,9 @@ def test_iter8_cross_backend_i1_to_i6_and_caveat2_option2_neural_ce_parity(backe
     try:
         t_cav = f"t_i8_cav2_neg_{backend}_{uuid4().hex[:8]}"
         eng_neg.set_isotonic_calibrator(t_cav, iso_cal)
-        eng_neg.append_evidence(
-            Evidence(
-                tenant_id=t_cav,
-                user_id="u1",
-                actor="user",
-                source_type="chat",
-                content="Frost cracks and splits near Liam in February 2026.",
-                created_at=d_feb,
-            )
+        seed_evidence(
+            eng_neg, t_cav, "u1", "Frost cracks and splits near Liam in February 2026.",
+            created_at=d_feb,
         )
         r_cav = eng_neg.retrieve("Did Liam frost the cake in February 2026?", tenant_id=t_cav, record_access=False)
         assert r_cav.abstained is True, (backend, r_cav)
@@ -1981,9 +1894,7 @@ def test_iter8_cross_backend_i1_to_i6_and_caveat2_option2_neural_ce_parity(backe
         ]:
             t_p = f"t_i8_cav2_pos_{pos_label}_{backend}_{uuid4().hex[:8]}"
             eng_pos.set_isotonic_calibrator(t_p, iso_cal)
-            eng_pos.append_evidence(
-                Evidence(tenant_id=t_p, user_id="u1", actor="user", source_type="chat", content=pos_doc, created_at=d_feb)
-            )
+            seed_evidence(eng_pos, t_p, "u1", pos_doc, created_at=d_feb)
             r_p = eng_pos.retrieve(pos_q, tenant_id=t_p, record_access=False)
             assert r_p.abstained is False, (backend, pos_label, r_p)
     finally:
@@ -2537,15 +2448,9 @@ def test_iter10_k7_isotonic_calibrator_cross_tenant_restart_persistence_and_rls(
         eng1.set_isotonic_calibrator(t_a, iso_strict)
         eng1.set_isotonic_calibrator(t_b, iso_permissive)
         for tid in (t_a, t_b, t_uncal):
-            eng1.append_evidence(
-                Evidence(
-                    tenant_id=tid,
-                    user_id="u1",
-                    actor="user",
-                    source_type="chat",
-                    content="Wind and rain damage trees near Nora in February 2026.",
-                    created_at=d_feb,
-                )
+            seed_evidence(
+                eng1, tid, "u1", "Wind and rain damage trees near Nora in February 2026.",
+                created_at=d_feb,
             )
     finally:
         eng1.close()
@@ -2783,3 +2688,79 @@ def test_quantified_sources_prefer_firsthand_measurements(question, text, wish):
             _hit("actual", "user: " + text), _hit("extra", "user: I ran on Mondays.")]
     _rank_quantified_self_reports(question, hits)
     assert [hit.id for hit in hits] == ["actual", "wish", "advice", "extra"]
+
+
+def test_predicate_checks_share_tokenization_only_within_one_question(monkeypatch):
+    from mnemosyne import retrieval
+
+    pattern = retrieval._QUERY_WORD_RE
+    scans = []
+
+    class CountScans:
+        def findall(self, text, *args):
+            scans.append(text)
+            return pattern.findall(text, *args)
+
+        def __getattr__(self, name):
+            return getattr(pattern, name)
+
+    monkeypatch.setattr(retrieval, "_QUERY_WORD_RE", CountScans())
+    query = "Did her brush paint dry walls in February 2026?"
+    first = "Her brush touched dry walls in February 2026."
+    second = "Her brush painted dry walls in February 2026."
+    missing = query_support(query, [_hit("wall", first)])
+    grounded = query_support(query, [_hit("wall", second)])
+    assert missing["score"] < QUERY_SUPPORT_THRESHOLD <= grounded["score"]
+    assert missing["missing_terms"] == ["paint"] and not missing["anchor_grounding"]["satisfied"]
+    assert grounded["anchor_grounding"]["satisfied"]
+    assert scans.count(first) <= 1 and scans.count(second) <= 1
+
+
+@pytest.mark.parametrize("question", ["the", "Did her brush paint dry walls in February 2026?"])
+def test_completed_query_releases_evidence_without_waiting_for_cycle_collection(question):
+    import gc
+    import sys
+    import weakref
+
+    if sys.implementation.name != "cpython":
+        pytest.skip("Checks CPython reference-counted release")
+
+    class SourceText(str):
+        pass
+
+    def evaluate():
+        text = SourceText("Her brush touched dry walls in February 2026.")
+        return weakref.ref(text), query_support(question, [_hit("wall", text)])
+
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        source, result = evaluate()
+        assert source() is None
+        if question.startswith("Did"):
+            assert result["missing_terms"] == ["paint"]
+    finally:
+        if enabled:
+            gc.enable()
+
+
+@pytest.mark.parametrize("month, supported", [("April", True), ("May", False)])
+def test_single_date_comparison_reuses_only_its_own_evidence(monkeypatch, month, supported):
+    from mnemosyne import retrieval
+
+    nora = "Nora finished and ran the race in 12 seconds in April 2026."
+    sam = f"Sam finished and ran the race in 15 seconds in {month} 2026."
+    windows = []
+    parse = retrieval._parse_comparative_sides_and_er
+
+    def observe(*args, **kwargs):
+        windows.append(tuple(kwargs["side_hit_texts"]))
+        return parse(*args, **kwargs)
+
+    monkeypatch.setattr(retrieval, "_parse_comparative_sides_and_er", observe)
+    result = query_support(
+        "Did Nora run faster than Sam in April 2026?", [_hit("n", nora), _hit("s", sam)]
+    )
+    assert result["anchor_grounding"]["satisfied"] is supported
+    assert (result["score"] >= result["threshold"]) is supported
+    assert windows == [(nora, sam) if supported else (nora,)]

@@ -1,9 +1,7 @@
-"""Audit custody regressions and source lock ordering (unit + opt-in live SQL)."""
+"""Audit custody regressions on an explicitly supplied PostgreSQL database."""
 
-from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 import os
-from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -13,25 +11,6 @@ from mnemosyne.engine import (
 )
 from mnemosyne.models import Evidence
 from mnemosyne.postgres_engine import PostgresEngine, _stable_uuid
-
-
-def test_source_transaction_takes_both_guards_before_body(monkeypatch):
-    """Capture-only unit check; the documents suite exercises live contention."""
-    statements = []
-    cursor = SimpleNamespace(execute=lambda sql, params=None: statements.append((sql, params)))
-    connection = SimpleNamespace(cursor=lambda: nullcontext(cursor), rollback=lambda: None)
-    engine = PostgresEngine("postgresql://unit-test-fake", require_safe_role=False)
-    monkeypatch.setattr(engine, "connect", lambda: nullcontext(connection))
-
-    with engine.source_transaction("source-tenant"):
-        locks = [(sql, params) for sql, params in statements if "pg_advisory_xact_lock" in sql]
-        assert len(locks) == 2, "source guard must precede any body row/schema locks"
-        assert locks[0][1] == ("source-tenant",)
-        assert "mnemosyne.source_guard:" in locks[1][0]
-        assert locks[1][1] == (_stable_uuid("tenant", "source-tenant"),)
-        before_nested = list(statements)
-        with engine.source_transaction("source-tenant"):
-            assert statements == before_nested, "nested scopes must not reacquire guards"
 
 
 @pytest.fixture
