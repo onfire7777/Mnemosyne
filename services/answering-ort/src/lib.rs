@@ -330,28 +330,33 @@ mod tests {
         assert_eq!(admitted.load(Ordering::Acquire), 0);
     }
 
-    #[test]
-    fn loopback_transport_returns_deterministic_fail_closed_response() {
+    fn exchange(body: &[u8]) -> String {
         let listener = bind_tcp("127.0.0.1:0".parse().unwrap()).unwrap();
         let address = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
-            handle_connection(stream, shared_runtime(), Deadline::default()).unwrap();
+            // Parallel transport tests must not contend for the process-wide inference permit.
+            let runtime = Runtime::unavailable(RuntimeConfig::default());
+            handle_connection(stream, &runtime, Deadline::default()).unwrap();
         });
-
         let mut client = TcpStream::connect(address).unwrap();
-        client
-            .write_all(b"{\"operation\":\"embed\",\"query\":\"bounded\"}\n")
-            .unwrap();
+        client.write_all(body).unwrap();
+        // Newline-delimited frames must receive a reply before the writer closes.
+        if !body.ends_with(b"\n") {
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+        }
         let mut response = String::new();
         BufReader::new(client).read_line(&mut response).unwrap();
         server.join().unwrap();
+        response
+    }
 
+    #[test]
+    fn loopback_transport_returns_deterministic_fail_closed_response() {
         assert_eq!(
-            response,
+            exchange(b"{\"operation\":\"embed\",\"query\":\"bounded\"}\n"),
             "{\"ok\":false,\"error\":{\"code\":\"runtime_unavailable\",\"message\":\"ONNX session is unavailable\"}}\n"
         );
-        assert!(std::ptr::eq(shared_runtime(), shared_runtime()));
     }
 
     #[test]
@@ -362,7 +367,7 @@ mod tests {
             let (stream, _) = listener.accept().unwrap();
             handle_connection(
                 stream,
-                shared_runtime(),
+                &Runtime::unavailable(RuntimeConfig::default()),
                 Deadline::after(Duration::from_millis(20)),
             )
             .unwrap();
@@ -378,40 +383,20 @@ mod tests {
 
     #[test]
     fn framing_accepts_crlf_and_rejects_oversized_bodies() {
-        fn exchange(body: Vec<u8>) -> String {
-            let listener = bind_tcp("127.0.0.1:0".parse().unwrap()).unwrap();
-            let address = listener.local_addr().unwrap();
-            let server = thread::spawn(move || {
-                let (stream, _) = listener.accept().unwrap();
-                handle_connection(stream, shared_runtime(), Deadline::default()).unwrap();
-            });
-            let mut client = TcpStream::connect(address).unwrap();
-            client.write_all(&body).unwrap();
-            client.shutdown(std::net::Shutdown::Write).unwrap();
-            let mut response = String::new();
-            BufReader::new(client).read_line(&mut response).unwrap();
-            server.join().unwrap();
-            response
-        }
-
-        assert!(
-            exchange(b"{\"operation\":\"embed\",\"query\":\"q\"}\r\n".to_vec())
-                .contains("runtime_unavailable")
-        );
+        assert!(exchange(b"{\"operation\":\"embed\",\"query\":\"q\"}\r\n")
+            .contains("runtime_unavailable"));
         let mut exact = b"{\"operation\":\"embed\",\"query\":\"q\"}".to_vec();
         exact.resize(MAX_REQUEST_BYTES, b' ');
         exact.push(b'\n');
-        assert!(exchange(exact).contains("runtime_unavailable"));
-        assert!(exchange(b"not json\n".to_vec()).contains("malformed_request"));
-        assert!(exchange(Vec::new()).contains("malformed_request"));
-        assert!(
-            exchange(b"{\"operation\":\"embed\",\"query\":\"eof\"}".to_vec())
-                .contains("runtime_unavailable")
-        );
+        assert!(exchange(&exact).contains("runtime_unavailable"));
+        assert!(exchange(b"not json\n").contains("malformed_request"));
+        assert!(exchange(b"").contains("malformed_request"));
+        assert!(exchange(b"{\"operation\":\"embed\",\"query\":\"eof\"}")
+            .contains("runtime_unavailable"));
 
         let mut oversized = vec![b' '; MAX_REQUEST_BYTES + 1];
         oversized.push(b'\n');
-        assert!(exchange(oversized).contains("request_too_large"));
+        assert!(exchange(&oversized).contains("request_too_large"));
     }
 
     #[cfg(unix)]
