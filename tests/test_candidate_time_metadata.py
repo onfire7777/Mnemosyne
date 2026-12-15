@@ -46,14 +46,25 @@ def test_redacted_source_cannot_leak_arbitrary_text_via_event_metadata(candidate
 @pytest.mark.parametrize("method", ["lexical_search", "vector_search", "passage_candidates"])
 def test_redacted_hits_do_not_repeat_private_values_in_annotations(engine, method):
     tenant = f"redaction-{uuid4()}"
-    evidence = replace(source({"agent_id": "Secret123", "document_id": "Secret123"}, redacted=True),
+    evidence = replace(source({"agent_id": "Secret123", "document_id": "Secret123",
+                               "lifecycle": {"note": "Secret123"}}, redacted=True),
                        tenant_id=tenant, content_pointer="uri://Secret123")
     cid = engine.append_evidence(evidence)
     search = getattr(engine, method)
     args = () if method == "passage_candidates" else ("launch", 5)
-    [hit] = search(*args, {"tenant_id": tenant, "role": "reader"})
-    assert hit.id == cid and hit.text == "launch code: [REDACTED:code]"
-    assert "Secret123" not in json.dumps(hit.to_dict())
+    filt = {"tenant_id": tenant, "role": "reader"}
+    [first] = search(*args, filt)
+    [raw] = search(*args, {**filt, "role": "operator"})
+    engine._record_retrieval_access([first])
+    [second] = search(*args, filt)
+    for hit in (first, second):
+        assert hit.id == cid and hit.text == "launch code: [REDACTED:code]"
+        assert "Secret123" not in json.dumps(hit.to_dict())
+    stored = engine.get_evidence(tenant, cid).metadata["lifecycle"]
+    assert stored["note"] == "Secret123" and stored["access_count"] == 1
+    assert raw.metadata["lifecycle"] == {"note": "Secret123"}
+    [latest] = search(*args, {**filt, "role": "operator"})
+    assert latest.metadata["lifecycle"] == stored
 
 
 def test_redacted_source_withholds_even_valid_event_dates(candidates):

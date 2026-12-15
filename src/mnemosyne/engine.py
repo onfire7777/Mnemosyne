@@ -2101,7 +2101,9 @@ def _refresh_access_templates(
     vars(updated).update(vars(templates))
     for cid, item in evidence.items():
         i = positions["evidence"].get(cid)
-        if i is not None:
+        # Initial projection withholds all lifecycle fields on a redacted hit.
+        # A later access must not copy private annotations back from storage.
+        if i is not None and templates[i].metadata.get("privacy", {}).get("redacted") is False:
             clone = updated[i] = _clone_candidate_hit(templates[i])
             lifecycle = item.metadata.get("lifecycle")
             if isinstance(lifecycle, dict):
