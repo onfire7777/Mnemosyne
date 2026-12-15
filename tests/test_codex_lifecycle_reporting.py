@@ -11,7 +11,85 @@ from mnemosyne.hosts.codex import _read_transcript, _tool_event, reparse_retaine
 from mnemosyne.mcp_tools import MemoryTools
 from mnemosyne.models import Evidence
 from mnemosyne.skills import SkillStore
-from tests.test_codex_lifecycle import LocalHost, write_transcript
+from tests.test_codex_lifecycle import LocalHost, command, write_transcript
+
+
+def test_recovery_only_parses_results_for_the_turn_being_captured(tmp_path, monkeypatch):
+    from mnemosyne.hosts import codex
+
+    host = LocalHost(tmp_path)
+    path = write_transcript(tmp_path, [
+        (key, f"Check {key}", [command("1 passed", identifier=key)], "ok") for key in ("a", "b")
+    ])
+    reads = []
+
+    def read(*args, **kw):
+        reads.append(kw["tool_id"])
+        return _tool_event(*args, **kw)
+
+    monkeypatch.setattr(codex, "_tool_event", read)
+    host.event("SessionStart", transcript_path=str(path))
+    assert not reads
+    host.event("Stop", turn_id="b", transcript_path=str(path))
+    assert reads == ["b"]
+    assert host.adapter.recover_completed()["captured_turns"] == 1
+    assert host.adapter.recover_completed()["captured_turns"] == 0
+    assert reads == ["b", "a"]
+    assert sorted(e["tool_use_id"] for ep in host.episodes() for e in ep["tool_events"]) == ["a", "b"]
+
+
+def test_replay_merges_each_identified_execution_in_linear_work():
+    from mnemosyne.hosts.codex import _merge_events
+
+    reads = 0
+
+    class Event(dict):
+        def get(self, key, *default):
+            nonlocal reads
+            reads += key == "tool_use_id"
+            return super().get(key, *default)
+
+    live = [Event(tool_use_id=str(i), command="pytest", exit_code=0, cwd="/workspace") for i in range(200)]
+    replay = [dict(tool_use_id=str(i), command="pytest", exit_code=0, output="1 passed") for i in reversed(range(250))]
+    merged = _merge_events(live, replay)
+    assert reads < 5 * len(live)
+    assert merged == [dict(e, output="1 passed") for e in live] + replay[:50]
+    # Legacy hooks did not include call ids. Match the first compatible record,
+    # even when two identified executions printed the same output.
+    assert _merge_events(merged, [{"command": "pytest", "output": "1 passed"}, replay[-1]]) == [replay[-1], *merged[1:]]
+
+
+@pytest.mark.parametrize("ending", ["task_complete", "final_answer"])
+def test_async_replies_keep_the_turn_open_for_steering_and_real_results(tmp_path, ending):
+    host = LocalHost(tmp_path)
+    path = write_transcript(tmp_path, [("turn", "Keep optimizing", [], None)])
+    meta, start, prompt = map(json.loads, path.read_text().splitlines())
+
+    def item(**values):
+        return {**prompt, "payload": {**prompt["payload"], "item": values}}
+
+    interim = item(type="AgentMessage", phase="final_answer", delivery="async",
+                   content=[{"type": "text", "text": "Still checking."}])
+    path.write_text("".join(json.dumps(row) + "\n" for row in [meta, start, interim, prompt, interim]))
+    result = host.event("UserPromptSubmit", turn_id="turn", prompt="Keep optimizing", transcript_path=str(path))
+    assert host.adapter.recover_completed()["captured_turns"] == 0
+    assert not host.episodes()
+    refreshed = host.event("HostCapabilities", turn_id="turn", receipt_id=result["_mnemosyne_delivery"]["receipt_id"],
+                           available_tools=["shell"])
+    outcome = item(**command("1 failed in 1.21s", exit_code=1))
+    final = (item(type="AgentMessage", phase="final_answer", content=[{"type": "text", "text": "Found a bug."}])
+             if ending == "final_answer" else
+             {**start, "payload": {"type": "task_complete", "turn_id": "turn", "last_agent_message": "Found a bug."}})
+    with path.open("a") as stream:
+        for row in (outcome, final):
+            stream.write(json.dumps(row) + "\n")
+    assert host.adapter.recover_completed()["captured_turns"] == 1
+    assert host.adapter.recover_completed()["captured_turns"] == 0
+    episode, = host.episodes()
+    sources = [host.engine.get_evidence("t", cid) for cid in episode["source_cids"]]
+    assert [row.content for row in sources if row.actor == "assistant"] == ["Found a bug."]
+    assert episode["receipt_ids"] == [refreshed["receipt_id"]]
+    assert episode["reward"] == -1 and episode["tool_events"][0]["failed"] == 1
 
 
 def test_memory_reads_do_not_claim_application(tmp_path):
@@ -65,11 +143,42 @@ def test_explicit_skill_use_is_receipt_bound_and_keeps_independent_check(tmp_pat
     assert not host.runtime.writer.read("t")["credit"]
 
 
+def test_long_turn_persists_each_result_once_and_recovers_in_order(tmp_path, monkeypatch):
+    from mnemosyne.experience.signals import _retained_reader
+
+    host = LocalHost(tmp_path)
+    host.event("UserPromptSubmit", turn_id="turn", prompt="Run checks")
+    path = next((tmp_path / "state").glob("session-*.json"))
+    save, written = host.adapter._save, 0
+
+    def record(dest, state):
+        nonlocal written
+        save(dest, state)
+        written += dest.stat().st_size
+
+    monkeypatch.setattr(host.adapter, "_save", record)
+    output = "first\u2028second\u0085third\u2029last\n" + "x" * 1024
+    for i in range(96):
+        host.event("PostToolUse", turn_id="turn", tool_name="checker", tool_use_id=str(i),
+                   tool_response={"output": output, "exit_code": 0})
+    spool = path.with_suffix(".spool.jsonl")
+    assert written + (spool.stat().st_size if spool.exists() else 0) < 4 * 96 * len(output)
+    # A fresh process has only the session files and no transcript fallback.
+    host.engine.close()
+    recovered = LocalHost(tmp_path)
+    recovered.event("Stop", last_assistant_message="Checked")
+    episode, = recovered.episodes()
+    read = _retained_reader(episode, lambda cid: recovered.engine.get_evidence("t", cid))
+    assert [(row["call_id"], read(row)) for row in episode["tool_events"]] == [
+        (str(i), output) for i in range(96)]
+    assert not spool.exists()
+
+
 def test_spool_is_retained_until_durable_state_commit(tmp_path):
     host = LocalHost(tmp_path)
     host.event("UserPromptSubmit", turn_id="turn", prompt="Run checks")
     path = next((tmp_path / "state").glob("session-*.json"))
-    event = _tool_event("shell", {"exit_code": 0, "output": "2 passed in 1s"},
+    event = _tool_event("shell", {"exit_code": 0, "output": "line\u2028separator\n2 passed in 1s"},
                         tool_id="check", command="pytest")
     host.adapter._append_spool(path, {"turn_id": "turn", "tool_event": event})
     before = json.loads(path.read_text())
@@ -169,6 +278,35 @@ def test_reparse_keeps_original_external_runner_kind():
     assert parsed["runner"] == "ruff" and parsed["passed"] == 1
     assert "_runner" not in parsed and parsed["call_id"] == "actual"
     assert "receipt_id" not in parsed and "target_ids" not in parsed
+
+
+def test_runner_detection_parses_each_command_once_and_respects_unittest_results(monkeypatch):
+    from mnemosyne.hosts import codex
+
+    commands = []
+    original = codex.shlex.shlex
+
+    def counted(text, *args, **kwargs):
+        commands.append(text)
+        return original(text, *args, **kwargs)
+
+    monkeypatch.setattr(codex.shlex, "shlex", counted)
+    rows = [
+        ("env MODE=test python -m unittest", 0, "OK (skipped=1, expected failures=1)"),
+        ("python3.12 -m unittest", 1, "FAILED (unexpected successes=1)"),
+        ("python -m unittest", 0, "OK (failures=1)"),
+        ("cat pytest.log", 0, "3 passed in 0.2s"),
+        ("py'test' -q", 0, "3 passed in 0.2s"),
+        ("ruff check src", 0, "All checks passed!"),
+    ]
+    events = [{"source": "tool", "command": cmd, "exit_code": code,
+               "output": f"Ran 3 tests in 0.23s\n\n{summary}"} for cmd, code, summary in rows]
+    parsed = reparse_retained_events(events)
+    assert [(row.get("runner"), row.get("passed"), row.get("failed")) for row in parsed] == [
+        ("unittest", 1, 0), ("unittest", 2, 1), (None, None, None), (None, None, None),
+        ("pytest", 3, 0), ("ruff", 1, 0),
+    ]
+    assert len(commands) <= len(rows)
 
 
 def test_timeout_diagnostics_are_stage_and_session_scoped_without_payload(tmp_path, monkeypatch):

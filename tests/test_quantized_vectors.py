@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -10,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import numpy as np
 import pytest
 
+from mnemosyne import quantized_vectors as vectors
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.quantized_vectors import (
     QuantizedVectorIndex,
@@ -23,6 +25,95 @@ from mnemosyne.retrieval import (
     RetrievalAdapters,
 )
 from tests.records import seed_evidence
+
+
+@pytest.mark.parametrize("native", [False, True], ids=["numpy", "rust"])
+@pytest.mark.parametrize("bits", [16, 32])
+def test_packed_scan_mask_lengths_and_half_precision(monkeypatch, native, bits):
+    name = f"dense_scan_f{bits}_packed"
+    if native and not hasattr(vectors.text_kernels.NATIVE, name):
+        pytest.skip("native scan not installed")
+    if not native:
+        monkeypatch.setattr(vectors.text_kernels, "NATIVE", None)
+    scan = getattr(vectors, name)
+    query = [1, -2, 0.5, 1, -1]
+    rows = np.array([[2, 4, 1, 3, 0], [9] * 5, [2**-20, 0, 0, 0, 0]], dtype=f"<f{bits // 8}")
+    for count in (1, 90):
+        assert scan(query, rows.tobytes() * count, 5, b"\x01\x00\x02" * count) == [
+            -2.5, None, 2**-20
+        ] * count
+    assert scan(query, b"", 5, b"") == []
+    for q, data, mask in [(query[:-1], b"", b""), (query, rows.tobytes(), b""),
+                           (query, rows.tobytes()[:-1], b"111")]:
+        with pytest.raises(ValueError):
+            scan(q, data, 5, mask)
+
+
+@pytest.fixture(params=[False, True], ids=["numpy", "rust"])
+def native_index(request, monkeypatch):
+    cls = getattr(vectors.text_kernels.NATIVE, "NativeQuantizedIndex", None)
+    if request.param and not getattr(cls, "ADAPTIVE_INT8", False):
+        pytest.skip("adaptive native index not installed")
+    if not request.param:
+        monkeypatch.setattr(vectors.text_kernels, "NATIVE", None)
+    return request.param
+
+
+def test_shortlist_keeps_ties_for_exact_scoring_and_id_order(native_index):
+    ids = [f"id-{i:03d}" for i in reversed(range(353))]
+    # All signs and quantized components agree. The last two components
+    # distinguish the true winner only at full precision.
+    query, other = [1.0, 0.003, 0.001], [1.0, 0.001, 0.003]
+    idx = QuantizedVectorIndex.from_vectors(ids, [other] * 351 + [query, query])
+    allowed = set(ids) - {"id-000"}
+    modes = ("auto", "int8_rescore", "binary_int8_rescore")
+    for eligible, expected in [(None, ["id-000", "id-001"]), (allowed, ["id-001", "id-002"])]:
+        exact = idx.search(query, 2, mode="exact", allowed_ids=eligible)
+        assert [key for key, _ in exact] == expected
+        for mode in modes:
+            assert idx.search(query, 2, mode=mode, allowed_ids=eligible) == exact
+    assert idx.remove_ids({"id-000", "id-001"}) == 2
+    for mode in modes:
+        assert [key for key, _ in idx.search(query, 2, mode=mode)] == ["id-002", "id-003"]
+    idx.add_many(["id-002", "new", "new"], [other, other, [1, 0, 0]])
+    assert idx.search([1, 0, 0], min_score=math.nextafter(1.0, 0.0)) == [("new", 1.0)]
+    assert idx.search([1, 0, 0], min_score=1.0) == []
+    assert (idx._native is not None) == native_index
+
+    # Cross the parallel Hamming scan threshold. The signs still tie,
+    # but int8 alone can now identify the best row at the end.
+    query = [1, 0.7, 0.3]
+    idx = QuantizedVectorIndex.from_vectors(
+        [str(i) for i in range(2051)], [[1, 0.01, 0.01]] * 2050 + [query]
+    )
+    assert idx.search(query, 1, mode="binary_int8_rescore")[0][0] == "2050"
+
+
+def test_dense_near_duplicates_keep_exact_neighbors(native_index):
+    rng = np.random.default_rng(215)
+    center = rng.standard_normal(96, dtype=np.float32)
+    docs = center + 0.005 * rng.standard_normal((1024, 96), dtype=np.float32)
+    ids = [str(i) for i in range(len(docs))]
+    index = QuantizedVectorIndex.from_vectors(ids, docs)
+    for allowed in (None, set(ids[::3])):
+        exact = index.search(center, 10, mode="exact", allowed_ids=allowed)
+        for mode in ("auto", "int8_rescore"):
+            assert index.search(center, 10, mode=mode, allowed_ids=allowed) == exact
+    assert (index._native is not None) == native_index
+
+
+def test_quantized_dot_cannot_wrap_and_prune_the_best_match(native_index):
+    # 134400 products of 127 * 127 exceed the signed int32 accumulator.
+    docs = np.ones((9, 134400), dtype=np.float32)
+    docs[1:, 67200:] = -1
+    idx = QuantizedVectorIndex.from_vectors(list("abcdefghi"), docs, int8_min_candidates=8)
+    assert idx.search(docs[0], 1, mode="int8_rescore")[0][0] == "a"
+
+
+def test_serialized_duplicate_ids_cannot_leave_an_ambiguous_erasure_target():
+    idx = QuantizedVectorIndex.from_vectors(["abc", "def"], [[1], [-1]])
+    with pytest.raises(ValueError, match="duplicate"):
+        QuantizedVectorIndex.from_bytes(idx.to_bytes().replace(b'"def"', b'"abc"', 1))
 
 
 def test_quantized_index_recall_and_memory_compression():

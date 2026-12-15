@@ -423,10 +423,7 @@ def consolidate(runtime, tenant: str) -> dict:
     analysis_batch = list(
         {row["id"]: row for row in [*batch, *reflection_episodes]}.values()
     )
-    eligible_episodes = {
-        row["id"] for row in snapshot["episodes"].values()
-        if runtime._sources_live(tenant, row.get("source_cids", []), row.get("user_id"))
-    }
+    eligible_episodes = {row["id"] for row in runtime._live_episodes(tenant, snapshot["episodes"].values())}
     skipped_episodes = {
         row["id"] for row in analysis_batch if row["id"] not in eligible_episodes
     }
@@ -767,7 +764,7 @@ def _dream_hypotheses(
     proposal_misses: dict | None = None,
 ) -> list[dict]:
     from mnemosyne.dreamer import SandboxedDreamer
-    from .hypotheses import experiment_proposals, factual_proposals, typed_hypothesis
+    from .hypotheses import _live_references, experiment_proposals, factual_proposals, typed_hypothesis
 
     groups = defaultdict(list)
     for episode in episodes:
@@ -775,12 +772,10 @@ def _dream_hypotheses(
     hypotheses = []
     for (user, task), rows in groups.items():
         sources = {}
-        for episode in rows:
-            for cid in episode["source_cids"]:
-                if runtime._sources_live(tenant, [cid], user):
-                    source = runtime.engine.get_evidence(tenant, cid)
-                    if source.actor != "assistant":
-                        sources[cid] = source
+        for _, cid in _live_references(runtime, tenant, rows):
+            source = runtime.engine.get_evidence(tenant, cid)
+            if source is not None and source.actor != "assistant":
+                sources[cid] = source
         report = SandboxedDreamer().dream(list(sources.values()), tenant_id=tenant)
         for item in report.candidates:
             if item.candidate_kind != "contradiction":

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import random
+from datetime import timedelta
 
 import pytest
 
+from mnemosyne import retrieval
 from mnemosyne.engine import LocalMemoryEngine
-from tests.records import reference_relation_security
 from mnemosyne.models import Evidence, Relation
+from tests.records import reference_relation_security
 
 KINDS = ["note", "web", "summary", "simulation", "consolidation-summary", "trace"]
 ACTORS = ["user", "assistant", "tool", "external", "system"]
@@ -68,3 +70,58 @@ def test_empty_reference_cannot_be_silently_removed_from_visible_evidence():
     relation = Relation("t", "Cedar", "uses", "chart", source_evidence_cids=[cid, ""])
     engine.add_relation(relation)
     assert engine.graph_ppr(["cedar"], 1, tenant_id="t") == []
+
+
+def _shared_summary_graph():
+    engine = LocalMemoryEngine()
+    raw = engine.append_evidence(Evidence("t", "u", "user", "note", "Cedar uses a chart."))
+    summary = engine.append_evidence(Evidence(
+        "t", "u", "assistant", "consolidation-summary", "Cedar chart",
+        metadata={"source_evidence_cids": [raw]},
+    ))
+    for i in range(12):
+        engine.add_relation(Relation("t", "Cedar", "uses", f"chart-{i}", source_evidence_cids=[summary]))
+    return engine, engine.evidence[engine._evidence_key("t", "main", raw)]
+
+
+def test_graph_reads_a_shared_summary_once_then_rechecks_its_ancestors(monkeypatch):
+    engine, parent = _shared_summary_graph()
+    checks = 0
+    classify = retrieval.classify_scoped_evidence
+
+    def counted(row, **kwargs):
+        nonlocal checks
+        checks += row.cid == parent.cid
+        return classify(row, **kwargs)
+
+    def search():
+        return engine.graph_ppr(["cedar"], 12, tenant_id="t", filt={"user_id": "u"})
+
+    monkeypatch.setattr(retrieval, "classify_scoped_evidence", counted)
+    assert len(search()) == 12
+    assert checks == 1
+    parent.access_policy["allow_principals"] = ["someone-else"]
+    assert search() == []
+    parent.access_policy.clear()
+    assert len(search()) == 12
+    monkeypatch.setattr(engine, "get_evidence", lambda *args, **kwargs: None)
+    assert search() == []
+
+
+def test_graph_rechecks_expiring_ancestor_before_returning_a_hit(monkeypatch):
+    engine, parent = _shared_summary_graph()
+    now = retrieval.utc_now()
+    parent.metadata["valid_until"] = (now + timedelta(seconds=1)).isoformat()
+    clock = [now]
+    monkeypatch.setattr(retrieval, "utc_now", lambda: clock[0])
+    assert len(engine.graph_ppr(["cedar"], 12, tenant_id="t", filt={"user_id": "u"})) == 12
+    from mnemosyne.engine import RelationGraph
+
+    search = RelationGraph.search
+
+    def after_expiry(*args, **kwargs):
+        clock[0] += timedelta(seconds=2)
+        return search(*args, **kwargs)
+
+    monkeypatch.setattr(RelationGraph, "search", after_expiry)
+    assert engine.graph_ppr(["cedar"], 12, tenant_id="t", filt={"user_id": "u"}) == []

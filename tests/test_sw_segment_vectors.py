@@ -286,6 +286,56 @@ def test_sqlite_segment_bounds_cover_unicode_after_nul_in_each_storage_format(tm
         assert not engine.set_evidence_segment_vectors("t", cid, [(5, len(text), [1., 2.])])
 
 
+@pytest.mark.parametrize("dtype", ["f64", "f32", "f16"])
+def test_sqlite_segment_rescore_after_in_place_repair(tmp_path, dtype):
+    from mnemosyne.sqlite_schema import pack_embedding, unpack_embedding
+
+    with SqliteEngine(tmp_path, adapters=_adapters()) as reader, SqliteEngine(tmp_path) as writer:
+        query = EMBEDDER.embed(QUERY)
+        other = EMBEDDER.embed("garden plan")
+        cid = reader.append_evidence(Evidence("t", "u", "user", "chat", "early later", embedding=other))
+        assert reader.set_evidence_segment_vectors("t", cid, [(0, 5, query), (6, 11, other)])
+
+        def winner():
+            [hit] = reader.vector_search(QUERY, 1, _filt("t"))
+            assert hit.id == cid
+            return hit.metadata["dense_segment"]
+
+        assert winner()["char_start"] == 0
+        packed = pack_embedding(query, dtype=dtype)
+        conn = writer._connect("t")
+        with conn:
+            conn.executemany(
+                "UPDATE evidence_segment_vectors SET embedding = ? WHERE cid = ? AND char_start = ?",
+                [(pack_embedding(other, dtype=dtype), cid, 0), (packed, cid, 6)],
+            )
+        best = winner()
+        assert best["char_start"] == 6
+        assert best["score"] == cosine(query, unpack_embedding(packed))
+
+
+def test_sqlite_rolled_back_segments_cannot_win_the_next_search(tmp_path):
+    from mnemosyne.sqlite_schema import pack_embedding
+
+    with SqliteEngine(tmp_path, adapters=_adapters()) as engine:
+        cid = engine.append_evidence(Evidence("t", "u", "user", "chat", "early later",
+                                              embedding=EMBEDDER.embed("garden plan")))
+        query = EMBEDDER.embed(QUERY)
+        with pytest.raises(RuntimeError, match="cancel"):
+            with engine._connect("t") as conn:
+                conn.execute(
+                    "INSERT INTO evidence_segment_vectors (tenant_id, branch, cid, segment_index, "
+                    "char_start, char_end, embedding) VALUES ('t', 'main', ?, 0, 0, 5, ?)",
+                    (cid, pack_embedding(query)),
+                )
+                [hit] = engine.vector_search(QUERY, 1, _filt("t"))
+                assert hit.metadata["dense_segment"]["char_start"] == 0
+                raise RuntimeError("cancel")
+        assert engine.set_evidence_segment_vectors("t", cid, [(6, 11, query)])
+        [hit] = engine.vector_search(QUERY, 1, _filt("t"))
+        assert hit.metadata["dense_segment"]["char_start"] == 6
+
+
 def test_erasure_and_vector_changes_drop_segments(engine_and_tenant):
     engine, tenant = engine_and_tenant
     cid = _seed(engine, tenant, _long_row(1))

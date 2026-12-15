@@ -12,7 +12,8 @@ from pathlib import Path
 
 import pytest
 
-from mnemosyne.backup import _export, backup_store, restore_store, verify_backup
+from tests.records import export_store
+from mnemosyne.backup import backup_store, restore_store, verify_backup
 from mnemosyne.mcp_server import MnemosyneMcpServer
 
 TENANT, USER = "personal", "owner"
@@ -27,7 +28,7 @@ def _capture(tools, text):
 
 
 def _contents(backend, store):
-    return {row["cid"]: row["content"] for row in _export(backend, store)["evidence"]
+    return {row["cid"]: row["content"] for row in export_store(backend, store)["evidence"]
             if row["tenant_id"] == TENANT and not row.get("erased")}
 
 
@@ -36,7 +37,58 @@ def _store(tmp_path, backend):
 
 
 @pytest.mark.parametrize("backend", ["local", "sqlite"])
-def test_restore_round_trips_and_reapplies_erasures_made_after_the_backup(tmp_path, backend):
+def test_explicit_default_skills_path_is_backed_up_and_restored_in_isolation(tmp_path, monkeypatch, backend):
+    from mnemosyne.backup import _tools
+    from mnemosyne.experience.integration import learning_skill_store
+
+    store = _store(tmp_path, backend)
+    skills = (store if backend == "sqlite" else store.parent) / "skills.sqlite"
+    monkeypatch.setenv("MNEMOSYNE_SKILLS_DB", str(skills))
+    server = _server(backend, store)
+    kept = _capture(server.tools, "Remember the default library.")
+    assert learning_skill_store(server.engine, create=True).path == skills
+    server.close()
+    copy = tmp_path / "copy"
+    backup_store(backend, store, copy)
+    copied = copy / skills.relative_to(store.parent)
+    assert copied.is_file()
+    staging = Path(shutil.copytree(copy, tmp_path / "staged"))
+    staged = _tools(backend, staging / store.name, staging / "objects")
+    try:
+        assert learning_skill_store(staged.engine).path == staging / skills.relative_to(store.parent)
+    finally:
+        staged.close()
+    restore_store(backend, store, copy)
+    assert kept in _contents(backend, store)
+    monkeypatch.setenv("MNEMOSYNE_SKILLS_DB", str(tmp_path / "other" / "skills.sqlite"))
+    with pytest.raises(ValueError, match="MNEMOSYNE_SKILLS_DB"):
+        backup_store(backend, store, tmp_path / "refused")
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_restore_rolls_back_file_swap_if_previous_store_cannot_be_sealed(tmp_path, monkeypatch, backend):
+    store = _store(tmp_path, backend)
+    server = _server(backend, store)
+    first = _capture(server.tools, "First version")
+    server.close()
+    saved = Path(backup_store(backend, store)["backup"])
+    server = _server(backend, store)
+    later = _capture(server.tools, "Added after backup")
+    server.close()
+
+    def fail(*args):
+        raise OSError("manifest write failed")
+
+    monkeypatch.setattr("mnemosyne.backup._write_manifest", fail)
+    with pytest.raises(OSError, match="manifest write failed"):
+        restore_store(backend, store, saved)
+    assert set(_contents(backend, store)) == {first, later}
+    assert verify_backup(saved)["backend"] == backend
+    assert not list((store.parent / "backups").glob("pre-restore-*"))
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_restore_round_trips_and_reapplies_erasures_made_after_the_backup(tmp_path, backend, monkeypatch):
     store = _store(tmp_path, backend)
     server = _server(backend, store)
     kept = _capture(server.tools, "My favourite colour is teal.")
@@ -62,7 +114,12 @@ def test_restore_round_trips_and_reapplies_erasures_made_after_the_backup(tmp_pa
     server.close()
     objects = sorted(p.name for p in (store.parent / "objects").rglob("*") if p.is_file())
 
-    report = restore_store(backend, store, outside)
+    with monkeypatch.context() as context:
+        if backend == "sqlite":
+            from mnemosyne.sqlite_engine import SqliteEngine
+
+            context.setattr(SqliteEngine, "export_all", lambda self: pytest.fail("read all audit and vector data"))
+        report = restore_store(backend, store, outside)
 
     assert report["erasures"]["tombstoned"] == 2 and report["erasures"]["hard_deleted"] == 1
     restored = _contents(backend, store)
@@ -203,7 +260,7 @@ def test_forget_scrubs_only_backups_holding_it_and_no_restore_brings_it_back(tmp
         restore_store(backend, store, backup)
         restored = _contents(backend, store)
         assert kept in restored and secret not in restored and late not in restored
-        assert "31-07-44" not in json.dumps(_export(backend, store)["evidence"])
+        assert "31-07-44" not in json.dumps(export_store(backend, store)["evidence"])
 
 
 def _payload_copies(root, object_cid):

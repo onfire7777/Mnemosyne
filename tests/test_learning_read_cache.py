@@ -48,3 +48,28 @@ def test_read_matches_transaction_state(tmp_path):
     with store.transaction("t") as (state, _):
         expected = state
     assert store.read("t") == expected
+
+
+def test_large_records_do_not_need_a_second_full_size_sql_text_copy(tmp_path):
+    engine, store = _store(tmp_path)
+    conn = engine._connect("t")
+    original = conn.text_factory
+    largest = 0
+
+    def decode(raw):
+        nonlocal largest
+        largest = max(largest, len(raw))
+        return raw.decode()
+
+    conn.text_factory = decode
+    try:
+        for value in ("🚀", "漢", "\udfff"):
+            record = {"events": [value * 300_000], "score": 0.0000123456789, "id": 2**65}
+            _write_other_connection(engine, "big", record)
+            assert store.read("t")["receipts"]["big"] == record
+            store._cache.clear()
+            assert store.read("t")["receipts"]["big"] == record
+        if sqlite3.sqlite_version_info >= (3, 43):
+            assert largest < 300_000
+    finally:
+        conn.text_factory = original

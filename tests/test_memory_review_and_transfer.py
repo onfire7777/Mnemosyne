@@ -1,11 +1,12 @@
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 import json
+from uuid import uuid4
 
 import pytest
 
 from mnemosyne.engine import LocalMemoryEngine
-from mnemosyne.experience.hypotheses import process_reviews, typed_hypothesis
+from mnemosyne.experience.hypotheses import experiment_proposals, process_reviews, typed_hypothesis
 from mnemosyne.experience.hypothesis_sandbox import run_experiment
 from mnemosyne.experience.receipts import digest
 from mnemosyne.experience.runtime import LearningRuntime
@@ -171,6 +172,56 @@ def test_live_consolidation_executes_reviews_without_manual_dispatch():
     assert result["hypotheses_reviewed"] >= 1
     reviews = runtime.writer.read("t")["policy"]["hypotheses"]
     assert any(row["status"] == "verified" and row["review_contract"]["kind"] == "factual" for row in reviews.values())
+
+
+def test_fixture_discovery_skips_unrelated_history_and_checks_the_right_owner(engine, monkeypatch):
+    tenant = f"fixtures-{uuid4()}"
+    runtime = LearningRuntime(engine)
+    fixture = r'{"version":1,"kind":"\u0070ython_expression","expression":"value","cases":[]}'
+
+    def source(text, actor="user", allowed="u"):
+        return engine.append_evidence(Evidence(
+            tenant, "u", actor, "chat", text, trust_tier=1,
+            access_policy={"tenant": tenant, "allow_principals": [allowed]},
+        ))
+
+    live = source('π {invalid {"nested":' + "[" * 4000 + fixture + " after")
+    denied = source("hidden " + fixture, allowed="elsewhere")
+    generated = source("assistant " + fixture, actor="assistant")
+    noise = [source(f'{{"result": {i}}}') for i in range(48)]
+    episodes = [
+        {"user_id": "other", "id": "wrong", "task_class": "task", "source_cids": [live]},
+        {"user_id": "u", "id": "right", "task_class": "task",
+         "source_cids": [*noise, denied, generated, live, live]},
+    ]
+    pages = []
+    load = engine._citation_rows
+
+    def measured(*args, **kwargs):
+        if "cur" not in kwargs:
+            pages.append(1)
+        return load(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "_citation_rows", measured)
+    proposal, = experiment_proposals(runtime, tenant, episodes)
+    assert proposal["source_episode_ids"] == ["right"]
+    assert proposal["sandbox_check"]["source_quote"] == fixture
+    assert proposal["source_cids"] == [live] and proposal["source_versions"].keys() == {live}
+    assert len(pages) < 10  # No separate custody read for each unrelated log entry.
+    with monkeypatch.context() as patch:
+        read = engine.get_evidence
+
+        def custom_reader(owner, cid, branch="main"):
+            row = read(owner, cid, branch)
+            if row and cid == noise[0]:
+                row = deepcopy(row)
+                row.content = fixture
+            return row
+
+        patch.setattr(engine, "get_evidence", custom_reader)
+        assert [p["source_cids"] for p in experiment_proposals(runtime, tenant, episodes)] == [[noise[0]], [live]]
+    engine.forget(tenant, live)
+    assert experiment_proposals(runtime, tenant, episodes) == []
 
 
 def test_live_consolidation_discovers_and_executes_typed_experiment():

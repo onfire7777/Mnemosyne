@@ -2,10 +2,11 @@
 
 Provides:
 1. ``QuantizedVectorIndex``:
-   - 1-bit packed binary codes (Hamming similarity via 256-entry LUT popcount, 32x smaller than fp32)
+   - 1-bit packed binary codes (Hamming similarity, 32x smaller than fp32 before padding)
    - Symmetric ``int8`` scalar quantization (4x smaller than fp32)
    - Exact ``float32`` L2-normalized rescoring over the coarse shortlist; ``int8_rescore`` (what
-     ``auto`` uses) keeps >99% Recall@k. The binary stage is explicit opt-in
+     ``auto`` uses with native acceleration) widens the shortlist for near ties.
+     The binary stage is explicit opt-in
      (``binary_int8_rescore``) and its recall depends on the data.
    - Deterministic binary serialization (``to_bytes`` / ``from_bytes``) and erasure-safe ``remove_ids``
 2. Local adapter auto-discovery (``discover_local_embedding_provider``,
@@ -55,20 +56,14 @@ from mnemosyne.retrieval import (
 
 QuantizedMode = Literal["auto", "exact", "int8_rescore", "binary_int8_rescore"]
 
-# Precomputed 8-bit popcount lookup table for fast vectorized Hamming distance.
-_POPCOUNT_LUT = (
-    np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
-    if np is not None else None
-)
+if np is not None and not hasattr(np, "bitwise_count"):
+    _POPCOUNT_LUT = np.array([i.bit_count() for i in range(256)], dtype=np.uint8)
 _SERIAL_MAGIC = b"MNQ1"
 
 
 def _l2_normalize_rows(mat: np.ndarray) -> np.ndarray:
     norms = np.linalg.norm(mat, axis=1, keepdims=True)
-    safe_norms = np.where(norms > 1e-12, norms, 1.0)
-    out = mat / safe_norms
-    out = np.where(norms > 1e-12, out, 0.0)
-    return out.astype(np.float32, copy=False)
+    return np.divide(mat, norms, out=np.zeros_like(mat, dtype=np.float32), where=norms > 1e-12)
 
 
 def _l2_normalize_vec(vec: Sequence[float] | np.ndarray) -> np.ndarray:
@@ -87,16 +82,27 @@ def _quantize_int8_rows(unit_f32: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         )
     max_abs = np.max(np.abs(unit_f32), axis=1)
     scales = np.where(max_abs > 1e-8, max_abs / 127.0, 1.0 / 127.0).astype(np.float32)
-    q = np.clip(np.rint(unit_f32 / scales[:, None]), -127.0, 127.0).astype(np.int8)
-    return q, scales
+    q = unit_f32 / scales[:, None]
+    np.rint(q, out=q)
+    np.clip(q, -127.0, 127.0, out=q)
+    return q.astype(np.int8), scales
 
 
 def _pack_binary_rows(unit_f32: np.ndarray) -> np.ndarray:
-    if unit_f32.size == 0:
-        packed_width = (unit_f32.shape[1] + 7) // 8 if unit_f32.ndim == 2 else 0
-        return np.empty((unit_f32.shape[0], packed_width), dtype=np.uint8)
-    bits = (unit_f32 > 0.0).astype(np.uint8)
-    return np.packbits(bits, axis=1)
+    return np.packbits(unit_f32 > 0, axis=1)
+
+
+def _shortlist(pool, costs, budget, k=1, margin=0):
+    """Keep all boundary ties. A coarse match can hide the best exact score."""
+    if margin:
+        ranked = np.partition(costs, (k - 1, budget - 1))
+        cutoff = max(ranked[budget - 1], ranked[k - 1] + margin)
+    else:
+        cutoff = np.partition(costs, budget - 1)[budget - 1]
+    keep = costs <= cutoff
+    if keep.all():
+        return pool
+    return np.flatnonzero(keep) if pool is None else pool[keep]
 
 
 class QuantizedVectorIndex:
@@ -135,13 +141,9 @@ class QuantizedVectorIndex:
         self._native: Any = None
 
     def _ensure_native(self) -> Any:
-        native_mod = text_kernels.NATIVE
-        native_cls = (
-            getattr(native_mod, "NativeQuantizedIndex", None)
-            if native_mod is not None
-            else None
-        )
-        if native_cls is None or not self._ids:
+        native_cls = getattr(text_kernels.NATIVE, "NativeQuantizedIndex", None)
+        # Older wheels can discard the true nearest neighbor at a coarse cutoff.
+        if not getattr(native_cls, "ADAPTIVE_INT8", False) or not self._ids:
             return None
         if self._native is None:
             self._native = native_cls.from_packed_buffers(
@@ -191,7 +193,7 @@ class QuantizedVectorIndex:
         vectors: Sequence[Sequence[float]] | np.ndarray,
     ) -> None:
         """Insert or update vectors by ID, preserving deterministic order."""
-        if not ids:
+        if len(ids) == 0:
             return
         arr = np.asarray(vectors, dtype=np.float32)
         if arr.ndim != 2 or arr.shape[0] != len(ids) or arr.shape[1] != self.dims:
@@ -202,50 +204,29 @@ class QuantizedVectorIndex:
         q_i8, scales = _quantize_int8_rows(unit)
         b_u8 = _pack_binary_rows(unit)
 
-        # Deduplicate within input batch (last write wins) and split updates vs appends
-        dedup_map: dict[str, int] = {}
-        for row_idx, item_id in enumerate(ids):
-            dedup_map[str(item_id)] = row_idx
-
-        new_ids: list[str] = []
-        new_rows: list[int] = []
-        for item_id, row_idx in dedup_map.items():
-            existing = self._id_to_pos.get(item_id)
-            if existing is not None:
-                self._f32[existing] = unit[row_idx]
-                self._int8[existing] = q_i8[row_idx]
-                self._scales[existing] = scales[row_idx]
-                self._binary[existing] = b_u8[row_idx]
-            else:
-                new_ids.append(item_id)
-                new_rows.append(row_idx)
-
-        if new_rows:
-            base = len(self._ids)
-            for offset, item_id in enumerate(new_ids):
-                self._id_to_pos[item_id] = base + offset
-            self._ids.extend(new_ids)
-            sel = np.asarray(new_rows, dtype=np.intp)
-            self._f32 = (
-                unit[sel].copy()
-                if self._f32.shape[0] == 0
-                else np.vstack([self._f32, unit[sel]])
-            )
-            self._int8 = (
-                q_i8[sel].copy()
-                if self._int8.shape[0] == 0
-                else np.vstack([self._int8, q_i8[sel]])
-            )
-            self._scales = (
-                scales[sel].copy()
-                if self._scales.shape[0] == 0
-                else np.concatenate([self._scales, scales[sel]])
-            )
-            self._binary = (
-                b_u8[sel].copy()
-                if self._binary.shape[0] == 0
-                else np.vstack([self._binary, b_u8[sel]])
-            )
+        # Last write wins. A first build with distinct IDs can reuse the
+        # newly normalized arrays without copying the entire matrix again.
+        positions = {str(item_id): i for i, item_id in enumerate(ids)}
+        if not self._ids and len(positions) == len(ids):
+            self._ids = list(positions)
+            self._id_to_pos = positions
+            self._f32, self._int8, self._scales, self._binary = unit, q_i8, scales, b_u8
+        else:
+            added, updates, source = [], [], []
+            for key, row in positions.items():
+                if key in self._id_to_pos:
+                    updates.append(self._id_to_pos[key])
+                    source.append(row)
+                else:
+                    self._id_to_pos[key] = len(self._ids)
+                    self._ids.append(key)
+                    added.append(row)
+            for name, data in (("_f32", unit), ("_int8", q_i8), ("_scales", scales), ("_binary", b_u8)):
+                current = getattr(self, name)
+                if updates:
+                    current[updates] = data[source]
+                if added:
+                    setattr(self, name, np.concatenate((current, data[added])))
         self._native = None
 
     def remove_ids(self, ids_to_remove: Sequence[str] | set[str]) -> int:
@@ -286,35 +267,29 @@ class QuantizedVectorIndex:
         if not np.any(q_f32):
             return []
 
+        candidate_idx = None
         if allowed_ids is not None:
-            candidate_idx = np.array(
-                [self._id_to_pos[i] for i in allowed_ids if i in self._id_to_pos],
-                dtype=np.intp,
-            )
-            if candidate_idx.size == 0:
+            positions = self._id_to_pos
+            candidate_idx = [pos for key in allowed_ids if (pos := positions.get(key)) is not None]
+            if not candidate_idx:
                 return []
-            candidate_idx.sort()
-        else:
-            candidate_idx = None
 
-        active_n = int(candidate_idx.size) if candidate_idx is not None else n
-        chosen_mode = mode
-        if chosen_mode == "auto":
-            # The binary stage's fixed shortlist loses recall on dense clusters; it is opt-in only.
-            if active_n >= max(64, self.int8_min_candidates):
-                chosen_mode = "int8_rescore"
-            else:
-                chosen_mode = "exact"
-
+        active_n = len(candidate_idx) if candidate_idx is not None else n
         native_idx = self._ensure_native()
+        # NumPy's optimized float matrix product avoids int32 promotion.
+        # Hamming search is opt-in because it can miss dense neighbors.
+        chosen_mode = mode
+        if mode == "auto":
+            chosen_mode = "int8_rescore" if native_idx is not None and active_n >= 64 else "exact"
+
+        bin_budget = max(self.binary_oversample * k, self.binary_min_candidates)
+        i8_budget = max(self.int8_oversample * k, self.int8_min_candidates)
         if native_idx is not None:
-            bin_budget = max(self.binary_oversample * k, self.binary_min_candidates)
-            i8_budget = max(self.int8_oversample * k, self.int8_min_candidates)
             raw_pairs = native_idx.search(
                 np.ascontiguousarray(q_f32, dtype="<f4").tobytes(),
                 int(k),
                 str(chosen_mode),
-                candidate_idx.tolist() if candidate_idx is not None else None,
+                candidate_idx,
                 float(min_score),
                 int(bin_budget),
                 int(i8_budget),
@@ -323,57 +298,40 @@ class QuantizedVectorIndex:
             scored_pairs.sort(key=lambda pair: (-pair[1], pair[0]))
             return scored_pairs[:k]
 
-        pool_idx = candidate_idx
+        pool = None if candidate_idx is None else np.sort(np.asarray(candidate_idx, dtype=np.intp))
+        if chosen_mode == "binary_int8_rescore" and bin_budget < active_n:
+            bits = self._binary if pool is None else self._binary[pool]
+            xor = np.bitwise_xor(bits, np.packbits(q_f32 > 0))
+            counts = np.bitwise_count(xor, out=xor) if hasattr(np, "bitwise_count") else _POPCOUNT_LUT[xor]
+            distance = counts.sum(axis=1, dtype=np.int32)
+            pool = _shortlist(pool, distance, bin_budget)
+            active_n = n if pool is None else pool.size
 
-        # Stage 1: 1-bit Binary Hamming prefilter
-        if chosen_mode == "binary_int8_rescore":
-            bin_budget = min(
-                active_n, max(self.binary_oversample * k, self.binary_min_candidates)
-            )
-            if bin_budget < active_n:
-                q_bin = np.packbits((q_f32 > 0.0).astype(np.uint8))
-                sub_bin = self._binary if pool_idx is None else self._binary[pool_idx]
-                xor_bytes = np.bitwise_xor(sub_bin, q_bin[None, :])
-                hamming_dist = _POPCOUNT_LUT[xor_bytes].sum(axis=1, dtype=np.int32)
-                # Keep smallest Hamming distances (ties broken by row index)
-                top_local = np.argpartition(hamming_dist, bin_budget - 1)[:bin_budget]
-                pool_idx = top_local if pool_idx is None else pool_idx[top_local]
-                active_n = int(pool_idx.size)
+        if (chosen_mode in {"int8_rescore", "binary_int8_rescore"} and i8_budget < active_n
+                and self.dims <= (2**31 - 1) // (128 * 127)):
+            query, scale = _quantize_int8_rows(q_f32[None, :])
+            rows = self._int8 if pool is None else self._int8[pool]
+            scales = self._scales if pool is None else self._scales[pool]
+            dots = np.matmul(rows, query[0], dtype=np.int32)
+            # Allow for both endpoints of the quantization error interval.
+            half = math.sqrt(self.dims) * 0.5001
+            a, b = half * float(scales.max()), half * float(scale[0])
+            error = a + b + a * b + 4 * self.dims * np.finfo(np.float32).eps
+            costs = -dots.astype(np.float32) * (scales * scale[0])
+            pool = _shortlist(pool, costs, i8_budget, k, 2 * error)
 
-        # Stage 2: Symmetric int8 dot-product shortlist
-        if chosen_mode in {"int8_rescore", "binary_int8_rescore"}:
-            i8_budget = min(
-                active_n, max(self.int8_oversample * k, self.int8_min_candidates)
-            )
-            if i8_budget < active_n:
-                q_max = float(np.max(np.abs(q_f32)))
-                q_scale = q_max / 127.0 if q_max > 1e-8 else 1.0 / 127.0
-                q_i8 = np.clip(np.rint(q_f32 / q_scale), -127.0, 127.0).astype(np.int32)
-                sub_i8 = self._int8 if pool_idx is None else self._int8[pool_idx]
-                sub_scales = (
-                    self._scales if pool_idx is None else self._scales[pool_idx]
-                )
-                raw_dots = sub_i8.astype(np.int32) @ q_i8
-                approx_scores = raw_dots.astype(np.float32) * (sub_scales * q_scale)
-                top_local = np.argpartition(-approx_scores, i8_budget - 1)[:i8_budget]
-                pool_idx = top_local if pool_idx is None else pool_idx[top_local]
-
-        # Stage 3: Exact float32 cosine rescoring over shortlist
-        sub_f32 = self._f32 if pool_idx is None else self._f32[pool_idx]
-        exact_scores = sub_f32 @ q_f32
-        if pool_idx is None:
-            row_indices = np.arange(n, dtype=np.intp)
-        else:
-            row_indices = pool_idx
-
-        # Deterministic sort by (-score, id)
-        scored_pairs: list[tuple[str, float]] = []
-        for idx_pos, val in zip(row_indices.tolist(), exact_scores.tolist()):
-            score = float(val)
-            if score > min_score:
-                scored_pairs.append((self._ids[idx_pos], score))
-        scored_pairs.sort(key=lambda pair: (-pair[1], pair[0]))
-        return scored_pairs[:k]
+        scores = (self._f32 if pool is None else self._f32[pool]) @ q_f32
+        # Avoid allocating Python tuples for a full exact scan.
+        eligible = scores > np.float64(min_score)
+        if np.count_nonzero(eligible) > k:
+            valid = scores[eligible]
+            valid.partition(-k)
+            eligible &= scores >= valid[-k]
+        pos = np.flatnonzero(eligible)
+        rows = pos if pool is None else pool[pos]
+        pairs = [(self._ids[i], score) for i, score in zip(rows.tolist(), scores[pos].tolist())]
+        pairs.sort(key=lambda pair: (-pair[1], pair[0]))
+        return pairs[:k]
 
     def to_bytes(self, *, include_float32: bool = True) -> bytes:
         """Serialize quantized index to compact deterministic bytes."""
@@ -394,12 +352,12 @@ class QuantizedVectorIndex:
             _SERIAL_MAGIC,
             struct.pack("<I", len(header)),
             header,
-            self._binary.tobytes(order="C"),
-            self._int8.tobytes(order="C"),
-            self._scales.astype("<f4").tobytes(order="C"),
+            np.ascontiguousarray(self._binary),
+            np.ascontiguousarray(self._int8),
+            np.ascontiguousarray(self._scales, dtype="<f4"),
         ]
         if include_float32:
-            parts.append(self._f32.astype("<f4").tobytes(order="C"))
+            parts.append(np.ascontiguousarray(self._f32, dtype="<f4"))
         return b"".join(parts)
 
     @classmethod
@@ -426,46 +384,48 @@ class QuantizedVectorIndex:
         if len(idx._ids) != count:
             raise ValueError("quantized vector index id count mismatch")
         idx._id_to_pos = {item_id: i for i, item_id in enumerate(idx._ids)}
+        if len(idx._id_to_pos) != count:
+            raise ValueError("duplicate quantized vector index id")
 
         bin_width = (dims + 7) // 8
-        bin_bytes = count * bin_width
-        i8_bytes = count * dims
-        scale_bytes = count * 4
-        f32_bytes = count * dims * 4 if include_f32 else 0
-        expected_total = offset + bin_bytes + i8_bytes + scale_bytes + f32_bytes
-        if len(payload) != expected_total:
+        row_bytes = bin_width + dims + 4 + (4 * dims if include_f32 else 0)
+        if len(payload) != offset + count * row_bytes:
             raise ValueError("quantized vector index payload size mismatch")
 
-        idx._binary = (
-            np.frombuffer(payload, dtype=np.uint8, count=bin_bytes, offset=offset)
-            .reshape((count, bin_width))
-            .copy()
-        )
-        offset += bin_bytes
-        idx._int8 = (
-            np.frombuffer(payload, dtype=np.int8, count=i8_bytes, offset=offset)
-            .reshape((count, dims))
-            .copy()
-        )
-        offset += i8_bytes
-        idx._scales = (
-            np.frombuffer(payload, dtype="<f4", count=count, offset=offset)
-            .astype(np.float32)
-            .copy()
-        )
-        offset += scale_bytes
+        def read(dtype, *shape):
+            nonlocal offset
+            data = np.frombuffer(payload, dtype=dtype, count=math.prod(shape), offset=offset)
+            offset += data.nbytes
+            return data.reshape(shape).astype(data.dtype.type, copy=True)
+
+        idx._binary = read(np.uint8, count, bin_width)
+        idx._int8 = read(np.int8, count, dims)
+        idx._scales = read("<f4", count)
         if include_f32:
-            idx._f32 = (
-                np.frombuffer(payload, dtype="<f4", count=count * dims, offset=offset)
-                .reshape((count, dims))
-                .astype(np.float32)
-                .copy()
-            )
+            idx._f32 = read("<f4", count, dims)
         else:
             # Reconstruct L2-normalized float32 approximation from int8 + scales
             dequant = idx._int8.astype(np.float32) * idx._scales[:, None]
             idx._f32 = _l2_normalize_rows(dequant)
         return idx
+
+
+def _scan_packed(query, rows, dims, mask, bits):
+    name = f"dense_scan_f{bits}_packed"
+    native = getattr(text_kernels.NATIVE, name, None)
+    if np is None:
+        if native is None:
+            raise ImportError(f"{name} requires mnemosyne_native or numpy")
+        return native(struct.pack(f"<{dims}f", *map(float, query)), rows, dims, mask)
+
+    q = np.ascontiguousarray(query, dtype="<f4").reshape(-1)
+    if native is not None:
+        return native(q.tobytes(), rows, dims, mask)
+    if dims < 0 or q.size != dims:
+        raise ValueError(f"query vector dims {q.size} != index dims {dims}")
+    mat = np.frombuffer(rows, dtype=f"<f{bits // 8}").reshape(len(mask), dims)
+    scores = (mat.astype(np.float32, copy=False) @ q).tolist()
+    return [score if keep else None for score, keep in zip(scores, mask, strict=True)]
 
 
 def dense_scan_f32_packed(
@@ -475,27 +435,7 @@ def dense_scan_f32_packed(
     row_mask: bytes,
 ) -> list[float | None]:
     """SIMD/NEON packed float32 dot-product scan with pure-NumPy fallback."""
-    native_mod = text_kernels.NATIVE
-    native_fn = (
-        getattr(native_mod, "dense_scan_f32_packed", None)
-        if native_mod is not None
-        else None
-    )
-    if np is not None:
-        q_bytes = np.ascontiguousarray(query_vec, dtype="<f4").tobytes()
-    else:
-        q_bytes = struct.pack(f"<{dims}f", *(float(v) for v in query_vec))
-    if native_fn is not None:
-        return list(native_fn(q_bytes, rows_f32, int(dims), row_mask))
-    if np is None:
-        raise ImportError("dense_scan_f32_packed requires mnemosyne_native or numpy")
-    q_arr = np.frombuffer(q_bytes, dtype="<f4")
-    n = len(row_mask)
-    if n == 0:
-        return []
-    mat = np.frombuffer(rows_f32, dtype="<f4").reshape((n, int(dims)))
-    dots = (mat @ q_arr).tolist()
-    return [float(dots[i]) if row_mask[i] else None for i in range(n)]
+    return _scan_packed(query_vec, rows_f32, int(dims), row_mask, 32)
 
 
 def dense_scan_f16_packed(
@@ -505,27 +445,7 @@ def dense_scan_f16_packed(
     row_mask: bytes,
 ) -> list[float | None]:
     """SIMD/NEON packed float16 dot-product scan with pure-NumPy fallback."""
-    native_mod = text_kernels.NATIVE
-    native_fn = (
-        getattr(native_mod, "dense_scan_f16_packed", None)
-        if native_mod is not None
-        else None
-    )
-    if np is not None:
-        q_bytes = np.ascontiguousarray(query_vec, dtype="<f4").tobytes()
-    else:
-        q_bytes = struct.pack(f"<{dims}f", *(float(v) for v in query_vec))
-    if native_fn is not None:
-        return list(native_fn(q_bytes, rows_f16, int(dims), row_mask))
-    if np is None:
-        raise ImportError("dense_scan_f16_packed requires mnemosyne_native or numpy")
-    q_arr = np.frombuffer(q_bytes, dtype="<f4")
-    n = len(row_mask)
-    if n == 0:
-        return []
-    mat = np.frombuffer(rows_f16, dtype="<f2").reshape((n, int(dims))).astype(np.float32)
-    dots = (mat @ q_arr).tolist()
-    return [float(dots[i]) if row_mask[i] else None for i in range(n)]
+    return _scan_packed(query_vec, rows_f16, int(dims), row_mask, 16)
 
 
 @dataclass(frozen=True, slots=True)

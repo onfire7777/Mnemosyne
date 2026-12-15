@@ -123,6 +123,7 @@ from mnemosyne.retrieval import (
     stored_vector_in_space,
     stored_vector_stale,
     dense_background,
+    _native_evidence_reader,
     _spans_calendar_period,
     derived_evidence_readable,
     evidence_current_for_context,
@@ -134,7 +135,6 @@ from mnemosyne.retrieval import (
     LocalSimilarityReranker,
     RetrievalAdapters,
     embed_query,
-    is_raptor_summary_item,
     is_retired_summary_metadata,
     scored_channel_for_hit,
 )
@@ -146,6 +146,7 @@ from mnemosyne.erasure_ids import erasure_tombstone_hash
 from mnemosyne.text import SparseCosine, cosine
 from mnemosyne._file_lock import FileStamp, file_stamp as _file_stamp, process_shared_file_lock
 from mnemosyne._engine_common import (
+    DenseSegment,
     GraphWindow,
     audit_record,
     EvidenceReview,
@@ -400,6 +401,25 @@ _RELATION_SECURITY_MEMO_SIZE = 512
 # Verdicts are two ints: one per distinct shared source list, bounded generously.
 _RELATION_VERDICT_MEMO_SIZE = 1 << 17
 _SECURITY_ROW_MEMO_SIZE = 1 << 18
+
+
+class _GraphSources:
+    """One graph search can share a summary's custody check across its edges.
+
+    A source can expire between graph construction and hit selection. Track
+    deadlines on the entire ancestry and never reuse time-dependent results.
+    """
+
+    def __init__(self, engine):
+        self.read = engine._get_evidence_readonly
+        self.rows = {}
+        self.timed = False
+
+    def get_evidence(self, tenant_id, cid, branch):
+        row = self.read(tenant_id, cid, branch)
+        if row is not None and _policy_expires(row.access_policy, row.metadata):
+            self.timed = True
+        return row
 
 
 class _RowSecurity:
@@ -4085,16 +4105,20 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     continue
                 elif field == "turn":
                     found[cid] = (ev.user_id, ev.actor, ev.content_pointer, ev.source_type, ev.modality)
+                elif field == "experiment" and ev.actor != "assistant" and ev.retired_at is None:
+                    if "python_expression" in ev.content or r"\u00" in ev.content:
+                        found[cid] = True
                 elif field == "metadata":
                     found[cid] = copy.deepcopy(ev.metadata)
                 elif field == "created_at" and ev.retired_at is None and ev.created_at is not None:
                     found[cid] = ev.created_at
         return found
 
-    def _citation_rows(self, tenant: str, branch: str, ids, *, dialogue=False):
+    def _citation_rows(self, tenant: str, branch: str, ids, *, dialogue=False, host_turns=False):
         # A page never leaves the reader or persists beyond this operation.
         with self._source_operation(tenant, branch):
-            return {cid: self._get_evidence_readonly(tenant, cid, branch) for cid in ids}
+            return {cid: ev for cid in ids if (ev := self._get_evidence_readonly(tenant, cid, branch))
+                    and (not host_turns or ev.actor == "user" and ev.source_type == "learning_turn")}
 
     def _get_evidence_readonly(
         self, tenant_id: str, cid: str, branch: str = "main"
@@ -4159,22 +4183,16 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                             source_evidence_cids=list(item.source_evidence_cids))
                     for item in found.values()]
 
-    def list_raptor_summaries(
-        self, tenant_id: str, branch: str = "main"
-    ) -> list[Evidence]:
-        """Return unerased RAPTOR summary rows in the caller's tenant/branch."""
-
+    def _source_evidence(self, tenant_id, branch, source_type, identity=None):
         with self._lock:
-            rows = [
-                clone_record(ev)
-                for ev in self.evidence.in_branch(tenant_id, branch).values()
-                if ev.tenant_id == tenant_id
-                and ev.branch == branch
-                and not ev.erased
-                and ev.retired_at is None
-                and is_raptor_summary_item(ev)
-            ]
-        return sorted(rows, key=lambda item: item.cid or "")
+            return [clone_record(item) for item in self.evidence.in_branch(tenant_id, branch).values()
+                    if not item.erased and item.source_type == source_type
+                    and (identity is None or item.source_identity == identity)]
+
+    def _branch_assertions(self, tenant_id, branch, cids=None):
+        with self._lock:
+            return [item.to_dict() for item in self.assertions.in_branch(tenant_id, branch).values()
+                    if cids is None or not cids.isdisjoint(item.source_evidence_cids)]
 
     def evidence_is_erased(
         self, tenant_id: str, cid: str, branch: str = "main"
@@ -4813,7 +4831,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         query_vec: list[float],
         hits: list[Hit],
         filt: dict[str, Any],
-        segments: Mapping[tuple[str, str, str], list[tuple[int, int, int, list[float]]]],
+        segments: Mapping[tuple[str, str, str], Sequence[DenseSegment]],
         templates: Sequence[Hit] | None = None,
     ) -> list[Hit]:
         """Score each long evidence row as max(its own vector, its best segment vector).
@@ -4825,7 +4843,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             return hits
         templates = self._candidate_templates(filt) if templates is None else templates
         finish = getattr(templates, "finish", None)
-        scored: list[tuple[Hit, tuple[int, int, int, list[float]]]] = []
+        scored: list[tuple[Hit, DenseSegment]] = []
         for template in templates:
             rows = (
                 segments.get((template.tenant_id, template.branch, template.id))
@@ -4837,12 +4855,21 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         if not scored:
             return hits
         vectors = [row[3] for _, row in scored]
-        scores = (
-            text_kernels.NATIVE.dense_scan(query_vec, vectors)
-            if text_kernels.NATIVE is not None
-            else [cosine(query_vec, vector) for vector in vectors]
-        )
-        best: dict[tuple[str, str, str], tuple[float, Hit, tuple[int, int, int, list[float]]]] = {}
+        native = text_kernels.NATIVE
+        if native is None:
+            scores = (cosine(query_vec, vector) for vector in vectors)
+        elif isinstance(vectors[0], memoryview):
+            # SQLite already has contiguous little-endian doubles. Pack only
+            # readable segments, after applying the parent row's access checks.
+            import struct
+
+            dims = len(query_vec)
+            scores = native.dense_scan_packed(
+                struct.pack(f"<{dims}d", *query_vec), b"".join(vectors), dims, b"\x01" * len(vectors)
+            )
+        else:
+            scores = native.dense_scan(query_vec, vectors)
+        best: dict[tuple[str, str, str], tuple[float, Hit, DenseSegment]] = {}
         for (template, row), score in zip(scored, scores, strict=True):
             key = (template.tenant_id, template.branch, template.id)
             if score > 0 and score > best.get(key, (0.0,))[0]:
@@ -4954,6 +4981,15 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             if getattr(self, "_overlays", None) or security_context_key is None or not evidence_caching_safe()
             else getattr(self, "_graph_ppr_auth_memo", None)
         )
+        # Bind the scratch space to this traversal and this authority only.
+        security = dict(
+            include_quarantined=include_quarantined,
+            max_trust=max_trust,
+            max_sensitivity=max_sensitivity,
+            access_context=graph_filter,
+            context_key=security_context_key,
+            graph_sources=_GraphSources(self) if graph_memo is not None and _native_evidence_reader(self) else None,
+        )
         graph_memo_key = None if graph_memo is None else (
             getattr(self, "_store_version", 0),
             evidence_epoch(),
@@ -5006,15 +5042,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                         authorization.cut(evidence_expiry_deadline(source.access_policy, source.metadata))
                 # (trust_tier, sensitivity) or None: all the graph needs. The full security dict -
                 # the same function of the same rows - is built only for relations that become hits.
-                verdict = self._relation_security_verdict(
-                    rel,
-                    branch=rel_branch,
-                    include_quarantined=include_quarantined,
-                    max_trust=max_trust,
-                    max_sensitivity=max_sensitivity,
-                    access_context=graph_filter,
-                    context_key=security_context_key,
-                )
+                verdict = self._relation_security_verdict(rel, branch=rel_branch, **security)
                 if verdict is None:
                     continue
                 relation_decision = may_read_item(
@@ -5035,15 +5063,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     graph_memo.popitem(last=False)
 
         def hit_security(rel: Relation, rel_branch: str) -> dict[str, Any] | None:
-            return self._relation_hit_security(
-                rel,
-                branch=rel_branch,
-                include_quarantined=include_quarantined,
-                max_trust=max_trust,
-                max_sensitivity=max_sensitivity,
-                access_context=graph_filter,
-                context_key=security_context_key,
-            )
+            return self._relation_hit_security(rel, branch=rel_branch, **security)
 
         hits, emitted_relations = graph.search(seed_set, k, resolve=hit_security, limit=limit)
         # Live-only supporting-evidence lifting: when remaining slots < k exist, lift
@@ -5319,58 +5339,13 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             )
         return groups
 
-    def _relation_hit_security(
-        self,
-        relation: Relation,
-        *,
-        branch: str,
-        include_quarantined: bool,
-        max_trust: int,
-        max_sensitivity: int,
-        access_context: dict[str, Any] | None = None,
-        context_key: str | None = None,
-    ) -> dict[str, Any] | None:
-        """Security of a relation hit, derived from the evidence rows it cites.
+    def _relation_hit_security(self, relation: Relation, **scope) -> dict[str, Any] | None:
+        """Security and corroboration of a relation hit, derived from its cited rows."""
+        return self._relation_security_memoised(relation, full=True, **scope)
 
-        A pure function of the relation's tenant and ordered source list, the rows those CIDs
-        resolve to, the trust/sensitivity ceilings and the access context. For a shared source
-        list (mnemosyne.cid_lists) it is computed once and reused while no evidence row has
-        changed (evidence epoch). Rows with an expiring access policy depend on the wall clock
-        and are never cached.
-        """
-        return self._relation_security_memoised(
-            relation,
-            branch=branch,
-            include_quarantined=include_quarantined,
-            max_trust=max_trust,
-            max_sensitivity=max_sensitivity,
-            access_context=access_context,
-            context_key=context_key,
-            full=True,
-        )
-
-    def _relation_security_verdict(
-        self,
-        relation: Relation,
-        *,
-        branch: str,
-        include_quarantined: bool,
-        max_trust: int,
-        max_sensitivity: int,
-        access_context: dict[str, Any] | None = None,
-        context_key: str | None = None,
-    ) -> tuple[int, int] | None:
-        """``(trust_tier, sensitivity)`` of ``_relation_hit_security``, or None exactly when it is."""
-        return self._relation_security_memoised(
-            relation,
-            branch=branch,
-            include_quarantined=include_quarantined,
-            max_trust=max_trust,
-            max_sensitivity=max_sensitivity,
-            access_context=access_context,
-            context_key=context_key,
-            full=False,
-        )
+    def _relation_security_verdict(self, relation: Relation, **scope) -> tuple[int, int] | None:
+        """Apply the same checks without building a corroboration report."""
+        return self._relation_security_memoised(relation, full=False, **scope)
 
     def _relation_security_memoised(
         self,
@@ -5380,28 +5355,15 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         include_quarantined: bool,
         max_trust: int,
         max_sensitivity: int,
-        access_context: dict[str, Any] | None,
-        context_key: str | None,
         full: bool,
+        access_context: dict[str, Any] | None = None,
+        context_key: str | None = None,
+        graph_sources: _GraphSources | None = None,
     ) -> Any:
         if context_key is None:
             context_key = _access_context_key(access_context)
         source = relation.source_evidence_cids
-        if (
-            type(source) is not CidList
-            or context_key is None
-            or not evidence_caching_safe()
-        ):
-            return self._relation_security_from_facts(
-                relation,
-                branch=branch,
-                include_quarantined=include_quarantined,
-                max_trust=max_trust,
-                max_sensitivity=max_sensitivity,
-                access_context=access_context,
-                context_key=context_key,
-                full=full,
-            )[0]
+        caching = type(source) is CidList and context_key is not None and evidence_caching_safe()
         memo_key = (
             id(source),
             relation.tenant_id,
@@ -5418,7 +5380,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             else (self._relation_verdict_memo, _RELATION_VERDICT_MEMO_SIZE)
         )
         epoch = evidence_epoch()
-        entry = memo.get(memo_key)
+        entry = memo.get(memo_key) if caching else None
         if entry is not None and entry[0] is source and entry[1] == epoch:
             return entry[2]
         result, cacheable = self._relation_security_from_facts(
@@ -5430,8 +5392,9 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             access_context=access_context,
             context_key=context_key,
             full=full,
+            graph_sources=graph_sources,
         )
-        if cacheable and evidence_epoch() == epoch:
+        if caching and cacheable and evidence_epoch() == epoch:
             memo.pop(memo_key, None)
             memo[memo_key] = (source, epoch, result)
             while len(memo) > limit:
@@ -5449,6 +5412,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         access_context: dict[str, Any] | None,
         context_key: str | None,
         full: bool,
+        graph_sources: _GraphSources | None,
     ) -> tuple[Any, bool]:
         """Build a visibility verdict or full corroboration report in citation order."""
         source_cids = relation.source_evidence_cids
@@ -5464,6 +5428,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 include_quarantined=include_quarantined,
                 access_context=access_context,
                 context_key=context_key,
+                graph_sources=graph_sources,
             )
             if facts.expires:
                 cacheable = False
@@ -5520,6 +5485,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         include_quarantined: bool,
         access_context: dict[str, Any] | None,
         context_key: str | None,
+        graph_sources: _GraphSources | None,
     ) -> _RowSecurity:
         """Everything relation security reads from one evidence row, once per row and epoch."""
         if ev is None:
@@ -5535,6 +5501,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         epoch = evidence_epoch()
         if caching:
             entry = self._security_row_memo.get(key)
+            if entry is None and graph_sources is not None:
+                entry = graph_sources.rows.get(key)
             if entry is not None and entry[0] is ev and entry[1] == epoch:
                 return entry[2]
         facts = self._security_row_facts_compute(
@@ -5542,8 +5510,13 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             tenant_id=tenant_id,
             include_quarantined=include_quarantined,
             access_context=access_context,
+            graph_sources=graph_sources,
         )
-        if caching and not facts.expires and evidence_epoch() == epoch:
+        if caching and evidence_epoch() == epoch:
+            if facts.expires:
+                if graph_sources is not None and not graph_sources.timed:
+                    graph_sources.rows[key] = (ev, epoch, facts)
+                return facts
             memo = self._security_row_memo
             memo.pop(key, None)
             memo[key] = (ev, epoch, facts)
@@ -5558,13 +5531,17 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         tenant_id: str,
         include_quarantined: bool,
         access_context: dict[str, Any] | None,
+        graph_sources: _GraphSources | None,
     ) -> _RowSecurity:
         facts = _RowSecurity()
         # Ancestor policies may expire independently. Do not memoize derived
         # security facts beyond this operation without their entire closure.
-        facts.expires = _policy_expires(ev.access_policy, ev.metadata) or is_derived_evidence(ev)
+        timed = _policy_expires(ev.access_policy, ev.metadata)
+        if graph_sources is not None:
+            graph_sources.timed = timed
+        facts.expires = timed or is_derived_evidence(ev)
         if not derived_evidence_readable(
-            self,
+            graph_sources or self,
             ev,
             tenant_id=tenant_id,
             branch=ev.branch,
@@ -6075,6 +6052,14 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 "erasure_mode": mode.value,
                 "propagated": propagated,
             }
+
+    def _mutation_scope(self, tenant_id, branch):
+        with self._lock:
+            facts = {row.id for row in self.assertions.in_branch(tenant_id, branch).values()
+                     if row.id and row.status == "active"}
+            live = {row.cid for row in self.evidence.in_branch(tenant_id, branch).values()
+                    if row.cid and not row.erased and row.retired_at is None and not is_retired_summary_metadata(row.metadata)}
+        return facts, live
 
     def export_tenant(self, tenant_id: str, ids: set[str] | None = None) -> dict[str, Any]:
         if ids is not None:

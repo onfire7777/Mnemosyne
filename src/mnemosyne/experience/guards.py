@@ -314,7 +314,7 @@ def _validate_episodes(before: dict, after: dict, operation: str, source_lookup=
                 try:
                     expected_reprocess = reprocessed_episode(
                         previous, after["artifacts"], after["receipts"],
-                        amendment_cids=new_sources[len(old_sources):], source_lookup=source_lookup)
+                        amendment_cids=new_sources[len(old_sources):], source_lookup=source_lookup, share_history=True)
                 except (ValueError, TypeError, KeyError, AttributeError):
                     require(False, "X3", "late evidence must match retained owned external observations")
                 require(episode == expected_reprocess, "X3", "outcome repair must be source-derived")

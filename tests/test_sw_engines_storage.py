@@ -12,7 +12,7 @@ import pytest
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.models import Evidence
 from mnemosyne.sqlite_engine import SqliteEngine
-from tests.records import seed_evidence, trace_sql
+from tests.records import sql_reads, seed_evidence, trace_sql
 
 
 def _pg_dsn() -> str:
@@ -1142,7 +1142,7 @@ def test_observation_quotes_and_standing_share_one_batch_of_live_sources(engine_
     with pytest.raises(ProofQuoteValidationError):
         engine.observation_upsert(obs)
     assert engine.observation_get(tenant, key).to_dict() == saved.to_dict()
-    reads = [q for q in queries if "from evidence " in " ".join(q.lower().split())]
+    reads = sql_reads(queries, "evidence")
     assert len(reads) <= 1, "quotes, tombstones and independent-source counts need the same evidence"
 
 
@@ -1502,7 +1502,7 @@ def test_single_observation_checks_even_quote_only_sources_in_one_read(engine_te
         assert engine.observation_get(tenant, key).status == "active"
     assert engine.retire_evidence(tenant, refs[-1])
     assert engine.observation_get(tenant, key).status == "retracted"
-    assert sum("from evidence " in " ".join(q.lower().split()) for q in queries) <= 1
+    assert len(sql_reads(queries, "evidence")) <= 1
 
 
 def test_local_failed_erasure_preserves_projections_vectors_and_saved_records(tmp_path, monkeypatch):
@@ -1723,10 +1723,10 @@ def test_assertion_checks_reuse_cited_source_metadata_without_reading_bodies(eng
     assert updated.calibration["schema_fast_path"]["corroboration_count"] == 2
     assert updated.calibration["reality_monitoring"]["source_count"] == 5
 
-    reads = [q for q in queries if "from evidence " in " ".join(q.lower().split())]
+    reads = sql_reads(queries, "evidence")
     assert len(reads) <= 1, "one batch should feed monitoring, corroboration and vector eligibility"
     for sql in reads:
-        columns = sql.lower().split("from evidence")[0]
+        columns = sql.partition(" from ")[0]
         assert not re.search(r"\b(content|embedding)\b|\*", columns), columns
 
 
@@ -1769,6 +1769,6 @@ def test_standing_batches_live_citations_per_scope_and_rechecks_at_decision(engi
         (1, 1, 2), (1, 0, 1), (0, 0, 1), (0, 0, 1), (0, 0, 1), (0, 0, 1),
     ]
     for queries in (rank_reads, decision_reads):
-        columns = [q.lower().split("from evidence")[0] for q in queries if "from evidence " in q.lower()]
+        columns = [q.partition(" from ")[0] for q in sql_reads(queries, "evidence")]
         assert len(columns) <= 3, "two branches and one other tenant"
         assert not any(re.search(r"\b(content|embedding)\b|\*", cols) for cols in columns)

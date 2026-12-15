@@ -38,16 +38,23 @@ def _redact_tree(value, key=""):
 def redact(value):
     if not isinstance(value, str):
         return json.dumps(_redact_tree(value), ensure_ascii=False)
+    if len(value) < 15 and "://" not in value:
+        return value
     text = value
-    text = re.sub(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{12,}", "Bearer [REDACTED]", text)
-    text = re.sub(
-        r"\b(?:sk-|ghp_|github_pat_|gbrain_at_)[A-Za-z0-9_-]{12,}", "[REDACTED]", text
-    )
-    text = re.sub(
-        r"""(?i)((?:password|secret|api[_-]?key|access[_-]?token)["']?\s*[=:]\s*["']?)[^\s"',}]{8,}""",
-        r"\1[REDACTED]",
-        text,
-    )
+    lower = value.lower()
+    if "bearer" in lower:
+        text = re.sub(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{12,}", "Bearer [REDACTED]", text)
+    if any(prefix in text for prefix in ("sk-", "ghp_", "github_pat_", "gbrain_at_")):
+        text = re.sub(
+            r"\b(?:sk-|ghp_|github_pat_|gbrain_at_)[A-Za-z0-9_-]{12,}", "[REDACTED]", text
+        )
+    if "word" in lower or "ecret" in lower or "key" in lower or "token" in lower:
+        text = re.sub(
+            r"""(?i)((?:password|secret|api[_-]?key|access[_-]?token)["']?\s*[=:]\s*["']?)[^\s"',}]{8,}""",
+            r"\1[REDACTED]",
+            text,
+        )
+    del lower
     return redact_secrets(text)[0]
 
 
@@ -96,10 +103,11 @@ def _is_subagent(metadata):
 
 def failure_signature(text):
     """The first error line without paths, hex ids or numbers, so a recurring failure asks the same query."""
-    match = re.search(r"[^\n]*(?:error\b|exception|failed)[^\n]*", text, re.IGNORECASE)
+    match = re.search(r"error\b|exception|failed", text, re.IGNORECASE)
     if not match:
         return None
-    line = re.sub(r"(?<![\w.])(?:~|\.{1,2})?(?:/[\w.@+-]+)+", " ", match.group())
+    line = text[text.rfind("\n", 0, match.start()) + 1:].partition("\n")[0]
+    line = re.sub(r"(?<![\w.])(?:~|\.{1,2})?(?:/[\w.@+-]+)+", " ", line)
     line = re.sub(r"\b(?:0x)?[0-9a-f]{7,}\b|\d+", " ", line, flags=re.IGNORECASE)
     return " ".join(line.split())[:200] or None
 
@@ -245,7 +253,23 @@ def _is_safe_output_filter_stage(stage):
     return False
 
 
-def _pytest_invocation(command, *, runner="pytest"):
+# Executable to (runner name, required subcommand). Keep recognition and
+# early rejection on the same list so adding a runner cannot skip its checks.
+_RUNNERS = {
+    **dict.fromkeys(("pytest", "pytest.exe"), ("pytest", None)),
+    **dict.fromkeys(("mypy", "mypy.exe"), ("mypy", None)),
+    **dict.fromkeys(("vitest", "jest"), ("vitest", None)),
+    **dict.fromkeys(("npm", "pnpm", "yarn", "bun"), ("vitest", "test")),
+    **dict.fromkeys(("cargo", "cargo.exe"), ("cargo_test", "test")),
+    **dict.fromkeys(("go", "go.exe"), ("go_test", "test")),
+    **dict.fromkeys(("ruff", "ruff.exe"), ("ruff", "check")),
+}
+_PYTHON = re.compile(r"python(?:\d+(?:\.\d+)?)?(?:\.exe)?")
+_MODULES = {"unittest", *(runner for runner, _ in _RUNNERS.values())}
+_SHELLS = {"sh", "bash", "zsh", "dash", "ksh"}
+
+
+def _runner_tokens(command):
     """Identify one real test-runner invocation, not a command that prints its log.
 
     Only output-free shell setup, known exec-style wrappers, stderr-to-stdout
@@ -257,17 +281,26 @@ def _pytest_invocation(command, *, runner="pytest"):
     text = _command_text(command).strip()
     if any(char in text for char in ("\n", "$", "`")):
         return None
+    assignment = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
     try:
         lexer = shlex.shlex(text, posix=True, punctuation_chars=";&|<>()")
         lexer.whitespace_split = True
         lexer.commenters = ""
-        tokens = list(lexer)
+        # Stop before unrelated command arguments, which may contain a whole
+        # tool payload. Only a runner or a recognized wrapper can open a check.
+        first = next(lexer, "")
+        program = Path(first).name
+        if (program not in _RUNNERS and program not in _SHELLS and not _PYTHON.fullmatch(program)
+                and first not in {"cd", "source", ".", "export", "set", "2"}
+                and program not in {"env", "timeout", "uv", "poetry", "pipenv", "npx"}
+                and not assignment.match(first)):
+            return None
+        tokens = [first, *lexer]
     except ValueError:
         return None
     if (len(tokens) == 3 and tokens[1] in {"-c", "-lc"}
-            and Path(tokens[0]).name in {"sh", "bash", "zsh", "dash", "ksh"}):
-        return _pytest_invocation(tokens[2], runner=runner)
-    assignment = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+            and Path(tokens[0]).name in _SHELLS):
+        return _runner_tokens(tokens[2])
     # A setup command cannot print a forged summary. Requiring && also means
     # the final exit status belongs to the runner only after successful setup.
     while "&&" in tokens:
@@ -317,55 +350,43 @@ def _pytest_invocation(command, *, runner="pytest"):
         tokens = tokens[1:]
         while tokens and tokens[0] in {"--no-install", "--yes", "-y"}:
             tokens = tokens[1:]
+    return tokens or None
+
+
+def _runner(tokens):
     if not tokens:
         return None
-    executable = Path(tokens[0]).name
-    if runner == "pytest" and executable in {"pytest", "pytest.exe"}:
-        return tokens
-    if runner == "cargo_test" and executable in {"cargo", "cargo.exe"} and tokens[1:2] == ["test"]:
-        return tokens
-    if runner == "go_test" and executable in {"go", "go.exe"} and tokens[1:2] == ["test"]:
-        return tokens
-    if runner == "vitest" and executable in {"vitest", "jest"}:
-        return tokens
-    if runner == "vitest" and executable in {"npm", "pnpm", "yarn", "bun"} and tokens[1:2] == ["test"]:
-        return tokens
-    if runner == "ruff" and executable in {"ruff", "ruff.exe"} and tokens[1:2] == ["check"]:
-        return tokens
-    if runner == "mypy" and executable in {"mypy", "mypy.exe"}:
-        return tokens
-    if re.fullmatch(r"python(?:\d+(?:\.\d+)?)?(?:\.exe)?", executable):
-        if runner == "ruff" and tokens[1:4] == ["-m", "ruff", "check"]:
-            return tokens
-        return tokens if tokens[1:3] == ["-m", runner] else None
+    exe = Path(tokens[0]).name
+    if exe in _RUNNERS:
+        name, required = _RUNNERS[exe]
+        return name if not required or tokens[1:2] == [required] else None
+    if len(tokens) > 2 and tokens[1] == "-m" and _PYTHON.fullmatch(exe) and tokens[2] in _MODULES:
+        return tokens[2]
     return None
 
 
-def _detected_runner(command):
-    for candidate in ("unittest", "pytest", "cargo_test", "go_test", "vitest", "ruff", "mypy"):
-        if _pytest_invocation(command, runner=candidate) is not None:
-            return candidate
-    return None
+def _pytest_invocation(command, *, runner="pytest"):
+    tokens = _runner_tokens(command)
+    return tokens if _runner(tokens) == runner else None
 
 
-def _test_counts(command, output, exit_code):
-    if type(exit_code) is not int:
+def _test_counts(runner, output, exit_code):
+    if runner is None or type(exit_code) is not int or not isinstance(output, str):
         return {}
     clean = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", output)
-    runner = _detected_runner(command)
     if runner == "unittest":
         totals = re.findall(r"(?m)^Ran (\d+) tests? in [0-9.]+s\s*$", clean)
         summaries = re.findall(r"(?m)^(OK|FAILED)(?: \(([^\n]*)\))?\s*$", clean)
         if not totals or not summaries:
             return {}
         verdict, details = summaries[-1]
-        counts = {key: int(value) for key, value in re.findall(r"(\w+)=(\d+)", details)}
+        counts = {key: int(value) for key, value in re.findall(r"(?:^|, )([a-z ]+)=(\d+)", details)}
         failed = counts.get("failures", 0) + counts.get("errors", 0) + counts.get("unexpected successes", 0)
         skipped = counts.get("skipped", 0) + counts.get("expected failures", 0)
         passed = int(totals[-1]) - failed - skipped
         if exit_code not in {0, 1} or (exit_code == 1) != (verdict == "FAILED") or passed < 0:
             return {}
-        if verdict == "FAILED" and not failed:
+        if bool(failed) != (verdict == "FAILED"):
             return {}
         return {"passed": passed, "failed": failed, "_runner": "unittest"}
     if runner == "cargo_test":
@@ -576,7 +597,8 @@ def _tool_event(name, response, *, tool_id=None, command=None, status=None,
         event["verdict"] = verdict
     detected_runner = None
     if "passed" not in event or "failed" not in event:
-        parsed_counts = _test_counts(command, output, event.get("exit_code"))
+        runner = _runner(_runner_tokens(command)) if type(event.get("exit_code")) is int else None
+        parsed_counts = _test_counts(runner, output, event.get("exit_code"))
         detected_runner = parsed_counts.pop("_runner", None)
         event.update(parsed_counts)
     if command and "passed" in event and "failed" in event:
@@ -648,7 +670,7 @@ def _bound_verifications(events, reports, receipt_id, used_lessons, lesson_ids, 
     return bound
 
 
-def reparse_retained_events(events):
+def reparse_retained_events(events, *, load_output=None):
     """Preview recoverable test counts without changing identities or storage.
 
     This is deliberately not a transcript backfill: only a retained tool event
@@ -659,9 +681,17 @@ def reparse_retained_events(events):
     for original in events:
         event = dict(original)
         if (event.get("source") == "tool" and event.get("command")
-                and isinstance(event.get("output"), str)
+                and type(event.get("exit_code")) is int
+                and ("output" in event or load_output is not None and event.get("output_sha256"))
                 and event.get("status") in {None, "completed", "complete", "succeeded", "failed", "success", "failure"}):
-            counts = _test_counts(event["command"], event["output"], event.get("exit_code"))
+            runner = _runner(_runner_tokens(event["command"]))
+            # A retained source may be large or remote. Fetch its bytes only
+            # when a recognized check can actually use them. Keep them out of
+            # the returned event so compaction survives a reparse.
+            output = event.get("output")
+            if runner and "output" not in event:
+                output = load_output(event)
+            counts = _test_counts(runner, output, event["exit_code"])
             if counts:
                 runner = counts.pop("_runner")
                 event.update(counts, runner=runner)
@@ -678,22 +708,39 @@ def _same_prompt(state: dict, prompt: str) -> bool:
 
 def _merge_events(previous, incoming):
     result = list(previous)
+    if not incoming:
+        return result
+    # On a replay, index each live call once. An idless legacy record can
+    # match an earlier command *or* supersede an id, so keep its ordered scan.
+    by_id = {}
+    for index, old in enumerate(result):
+        key = old.get("tool_use_id")
+        if not key or not isinstance(key, str):
+            by_id = None
+            break
+        by_id.setdefault(key, index)
     for event in incoming:
         tool_id = event.get("tool_use_id")
-        match = next(
-            (
-                index
-                for index, old in enumerate(result)
-                if (tool_id and old.get("tool_use_id") == tool_id)
-                or (
-                    (not tool_id or not old.get("tool_use_id"))
-                    and event.get("command")
-                    and old.get("command") == event["command"]
-                    and old.get("output") == event.get("output")
-                )
-            ),
-            None,
-        )
+        if by_id is not None and tool_id and isinstance(tool_id, str):
+            match = by_id.get(tool_id)
+            if match is None:
+                by_id[tool_id] = len(result)
+        else:
+            by_id = None
+            match = next(
+                (
+                    index
+                    for index, old in enumerate(result)
+                    if (tool_id and old.get("tool_use_id") == tool_id)
+                    or (
+                        (not tool_id or not old.get("tool_use_id"))
+                        and event.get("command")
+                        and old.get("command") == event["command"]
+                        and old.get("output") == event.get("output")
+                    )
+                ),
+                None,
+            )
         if match is None:
             result.append(event)
         else:
@@ -726,7 +773,7 @@ def _transcript_identity(stream, session):
     return identity
 
 
-def _read_transcript(path, session):
+def _read_transcript(path, session, *, include_tools=None):
     turns = {}
     with path.open() as stream:
         identity = _transcript_identity(stream, session)
@@ -753,9 +800,7 @@ def _read_transcript(path, session):
                 continue
             turn = turns[turn_id]
             if payload.get("type") == "task_complete":
-                turn.setdefault(
-                    "assistant_text", _text(payload.get("last_agent_message"))
-                )
+                turn.setdefault("assistant_text", redact(_text(payload.get("last_agent_message"))))
                 if turn.get("exchanges") and not turn["exchanges"][-1]["assistant_text"]:
                     turn["exchanges"][-1]["assistant_text"] = redact(_text(payload.get("last_agent_message")))
                 turn["complete"] = True
@@ -768,13 +813,20 @@ def _read_transcript(path, session):
                 continue
             item = payload.get("item", {})
             if item.get("type") == "UserMessage":
+                # A synchronous reply to an earlier message stays with that
+                # exchange. A new message needs a new completion signal.
+                for field in ("complete", "task_complete", "completed_at", "assistant_text"):
+                    turn.pop(field, None)
                 turn["prompt"] = redact(_text(item.get("content")))
                 # Each message keeps its own time, so a mid-turn correction stays later than what it corrects.
                 turn["said_at"] = row.get("timestamp")
                 # Mid-turn steering messages share the turn id; keep each one.
                 turn.setdefault("exchanges", []).append(
                     {"prompt": turn["prompt"], "assistant_text": "", "said_at": turn["said_at"]})
-            elif item.get("type") == "AgentMessage" and item.get("phase") in {"final", "final_answer"}:
+            elif (item.get("type") == "AgentMessage" and item.get("phase") in {"final", "final_answer"}
+                  and item.get("delivery") != "async"):
+                # A mid-task progress reply can have a final_answer phase.
+                # It must not consume the receipt or close the learning turn.
                 turn["assistant_text"] = redact(_text(item.get("content")))
                 if turn.get("exchanges"):
                     current = turn["exchanges"][-1]
@@ -782,6 +834,8 @@ def _read_transcript(path, session):
                         text for text in (current["assistant_text"], turn["assistant_text"]) if text)
                 turn["complete"] = True
                 turn["completed_at"] = row.get("timestamp")
+            elif include_tools is not None and not include_tools(turn_id):
+                continue
             elif item.get("type") == "CommandExecution":
                 event = _tool_event(
                     "shell",
@@ -792,7 +846,7 @@ def _read_transcript(path, session):
                     cwd=item.get("cwd"),
                     arguments={"command": item.get("command"), "cwd": item.get("cwd")},
                 )
-                turn["tool_events"] = _merge_events(turn["tool_events"], [event])
+                turn["tool_events"].append(event)
             elif item.get("type") == "McpToolCall":
                 name = str(item.get("server", "")) + "." + str(item.get("tool", ""))
                 if "mnemosyne" not in name:
@@ -803,7 +857,10 @@ def _read_transcript(path, session):
                         status=item.get("status"),
                         arguments=item.get("arguments"),
                     )
-                    turn["tool_events"] = _merge_events(turn["tool_events"], [event])
+                    turn["tool_events"].append(event)
+    for turn in turns.values():
+        if turn["tool_events"]:
+            turn["tool_events"] = _merge_events((), turn["tool_events"])
     return list(turns.values())
 
 
@@ -877,12 +934,11 @@ class CodexAdapter:
         spool_path = path.with_suffix(".spool.jsonl")
         with bounded_lock(path.with_suffix(".spool.lock"), timeout=2.0):
             fd = os.open(str(spool_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            try:
+            with os.fdopen(fd, "ab") as stream:
                 entry = {**entry, "spool_id": uuid4().hex}
-                os.write(fd, (json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8"))
+                stream.write((json.dumps(entry, ensure_ascii=False) + "\n").encode("utf-8"))
+                stream.flush()
                 os.fsync(fd)
-            finally:
-                os.close(fd)
 
     def _prune_spool(self, path: Path, state: dict) -> None:
         """Discard only entries whose incorporation was durably saved."""
@@ -895,7 +951,7 @@ class CodexAdapter:
                 if not spool_path.exists():
                     return
                 retained = []
-                for line in spool_path.read_text().splitlines():
+                for line in spool_path.read_bytes().split(b"\n"):
                     try:
                         entry = json.loads(line)
                     except ValueError:
@@ -905,9 +961,9 @@ class CodexAdapter:
                         retained.append(line)
                 if retained:
                     temporary = spool_path.with_suffix(".tmp")
-                    with temporary.open("w") as stream:
+                    with temporary.open("wb") as stream:
                         temporary.chmod(0o600)
-                        stream.write("\n".join(retained) + "\n")
+                        stream.write(b"\n".join(retained) + b"\n")
                         stream.flush()
                         os.fsync(stream.fileno())
                     temporary.replace(spool_path)
@@ -1070,7 +1126,12 @@ class CodexAdapter:
         with bounded_lock(path.with_suffix(".spool.lock"), timeout=2.0):
             if not spool_path.exists():
                 return False
-            raw_lines = spool_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            # Only a newline delimits JSONL. str.splitlines() splits legal
+            # Unicode separators inside a string and silently loses events.
+            with spool_path.open("rb") as stream:
+                raw_lines = stream.readlines()
+        active = state.get("turn_id") if state.get("prompt") else None
+        current = []
         consumed = set(state.get("consumed_spool_ids", []))
         changed = False
         for line in raw_lines:
@@ -1083,26 +1144,35 @@ class CodexAdapter:
             identity = entry.get("spool_id") or digest(entry)
             if identity in consumed:
                 continue
-            self._queue_tool_event(state, entry)
+            if (active and active not in state.get("observed_turns", {})
+                    and (entry.get("turn_id") or active) == active and isinstance(entry.get("tool_event"), dict)):
+                current.append(entry["tool_event"])
+            else:
+                self._queue_tool_event(state, entry)
             consumed.add(identity)
             changed = True
+        if current:
+            state["tool_events"] = _merge_events(state.get("tool_events", ()), current)
         if consumed:
             state["consumed_spool_ids"] = sorted(consumed)
         return changed
 
-    def _transcript(self, payload, state, session, *, all_completed=False, header_only=False):
+    def _transcript(self, payload, state, session, *, header_only=False, summary_only=False):
         path = payload.get("transcript_path") or state.get("transcript_path")
         if not path:
             matches = list(self.transcript_root.glob(f"**/rollout-*-{session}.jsonl"))
             if len(matches) != 1:
-                return [] if all_completed else None
+                return []
             path = matches[0]
         path = Path(path).expanduser().resolve()
         if header_only:  # prompt time needs only the session identity, not every turn
             with path.open() as stream:
                 turns = None if _is_subagent(_transcript_identity(stream, session)) else []
         else:
-            turns = _read_transcript(path, session)
+            requested = payload.get("turn_id")
+            seen = state.get("observed_turns", {}).keys() | state.get("skipped_legacy_turns", {}).keys()
+            turns = _read_transcript(path, session, include_tools=lambda key: (
+                not summary_only and (not requested or key == requested) and key not in seen))
         state["transcript_path"] = str(path)
         state.pop("transcript_missing", None)
         state.pop("transcript_missing_at", None)
@@ -1110,10 +1180,8 @@ class CodexAdapter:
             state["unsupported_origin"] = "subagent"
             return None
         state.pop("unsupported_origin", None)
-        requested = payload.get("turn_id")
-        completed = [turn for turn in turns if turn.get("complete") and turn.get("prompt")
-                     and (not requested or turn["turn_id"] == requested)]
-        return completed if all_completed else (completed[-1] if completed else None)
+        # Orphan recovery needs all completed ids, even for a named Stop.
+        return [turn for turn in turns if turn.get("complete") and turn.get("prompt")]
 
     def _prepare(self, facade, state, path, session):
         if state.get("receipt_id"):
@@ -1444,20 +1512,22 @@ class CodexAdapter:
             state["prompt_sha256"] = hashlib.sha256(state.pop("prompt", "").encode()).hexdigest()
         self._save(path, state)
 
+    @staticmethod
+    def _pending_exchanges(state, turn):
+        """Additional messages, including steering after an earlier Stop."""
+        key, exchanges = turn["turn_id"], turn.get("exchanges") or []
+        if key not in state.get("observed_turns", {}) or len(exchanges) < 2:
+            return
+        main = state.get("observed_exchange_index", {}).get(key, len(exchanges) - 1)
+        done = set(state.get("observed_exchanges", {}).get(key, ()))
+        for index, exchange in enumerate(exchanges):
+            if index != main and index not in done and exchange["prompt"]:
+                yield index, exchange
+
     def _observe_exchanges(self, facade, state, path, session, turns):
-        """Store the earlier messages of observed turns under their own observation ids."""
         for turn in turns:
-            turn_id, exchanges = turn["turn_id"], turn.get("exchanges") or []
-            if turn_id not in state.get("observed_turns", {}) or len(exchanges) < 2:
-                continue
-            # Turns observed before exchange capture carried their last message.
-            main = state.get("observed_exchange_index", {}).get(turn_id, len(exchanges) - 1)
-            done = state.setdefault("observed_exchanges", {}).setdefault(turn_id, [])
-            for index, exchange in enumerate(exchanges):
-                if index == main or index in done or not exchange["prompt"]:
-                    continue
-                if not exchange["assistant_text"] and not turn.get("task_complete") and index == len(exchanges) - 1:
-                    continue  # its answer may still arrive
+            turn_id = turn["turn_id"]
+            for index, exchange in self._pending_exchanges(state, turn):
                 self._stage("observe_turn", session, turn_id)
                 # shortcut: transcript tool events stay on the main episode, split by span if needed.
                 self.invoke(facade, "observe_turn", {
@@ -1467,7 +1537,7 @@ class CodexAdapter:
                     "observation_id": f"codex:{turn_id}#{index}",
                     **_turn_mentioned_at({"started_at": turn.get("started_at"), **exchange}),
                 }, session)
-                done.append(index)
+                state.setdefault("observed_exchanges", {}).setdefault(turn_id, []).append(index)
                 self._save(path, state)
 
     @staticmethod
@@ -1536,11 +1606,11 @@ class CodexAdapter:
                 turns = []
                 if not transcript_missing:
                     try:
-                        turns = self._transcript({}, state, session, all_completed=True) or []
+                        turns = self._transcript({}, state, session, summary_only=True) or []
                     except FileNotFoundError:
                         matches = list(self.transcript_root.glob(f"**/rollout-*-{session}.jsonl"))
                         if len(matches) == 1 and matches[0].exists():
-                            turns = self._transcript({"transcript_path": str(matches[0])}, state, session, all_completed=True) or []
+                            turns = self._transcript({"transcript_path": str(matches[0])}, state, session, summary_only=True) or []
                         else:
                             try:
                                 with bounded_lock(path.with_suffix(".lock"), timeout=0.5):
@@ -1557,7 +1627,9 @@ class CodexAdapter:
                                 continue
                 observed = set(state.get("observed_turns", {}))
                 skipped = set(state.get("skipped_legacy_turns", {}))
-                has_unobserved = any(turn["turn_id"] not in observed | skipped for turn in turns)
+                settled = observed | skipped
+                has_unobserved = any(turn["turn_id"] not in settled or any(self._pending_exchanges(state, turn))
+                                     for turn in turns)
                 end_unfinished = state.get("end_requested") and not state.get("ended_at")
                 orphans = (state.get("transcript_path") or transcript_missing) and self._orphan_tool_turns(
                     state, {turn["turn_id"] for turn in turns}, now_ts, path.stat().st_mtime)
@@ -1716,7 +1788,6 @@ class CodexAdapter:
                     if state.get("session_id", session) != session:
                         raise ValueError("Codex hook state belongs to another session")
                     state["session_id"] = session
-                    self._drain_spool(path, state)
                     turn = spool_entry.get("turn_id") or state.get("turn_id")
                     if signature and state.get("workspace") and turn:
                         # One recall per distinct failure per turn; only the current turn's list is kept.
@@ -1724,25 +1795,17 @@ class CodexAdapter:
                         key = hashlib.sha256(signature.encode()).hexdigest()[:16]
                         recall = key not in seen
                         state["failure_recalls"] = {turn: seen + [key] if recall else seen}
-                    if isinstance(spool_entry.get("tool_event"), dict) and (
-                        state.get("prompt") or state.get("prompt_sha256")
-                    ):
-                        if (
-                            spool_entry["tool_event"].get("runner") == "pytest"
-                            and spool_entry["tool_event"].get("failed", 0) > 0
-                            and "experiment_environment" not in spool_entry["tool_event"]
-                            and state.get("workspace")
-                        ):
-                            from mnemosyne.experience.environment_capture import capture_failed_python_environment
-                            env_cap = capture_failed_python_environment(
-                                spool_entry["tool_event"], workspace=state.get("workspace")
-                            )
-                            if env_cap is not None:
-                                enc = json.dumps(env_cap, ensure_ascii=False)
-                                if redact(enc) == enc:
-                                    spool_entry["tool_event"]["experiment_environment"] = env_cap
-                        self._queue_tool_event(state, spool_entry)
-                    self._save(path, state)
+                    if turn and turn == state.get("turn_id") and state.get("prompt") and turn not in state.get("observed_turns", {}):
+                        # Checkpoint just this result. Rewriting a growing list
+                        # on every hook makes a long turn quadratic in disk I/O.
+                        self._append_spool(path, {**spool_entry, "turn_id": turn})
+                        if recall:
+                            self._save(path, state)
+                    else:
+                        self._drain_spool(path, state)
+                        if state.get("prompt") or state.get("prompt_sha256"):
+                            self._queue_tool_event(state, spool_entry)
+                        self._save(path, state)
             except TimeoutError:
                 # Session lock is currently held by UserPromptSubmit or Stop; durably spool
                 # the event in <1ms so no tool observation is ever dropped or fails the hook.
@@ -1769,7 +1832,8 @@ class CodexAdapter:
                 if state.get("session_id", session) != session:
                     raise ValueError("Codex hook state belongs to another session")
                 state["session_id"] = session
-                self._drain_spool(path, state)
+                if payload.get("turn_id") != state.get("turn_id"):
+                    self._drain_spool(path, state)
                 if state.get("turn_id") and state.get("receipt_id"):
                     state.setdefault("prepared_turns", {}).setdefault(state["turn_id"], state["receipt_id"])
                 if state.get("pending_observation") and state.get("prompt"):
@@ -1918,7 +1982,8 @@ class CodexAdapter:
             if state.get("session_id", session) != session:
                 raise ValueError("Codex hook state belongs to another session")
             state["session_id"] = session
-            self._drain_spool(path, state)
+            if event in {"Stop", "SessionEnd"}:
+                self._drain_spool(path, state)
             if state.get("turn_id") and state.get("receipt_id"):
                 state.setdefault("prepared_turns", {}).setdefault(state["turn_id"], state["receipt_id"])
             if state.get("pending_observation") and state.get("prompt"):
@@ -1946,7 +2011,7 @@ class CodexAdapter:
                 self._save(path, state)
                 return {}
             if event == "SessionStart":
-                self._transcript(payload, state, session)
+                self._transcript(payload, state, session, header_only=True)
                 if state.get("unsupported_origin"):
                     return {}
                 self._save(path, state)
@@ -1976,7 +2041,7 @@ class CodexAdapter:
                 recovered = []
             else:
                 try:
-                    recovered = self._transcript({**payload, "turn_id": None}, state, session, all_completed=True)
+                    recovered = self._transcript(payload, state, session)
                 except FileNotFoundError:
                     if not payload.get("transcript_path") and state.get("transcript_path"):
                         state["transcript_missing"] = True

@@ -133,7 +133,9 @@ def test_unedited_compatibility_view_skips_the_baseline_walk_but_edits_still_per
         return len(walked)
 
     migrate()  # loads the view
-    assert migrate() == 0 and set(learning.trajectories) == {"a", "b"}
+    with monkeypatch.context() as patch:
+        patch.setattr(learning, "_refresh", lambda *_: pytest.fail("rebuilt a current view"))
+        assert migrate() == 0 and set(learning.trajectories) == {"a", "b"}
     runtime.writer.apply("t", "observe", lambda state: state["episodes"].update(c=_episode("c")))
     assert migrate() == 0 and "c" in learning.trajectories  # native writes still refresh the view
     learning.trajectories["a"].task = "edited by an old client"
@@ -142,6 +144,24 @@ def test_unedited_compatibility_view_skips_the_baseline_walk_but_edits_still_per
     episodes = runtime.writer.read("t")["episodes"]
     assert episodes["a"]["user_text"] == "edited by an old client"
     assert episodes["b"]["tool_events"] == [{"name": "lint"}]
+
+
+def test_first_tool_on_an_older_episode_survives_a_native_update(tmp_path):
+    from mnemosyne.experience.runtime import LearningRuntime
+    from mnemosyne.learning import LearningSystem
+    from mnemosyne.runtime_state import migrate_legacy_learning
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    with SqliteEngine(tmp_path) as engine:
+        runtime, learning = LearningRuntime(engine), LearningSystem(engine)
+        runtime.writer.apply("t", "observe", lambda state: state["episodes"].update(a=_episode("a")))
+        migrate_legacy_learning(runtime, learning, "t")
+        learning.trajectories["a"].steps.append({"name": "lint"})
+        runtime.writer.apply("t", "observe", lambda state: state["episodes"]["a"].update(user_text="new"))
+        migrate_legacy_learning(runtime, learning, "t")
+        row = runtime.writer.read("t")["episodes"]["a"]
+        assert row["tool_events"] == [{"name": "lint"}]
+        assert row["user_text"] == "new"
 
 
 @pytest.mark.parametrize("backend", ["sqlite", "postgres"])

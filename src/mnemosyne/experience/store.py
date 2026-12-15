@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import sqlite3
 import threading
 from contextlib import contextmanager, nullcontext
 from uuid import uuid4
@@ -23,6 +25,34 @@ TABLES = {
 
 def empty_state() -> dict:
     return {key: {} for key in TABLES}
+
+
+def _large_record(raw):
+    # MCP installs this Rust decoder. Never cache another owner's keys or values.
+    if os.environ.get("MNEMOSYNE_PURE") != "1":
+        try:
+            from pydantic_core import from_json
+
+            return from_json(raw, allow_inf_nan=False, cache_strings=False)
+        except (ImportError, TypeError, ValueError):
+            pass  # Optional dependency, older decoder, or Python-only JSON (e.g. lone surrogate).
+    return json.loads(raw)
+
+
+def _sqlite_rows(conn, tenant, table, keys=()):
+    # octet_length reads the record header. Within the same transaction, open large
+    # traces by rowid to avoid SQLite materializing a second full copy as SQL text.
+    field = "CASE WHEN octet_length(payload) <= 262144 THEN payload END" if sqlite3.sqlite_version_info >= (3, 43) else "payload"
+    query = f"SELECT record_key, rowid, {field} FROM {table} WHERE tenant_id = ?"
+    if keys:
+        query += f" AND record_key IN ({','.join('?' * len(keys))})"
+    for key, rowid, payload in conn.execute(query, (tenant, *keys)):
+        if payload is None:
+            with conn.blobopen(table, "payload", rowid, readonly=True) as blob:
+                record = _large_record(blob.read())
+        else:
+            record = json.loads(payload)
+        yield key, record
 
 
 class _CowView:
@@ -61,6 +91,9 @@ class _CowView:
         return equal if equal is NotImplemented else not equal
 
 
+_MISSING = object()
+
+
 class _CowDict(_CowView, dict):
     """Expose a normal dict while leaving untouched records and large tool outputs shared."""
 
@@ -72,9 +105,10 @@ class _CowDict(_CowView, dict):
         return dict.__iter__(self)
 
     def _wrap_entry(self, key, value):
+        if type(value) is not dict and type(value) is not list:
+            return value
         child = self._child(value)
-        if child is not value:
-            dict.__setitem__(self, key, child)
+        dict.__setitem__(self, key, child)
         return child
 
     def _ensure_wrapped_all(self) -> None:
@@ -88,9 +122,8 @@ class _CowDict(_CowView, dict):
         return self._wrap_entry(key, value)
 
     def get(self, key, default=None):
-        if dict.__contains__(self, key):
-            return self[key]
-        return default
+        value = dict.get(self, key, _MISSING)
+        return default if value is _MISSING else self._wrap_entry(key, value)
 
     def values(self):
         self._ensure_wrapped_all()
@@ -306,6 +339,88 @@ def _wrap_state_cow(snapshot: dict) -> dict:
     return {key: _CowDict(snapshot[key]) for key in TABLES}
 
 
+_APPEND_FORMAT = "fernet-zlib-append-v3"
+_APPEND_FIELDS = ("tool_events", "late_event_source_cids", "source_cids")
+
+
+def _audit_parts(name, values):
+    """Bound temporary JSON to one tool result while hashing a transcript."""
+    from .receipts import digest
+
+    return [digest(event) for event in values] if name == "tool_events" else values
+
+
+def _seal_appends(change, key):
+    """Store a single encrypted anchor, then exact append-only deltas per key generation."""
+    from .receipts import digest
+
+    old, new = change["before"].copy(), change["after"].copy()
+    bases, additions = {}, {}
+    for name in _APPEND_FIELDS:
+        prefix, items = old.get(name), new.get(name)
+        if not isinstance(prefix, list) or not isinstance(items, list) or len(prefix) >= len(items):
+            continue
+        if name != "tool_events" and not all(isinstance(cid, str) for cid in (*prefix, *items)):
+            continue
+        parts = _audit_parts(name, prefix)
+        prior = digest(parts)
+        if name == "source_cids":
+            extra = sorted(set(items).difference(prefix))
+            if sorted(set(prefix).union(extra)) != items:
+                continue
+            combined = items
+        else:
+            # Equality alone conflates JSON true, 1 and 1.0.
+            shared = all(a is b for a, b in zip(items, prefix))
+            if not shared and digest(_audit_parts(name, items[:len(prefix)])) != prior:
+                continue
+            extra = items[len(prefix):]
+            combined = parts + _audit_parts(name, extra)
+        heads = key.setdefault("append_heads", {})
+        # Rollback, compaction or a fresh key can all require a new anchor.
+        bases[name] = {"sha256": prior} if heads.get(name) == prior else prefix
+        additions[name] = extra
+        heads[name] = digest(combined)
+        del old[name], new[name]
+    if bases:
+        # Retain field names inside both sealed sides. Reference discovery
+        # must see every *id and *ids on the anchor and each addition.
+        change.update(before={"fields": old, "bases": bases}, after={"fields": new, "additions": additions})
+    return bool(bases)
+
+
+def _open_appends(change, key_id, prefixes, *, retain):
+    """Never substitute live state or another episode for a missing audit prefix."""
+    from .receipts import digest
+
+    before, after = change["before"], change["after"]
+    if "bases" not in before:
+        return
+    old, new = before["fields"], after["fields"]
+    for name, base in before["bases"].items():
+        slot = (key_id, name)
+        if isinstance(base, dict):
+            prior, parts = prefixes.get(slot, (None, None))
+            if prior is None or digest(parts) != base["sha256"]:
+                raise ValueError("missing or inconsistent learning audit prefix")
+            base = copy.deepcopy(prior) if retain else prior
+        else:
+            parts = _audit_parts(name, base)
+        extra = after["additions"][name]
+        old[name] = base
+        if name == "source_cids":
+            items = parts = sorted(set(base).union(extra))
+        else:
+            items = [*(copy.deepcopy(base) if retain else base), *extra]
+            parts = parts + _audit_parts(name, extra)
+        new[name] = items
+        prefixes[slot] = items, parts
+    change.update(before=old, after=new)
+
+
+_ALL = object()
+
+
 class LearningStore:
     def __init__(self, engine):
         self.engine = engine
@@ -327,8 +442,6 @@ class LearningStore:
 
     @staticmethod
     def _sqlite_counter(conn, tenant, field, table):
-        import sqlite3
-
         try:
             row = conn.execute(f"SELECT {field} FROM {table} WHERE tenant_id = ?", (tenant,)).fetchone()
         except sqlite3.OperationalError as exc:
@@ -372,14 +485,8 @@ class LearningStore:
             "SELECT record_table, record_key FROM learning_changes WHERE tenant_id = ? AND seq > ?",
             (tenant, cached["seq"]),
         ).fetchall()
-        return self._patched_state(cached["snapshot"], changed, lambda table, keys: (
-            (record_key, json.loads(payload))
-            for record_key, payload in conn.execute(
-                f"SELECT record_key, payload FROM {table} WHERE tenant_id = ? "
-                f"AND record_key IN ({','.join('?' * len(keys))})",
-                (tenant, *keys),
-            )
-        ))
+        return self._patched_state(cached["snapshot"], changed,
+                                   lambda table, keys: _sqlite_rows(conn, tenant, table, keys))
 
     @staticmethod
     def _postgres_learning_revision(cursor, db_tenant) -> int | None:
@@ -430,14 +537,7 @@ class LearningStore:
 
     @staticmethod
     def _load_sqlite_state(conn, tenant: str) -> dict:
-        state = empty_state()
-        for key, table in TABLES.items():
-            for row in conn.execute(
-                f"SELECT record_key, payload FROM {table} WHERE tenant_id=?",
-                (tenant,),
-            ):
-                state[key][row[0]] = json.loads(row[1])
-        return state
+        return {key: dict(_sqlite_rows(conn, tenant, table)) for key, table in TABLES.items()}
 
     def _cached_sqlite_snapshot(self, conn, tenant: str, *, nested: bool) -> dict:
         if nested:
@@ -470,7 +570,7 @@ class LearningStore:
         return snapshot
 
     @contextmanager
-    def transaction(self, tenant: str, *, nowait: bool = False):
+    def transaction(self, tenant: str, *, nowait: bool = False, defer_write: bool = False):
         """``nowait`` (SQLite only) raises the busy error at once instead of
         holding the engine lock while another process holds the write lock."""
         with self.lock:
@@ -502,7 +602,7 @@ class LearningStore:
                         finally:
                             conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
                     elif not nested:
-                        conn.execute("BEGIN IMMEDIATE")
+                        conn.execute("BEGIN" if defer_write else "BEGIN IMMEDIATE")
                     pending_snapshot = None
                     try:
                         snapshot = self._cached_sqlite_snapshot(conn, tenant, nested=nested)
@@ -679,26 +779,56 @@ class LearningStore:
         with self._snapshot(tenant) as (snapshot, _, _):
             return _wrap_state_cow(snapshot)
 
-    def history(self, tenant: str) -> list[dict]:
+    def history(self, tenant: str, *, audit_id=_ALL, target=_ALL) -> list[dict]:
+        """Open only requested history and its encrypted dependencies in commit order."""
         with self._snapshot(tenant) as (state, handle, owner):
             if self.backend == "postgres":
                 from mnemosyne.postgres_engine import MIGRATED_RECORD_KEY
 
-                handle.execute(
-                    "SELECT diff FROM audit_log WHERE tenant_id=%s AND actor='learning' "
-                    "AND diff->>'source'='experience' ORDER BY at", (owner,),
-                )
+                query = ("SELECT diff FROM audit_log WHERE tenant_id=%s AND actor='learning' "
+                         "AND diff->>'source'='experience'")
+                args = [owner]
+                if audit_id is not _ALL or target is not _ALL:
+                    match = "diff->>'id'=%s" if audit_id is not _ALL else "diff->'changes' @> %s::jsonb"
+                    query += f" AND (diff->>'encryption'=%s OR {match})"
+                    args.extend((_APPEND_FORMAT, audit_id if audit_id is not _ALL else json.dumps([{"key": target}])))
+                handle.execute(query + " ORDER BY (diff->>'revision')::bigint, at", args)
                 events = ({k: v for k, v in row[0].items() if k != MIGRATED_RECORD_KEY} for row in handle)
             else:
-                rows = self.engine.audit_log if handle is None else (
-                    json.loads(row[0]) for row in handle.execute(
-                        "SELECT record FROM audit_log WHERE tenant_id=? ORDER BY seq",
-                        (tenant,),
-                    )
-                )
+                if handle is None:
+                    rows = self.engine.audit_log
+                else:
+                    query = "SELECT record FROM audit_log WHERE tenant_id=?"
+                    args = [tenant]
+                    # SQLite writes canonical JSON. Use a literal prefilter for
+                    # ordinary IDs, then check exact ownership and keys below.
+                    needle = audit_id if audit_id is not _ALL else target
+                    if isinstance(needle, str) and needle.isascii() and needle.isprintable():
+                        query += " AND (instr(record,?) OR instr(record,?))"
+                        args.extend((json.dumps(needle), _APPEND_FORMAT))
+                    rows = (json.loads(row[0]) for row in handle.execute(query + " ORDER BY seq", args))
                 events = (row["diff"] for row in rows
                           if row.get("tenant_id") == tenant and row.get("source") == "experience")
-            return [self._open_event(state, event) for event in events]
+            result, prefixes, pending = [], {}, {}
+            for event in events:
+                wanted = ((audit_id is _ALL or event["id"] == audit_id)
+                          and (target is _ALL or any(c["key"] == target for c in event["changes"])))
+                if event.get("encryption") == _APPEND_FORMAT:
+                    for change in event["changes"]:
+                        if change["collection"] != "episodes" or not change.get("partial"):
+                            continue
+                        key = change["before"]["key_id"]
+                        if not wanted:
+                            pending.setdefault(key, []).append(change)
+                        elif earlier := pending.pop(key, None):
+                            for prior in earlier:
+                                self._open_event(state, {"encryption": _APPEND_FORMAT, "changes": [prior]},
+                                                 prefixes, retain=False)
+                if wanted:
+                    result.append(self._open_event(state, event, prefixes))
+                    if audit_id is not _ALL:
+                        break
+            return result
 
     @staticmethod
     def _redacted(event: dict) -> dict:
@@ -768,15 +898,17 @@ class LearningStore:
         from cryptography.fernet import Fernet
         from .receipts import digest
 
-        sealed = copy.deepcopy(event)
+        sealed = dict(event, changes=[], encryption="fernet-zlib-v2")
         keyring = state["policy"].setdefault("audit_keys", {})
         slots = state["policy"].setdefault("audit_key_slots", {})
-        for change in sealed["changes"]:
+        for change in event["changes"]:
             if change["collection"] == "policy" and change["key"] in {
                 "audit_keys",
                 "audit_key_slots",
             }:
                 continue
+            change = change.copy()
+            sealed["changes"].append(change)
             slot = digest([change["collection"], change["key"]])
             key_id = slots.get(slot)
             if key_id not in keyring:
@@ -787,6 +919,9 @@ class LearningStore:
                     "references": [],
                 }
             key = keyring[key_id]
+            if (event["op"] == "learning.outcome_reprocess" and change["collection"] == "episodes"
+                    and change.get("partial") and _seal_appends(change, key)):
+                sealed["encryption"] = _APPEND_FORMAT
             references = LearningStore._references(change) | {digest(change["key"])}
             key["references"] = sorted(set(key["references"]) | references)
             cipher = Fernet(key["secret"].encode())
@@ -800,26 +935,18 @@ class LearningStore:
                         ).decode(),
                         "key_id": key_id,
                     }
-        # Encryption keys are canonical state only and never enter the audit log.
-        sealed["changes"] = [
-            change
-            for change in sealed["changes"]
-            if not (
-                change["collection"] == "policy"
-                and change["key"] in {"audit_keys", "audit_key_slots"}
-            )
-        ]
-        sealed["encryption"] = "fernet-zlib-v2"
         return sealed
 
     @staticmethod
-    def _open_event(state: dict, event: dict) -> dict:
+    def _open_event(state: dict, event: dict, prefixes=None, *, retain=True) -> dict:
         import zlib
         from cryptography.fernet import Fernet
 
         opened = copy.deepcopy(event)
-        compressed = opened.get("encryption") == "fernet-zlib-v2"
+        appends = opened.get("encryption") == _APPEND_FORMAT
+        compressed = appends or opened.get("encryption") == "fernet-zlib-v2"
         for change in opened.get("changes", []):
+            key_id = None
             for side in ("before", "after"):
                 value = change.get(side)
                 if not isinstance(value, dict) or "sealed" not in value:
@@ -830,12 +957,16 @@ class LearningStore:
                     change["redacted"] = True
                     opened["erased"] = True
                 else:
+                    key_id = value["key_id"]
                     plaintext = Fernet(key["secret"].encode()).decrypt(
                         value["sealed"].encode()
                     )
                     if compressed:
                         plaintext = zlib.decompress(plaintext)
                     change[side] = json.loads(plaintext)
+            if (appends and change.get("collection") == "episodes"
+                    and change.get("partial") and key_id and not change.get("redacted")):
+                _open_appends(change, key_id, prefixes if prefixes is not None else {}, retain=retain)
         return opened
 
     @staticmethod

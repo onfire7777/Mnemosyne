@@ -342,9 +342,9 @@ def _repaired_signals(episode: dict, events: list[dict]) -> list[dict]:
     def core(item):
         return item["kind"], item["value"], item["weight"], item.get("evidence", "")
     for event in episode.get("tool_events", []):
-        legacy = dict(event)
+        legacy = event
         if episode.get("outcome_version", 1) < 2 and type(legacy.get("exit_code")) is int and legacy["exit_code"] != 0:
-            legacy.update(outcome_scope="task", final=True)
+            legacy = dict(event, outcome_scope="task", final=True)
         for item in tool_signals([legacy]):
             automatic[core(item)] += 1
             if (episode.get("outcome_version", 1) < 3 and item["kind"] == "tests"
@@ -438,16 +438,15 @@ def retained_output(text: str, metadata: dict | None) -> str:
     return text
 
 
-def _hydrate_compacted_events(episode: dict, source_lookup) -> list[dict]:
-    """Reparse only the original output linked to this episode. Never persist the expanded copy."""
-    events = episode.get("tool_events", [])
+def _retained_reader(episode, source_lookup):
+    """Load original output only through a live, owned and digest-matched source."""
     if source_lookup is None:
-        return events
+        return None
     cids = set(episode.get("source_cids", ()))
-    hydrated = []
-    for event in events:
-        cid = event.get("source_cid") if isinstance(event, dict) else None
-        if isinstance(cid, str) and cid in cids and "output" not in event and event.get("output_sha256"):
+
+    def read(event):
+        cid = event.get("source_cid")
+        if isinstance(cid, str) and cid in cids:
             source = source_lookup(cid)
             if (source is not None and not source.erased and source.retired_at is None
                     and source.actor == "tool" and source.source_type == "learning_tool_result"
@@ -455,9 +454,10 @@ def _hydrate_compacted_events(episode: dict, source_lookup) -> list[dict]:
                     and all(getattr(source, key) == episode.get(key) for key in ("tenant_id", "user_id", "session_id"))):
                 text = retained_output(source.content, source.metadata)
                 if hashlib.sha256(text.encode()).hexdigest() == event["output_sha256"]:
-                    event = {**event, "output": text}
-        hydrated.append(event)
-    return hydrated
+                    return text
+        return None
+
+    return read
 
 
 def _append_host_evidence(episode: dict, amendment_cids: list[str], source_lookup, receipts: dict) -> dict:
@@ -471,13 +471,15 @@ def _append_host_evidence(episode: dict, amendment_cids: list[str], source_looku
 
     if source_lookup is None or episode.get("status") not in {"open", "resolved", "unknown"}:
         raise ValueError("late evidence requires a live owned episode and source lookup")
-    updated = deepcopy(episode)
+    updated = episode.copy()
+    updated["tool_events"] = list(episode.get("tool_events", []))
     retained = list(episode.get("late_event_source_cids", []))
+    seen = set(retained)
     known = {event.get("call_id"): event for event in episode.get("tool_events", [])
              if event.get("call_id")}
     timestamps = []
     for cid in amendment_cids:
-        if cid in retained:
+        if cid in seen:
             continue
         source = source_lookup(cid)
         if (source is None or source.erased or source.retired_at is not None
@@ -498,8 +500,9 @@ def _append_host_evidence(episode: dict, amendment_cids: list[str], source_looku
             if not same_tool_event(previous, event):
                 raise ValueError("late evidence cannot replace a retained call")
             continue
-        updated.setdefault("tool_events", []).append(deepcopy(event))
+        updated["tool_events"].append(deepcopy(event))
         known[event["call_id"]] = event
+        seen.add(cid)
         retained.append(cid)
         timestamps.append(source.created_at.isoformat())
     updated["source_cids"] = sorted(set(episode.get("source_cids", [])) | set(retained))
@@ -515,22 +518,26 @@ def _append_host_evidence(episode: dict, amendment_cids: list[str], source_looku
 
 
 def reprocessed_episode(episode: dict, artifacts: dict, receipts: dict, *,
-                        amendment_cids: list[str] | None = None, source_lookup=None) -> dict:
+                        amendment_cids: list[str] | None = None, source_lookup=None, share_history=False) -> dict:
     """Recompute derived outcome fields from retained observations, never from prose.
 
     This explicit maintenance path preserves manual feedback and all original
     source/receipt identities. LearningWriter retains the original row in its
     encrypted audit. Erased and imported histories are never reconstructed.
     """
+    # The writer and guard own immutable snapshots. Everyone else receives
+    # an independent copy, even when no scoring or parsing change is due.
+    if not share_history:
+        episode = deepcopy(episode)
     amended = bool(amendment_cids)
     current = episode.get("outcome_version", 1) >= OUTCOME_VERSION
     if not amended and (episode.get("status") not in {"resolved", "unknown"}
                         or current and episode.get("event_parser_version", 0) >= 2):
-        return deepcopy(episode)
+        return episode
     from mnemosyne.hosts.codex import reparse_retained_events
-    updated = _append_host_evidence(episode, amendment_cids, source_lookup, receipts) if amended else deepcopy(episode)
-    retained = _hydrate_compacted_events(updated, source_lookup)
-    events = reparse_retained_events(retained)
+    updated = _append_host_evidence(episode, amendment_cids, source_lookup, receipts) if amended else episode.copy()
+    retained = updated.get("tool_events", [])
+    events = reparse_retained_events(retained, load_output=_retained_reader(updated, source_lookup))
     if not amended and current and events == retained:
         return updated
     updated["signals"] = _repaired_signals(episode, events)

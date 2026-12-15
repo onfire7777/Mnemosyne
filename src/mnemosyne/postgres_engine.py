@@ -230,7 +230,6 @@ from mnemosyne.retrieval import (
     LocalSimilarityReranker,
     RetrievalAdapters,
     embed_query,
-    is_raptor_summary_item,
     is_retired_summary_metadata,
 )
 from mnemosyne.text import (
@@ -451,6 +450,7 @@ _VECTOR_INDEXES = {
     **{
         f"{table}_embedding_{partition}_hnsw": (
             f"{table} USING hnsw (embedding vector_cosine_ops) WHERE embedding_partition = '{partition}'"
+            + (f" AND source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL}" if table == "evidence" else "")
         )
         for table in _VECTOR_REPAIRS for partition in ("public", "private")
     },
@@ -589,9 +589,10 @@ _ASSERTION_SEARCH = """
 _EVIDENCE_FIELDS = """
     cid, branch, content, metadata, trust_tier, sensitivity, access_policy, actor, source_type,
     document_segment_id, retired_at, created_at, metadata->>'_external_user_id' AS user_id"""
-_EVIDENCE_SEARCH = """
+_EVIDENCE_SEARCH = f"""
     tenant_id = %s AND branch = %s AND erased = false AND retired_at IS NULL
     AND trust_tier <= %s AND sensitivity <= %s AND (%s OR NOT (metadata ? 'quarantine_reason'))
+    AND (NOT %s OR source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL})
     AND NOT (metadata ? 'summary' AND (
         lower(coalesce(metadata->'summary'->>'status', '')) IN ('retired', 'superseded', 'stale')
         OR COALESCE((metadata->'summary') ? 'retired_at', false)
@@ -2294,8 +2295,16 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
         cid_bytes = _cid_to_bytes(cid)
         with self._source_connection(ev.tenant_id, branch) as conn:
             with conn.cursor() as cur:
-                db_tenant_id = self._ensure_tenant_and_branch_cursor(cur, ev.tenant_id, branch)
-                self._ensure_evidence_vector_schema(cur, write=True)
+                # The outer source transaction binds one tenant/branch and
+                # holds its guard through commit. Keep replay checks per row.
+                state = self._source_transaction_state()
+                if state is not None and "append_tenant" in state:
+                    db_tenant_id = state["append_tenant"]
+                else:
+                    db_tenant_id = self._ensure_tenant_and_branch_cursor(cur, ev.tenant_id, branch)
+                    self._ensure_evidence_vector_schema(cur, write=True)
+                    if state is not None:
+                        state["append_tenant"] = db_tenant_id
                 # A fresh user statement (see MemoryEngine.append_evidence) is fenced only by a tombstone at its own cid.
                 replay_cid = None if fresh_capture else self._erased_replay_cid(
                     cur,
@@ -2904,13 +2913,16 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
                        "session_id::text) END, erased",
             "turn": "COALESCE(NULLIF(metadata->>'_external_user_id',''),user_id::text), "
                     "actor, content_pointer, source_type, modality",
-            "metadata": "metadata", "created_at": "created_at",
+            "metadata": "metadata", "created_at": "created_at", "experiment": "1",
         }[field]
         sql = f"SELECT cid, {projection} FROM evidence WHERE tenant_id = %s AND branch = %s AND cid = ANY(%s)"
         if field != "capture":
             sql += " AND erased = false"
         if field == "created_at":
             sql += " AND retired_at IS NULL"
+        elif field == "experiment":
+            sql += (" AND retired_at IS NULL AND actor <> 'assistant' "
+                    "AND (strpos(content, 'python_expression') > 0 OR strpos(content, chr(92)||'u00') > 0)")
         elif field in {"turn", "capture"} and self._source_transaction_state() is not None:
             sql += " FOR SHARE"
         with self._source_connection(tenant_id, branch, read=True) as conn:
@@ -2921,6 +2933,8 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
                 for row in cur:
                     if field in {"turn", "capture"}:
                         values[bytes(row[0])] = row[1:]
+                    elif field == "experiment":
+                        values[bytes(row[0])] = True
                     elif field == "metadata":
                         values[bytes(row[0])] = _evidence_metadata(row[1])
                     elif (stamp := parse_dt(row[1])) is not None:
@@ -3755,11 +3769,9 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
                 rows.itersize = 256
                 rows.execute(
                     f"SELECT {_EVIDENCE_FIELDS}, embedding_partition FROM evidence WHERE {_EVIDENCE_SEARCH} ORDER BY cid",
-                    (db_tenant, branch, trust, sensitivity, quarantine),
+                    (db_tenant, branch, trust, sensitivity, quarantine, bool(context.get("_exclude_operational_evidence"))),
                 )
                 for row in rows:
-                    if context.get("_exclude_operational_evidence") and row["source_type"] in OPERATIONAL_SOURCE_TYPES:
-                        continue
                     hit = self._search_evidence_hit(row, context, "candidate")
                     if hit is not None and is_passage(hit):
                         hits.append(hit)
@@ -3907,13 +3919,14 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
             metadata=attributes,
         )
 
-    def _citation_rows(self, tenant: str, branch: str, ids, *, cur=None, dialogue=False):
-        """Load access controls and lineage without text or vectors."""
+    def _citation_rows(self, tenant: str, branch: str, ids, *, cur=None, dialogue=False, host_turns=False):
+        """Read access controls and lineage. Only turn readers request text."""
         if cur is None:
             with self._source_connection(tenant, branch, read=True) as conn:
                 with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cursor:
                     bind_tenant(cursor, tenant)
-                    return self._citation_rows(tenant, branch, ids, cur=cursor, dialogue=dialogue)
+                    return self._citation_rows(tenant, branch, ids, cur=cursor,
+                                               dialogue=dialogue, host_turns=host_turns)
         turns = """ , e.actor, e.created_at, CASE WHEN e.actor IN ('user','assistant') THEN e.content END AS content,
                      CASE WHEN e.session_id IS NOT NULL THEN
                        COALESCE(NULLIF(e.metadata->>'_external_session_id',''), e.session_id::text) END AS session_id"""
@@ -3923,10 +3936,11 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
             SELECT e.cid, t.name AS tenant_id, e.branch, e.trust_tier, e.sensitivity, e.capability_tags,
                    e.access_policy, e.source_type, e.metadata, e.document_segment_id,
                    COALESCE(NULLIF(e.metadata->>'_external_user_id',''), e.user_id::text) AS user_id
-                   {turns if dialogue else ""}
+                   {turns if dialogue else ", e.actor, e.content" if host_turns else ""}
             FROM evidence e JOIN tenants t ON t.id = e.tenant_id
             WHERE e.tenant_id = %s AND e.branch = %s AND e.cid = ANY(%s)
               AND NOT e.erased AND e.retired_at IS NULL
+              {"AND e.actor = 'user' AND e.source_type = 'learning_turn'" if host_turns else ""}
             {"FOR SHARE OF e" if self._source_transaction_state() is not None else ""}
             """,
             (_stable_uuid("tenant", tenant), branch, list(wanted.values())),
@@ -4068,7 +4082,7 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
 
                 scope = (db_tenant_id, branch, max_trust, max_sensitivity)
                 for key, score, pages, args, initial in (
-                    ("cid", "score", _EVIDENCE_PAGES, (*scope, include_quarantined), max(4 * k, 128)),
+                    ("cid", "score", _EVIDENCE_PAGES, (*scope, include_quarantined, bool(filt.get("_exclude_operational_evidence"))), max(4 * k, 128)),
                     ("id", "weighted_score", _ASSERTION_PAGES, scope, k),
                 ):
                     start = len(hits)
@@ -4139,6 +4153,7 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
         # The schema stores VECTOR(1024). Other widths can still score readable text locally.
         reuse = adapters.reuse_stored_embeddings and len(query_vec) == 1024
         query_literal = _vector_literal(query_vec) if reuse else ""
+        exclude_operational = bool(filt.get("_exclude_operational_evidence"))
         space = embedding_space_id(provider)
         hits, pending, bg = [], [], {}
         with self.connect() as conn, conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
@@ -4153,7 +4168,7 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
             for table, key, fields, condition, scope, model, created in (
                 ("assertions", "id", _ASSERTION_FIELDS, _ASSERTION_SEARCH, args, stamp, "transaction_time"),
                 ("evidence", "cid", _EVIDENCE_FIELDS + ", content_pointer, modality", _EVIDENCE_SEARCH,
-                 (*args, quarantine), "metadata->>'embedding_space'", "created_at"),
+                 (*args, quarantine, exclude_operational), "metadata->>'embedding_space'", "created_at"),
             ):
                 compatible = f"({model} IS NULL OR {model} = %s)" if model else "TRUE"
                 params = (*scope, space) if model else scope
@@ -4178,6 +4193,7 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
                             rows = self._with_segment_rows(
                                 cur, rows, query_literal, space=space, db_tenant_id=db_tenant_id, branch=branch,
                                 max_trust=trust, max_sensitivity=sensitivity, include_quarantined=quarantine, k=k,
+                                exclude_operational=exclude_operational,
                             )
                         for hit in self._dense_hits(cur, rows, filt, key, "postgres_pgvector"):
                             found.setdefault(hit.id, hit)
@@ -4263,6 +4279,7 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
         max_sensitivity: int,
         include_quarantined: bool,
         k: int,
+        exclude_operational: bool = False,
     ) -> list[dict[str, Any]]:
         """Add each dense evidence row's best segment, plus rows found only through a segment.
 
@@ -4271,7 +4288,7 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
         """
         self._execute_hot_query(
             cur,
-            """
+            f"""
             SELECT e.cid, e.branch, e.content, e.content_pointer, e.modality, e.metadata,
               e.trust_tier, e.sensitivity, e.access_policy, e.actor, e.source_type,
               e.document_segment_id, e.retired_at, e.created_at, e.metadata->>'_external_user_id' AS user_id,
@@ -4286,6 +4303,7 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
                 FROM evidence_segment_vectors v
                 JOIN evidence p USING (tenant_id, branch, cid)
                 WHERE v.tenant_id = %s AND v.branch = %s
+                  AND (NOT %s OR p.source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL})
                   AND (NOT (p.metadata ? 'embedding_space') OR p.metadata->>'embedding_space' = %s)
                 ORDER BY v.embedding <=> %s::vector
                 LIMIT %s
@@ -4312,6 +4330,7 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
                 query_literal,
                 db_tenant_id,
                 branch,
+                exclude_operational,
                 space,
                 query_literal,
                 max(1, k) * 4,
@@ -5504,30 +5523,46 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
         if updates:
             cur.executemany("UPDATE merges SET report = %s WHERE id = %s", updates)
 
-    def list_raptor_summaries(
-        self, tenant_id: str, branch: str = "main"
-    ) -> list[Evidence]:
-        """Return RAPTOR rows without materializing the tenant export."""
-
-        with self.connect() as conn:
+    def _source_evidence(self, tenant_id, branch, source_type, identity=None):
+        with self._source_connection(tenant_id, branch, read=True) as conn:
             with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
-                db_tenant_id = bind_tenant(cur, tenant_id)
-                cur.execute(
-                    """
-                    SELECT e.*, t.name AS tenant_name
-                    FROM evidence e
-                    JOIN tenants t ON t.id = e.tenant_id
-                    WHERE e.tenant_id = %s AND e.branch = %s AND e.erased = false AND e.retired_at IS NULL
-                      AND e.source_type = 'consolidation-summary'
-                    ORDER BY e.cid
-                    """,
-                    (db_tenant_id, branch),
-                )
-                rows = [
-                    _row_to_evidence(row, _bytes_to_cid(row["cid"]))
-                    for row in cur.fetchall()
-                ]
-        return [row for row in rows if is_raptor_summary_item(row)]
+                args = (bind_tenant(cur, tenant_id), branch, source_type)
+                query = ("SELECT e.*, t.name AS tenant_name FROM evidence e JOIN tenants t ON t.id=e.tenant_id "
+                         "WHERE e.tenant_id=%s AND e.branch=%s AND NOT e.erased AND e.source_type=%s")
+                if identity is not None:
+                    query += " AND e.source_identity=%s"
+                    args += (identity,)
+                cur.execute(query, args)
+                return [_row_to_evidence(row, _bytes_to_cid(row["cid"])) for row in cur]
+
+    def _branch_assertions(self, tenant_id, branch, cids=None):
+        with self._source_connection(tenant_id, branch, read=True) as conn:
+            with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
+                args = (bind_tenant(cur, tenant_id), branch)
+                query = (f"SELECT {self._source_columns(cur, 'assertions')} FROM assertions s "
+                         "JOIN tenants t ON t.id=s.tenant_id WHERE s.tenant_id=%s AND s.branch=%s")
+                if cids is not None:
+                    query += " AND s.source_evidence_cids && %s::bytea[]"
+                    args += ([raw for cid in cids if (raw := _cid_bytes_or_none(cid)) is not None],)
+                cur.execute(query, args)
+                return [_row_to_assertion(row).to_dict() for row in cur]
+
+    def _mutation_scope(self, tenant_id, branch):
+        with self._tenant_cursor(tenant_id) as (cur, tenant):
+            cur.execute("SELECT id FROM assertions WHERE tenant_id=%s AND branch=%s AND status='active'",
+                        (tenant, branch))
+            facts = {str(row[0]) for row in cur}
+            cur.execute("SELECT cid, metadata->'summary' FROM evidence WHERE tenant_id=%s AND branch=%s "
+                        "AND NOT erased AND retired_at IS NULL", (tenant, branch))
+            live = {_bytes_to_cid(cid) for cid, summary in cur
+                    if cid and not (summary and is_retired_summary_metadata({"summary": summary}))}
+        return facts, live
+
+    def superseded_fact_ids_on_branch(self, tenant_id, branch, fact_ids):
+        with self._tenant_cursor(tenant_id) as (cur, tenant):
+            cur.execute("SELECT id FROM assertions WHERE tenant_id=%s AND branch=%s AND status='superseded' "
+                        "AND id = ANY(%s::uuid[])", (tenant, branch, list(fact_ids)))
+            return {str(row[0]) for row in cur}
 
     def export_tenant(self, tenant_id: str, ids: set[str] | None = None) -> dict[str, Any]:
         db_tenant_id = _stable_uuid("tenant", tenant_id)
@@ -6173,7 +6208,8 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
             with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
                 bind_tenant(cur, tenant_id, db_tenant_id)
                 args = (db_tenant_id, branch, max_trust, max_sensitivity)
-                cur.execute(f"SELECT {_EVIDENCE_FIELDS} FROM evidence WHERE {_EVIDENCE_SEARCH}", (*args, include_quarantined))
+                cur.execute(f"SELECT {_EVIDENCE_FIELDS} FROM evidence WHERE {_EVIDENCE_SEARCH}",
+                            (*args, include_quarantined, bool(filt.get("_exclude_operational_evidence"))))
                 for row in cur.fetchall():
                     hit = self._search_evidence_hit(row, filt, channel, query=query)
                     if hit is not None:

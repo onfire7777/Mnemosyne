@@ -20,7 +20,7 @@ from mnemosyne.engine import (
 from mnemosyne.mcp_tools import MemoryTools
 from mnemosyne.security import SessionIdentity
 from mnemosyne.sqlite_engine import SqliteEngine
-from tests.records import seed_evidence, seed_orphan_receipt, trace_sql
+from tests.records import seed_evidence, seed_orphan_receipt, sql_reads, trace_sql
 
 
 @pytest.fixture(params=["local", "sqlite", "postgres"])
@@ -643,8 +643,7 @@ def test_due_batch_checks_shared_citations_once_without_reading_bodies(setup, mo
         monkeypatch.setattr(type(rows), "in_branch", observe)
     with trace_sql(engine, tenant) as statements:
         assert [i.intention_id for i in _fire_due(engine, tenant)] == expected
-    reads = [" ".join(s.lower().split()) for s in statements]
-    reads = [s for s in reads if "from evidence " in s]
+    reads = sql_reads(statements, "evidence")
     assert not scans
     if not isinstance(engine, LocalMemoryEngine):
         assert len(reads) == 1

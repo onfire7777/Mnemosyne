@@ -21,7 +21,7 @@ from mnemosyne.journal import CIDJournal, journal_filename
 from mnemosyne.models import Assertion, Evidence, Hit, Preference
 from mnemosyne.privacy import ErasureMode
 from mnemosyne.sqlite_engine import SqliteEngine
-from tests.records import seed_relation
+from tests.records import sql_reads, seed_relation
 
 TOMBSTONE = ErasureMode.TOMBSTONE_RECOMPUTE
 HARD = ErasureMode.HARD_DELETE_LEGAL
@@ -469,7 +469,7 @@ def test_stale_write_back_cannot_undo_a_forget(tmp_path: Path):
         assert reader._record_retrieval_access([hit]) == {"assertions": 0, "evidence": 1}
     finally:
         conn.set_trace_callback(None)
-    reads = [sql for sql, locked in trace if locked and "from evidence " in sql and sql.startswith("select")]
+    reads = sql_reads((sql for sql, locked in trace if locked), "evidence")
     assert reads and all("*" not in sql and "embedding" not in sql and "content" not in sql for sql in reads)
 
     # Ask SQLite whether a competing write can begin at the instant the metadata
@@ -478,7 +478,7 @@ def test_stale_write_back_cannot_undo_a_forget(tmp_path: Path):
     conflicts = []
 
     def try_forget(sql):
-        if not conflicts and sql.lstrip().upper().startswith("SELECT") and "FROM EVIDENCE " in sql.upper():
+        if not conflicts and sql_reads([sql], "evidence"):
             try:
                 other.forget("t", cid)
             except sqlite3.OperationalError as exc:

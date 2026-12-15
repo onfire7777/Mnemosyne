@@ -61,6 +61,29 @@ def test_stop_between_steering_messages_adds_only_the_new_exchange(tmp_path):
     assert any("bump the version" in text for text in _user_texts(host))
 
 
+@pytest.mark.parametrize("first_captured", [False, True])
+def test_recovery_waits_for_the_answer_belonging_to_a_followup(tmp_path, first_captured):
+    host = LocalHost(tmp_path)
+    first = [("user", "Ship it"), ("final", "Shipped")]
+    path = _steered_transcript(tmp_path, first)
+    host.event("UserPromptSubmit", turn_id="turn", prompt="Ship it", transcript_path=str(path))
+    if first_captured:
+        host.event("Stop", turn_id="turn")
+    second = [*first, ("user", "Check the version too")]
+    _steered_transcript(tmp_path, second)
+    assert host.adapter.recover_completed()["captured_turns"] == 0
+    assert len(host.episodes()) == int(first_captured)
+    _steered_transcript(tmp_path, [*second, ("final", "Version confirmed")])
+    assert not host.adapter.recover_completed()["errors"]
+    assert host.adapter.recover_completed()["checked_sessions"] == 0
+    assert len(host.episodes()) == 2
+    assert sum(len(e["receipt_ids"]) for e in host.episodes()) == 1
+    assert {e["user_text"]: [r.content for cid in e["source_cids"]
+            if (r := host.engine.get_evidence("t", cid)).actor == "assistant"] for e in host.episodes()} == {
+        "Ship it": ["Shipped"], "Check the version too": ["Version confirmed"],
+    }
+
+
 def test_worker_finishes_a_session_end_that_the_hook_could_not(tmp_path):
     import os
 

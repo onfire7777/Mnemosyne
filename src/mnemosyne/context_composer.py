@@ -387,7 +387,7 @@ _NON_VERBAL_IZE_WORDS = frozenset({
     "franchise", "merchandise", "paradise", "premise", "promise", "surprise",
     "sunrise", "treatise", "tortoise",
 })
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'(`*_\[])|(?<=[!?])\s+|\n+")
+_SENTENCE_SPLIT_RE = re.compile(r"[!?]\s+|\.\s+(?=[A-Z0-9\"'(`*_\[])|\n+")
 _ABBREV_END_RE = re.compile(
     r"(?:^|\s|\()(?:e\.g|i\.e|vs|dr|mr|mrs|ms|prof|sr|jr|inc|ltd)\.$",
     re.I,
@@ -996,30 +996,35 @@ def _single_request_only(sentence: str) -> bool:
     return False
 
 
-def _split_request_sentences(value: str) -> list[str]:
-    sentences: list[str] = []
+def _request_sentences(value: str):
+    """Yield sentences on demand, retaining their terminal punctuation."""
     start = 0
     for match in _SENTENCE_SPLIT_RE.finditer(value):
-        sep = match.group(0)
-        if "\n" not in sep and _ABBREV_END_RE.search(value[start:match.start()]):
-            continue
-        piece = value[start:match.start()].strip()
+        end = match.start()
+        if value[end] != "\n":
+            end += 1
+            # "Prof." is the longest abbreviation. Include its left boundary
+            # without rescanning the entire sentence at every abbreviation.
+            if (value[end - 1] == "." and "\n" not in match[0]
+                    and _ABBREV_END_RE.search(value, max(0, end - 6), end)):
+                continue
+        piece = value[start:end].strip()
         if piece:
-            sentences.append(piece)
+            yield piece
         start = match.end()
     tail = value[start:].strip()
     if tail:
-        sentences.append(tail)
-    return sentences
+        yield tail
+
+
+def _split_request_sentences(value: str) -> list[str]:
+    return list(_request_sentences(value))
 
 
 def _request_only(text):
     """Identify conversational requests, not asserted facts containing a question."""
     value = str(text).strip()
-    if not value:
-        return False
-    sentences = _split_request_sentences(value)
-    return bool(sentences) and all(_single_request_only(s) for s in sentences)
+    return bool(value) and all(_single_request_only(s) for s in _request_sentences(value))
 
 
 # shortcut: English-only closed class of acknowledgement, greeting and assent words; any other
@@ -1032,8 +1037,11 @@ _ACK_WORDS = frozenset(
 
 def _content_free(text):
     """True for a short turn made only of acknowledgement words: nothing to recall or to store."""
-    tokens = re.findall(r"[^\W_]+", str(text).casefold())
-    return 0 < len(tokens) <= 6 and all(token in _ACK_WORDS for token in tokens)
+    count = 0
+    for count, token in enumerate(re.finditer(r"[^\W_]+", str(text).casefold()), 1):
+        if count > 6 or token[0] not in _ACK_WORDS:
+            return False
+    return count > 0
 
 
 def _echo_key(text):

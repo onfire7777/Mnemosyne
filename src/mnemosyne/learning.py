@@ -9,6 +9,7 @@ import json
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, fields
 from datetime import UTC, datetime
+from functools import cache
 from typing import Any, Protocol
 
 from mnemosyne.engine import LocalMemoryEngine
@@ -30,40 +31,36 @@ def _tracked_setattr(self, name: str, value: Any) -> None:
     object.__setattr__(self, name, value)
 
 
+def _edit(method):
+    def mutate(self, *args, **kwargs):
+        _note_edit()
+        return method(self, *args, **kwargs)
+    return mutate
+
+
 class _EditTrackingDict(dict):
     """Compatibility collection whose insertions and removals count as edits."""
 
-    def __setitem__(self, key, value):
-        _note_edit()
-        dict.__setitem__(self, key, value)
+    __setitem__ = _edit(dict.__setitem__)
+    __delitem__ = _edit(dict.__delitem__)
+    __ior__ = _edit(dict.__ior__)
+    pop = _edit(dict.pop)
+    popitem = _edit(dict.popitem)
+    clear = _edit(dict.clear)
+    update = _edit(dict.update)
+    setdefault = _edit(dict.setdefault)
 
-    def __delitem__(self, key):
-        _note_edit()
-        dict.__delitem__(self, key)
 
-    def __ior__(self, other):
-        _note_edit()
-        return dict.__ior__(self, other)
+def _collection(row, key, factory=list):
+    """Track the first edit even if an older record omits this collection."""
+    if key in row:
+        return row[key]
+    return row._child(factory()) if hasattr(row, "_child") else factory()
 
-    def pop(self, *args):
-        _note_edit()
-        return dict.pop(self, *args)
 
-    def popitem(self):
-        _note_edit()
-        return dict.popitem(self)
-
-    def clear(self):
-        _note_edit()
-        dict.clear(self)
-
-    def update(self, *args, **kwargs):
-        _note_edit()
-        dict.update(self, *args, **kwargs)
-
-    def setdefault(self, key, default=None):
-        _note_edit()
-        return dict.setdefault(self, key, default)
+@cache
+def _snapshot_fields(model):
+    return operator.attrgetter(*(entry.name for entry in fields(model) if entry.name != "_native"))
 
 
 class _RecordModel:
@@ -76,6 +73,14 @@ class _RecordModel:
 
     _last_field = "_native"
     __setattr__ = _tracked_setattr
+
+    @staticmethod
+    def _record_view(record, cow):
+        from mnemosyne.experience.store import _CowDict
+
+        if cow and isinstance(record, _CowDict) and not record._dirty:
+            return _CowDict(record._origin, _note_edit)
+        return copy.deepcopy(record)
 
     @classmethod
     def native(cls, **record):
@@ -134,29 +139,23 @@ class Trajectory(_RecordModel):
 
     @classmethod
     def from_record(cls, record: dict[str, Any], *, _cow: bool = False) -> "Trajectory":
-        from mnemosyne.experience.store import _CowDict
-        if _cow and isinstance(record, _CowDict):
-            row = _CowDict(record._origin, _note_edit) if not record._dirty else copy.deepcopy(record)
-        else:
-            row = copy.deepcopy(record)
+        row = cls._record_view(record, _cow)
         legacy = row.get("status") == "legacy"
-        item = cls(
-            tenant_id=row["tenant_id"], user_id=row.get("user_id", ""),
+        return cls(
+            _native=row, tenant_id=row["tenant_id"], user_id=row.get("user_id", ""),
             session_id=row.get("session_id", ""), task=row.get("user_text", ""),
-            steps=row.get("tool_events", []), outcome=row.get("reported_outcome"),
+            steps=_collection(row, "tool_events"), outcome=row.get("reported_outcome"),
             reward=row.get("reported_reward") if legacy else row.get("reward"),
             memory_version=row.get("memory_version", ""),
             created_at=parse_dt(row.get("created_at")) or datetime.now(UTC),
-            id=row["id"], receipt_ids=row.get("reported_receipt_ids", []) if legacy else row.get("receipt_ids", []),
+            id=row["id"], receipt_ids=_collection(row, "reported_receipt_ids" if legacy else "receipt_ids"),
             task_class=row.get("task_class", ""), turn_index=row.get("turn_index", 0),
             evidence_cid=next(iter(row.get("source_cids", [])), None),
-            signals=row.get("reported_signals", []) if legacy else row.get("signals", []),
+            signals=_collection(row, "reported_signals" if legacy else "signals"),
             status=row.get("reported_status", "resolved") if legacy else row.get("status", "open"),
             prediction=row.get("reported_prediction") if legacy else row.get("prediction"),
             rpe=row.get("reported_rpe") if legacy else row.get("rpe"),
         )
-        object.__setattr__(item, "_native", row)  # binding a new object's record is not an edit
-        return item
 
     def to_record(self) -> dict[str, Any]:
         row = copy.deepcopy(self._native)
@@ -187,9 +186,9 @@ class Trajectory(_RecordModel):
         else:
             row.update(status=self.status, reward=self.reward, rpe=self.rpe,
                        prediction=self.prediction, signals=copy.deepcopy(self.signals))
-            if "memory_version" not in self._native and not self.memory_version:
-                row.pop("memory_version", None)
-            for name in ("cited_cids", "used_skills", "used_lessons"):
+            for name in ("cited_cids", "used_skills", "used_lessons", "memory_version", "user_text",
+                         "user_id", "session_id", "tool_events", "signals", "receipt_ids", "task_class",
+                         "source_cids", "turn_index"):
                 if name not in self._native and not row[name]:
                     row.pop(name)
         return row
@@ -217,15 +216,11 @@ class FailureAttribution:
 class _ArtifactModel(_RecordModel):
     @classmethod
     def from_record(cls, record: dict[str, Any], *, _cow: bool = False):
-        from mnemosyne.experience.store import _CowDict
-        if _cow and isinstance(record, _CowDict):
-            row = _CowDict(record._origin, _note_edit) if not record._dirty else copy.deepcopy(record)
-        else:
-            row = copy.deepcopy(record)
-        common = dict(tenant_id=row.get("tenant_id", ""), id=row["id"],
+        row = cls._record_view(record, _cow)
+        common = dict(_native=row, tenant_id=row.get("tenant_id", ""), id=row["id"],
                       status=row.get("state", "candidate"),
-                      source_episode_ids=row.get("source_episode_ids", []),
-                      source_cids=row.get("source_cids", []), conditions=row.get("conditions", []),
+                      source_episode_ids=_collection(row, "source_episode_ids"),
+                      source_cids=_collection(row, "source_cids"), conditions=_collection(row, "conditions"),
                       origin=row.get("reported_origin", "learned") if row.get("origin") == "legacy" else row.get("origin", "learned"))
         if row.get("origin") == "legacy" and common["status"] not in {"retired", "archived", "rejected"}:
             common["status"] = row.get("reported_status", common["status"])
@@ -236,9 +231,8 @@ class _ArtifactModel(_RecordModel):
         else:
             item = cls(**common, kind=row.get("procedure_kind", row.get("kind", "procedure")),
                        name=row.get("name", row.get("goal", "")), body=row.get("content", ""),
-                       signature=row.get("signature", {}), success_rate=row.get("success_rate"),
+                       signature=_collection(row, "signature", dict), success_rate=row.get("success_rate"),
                        n_trials=row.get("n_trials", 0))
-        object.__setattr__(item, "_native", row)  # binding a new object's record is not an edit
         return item
 
     def to_record(self) -> dict[str, Any]:
@@ -320,21 +314,27 @@ class Procedure(_ArtifactModel):
 
 class LearningSystem:
     def __init__(self, engine: LocalMemoryEngine):
-        self.engine = engine
         self.trajectories: dict[str, Trajectory] = _EditTrackingDict()
         self.attributions: dict[str, FailureAttribution] = _EditTrackingDict()
         self.lessons: dict[str, Lesson] = _EditTrackingDict()
         self.procedures: dict[str, Procedure] = _EditTrackingDict()
+        self._bind_engine(engine)
+
+    def _bind_engine(self, engine):
+        """Keep client objects but invalidate every comparison with the previous store."""
+        self.engine = engine
         self._native_tenants: set[str] = set()
         self._baselines: dict[tuple[str, str, str], dict] = {}
+        self._unchanged_views: dict[str, tuple] = {}
+        self._refreshed_origins = {}
+        self._field_snapshots = {}
 
     def _refresh(self, tenant: str, state: dict, *, reload: bool = False) -> None:
         from mnemosyne.experience.store import _CowDict
 
-        self._native_tenants = getattr(self, "_native_tenants", set()) | {tenant}
-        baselines = getattr(self, "_baselines", {})
-        origins = getattr(self, "_refreshed_origins", {})
-        snapshots = getattr(self, "_field_snapshots", {})
+        self._unchanged_views.pop(tenant, None)
+        self._native_tenants.add(tenant)
+        baselines, origins, snapshots = self._baselines, self._refreshed_origins, self._field_snapshots
         models = {Trajectory: self.trajectories, Lesson: self.lessons, Procedure: self.procedures}
         retained = {}
         for model, collection in models.items():
@@ -392,7 +392,7 @@ class LearningSystem:
                     snapshots.pop(ref, None)
                 else:
                     origins[ref] = origin
-                    snapshots[ref] = tuple(getattr(item, f.name) for f in fields(item) if f.name != "_native"), attr
+                    snapshots[ref] = _snapshot_fields(type(item))(item), attr
 
         for ref in stale:
             # Keep only an empty baseline to prevent stale clients re-inserting removed IDs.
@@ -401,9 +401,8 @@ class LearningSystem:
             snapshots.pop(ref, None)
             if ref[1] == "episodes":
                 self.attributions.pop(ref[2], None)
-        self._baselines, self._refreshed_origins, self._field_snapshots = baselines, origins, snapshots
 
-    def _view_mark(self, tenant: str, state: dict) -> tuple | None:
+    def _view_mark(self, state: dict) -> tuple | None:
         """Identify an edit-free compatibility view: its collections plus the global edit count.
 
         Only views refreshed from copy-on-write rows qualify, because only their
@@ -414,45 +413,41 @@ class LearningSystem:
             isinstance(rows, _EditTrackingDict) for rows in collections
         ):
             return None
-        return (*collections, _EDITS[0])
+        return (*collections, _EDITS[0]), state["episodes"]._origin, state["artifacts"]._origin
 
-    def _view_unchanged(self, tenant: str) -> bool:
-        """True when no compatibility edit happened since every item matched its baseline."""
-        saved = getattr(self, "_unchanged_views", {}).get(tenant)
-        current = (self.trajectories, self.lessons, self.procedures, self.attributions, _EDITS[0])
-        if saved is None or saved[-1] != current[-1] or any(
-            now is not then for now, then in zip(current[:-1], saved[:-1])
-        ):
-            return False
+    def _view_matches(self, tenant: str, state: dict) -> tuple[bool, bool]:
+        """Check client edits and native changes independently. Writes replace changed collections."""
+        saved = self._unchanged_views.get(tenant)
+        current = self._view_mark(state)
+        if saved is None or current is None or any(now is not then for now, then in zip(current[0], saved[0])):
+            return False, False
         # Attribution evidence is a plain list, so in-place edits are compared directly.
-        snapshots = getattr(self, "_field_snapshots", {})
-        return all(
+        snapshots = self._field_snapshots
+        clean = all(
             snapshots[(tenant, "episodes", key)][1]
             == (attr.trajectory_id, attr.signature, attr.cause, tuple(attr.evidence), attr.confidence)
             for key, attr in self.attributions.items() if (tenant, "episodes", key) in snapshots
         )
+        return clean, current[1] is saved[1] and current[2] is saved[2]
 
     def _item_unmodified_from_baseline(self, tenant: str, name: str, item: Any) -> bool:
         from mnemosyne.experience.store import _CowDict, _CowList
         key = (tenant, name, item.id)
-        snap = getattr(self, "_field_snapshots", {}).get(key)
+        snap = self._field_snapshots.get(key)
         if snap is None:
             return False
-        if isinstance(item._native, _CowDict) and item._native._dirty:
+        if (not isinstance(item._native, _CowDict) or item._native._dirty
+                or item._native._origin is not self._baselines.get(key)):
             return False
         saved_fields, saved_attr = snap
-        current_fields = tuple(
-            getattr(item, entry.name)
-            for entry in fields(item)
-            if entry.name != "_native"
-        )
+        current_fields = _snapshot_fields(type(item))(item)
         if len(current_fields) != len(saved_fields):
             return False
         for cur, prev in zip(current_fields, saved_fields):
             if cur is prev:
                 if isinstance(cur, (_CowDict, _CowList)) and cur._dirty:
                     return False
-            elif cur != prev:
+            elif isinstance(cur, (dict, list)) or cur != prev:
                 return False
         if name == "episodes":
             attr = self.attributions.get(item.id)
@@ -473,51 +468,69 @@ class LearningSystem:
         """
         from mnemosyne.experience.writer import LearningWriter
         available = {item.tenant_id for collection in (self.trajectories, self.lessons, self.procedures)
-                     for item in collection.values()} | getattr(self, "_native_tenants", set())
+                     for item in collection.values()} | self._native_tenants
         selected = available if tenants is None else available.intersection(tenants)
         writer = LearningWriter(self.engine)
         for tenant in sorted(selected):
-            pending = []
-            for name, collection in (("episodes", self.trajectories), ("artifacts", self.lessons),
-                                     ("artifacts", self.procedures)):
-                for item in collection.values():
-                    if item.tenant_id != tenant:
-                        continue
-                    row = item.to_record()
-                    if name == "episodes" and item.id in self.attributions:
-                        row["failure_attribution"] = self.attributions[item.id].to_dict()
-                    baseline = getattr(self, "_baselines", {}).get((tenant, name, item.id))
+            self._sync_native(tenant, writer, writer.read(tenant))
+        return sorted(selected)
+
+    def _sync_native(self, tenant, writer, before):
+        """Share one edit walk between explicit saves and on-demand migration."""
+        clean, current = self._view_matches(tenant, before)
+        if clean and current:
+            return 0
+        pending = []
+        at_baseline = True
+        collections = (("episodes", self.trajectories), ("artifacts", self.lessons), ("artifacts", self.procedures))
+        for name, collection in () if clean else collections:
+            for item in collection.values():
+                if item.tenant_id != tenant or self._item_unmodified_from_baseline(tenant, name, item):
+                    continue
+                at_baseline = False
+                row = item.to_record()
+                if name == "episodes" and item.id in self.attributions:
+                    row["failure_attribution"] = self.attributions[item.id].to_dict()
+                baseline = self._baselines.get((tenant, name, item.id))
+                if row != baseline:
                     pending.append((name, item.id, row, baseline))
 
-            def merge(state):
-                for name, key, row, baseline in pending:
-                    current = state[name].get(key)
-                    if current and (current.get("status") == "erased" or current.get("erased")):
-                        continue
-                    if any(self.engine.get_evidence(tenant, cid) is None
-                           for cid in row.get("source_cids", [])):
-                        continue
-                    if current is None:
-                        if baseline is None:
-                            state[name][key] = copy.deepcopy(row)
-                        continue
+        def merge(state):
+            for name, key, row, baseline in pending:
+                current = state[name].get(key)
+                if current and (current.get("status") == "erased" or current.get("erased")):
+                    continue
+                if any(self.engine.get_evidence(tenant, cid) is None
+                       for cid in row.get("source_cids", [])):
+                    continue
+                if current is None:
                     if baseline is None:
-                        # Native data wins when importing a stale side-state copy.
+                        state[name][key] = copy.deepcopy(row)
+                    continue
+                if baseline is None:
+                    # Native data wins when importing a stale side-state copy.
+                    continue
+                for field_name in baseline.keys() | row.keys():
+                    if baseline.get(field_name) == row.get(field_name):
                         continue
-                    for field_name in baseline.keys() | row.keys():
-                        if baseline.get(field_name) == row.get(field_name):
-                            continue
-                        if current.get(field_name) != baseline.get(field_name):
-                            raise ValueError(f"concurrent learning edit: {name}/{key}/{field_name}")
-                        if field_name in row:
-                            current[field_name] = copy.deepcopy(row[field_name])
-                        else:
-                            current.pop(field_name, None)
-                return state
+                    if current.get(field_name) != baseline.get(field_name):
+                        raise ValueError(f"concurrent learning edit: {name}/{key}/{field_name}")
+                    if field_name in row:
+                        current[field_name] = copy.deepcopy(row[field_name])
+                    else:
+                        current.pop(field_name, None)
 
-            state = writer.apply(tenant, "compatibility_save", merge)
-            self._refresh(tenant, state)
-        return sorted(selected)
+        if pending:
+            # Returning the entire ledger from a mutation would deep-copy every
+            # historical tool result. Reopen the committed copy-on-write snapshot.
+            writer.apply(tenant, "compatibility_save", merge)
+            state = writer.read(tenant)
+        else:
+            state = before
+        self._refresh(tenant, state)
+        if at_baseline and (mark := self._view_mark(state)) is not None:
+            self._unchanged_views[tenant] = mark
+        return len(state["episodes"].keys() - before["episodes"].keys()) if pending else 0
 
     def load_native(self, tenants: list[str]) -> None:
         from mnemosyne.experience.writer import LearningWriter

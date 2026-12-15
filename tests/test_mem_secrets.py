@@ -24,7 +24,22 @@ def _token(length=32):
 
 def _positives():
     key = _token()
+    pem = "-----{} PRIVATE KEY-----".format
     return [
+        ("a://b:c@", None),  # shortest URL carrying both a user and a password
+        ("AuthORIZATION: BEARER " + _token(12), None),
+        ("bearer " + _token(8), None),
+        ("client-ſecret=abcdefgh", None),  # Python's Unicode case-insensitive matching
+        ("APİ_KEY: abcdefgh", None),
+        ("AUTH_TOKEN: abcdefgh", None),
+        ("ſecret_key=abcdefgh", None),
+        ("\n".join((pem("BEGIN"), key, pem("END"))), key),
+        (pem("BEGIN"), None),
+        ("ASIA" + "A" * 16, None),
+        ("ghr_" + _token(20), None),
+        ("hvs." + _token(20), None),
+        ("sk-ant-" + _token(20), None),
+        *((prefix + _token(32), None) for prefix in ("AIza", "glpat-", "npm_", "github_pat_", "gbrain_at_")),
         (f"use sk-{_token(40)} please", None),
         (f"ctx7sk_{_token(36)} is my context api key", None),
         (f"my api key is {key}", key),

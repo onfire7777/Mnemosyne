@@ -26,7 +26,7 @@ def learning_skill_store(engine, skill_store=None, *, create=False):
     if store is None:
         store = getattr(engine, "_learning_skill_store", None)
     if store is None:
-        configured = os.environ.get("MNEMOSYNE_SKILLS_DB")
+        configured = getattr(engine, "_learning_configuration", {}).get("skills_db") or os.environ.get("MNEMOSYNE_SKILLS_DB")
         root = getattr(engine, "root_dir", None)
         path = getattr(engine, "store_path", None)
         path = (Path(configured).expanduser() if configured else

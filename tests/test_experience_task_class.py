@@ -3,7 +3,7 @@ import pytest
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.experience.receipts import digest
 from mnemosyne.experience.runtime import LearningRuntime
-from mnemosyne.experience.task_class import classify, resolve_task
+from mnemosyne.experience.task_class import classify, resolve_task, validated_scope_query
 
 
 @pytest.mark.parametrize(
@@ -236,3 +236,44 @@ def test_scope_transfer_checks_only_eligible_sources_before_reusing_prior_work()
     assert scope == "fix the cache bug"
     assert match["matched_episode_id"] == "live"
     assert sorted(reads) == ["live", "withdrawn"]
+
+
+def test_task_match_reports_only_the_tools_that_justify_reuse(monkeypatch):
+    from mnemosyne.experience import candidates
+
+    prior = {"id": "fix", "tenant_id": "t", "user_id": "u", "created_at": 1,
+             "user_text": "fix the cache bug", "task_class": classify("fix the cache bug", ["shell"]),
+             "status": "resolved", "signals": [{"kind": "tests"}], "source_cids": ["source"],
+             "receipt_ids": ["unrelated", "eligible"]}
+    state = {"episodes": {"fix": prior}, "receipts": {
+        "unrelated": {"available_tools": ["deploy"]}, "eligible": {"available_tools": ["shell"]},
+    }}
+    query = "resolve the caching problem"
+
+    def resolve():
+        return resolve_task(query, ["shell"], None, tenant_id="t", user_id="u", risk_level="normal",
+                            state=state, source_is_live=lambda ids: ids == ["source"])
+
+    task, scope, proof = resolve()
+    assert proof["required_tools"] == ["shell"]
+    receipt = {**prior, "query": query, "task_scope_query": scope, "task_match": proof,
+               "task_class": task, "available_tools": ["shell"]}
+    assert validated_scope_query(receipt, state) == "fix the cache bug"
+
+    calls = []
+    original = candidates.observed_action
+
+    def checked(event):
+        calls.append(event["name"])
+        return original(event)
+
+    monkeypatch.setattr(candidates, "observed_action", checked)
+    prior["tool_events"] = [
+        {"name": "deploy", "source": "assistant"}, {"name": "deploy", "status": "inProgress"},
+        *[{"name": "shell", "command": f"build {n}", "status": "completed"} for n in range(200)],
+    ]
+    assert resolve()[2]["required_tools"] == ["shell"]
+    assert calls.count("shell") <= 1
+    prior["tool_events"].append({"name": "deploy", "status": "failed"})
+    assert resolve()[2] is None
+    assert validated_scope_query(receipt, state) is None

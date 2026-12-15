@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
+import re
 from typing import TYPE_CHECKING, Any
 
 from mnemosyne.models import Actor, Assertion, Evidence, Hit, HitKind, Relation
@@ -97,6 +98,13 @@ def sample_hit(
 ) -> Hit:
     return Hit(identifier, kind, tenant_id, branch, text, score, channel, **fields)
 
+def sql_reads(statements, *tables):
+    """Count a batch read whether the table drives the query or is joined to the keys."""
+    source = re.compile(r"\b(?:from|join) (?:" + "|".join(map(re.escape, tables)) + r")\b")
+    normalized = (" ".join(q.lower().split()) for q in statements)
+    return [q for q in normalized if q.startswith(("select ", "with ")) and source.search(q)]
+
+
 @contextmanager
 def trace_sql(engine, tenant):
     """Record actual backend statements only during one test operation."""
@@ -169,3 +177,12 @@ def registered_owner(sql, params):
         assert key == stable_uuid("tenant", name)
         return {"name": name}
     return None
+
+def export_store(backend, store):
+    """Read the complete store through its public export contract for backup assertions."""
+    from contextlib import closing
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    with closing(SqliteEngine(store) if backend == "sqlite" else LocalMemoryEngine(store_path=store, read_only=True)) as engine:
+        return engine.export_all()

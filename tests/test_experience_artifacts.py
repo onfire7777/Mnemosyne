@@ -439,39 +439,22 @@ def test_replay_reserves_rounded_up_other_class_quota():
     assert sum(row["task_class"] == "b" for row in batch) >= 2
 
 
-def test_low_surprise_resolution_does_not_distill():
-    from mnemosyne.experience.sleep import consolidate
-
-    row = episode(
-        reward=-1,
-        rpe=-0.1,
-        prediction=0.05,
-        tool_events=[
-            {
-                "name": "benchmark_verifier",
-                "success": False,
-                "expected_steps": ["inspect"],
-            }
-        ],
+@pytest.mark.parametrize("prediction,candidates", [(0.09, 0), (0.11, 1)])
+def test_only_surprising_failures_distill_corrective_steps(monkeypatch, prediction, candidates):
+    runtime = LearningRuntime(LocalMemoryEngine())
+    monkeypatch.setattr("mnemosyne.experience.runtime.calibrate_prediction", lambda *args: prediction)
+    context = runtime.prepare_context("t", "u", "s", "deploy")
+    turn = runtime.observe_turn(
+        "t", "u", "s", "deploy", "", receipt_ids=[context["receipt_id"]],
+        tool_events=[{"name": "benchmark_verifier", "source": "tool", "verdict": False,
+                      "expected_steps": ["inspect"], "output": "inspect"}],
     )
-    state = {
-        "episodes": {"e": row},
-        "receipts": {},
-        "artifacts": {},
-        "stats": {},
-        "policy": {},
-        "credit": {},
-    }
-    runtime = SimpleNamespace(
-        _enabled=lambda state, component: component != "dreamer",
-        _sources_live=lambda *args: True,
-        writer=SimpleNamespace(
-            read=lambda tenant: deepcopy(state),
-            apply=lambda tenant, operation, mutation, **kwargs: mutation(state),
-        ),
-    )
-    result = consolidate(runtime, "t")
-    assert result["replayed"] == 1 and result["candidates"] == 0
+    runtime.record_signal("t", episode_id=turn["episode_id"], kind="verifier", value=-1, final=True)
+    result = runtime.consolidate("t")
+    state = runtime.writer.read("t")
+    assert state["episodes"][turn["episode_id"]]["rpe"] == pytest.approx(-2 * prediction)
+    assert result["replayed"] == 1 and result["candidates"] == candidates
+    assert [row["steps"] for row in state["artifacts"].values()] == [["inspect"]] * candidates
 
 
 def test_new_external_evidence_can_validate_an_existing_pending_candidate():

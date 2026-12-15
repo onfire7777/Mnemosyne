@@ -34,7 +34,7 @@ from mnemosyne.models import Evidence
 from mnemosyne.postgres_engine import PostgresEngine
 from mnemosyne.security import SessionIdentity, SessionTokenVerifier, TrustTier
 from mnemosyne.sqlite_engine import SqliteEngine
-from tests.records import seed_evidence, seed_orphan_receipt, trace_sql
+from tests.records import sql_reads, seed_evidence, seed_orphan_receipt, trace_sql
 
 SESSION = "test-robustness-session"
 AGENT = "test-agent"
@@ -355,7 +355,7 @@ def test_working_list_shares_reads_but_derives_each_items_permissions(engine_bun
     assert restricted.capability_tags == ["limited"] and restricted.sensitivity == 2
     assert restricted.access_policy["allow_roles"] == ["operator"]
     if not isinstance(engine, LocalMemoryEngine):
-        assert sum("from evidence" in " ".join(q.lower().split()) for q in queries) == 1
+        assert len(sql_reads(queries, "evidence")) == 1
 
 
 def test_working_get_never_treats_a_missing_item_key_as_a_list(engine_bundle):
@@ -681,7 +681,7 @@ def test_working_singleton_replaces_only_its_scope_in_one_source_batch(engine_bu
     assert (current.item_id, draft.item_id) == ("new", "draft")
     assert current.metadata["supersedes"] == expected
     if not isinstance(engine, LocalMemoryEngine):
-        assert sum("from evidence" in " ".join(q.lower().split()) for q in queries) == 1
+        assert len(sql_reads(queries, "evidence")) == 1
 
 
 def test_retired_working_source_does_not_block_live_session_items(engine_bundle):

@@ -990,15 +990,29 @@ def projection_impact(changed: set[str], projections, load_metadata) -> set[str]
     return affected
 
 
+def sqlite_ids(ids):
+    # Older JSON1 builds truncate at NUL. Never alias a bad key to its prefix.
+    return json.dumps([key for key in ids if isinstance(key, str) and "\x00" not in key])
+
+
+def sqlite_evidence_rows(conn, tenant, branch, ids, columns, clause="", *params):
+    """Look up one branch's requested IDs. SQL fragments are fixed by the caller."""
+    # Let each ID drive a primary-key lookup. An IN list plus erased=0 can
+    # scan the entire live branch when SQLite lacks statistics.
+    return conn.execute(
+        f"SELECT {columns} FROM json_each(?) AS ids CROSS JOIN evidence ON cid = ids.value "
+        f"WHERE tenant_id = ? AND branch = ? {clause}", (sqlite_ids(ids), tenant, branch, *params),
+    )
+
+
 def _projection_metadata(cur, tenant, branch, ids, postgres):
     if postgres:
         keys = {raw: cid for cid in ids if (raw := cid_bytes_or_none(cid)) is not None}
         cur.execute("SELECT cid, metadata FROM evidence WHERE tenant_id = %s AND branch = %s AND NOT erased "
                     "AND cid = ANY(%s::bytea[])", (tenant, branch, list(keys)))
         return {keys[bytes(row["cid"])]: row["metadata"] for row in cur}
-    cur.execute("SELECT cid, metadata FROM evidence WHERE tenant_id = ? AND branch = ? AND erased = 0 "
-                "AND cid IN (SELECT value FROM json_each(?))", (tenant, branch, json.dumps(list(ids))))
-    return {row["cid"]: json.loads(row["metadata"]) for row in cur}
+    rows = sqlite_evidence_rows(cur, tenant, branch, ids, "cid, metadata", "AND erased = 0")
+    return {row["cid"]: json.loads(row["metadata"]) for row in rows}
 
 
 def _overlaps(column: str, postgres: bool) -> str:

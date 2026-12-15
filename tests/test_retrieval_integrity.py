@@ -15,7 +15,7 @@ from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.models import Evidence
 from mnemosyne.policy import OperatingPolicy
 from mnemosyne.sqlite_engine import SqliteEngine
-from tests.records import seed_evidence
+from tests.records import sql_reads, seed_evidence
 
 
 def test_batch_membership_is_not_fact_provenance(monkeypatch):
@@ -299,6 +299,5 @@ def test_sourced_summaries_do_not_exhaust_autonomous_memory_budget(engine):
     ))
     assert engine.get_evidence(tenant, forged) is None
     for statements in (batch, window):
-        reads = [" ".join(s.lower().split()) for s in statements]
         # Both admission and the next budget check must cost less than one source read per citation.
-        assert sum(s.startswith("select ") and " from evidence " in s for s in reads) < len(sources)
+        assert len(sql_reads(statements, "evidence")) < len(sources)

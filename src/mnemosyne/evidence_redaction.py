@@ -45,44 +45,48 @@ SECRET_ARGUMENT_MARKERS = (
     "vault-token",
 )
 
-SECRET_PATTERNS: tuple[tuple[str, Pattern[str]], ...] = (
+# A literal required by each rule lets the C substring search skip expensive
+# boundary expressions. The release scanner still runs every pattern.
+_SECRET_RULES = (
     (
-        "private_key_block",
+        "private_key_block", "-----BEGIN",
         re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
     ),
     (
-        "jwt",
+        "jwt", "eyJ",
         re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
     ),
     (
-        "github_token",
+        "github_token", "gh",
         re.compile(r"\bgh[opsru]_[A-Za-z0-9_]{20,}\b"),
     ),
     (
-        "aws_access_key",
+        "aws_access_key", "IA",
         re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
     ),
     (
-        "anthropic_api_key",
+        "anthropic_api_key", "sk-ant-",
         re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}\b"),
     ),
     (
-        "openai_api_key",
+        "openai_api_key", "sk-",
         re.compile(r"\bsk-(?!ant-)(?:proj-)?[A-Za-z0-9_-]{20,}\b"),
     ),
     (
-        "vault_token",
+        "vault_token", "hv",
         re.compile(r"\bhv[bs]\.[A-Za-z0-9_-]{20,}\b"),
     ),
     (
-        "authorization_bearer",
+        "authorization_bearer", "bearer",
         re.compile(r"(?i)\bauthorization\b\s*[:=]\s*[\"']?bearer\s+[A-Za-z0-9._~+/=-]{12,}"),
     ),
     (
-        "url_userinfo",
+        "url_userinfo", "://",
         re.compile(r"\b[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'/?#@]+:[^\s\"'/?#@]+@"),
     ),
 )
+SECRET_PATTERNS = tuple((label, pattern) for label, _, pattern in _SECRET_RULES)
+_REDACTION_RULES = tuple((k, part, pat, bool(pat.flags & re.I)) for k, part, pat in _SECRET_RULES)
 SECRET_KEY_MARKERS = frozenset(
     {
         "access_token",
@@ -148,7 +152,7 @@ _VENDOR_TOKEN_RE = re.compile(
     r"|github_pat_[A-Za-z0-9_]{20,}"
     r"|gbrain_at_[A-Za-z0-9_-]{12,})\b"
 )
-_CANDIDATE_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{24,}(?![A-Za-z0-9_-])")
+_CANDIDATE_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{24,}")
 _CREDENTIAL_WORD_RE = re.compile(
     r"(?i)(?<![A-Za-z])(?:api[_ -]?key|access[_ -]?key|private[_ -]?key|secret|token|passw(?:or)?d|credential|bearer"
     r"|auth(?:orization)?)s?(?-i:(?![a-z]))"  # whole word: not "author", "tokenizer", "secretary"; camelCase ok
@@ -158,20 +162,16 @@ _PLACEHOLDER_RE = re.compile(r"\[REDACTED(?::[a-z_]+)?\]")
 _SECRET_FIELD_RE = re.compile(r"(?i)(?:password|secret|api[_-]?key|access[_-]?token)$")
 
 
-def _looks_random(token: str) -> bool:
-    if re.fullmatch(r"[0-9A-Fa-f-]+", token):  # hex ids, git SHAs, UUIDs
-        return False
-    return (
-        sum(c.isupper() for c in token) >= 3
-        and sum(c.islower() for c in token) >= 3
-        and sum(c.isdigit() for c in token) >= 2
-    )
+# Candidates are ASCII. Stop at the third uppercase, third lowercase and
+# second digit, even when a tool has printed megabytes of base64.
+_MIXED_TOKEN = re.compile(r"(?=(?:[^A-Z]*[A-Z]){3})(?=(?:[^a-z]*[a-z]){3})(?:[^0-9]*[0-9]){2}")
+_HEX_ID = re.compile(r"[0-9A-Fa-f-]+")
 
 
 def redact_secrets(text: str) -> tuple[str, dict[str, int]]:
     """Replace credential-shaped spans with idempotent ``[REDACTED:<kind>]`` placeholders."""
     counts: dict[str, int] = {}
-    if not text:
+    if not text or len(text) < 15 and "://" not in text:  # short URLs can contain userinfo
         return text, counts
 
     def apply(label: str, pattern: Pattern[str], value: str) -> str:
@@ -180,16 +180,29 @@ def redact_secrets(text: str) -> tuple[str, dict[str, int]]:
             counts[label] = counts.get(label, 0) + count
         return replaced
 
-    scrubbed = apply("private_key_block", _FULL_PRIVATE_KEY_BLOCK_RE, text)
-    for label, pattern in SECRET_PATTERNS:
-        scrubbed = apply(label, pattern, scrubbed)
-    scrubbed = apply("bearer_token", _STANDALONE_BEARER_RE, scrubbed)
-    scrubbed = apply("api_key", _GENERIC_API_KEY_RE, scrubbed)
-    scrubbed = apply("api_key", _SK_KEY_RE, scrubbed)
-    scrubbed = apply("vendor_token", _VENDOR_TOKEN_RE, scrubbed)
+    lower = text.lower()
+    scrubbed = text
+    if "-----BEGIN" in text:
+        scrubbed = apply("private_key_block", _FULL_PRIVATE_KEY_BLOCK_RE, text)
+    for label, literal, pattern, ignore_case in _REDACTION_RULES:
+        if literal in (lower if ignore_case else scrubbed):
+            scrubbed = apply(label, pattern, scrubbed)
+    if "bearer" in lower:
+        scrubbed = apply("bearer_token", _STANDALONE_BEARER_RE, scrubbed)
+    # The suffixes include every Unicode spelling accepted by re.IGNORECASE.
+    if "key" in lower or "token" in lower or "ecret" in lower:
+        scrubbed = apply("api_key", _GENERIC_API_KEY_RE, scrubbed)
+    if "sk-" in scrubbed:
+        scrubbed = apply("api_key", _SK_KEY_RE, scrubbed)
+    if any(s in scrubbed for s in ("sk_", "rk_", "pk_", "xox", "AIza", "glpat-", "npm_", "github_pat_", "gbrain_at_")):
+        scrubbed = apply("vendor_token", _VENDOR_TOKEN_RE, scrubbed)
+    if len(scrubbed) < 24:
+        return scrubbed, counts
 
     def contextual(match: re.Match[str]) -> str:
         token = match.group(0)
+        if _HEX_ID.fullmatch(token) or not _MIXED_TOKEN.match(token):
+            return token
         start, end = match.span()
         # Proximity, not line, bound: tool output is often one minified line.
         window = (
@@ -197,7 +210,7 @@ def redact_secrets(text: str) -> tuple[str, dict[str, int]]:
             + " "
             + masked[end:end + _CREDENTIAL_WINDOW]
         )
-        if not _looks_random(token) or not _CREDENTIAL_WORD_RE.search(window):
+        if not _CREDENTIAL_WORD_RE.search(window):
             return token
         counts["credential"] = counts.get("credential", 0) + 1
         return "[REDACTED:credential]"

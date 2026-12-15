@@ -87,9 +87,11 @@ from mnemosyne.retrieval import (
     _bounded_float,
     derived_evidence_readable,
     _item_field,
+    _native_evidence_reader,
     embed_query,
     embedding_space_id,
     evidence_current_for_context,
+    is_raptor_summary_item,
     is_retired_summary_metadata,
     marginal_gain_cutoff,
     query_mode_from_filter,
@@ -127,8 +129,7 @@ def _to_utc_opt(dt: datetime | None) -> datetime | None:
 
 def _capture_scopes(engine, tenant_id, branch, cids):
     """Probe active and tombstoned capture keys together, without fetching bodies or vectors."""
-    original = getattr(type(engine), "_get_evidence_orig", None)
-    if original and getattr(engine.get_evidence, "__func__", None) is original:
+    if _native_evidence_reader(engine):
         return engine._evidence_column(tenant_id, cids, branch, "capture")
     # Adapters with a custom evidence reader keep control of visibility.
     rows = {}
@@ -913,6 +914,9 @@ def stored_embedding_from_record(hit: Hit, row, vector, filt, adapters, max_sens
     ):
         return vector
     return None
+
+
+DenseSegment = tuple[int, int, int, Sequence[float]]
 
 
 def dense_segment_metadata(index: int, start: int, end: int, score: float) -> dict[str, Any]:
@@ -2038,6 +2042,12 @@ class _EngineCommonMixin:
             "working_memory": rows("working_memory"),
             **(projections if local_order else {}),
         }
+
+    def list_raptor_summaries(self, tenant_id: str, branch: str = "main") -> list[Evidence]:
+        """Return detached, live RAPTOR summaries in a stable order."""
+        rows = self._source_evidence(tenant_id, branch, "consolidation-summary")
+        return sorted((row for row in rows if row.retired_at is None and is_raptor_summary_item(row)),
+                      key=lambda row: row.cid or "")
 
     def assertions_citing(self, tenant_id: str, cids: Sequence[str], branch: str = "main") -> list[Assertion]:
         """Return live and superseded assertions citing these sources, as detached copies."""

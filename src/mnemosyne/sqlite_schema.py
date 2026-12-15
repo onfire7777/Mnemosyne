@@ -709,8 +709,7 @@ ENSURE_STATEMENTS: list[str] = [
     # evidence (char spans of its content), never exported or cited on their own.
     # They live exactly as long as the row's text and own vector: the triggers
     # below drop them on erasure, deletion, or any change to either, whichever
-    # path makes it. AUTOINCREMENT keeps ``seq`` rising, so (count, max seq)
-    # moves on every write and keys the engine's in-memory copy.
+    # path makes it. The derived revision below also covers in-place repairs.
     """
     CREATE TABLE IF NOT EXISTS evidence_segment_vectors (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -942,15 +941,16 @@ _UPDATE_WHEN = {
     "evidence": _EVIDENCE_UPDATE_WHEN,
     "assertions": _ASSERTION_UPDATE_WHEN,
 }
-# Pages are derived, so they must invalidate synthesized search without
-# becoming new mental-model sources. Each SQLite database has one tenant.
-for _operation in ("INSERT", "UPDATE", "DELETE"):
-    ENSURE_STATEMENTS.append(
-        f"CREATE TRIGGER IF NOT EXISTS memory_source_pages_{_operation.lower()} "
-        f"AFTER {_operation} ON knowledge_pages BEGIN "
-        "INSERT INTO meta(key, value) VALUES ('page_revision', '1') "
-        "ON CONFLICT(key) DO UPDATE SET value = value + 1; END"
-    )
+# Derived rows invalidate their own readers without becoming mental-model
+# sources. Each SQLite database has one tenant.
+for _table, _kind in (("knowledge_pages", "page"), ("evidence_segment_vectors", "segment")):
+    for _operation in ("INSERT", "UPDATE", "DELETE"):
+        ENSURE_STATEMENTS.append(
+            f"CREATE TRIGGER IF NOT EXISTS memory_source_{_kind}s_{_operation.lower()} "
+            f"AFTER {_operation} ON {_table} BEGIN "
+            f"INSERT INTO meta(key, value) VALUES ('{_kind}_revision', '1') "
+            "ON CONFLICT(key) DO UPDATE SET value = value + 1; END"
+        )
 
 for _source_table in ("evidence", "assertions", "relations", "preferences", "observations"):
     for _operation in ("INSERT", "UPDATE", "DELETE"):

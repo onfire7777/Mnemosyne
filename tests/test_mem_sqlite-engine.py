@@ -15,6 +15,7 @@ from mnemosyne.retrieval import HashingEmbeddingProvider
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.models import Assertion, Evidence, Hit
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.records import sql_reads, trace_sql
 
 TENANT = "tenant-mem-sqlite"
 USER = "user-mem-sqlite"
@@ -544,21 +545,16 @@ def test_access_marks_preserve_old_readers_without_rereading_content_or_vectors(
         hits = engine.lexical_search("helios", 10, FILT)
         assert len(hits) == 10
         old = engine._scan_oracle(FILT)
-        conn = engine._connect(TENANT)
-        trace = []
-        conn.set_trace_callback(trace.append)
-        try:
+        with trace_sql(engine, TENANT) as trace:
             for _ in range(2):
                 assert engine._record_retrieval_access(hits)["evidence"] == 10
-        finally:
-            conn.set_trace_callback(None)
         new = engine._scan_oracle(FILT)
         touched = {h.id for h in hits}
         assert not any(h.metadata.get("lifecycle") for h in old._candidate_hits(FILT))
         assert {h.id: h.metadata.get("lifecycle", {}).get("access_count", 0)
                 for h in new._candidate_hits(FILT)} == {cid: 2 * (cid in touched) for cid in cids}
-        reads = [sql for sql in trace if sql.startswith("SELECT") and "FROM evidence " in sql]
-        assert len(reads) == 2 and all("SELECT cid, metadata " in sql for sql in reads)
+        reads = sql_reads(trace, "evidence")
+        assert len(reads) == 2 and all(q.startswith("select cid, metadata from ") for q in reads)
     finally:
         engine.close()
 

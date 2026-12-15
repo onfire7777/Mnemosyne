@@ -141,13 +141,14 @@ class LearningWriter:
         expected_revision: int | None = None,
         erasure_terms: list[str] | None = None,
         nowait: bool = False,
+        defer_write: bool = False,
         audit_retired: list[tuple[str, str]] | None = None,
     ):
         # The pre-read only triggers legacy migration; once per writer and tenant is enough.
         if operation != "legacy_migration" and tenant not in self._migrated:
             self.read(tenant)
         error = None
-        with self.store.transaction(tenant, nowait=nowait) as (state, handle):
+        with self.store.transaction(tenant, nowait=nowait, defer_write=defer_write) as (state, handle):
             before = {key: rows._origin for key, rows in state.items()}
             revision = state["policy"].get("revision", 0)
             if expected_revision is not None and revision != expected_revision:
@@ -252,11 +253,10 @@ class LearningWriter:
         deferred.submit(self, tenant, operation, mutation)
 
     def rollback(self, tenant: str, audit_id: str) -> dict:
-        event = next(
-            (row for row in self.store.history(tenant) if row["id"] == audit_id), None
-        )
-        if event is None:
+        events = self.store.history(tenant, audit_id=audit_id)
+        if not events:
             raise KeyError("learning audit event not found")
+        event = events[0]
         if event.get("erased") or event["op"] in {
             "learning.capture",
             "learning.observe",

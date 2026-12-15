@@ -16,28 +16,30 @@ use rayon::prelude::*;
 // Low-level SIMD / portable dot-product kernels
 // ---------------------------------------------------------------------------
 
-#[cfg(any(not(target_arch = "aarch64"), test))]
+// Four independent lanes preserve the scalar accumulation order for all
+// packed widths, without allocating a decoded f32 buffer per row.
 #[inline]
-fn dot_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
-    let n = a.len().min(b.len());
-    let mut s0 = 0.0f32;
-    let mut s1 = 0.0f32;
-    let mut s2 = 0.0f32;
-    let mut s3 = 0.0f32;
+fn dot_decoded(query: &[f32], read: impl Fn(usize) -> f32) -> f32 {
+    let mut accum = [0.0f32; 4];
     let mut i = 0;
-    while i + 4 <= n {
-        s0 += a[i] * b[i];
-        s1 += a[i + 1] * b[i + 1];
-        s2 += a[i + 2] * b[i + 2];
-        s3 += a[i + 3] * b[i + 3];
+    while i + 4 <= query.len() {
+        for lane in 0..4 {
+            accum[lane] += query[i + lane] * read(i + lane);
+        }
         i += 4;
     }
-    let mut sum = (s0 + s1) + (s2 + s3);
-    while i < n {
-        sum += a[i] * b[i];
+    let mut sum = (accum[0] + accum[1]) + (accum[2] + accum[3]);
+    while i < query.len() {
+        sum += query[i] * read(i);
         i += 1;
     }
     sum
+}
+
+#[cfg(any(not(target_arch = "aarch64"), test))]
+#[inline]
+fn dot_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
+    dot_decoded(&a[..a.len().min(b.len())], |i| b[i])
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -87,62 +89,15 @@ fn dot_f32_le_bytes(query: &[f32], row_bytes: &[u8]) -> f32 {
     // On little-endian targets where row_bytes is 4-byte aligned, borrow directly as &[f32].
     #[cfg(target_endian = "little")]
     {
-        if (row_bytes.as_ptr() as usize) % std::mem::align_of::<f32>() == 0 {
+        if row_bytes.len() / 4 == n && row_bytes.as_ptr().cast::<f32>().is_aligned() {
             // SAFETY: alignment checked, length == n * 4, little-endian f32 representation.
             let slice = unsafe { std::slice::from_raw_parts(row_bytes.as_ptr() as *const f32, n) };
             return dot_f32(query, slice);
         }
     }
-    let mut s0 = 0.0f32;
-    let mut s1 = 0.0f32;
-    let mut s2 = 0.0f32;
-    let mut s3 = 0.0f32;
-    let mut i = 0usize;
-    while i + 4 <= n {
-        let b0 = i * 4;
-        let v0 = f32::from_le_bytes([
-            row_bytes[b0],
-            row_bytes[b0 + 1],
-            row_bytes[b0 + 2],
-            row_bytes[b0 + 3],
-        ]);
-        let v1 = f32::from_le_bytes([
-            row_bytes[b0 + 4],
-            row_bytes[b0 + 5],
-            row_bytes[b0 + 6],
-            row_bytes[b0 + 7],
-        ]);
-        let v2 = f32::from_le_bytes([
-            row_bytes[b0 + 8],
-            row_bytes[b0 + 9],
-            row_bytes[b0 + 10],
-            row_bytes[b0 + 11],
-        ]);
-        let v3 = f32::from_le_bytes([
-            row_bytes[b0 + 12],
-            row_bytes[b0 + 13],
-            row_bytes[b0 + 14],
-            row_bytes[b0 + 15],
-        ]);
-        s0 += query[i] * v0;
-        s1 += query[i + 1] * v1;
-        s2 += query[i + 2] * v2;
-        s3 += query[i + 3] * v3;
-        i += 4;
-    }
-    let mut sum = (s0 + s1) + (s2 + s3);
-    while i < n {
-        let b0 = i * 4;
-        let v = f32::from_le_bytes([
-            row_bytes[b0],
-            row_bytes[b0 + 1],
-            row_bytes[b0 + 2],
-            row_bytes[b0 + 3],
-        ]);
-        sum += query[i] * v;
-        i += 1;
-    }
-    sum
+    dot_decoded(query, |i| {
+        f32::from_le_bytes(row_bytes[4 * i..4 * i + 4].try_into().unwrap())
+    })
 }
 
 /// Exact IEEE-754 binary16 (half) -> binary32 (f32) bit conversion.
@@ -176,32 +131,9 @@ pub(crate) fn f16_bits_to_f32(bits: u16) -> f32 {
 
 #[inline]
 fn dot_f16_le_bytes(query: &[f32], row_f16: &[u8]) -> f32 {
-    let n = query.len();
-    let mut s0 = 0.0f32;
-    let mut s1 = 0.0f32;
-    let mut s2 = 0.0f32;
-    let mut s3 = 0.0f32;
-    let mut i = 0usize;
-    while i + 4 <= n {
-        let b = i * 2;
-        let v0 = f16_bits_to_f32(u16::from_le_bytes([row_f16[b], row_f16[b + 1]]));
-        let v1 = f16_bits_to_f32(u16::from_le_bytes([row_f16[b + 2], row_f16[b + 3]]));
-        let v2 = f16_bits_to_f32(u16::from_le_bytes([row_f16[b + 4], row_f16[b + 5]]));
-        let v3 = f16_bits_to_f32(u16::from_le_bytes([row_f16[b + 6], row_f16[b + 7]]));
-        s0 += query[i] * v0;
-        s1 += query[i + 1] * v1;
-        s2 += query[i + 2] * v2;
-        s3 += query[i + 3] * v3;
-        i += 4;
-    }
-    let mut sum = (s0 + s1) + (s2 + s3);
-    while i < n {
-        let b = i * 2;
-        let v = f16_bits_to_f32(u16::from_le_bytes([row_f16[b], row_f16[b + 1]]));
-        sum += query[i] * v;
-        i += 1;
-    }
-    sum
+    dot_decoded(query, |i| {
+        f16_bits_to_f32(u16::from_le_bytes([row_f16[i * 2], row_f16[i * 2 + 1]]))
+    })
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -219,14 +151,9 @@ fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
         while i + 16 <= n {
             let va = vld1q_s8(pa.add(i));
             let vb = vld1q_s8(pb.add(i));
-            let a_lo = vmovl_s8(vget_low_s8(va));
-            let b_lo = vmovl_s8(vget_low_s8(vb));
-            let a_hi = vmovl_s8(vget_high_s8(va));
-            let b_hi = vmovl_s8(vget_high_s8(vb));
-            acc0 = vmlal_s16(acc0, vget_low_s16(a_lo), vget_low_s16(b_lo));
-            acc1 = vmlal_s16(acc1, vget_high_s16(a_lo), vget_high_s16(b_lo));
-            acc0 = vmlal_s16(acc0, vget_low_s16(a_hi), vget_low_s16(b_hi));
-            acc1 = vmlal_s16(acc1, vget_high_s16(a_hi), vget_high_s16(b_hi));
+            // Each i8 product fits i16. Widen before summing pairs, including -128 * -128.
+            acc0 = vpadalq_s16(acc0, vmull_s8(vget_low_s8(va), vget_low_s8(vb)));
+            acc1 = vpadalq_s16(acc1, vmull_high_s8(va, vb));
             i += 16;
         }
         let mut sum = vaddvq_s32(vaddq_s32(acc0, acc1));
@@ -273,47 +200,78 @@ fn hamming_u64(a: &[u64], b: &[u64]) -> u32 {
 
 /// Pack MSB-first byte-packed sign bits (`np.packbits(..., axis=1)` layout) into `u64` words.
 fn pack_row_bytes_to_u64(row_bytes: &[u8], out_words: &mut [u64]) {
-    let mut wi = 0usize;
-    let mut bi = 0usize;
-    while bi + 8 <= row_bytes.len() {
-        out_words[wi] = u64::from_le_bytes([
-            row_bytes[bi],
-            row_bytes[bi + 1],
-            row_bytes[bi + 2],
-            row_bytes[bi + 3],
-            row_bytes[bi + 4],
-            row_bytes[bi + 5],
-            row_bytes[bi + 6],
-            row_bytes[bi + 7],
-        ]);
-        wi += 1;
-        bi += 8;
-    }
-    if bi < row_bytes.len() {
-        let mut tail = [0u8; 8];
-        let rem = row_bytes.len() - bi;
-        tail[..rem].copy_from_slice(&row_bytes[bi..]);
-        out_words[wi] = u64::from_le_bytes(tail);
+    for (word, bytes) in out_words.iter_mut().zip(row_bytes.chunks(8)) {
+        let mut padded = [0u8; 8];
+        padded[..bytes.len()].copy_from_slice(bytes);
+        *word = u64::from_le_bytes(padded);
     }
 }
 
 /// Pack sign bits (`v > 0.0`) of an f32 vector in `np.packbits` MSB-first layout into `u64` words.
 fn pack_f32_sign_bits_u64(vec: &[f32], bin_u64_stride: usize) -> Vec<u64> {
-    let byte_width = vec.len().div_ceil(8);
-    let mut tmp = vec![0u8; byte_width];
+    let mut words = vec![0u64; bin_u64_stride];
     for (i, &v) in vec.iter().enumerate() {
         if v > 0.0 {
-            tmp[i >> 3] |= 1u8 << (7 - (i & 7));
+            words[i / 64] |= 1u64 << ((i % 64) ^ 7);
         }
     }
-    let mut words = vec![0u64; bin_u64_stride];
-    pack_row_bytes_to_u64(&tmp, &mut words);
     words
 }
 
 // ---------------------------------------------------------------------------
 // Packed f32 & f16 dense scan functions
 // ---------------------------------------------------------------------------
+
+fn decode_f32(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect()
+}
+
+fn scan_packed<const BYTES: usize>(
+    py: Python<'_>,
+    query: &[u8],
+    rows: &[u8],
+    dims: usize,
+    row_mask: &[u8],
+    dot: fn(&[f32], &[u8]) -> f32,
+) -> PyResult<Vec<Option<f32>>> {
+    let q_bytes = dims
+        .checked_mul(4)
+        .ok_or_else(|| PyValueError::new_err(format!("dims*4 overflows usize (dims = {dims})")))?;
+    if query.len() != q_bytes {
+        let name = if BYTES == 4 { "query" } else { "query_f32" };
+        return Err(PyValueError::new_err(format!(
+            "{name} is {} bytes, expected dims*4 = {q_bytes}",
+            query.len()
+        )));
+    }
+    let width = dims * BYTES;
+    let n = row_mask.len();
+    let expected = n.checked_mul(width).ok_or_else(|| {
+        PyValueError::new_err(format!(
+            "n*dims*{BYTES} overflows usize (n = {n}, dims = {dims})"
+        ))
+    })?;
+    if rows.len() != expected {
+        let name = if BYTES == 4 { "rows" } else { "rows_f16" };
+        return Err(PyValueError::new_err(format!(
+            "{name} is {} bytes, expected n*dims*{BYTES} = {expected}",
+            rows.len()
+        )));
+    }
+    let q = decode_f32(query);
+    Ok(py.detach(|| {
+        let scan =
+            |i: usize| (row_mask[i] != 0).then(|| dot(&q, &rows[i * width..(i + 1) * width]));
+        if n >= 256 {
+            (0..n).into_par_iter().with_min_len(128).map(scan).collect()
+        } else {
+            (0..n).map(scan).collect()
+        }
+    }))
+}
 
 #[pyfunction]
 pub fn dense_scan_f32_packed(
@@ -323,59 +281,7 @@ pub fn dense_scan_f32_packed(
     dims: usize,
     row_mask: &[u8],
 ) -> PyResult<Vec<Option<f32>>> {
-    let row_bytes = dims
-        .checked_mul(4)
-        .ok_or_else(|| PyValueError::new_err(format!("dims*4 overflows usize (dims = {dims})")))?;
-    if query.len() != row_bytes {
-        return Err(PyValueError::new_err(format!(
-            "query is {} bytes, expected dims*4 = {row_bytes}",
-            query.len()
-        )));
-    }
-    let n = row_mask.len();
-    let expected_rows_len = n.checked_mul(row_bytes).ok_or_else(|| {
-        PyValueError::new_err(format!("n*dims*4 overflows usize (n = {n}, dims = {dims})"))
-    })?;
-    if rows.len() != expected_rows_len {
-        return Err(PyValueError::new_err(format!(
-            "rows is {} bytes, expected n*dims*4 = {expected_rows_len}",
-            rows.len()
-        )));
-    }
-    let query_vec: Vec<f32> = query
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().expect("4-byte chunk")))
-        .collect();
-    Ok(py.detach(|| {
-        if n >= 256 {
-            (0..n)
-                .into_par_iter()
-                .map(|i| {
-                    if row_mask[i] == 0 {
-                        None
-                    } else {
-                        Some(dot_f32_le_bytes(
-                            &query_vec,
-                            &rows[i * row_bytes..(i + 1) * row_bytes],
-                        ))
-                    }
-                })
-                .collect()
-        } else {
-            (0..n)
-                .map(|i| {
-                    if row_mask[i] == 0 {
-                        None
-                    } else {
-                        Some(dot_f32_le_bytes(
-                            &query_vec,
-                            &rows[i * row_bytes..(i + 1) * row_bytes],
-                        ))
-                    }
-                })
-                .collect()
-        }
-    }))
+    scan_packed::<4>(py, query, rows, dims, row_mask, dot_f32_le_bytes)
 }
 
 #[pyfunction]
@@ -386,67 +292,57 @@ pub fn dense_scan_f16_packed(
     dims: usize,
     row_mask: &[u8],
 ) -> PyResult<Vec<Option<f32>>> {
-    let q_bytes = dims
-        .checked_mul(4)
-        .ok_or_else(|| PyValueError::new_err(format!("dims*4 overflows usize (dims = {dims})")))?;
-    let row_bytes = dims
-        .checked_mul(2)
-        .ok_or_else(|| PyValueError::new_err(format!("dims*2 overflows usize (dims = {dims})")))?;
-    if query_f32.len() != q_bytes {
-        return Err(PyValueError::new_err(format!(
-            "query_f32 is {} bytes, expected dims*4 = {q_bytes}",
-            query_f32.len()
-        )));
-    }
-    let n = row_mask.len();
-    let expected_rows_len = n.checked_mul(row_bytes).ok_or_else(|| {
-        PyValueError::new_err(format!("n*dims*2 overflows usize (n = {n}, dims = {dims})"))
-    })?;
-    if rows_f16.len() != expected_rows_len {
-        return Err(PyValueError::new_err(format!(
-            "rows_f16 is {} bytes, expected n*dims*2 = {expected_rows_len}",
-            rows_f16.len()
-        )));
-    }
-    let query_vec: Vec<f32> = query_f32
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().expect("4-byte chunk")))
-        .collect();
-    Ok(py.detach(|| {
-        if n >= 256 {
-            (0..n)
-                .into_par_iter()
-                .map(|i| {
-                    if row_mask[i] == 0 {
-                        None
-                    } else {
-                        Some(dot_f16_le_bytes(
-                            &query_vec,
-                            &rows_f16[i * row_bytes..(i + 1) * row_bytes],
-                        ))
-                    }
-                })
-                .collect()
-        } else {
-            (0..n)
-                .map(|i| {
-                    if row_mask[i] == 0 {
-                        None
-                    } else {
-                        Some(dot_f16_le_bytes(
-                            &query_vec,
-                            &rows_f16[i * row_bytes..(i + 1) * row_bytes],
-                        ))
-                    }
-                })
-                .collect()
-        }
-    }))
+    scan_packed::<2>(py, query_f32, rows_f16, dims, row_mask, dot_f16_le_bytes)
 }
 
 // ---------------------------------------------------------------------------
 // NativeQuantizedIndex — zero-per-query-copy 3-stage binary -> int8 -> f32
 // ---------------------------------------------------------------------------
+
+// Keep costs compact and in row order. Rescore surviving rows in the same
+// order for locality, including every tie on the coarse cutoff.
+fn shortlist<T: Send + Copy + PartialOrd>(
+    rows: usize,
+    pool: &mut Option<Vec<usize>>,
+    parallel_at: usize,
+    score: impl Fn(usize) -> T + Sync,
+    cutoff: impl FnOnce(&mut [T]) -> T,
+) {
+    let count = pool.as_ref().map_or(rows, Vec::len);
+    let row = |i| pool.as_ref().map_or(i, |ids| ids[i]);
+    let visit = |i| score(row(i));
+    let costs: Vec<T> = if count >= parallel_at {
+        (0..count)
+            .into_par_iter()
+            .with_min_len(256)
+            .map(visit)
+            .collect()
+    } else {
+        (0..count).map(visit).collect()
+    };
+    let limit = cutoff(&mut costs.clone());
+    if costs.iter().all(|&x| x <= limit) {
+        return;
+    }
+    let keep: Vec<_> = costs
+        .into_iter()
+        .enumerate()
+        .filter(|&(_, cost)| cost <= limit)
+        .map(|(pos, _)| row(pos))
+        .collect();
+    if keep.len() < count {
+        *pool = Some(keep);
+    }
+}
+
+// Keep all ties for the public API's id ordering.
+fn keep_best(scores: &mut Vec<(usize, f32)>, k: usize) {
+    if scores.len() > k {
+        let (_, pivot, _) = scores.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
+        let cutoff = pivot.1;
+        scores.retain(|(_, s)| *s >= cutoff);
+    }
+}
 
 #[pyclass]
 pub struct NativeQuantizedIndex {
@@ -456,11 +352,15 @@ pub struct NativeQuantizedIndex {
     binary_u64: Vec<u64>,
     int8_rows: Vec<i8>,
     scales: Vec<f32>,
+    max_scale: f32,
     f32_rows: Vec<f32>,
 }
 
 #[pymethods]
 impl NativeQuantizedIndex {
+    #[classattr]
+    const ADAPTIVE_INT8: bool = true;
+
     #[staticmethod]
     pub fn from_packed_buffers(
         dims: usize,
@@ -488,33 +388,17 @@ impl NativeQuantizedIndex {
             .checked_mul(4)
             .ok_or_else(|| PyValueError::new_err("f32 size overflow"))?;
 
-        if binary_u8.len() != expected_bin {
-            return Err(PyValueError::new_err(format!(
-                "binary_u8 length {} != expected {}",
-                binary_u8.len(),
-                expected_bin
-            )));
-        }
-        if int8_u8.len() != expected_i8 {
-            return Err(PyValueError::new_err(format!(
-                "int8_u8 length {} != expected {}",
-                int8_u8.len(),
-                expected_i8
-            )));
-        }
-        if scales_f32.len() != expected_scales {
-            return Err(PyValueError::new_err(format!(
-                "scales_f32 length {} != expected {}",
-                scales_f32.len(),
-                expected_scales
-            )));
-        }
-        if f32_bytes.len() != expected_f32 {
-            return Err(PyValueError::new_err(format!(
-                "f32_bytes length {} != expected {}",
-                f32_bytes.len(),
-                expected_f32
-            )));
+        for (name, actual, expected) in [
+            ("binary_u8", binary_u8.len(), expected_bin),
+            ("int8_u8", int8_u8.len(), expected_i8),
+            ("scales_f32", scales_f32.len(), expected_scales),
+            ("f32_bytes", f32_bytes.len(), expected_f32),
+        ] {
+            if actual != expected {
+                return Err(PyValueError::new_err(format!(
+                    "{name} length {actual} != expected {expected}"
+                )));
+            }
         }
 
         let mut binary_u64 = vec![0u64; n_rows * bin_u64_stride];
@@ -525,14 +409,8 @@ impl NativeQuantizedIndex {
         }
 
         let int8_rows: Vec<i8> = int8_u8.iter().map(|&b| b as i8).collect();
-        let scales: Vec<f32> = scales_f32
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().expect("4-byte chunk")))
-            .collect();
-        let f32_rows: Vec<f32> = f32_bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().expect("4-byte chunk")))
-            .collect();
+        let scales = decode_f32(scales_f32);
+        let f32_rows = decode_f32(f32_bytes);
 
         Ok(Self {
             dims,
@@ -540,6 +418,7 @@ impl NativeQuantizedIndex {
             n_rows,
             binary_u64,
             int8_rows,
+            max_scale: scales.iter().copied().fold(0.0, f32::max),
             scales,
             f32_rows,
         })
@@ -560,7 +439,7 @@ impl NativeQuantizedIndex {
         k: usize,
         mode: &str,
         allowed_indices: Option<Vec<usize>>,
-        min_score: f32,
+        min_score: f64,
         binary_budget: usize,
         int8_budget: usize,
     ) -> PyResult<Vec<(usize, f32)>> {
@@ -575,204 +454,117 @@ impl NativeQuantizedIndex {
                 expected_q
             )));
         }
-        let q: Vec<f32> = query_f32
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().expect("4-byte chunk")))
-            .collect();
+        let q = decode_f32(query_f32);
         let dims = self.dims;
         let stride = self.bin_u64_stride;
         let n_rows = self.n_rows;
 
         Ok(py.detach(|| {
-            // Optional restricted candidate pool
-            let mut pool: Option<Vec<usize>> = allowed_indices.map(|mut idxs| {
-                idxs.retain(|&i| i < n_rows);
-                idxs
-            });
-            let mut active_n = pool.as_ref().map_or(n_rows, |p| p.len());
-            if active_n == 0 {
-                return Vec::new();
+            let mut pool = allowed_indices;
+            if let Some(ids) = &mut pool {
+                ids.retain(|i| *i < n_rows);
+                ids.sort_unstable();
+            }
+            let exact_score = |i: usize| dot_f32(&q, &self.f32_rows[i * dims..(i + 1) * dims]);
+            let active = |pool: &Option<Vec<usize>>| pool.as_ref().map_or(n_rows, Vec::len);
+            if mode == "binary_int8_rescore" && (1..active(&pool)).contains(&binary_budget) {
+                let query = pack_f32_sign_bits_u64(&q, stride);
+                shortlist(
+                    n_rows,
+                    &mut pool,
+                    2048,
+                    |i| {
+                        let row = &self.binary_u64[i * stride..(i + 1) * stride];
+                        hamming_u64(row, &query)
+                    },
+                    |costs| *costs.select_nth_unstable(binary_budget - 1).1,
+                );
+            }
+            if matches!(mode, "int8_rescore" | "binary_int8_rescore")
+                && (k..active(&pool)).contains(&int8_budget)
+                && dims <= i32::MAX as usize / (128 * 127)
+            {
+                let q_max = q.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
+                let scale = if q_max > 1e-8 {
+                    q_max / 127.0
+                } else {
+                    1.0 / 127.0
+                };
+                let query: Vec<i8> = q
+                    .iter()
+                    .map(|v| (v / scale).round_ties_even().clamp(-127.0, 127.0) as i8)
+                    .collect();
+                // A unit vector quantized at step s moves by at most
+                // sqrt(dims)*s/2 in L2. Bound both dot-product errors plus
+                // the cross term and allow for float32 arithmetic.
+                let half = (dims as f32).sqrt() * 0.5001;
+                let row_error = half * self.max_scale;
+                let query_error = q
+                    .iter()
+                    .zip(&query)
+                    .map(|(&a, &b)| {
+                        let diff = a - (b as f32) * scale;
+                        diff * diff
+                    })
+                    .sum::<f32>()
+                    .sqrt();
+                let error = row_error
+                    + query_error
+                    + row_error * query_error
+                    + 4.0 * dims as f32 * f32::EPSILON;
+                shortlist(
+                    n_rows,
+                    &mut pool,
+                    512,
+                    |i| {
+                        let row = &self.int8_rows[i * dims..(i + 1) * dims];
+                        -(dot_i8(row, &query) as f32) * (self.scales[i] * scale)
+                    },
+                    |costs| {
+                        let nominal = *costs
+                            .select_nth_unstable_by(int8_budget - 1, f32::total_cmp)
+                            .1;
+                        // Either endpoint can move by the rounding error.
+                        let kth = *costs[..int8_budget]
+                            .select_nth_unstable_by(k - 1, f32::total_cmp)
+                            .1;
+                        nominal.max(kth + 2.0 * error)
+                    },
+                );
             }
 
-            // Stage 1: 1-bit Binary Hamming prefilter (u64 POPCNT)
-            if mode == "binary_int8_rescore" {
-                let budget = binary_budget.min(active_n);
-                if budget < active_n && budget > 0 {
-                    let q_words = pack_f32_sign_bits_u64(&q, stride);
-                    let mut dists: Vec<(u32, usize)> = match &pool {
-                        None => {
-                            if active_n >= 2048 {
-                                (0..n_rows)
-                                    .into_par_iter()
-                                    .map(|i| {
-                                        let row = &self.binary_u64[i * stride..(i + 1) * stride];
-                                        (hamming_u64(row, &q_words), i)
-                                    })
-                                    .collect()
-                            } else {
-                                (0..n_rows)
-                                    .map(|i| {
-                                        let row = &self.binary_u64[i * stride..(i + 1) * stride];
-                                        (hamming_u64(row, &q_words), i)
-                                    })
-                                    .collect()
-                            }
-                        }
-                        Some(indices) => {
-                            if active_n >= 2048 {
-                                indices
-                                    .par_iter()
-                                    .map(|&i| {
-                                        let row = &self.binary_u64[i * stride..(i + 1) * stride];
-                                        (hamming_u64(row, &q_words), i)
-                                    })
-                                    .collect()
-                            } else {
-                                indices
-                                    .iter()
-                                    .map(|&i| {
-                                        let row = &self.binary_u64[i * stride..(i + 1) * stride];
-                                        (hamming_u64(row, &q_words), i)
-                                    })
-                                    .collect()
-                            }
-                        }
-                    };
-                    dists.select_nth_unstable_by(budget - 1, |a, b| {
-                        a.0.cmp(&b.0).then(a.1.cmp(&b.1))
-                    });
-                    dists.truncate(budget);
-                    pool = Some(dists.into_iter().map(|(_, idx)| idx).collect());
-                    active_n = budget;
-                }
-            }
-
-            // Stage 2: Symmetric int8 dot-product shortlist (NEON widening i32 MAC)
-            if mode == "int8_rescore" || mode == "binary_int8_rescore" {
-                let budget = int8_budget.min(active_n);
-                if budget < active_n && budget > 0 {
-                    let q_max = q.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
-                    let q_scale = if q_max > 1e-8 {
-                        q_max / 127.0
-                    } else {
-                        1.0 / 127.0
-                    };
-                    let inv_q_scale = 1.0 / q_scale;
-                    let q_i8: Vec<i8> = q
-                        .iter()
-                        .map(|&v| (v * inv_q_scale).round().clamp(-127.0, 127.0) as i8)
-                        .collect();
-
-                    let mut approx: Vec<(f32, usize)> = match &pool {
-                        None => {
-                            if active_n >= 512 {
-                                (0..n_rows)
-                                    .into_par_iter()
-                                    .map(|i| {
-                                        let row = &self.int8_rows[i * dims..(i + 1) * dims];
-                                        let dot = dot_i8(row, &q_i8) as f32;
-                                        (dot * (self.scales[i] * q_scale), i)
-                                    })
-                                    .collect()
-                            } else {
-                                (0..n_rows)
-                                    .map(|i| {
-                                        let row = &self.int8_rows[i * dims..(i + 1) * dims];
-                                        let dot = dot_i8(row, &q_i8) as f32;
-                                        (dot * (self.scales[i] * q_scale), i)
-                                    })
-                                    .collect()
-                            }
-                        }
-                        Some(indices) => {
-                            if active_n >= 512 {
-                                indices
-                                    .par_iter()
-                                    .map(|&i| {
-                                        let row = &self.int8_rows[i * dims..(i + 1) * dims];
-                                        let dot = dot_i8(row, &q_i8) as f32;
-                                        (dot * (self.scales[i] * q_scale), i)
-                                    })
-                                    .collect()
-                            } else {
-                                indices
-                                    .iter()
-                                    .map(|&i| {
-                                        let row = &self.int8_rows[i * dims..(i + 1) * dims];
-                                        let dot = dot_i8(row, &q_i8) as f32;
-                                        (dot * (self.scales[i] * q_scale), i)
-                                    })
-                                    .collect()
-                            }
-                        }
-                    };
-                    approx.select_nth_unstable_by(budget - 1, |a, b| {
-                        b.0.total_cmp(&a.0).then(a.1.cmp(&b.1))
-                    });
-                    approx.truncate(budget);
-                    pool = Some(approx.into_iter().map(|(_, idx)| idx).collect());
-                    active_n = budget;
-                }
-            }
-
-            // Stage 3: Exact f32 cosine rescoring over shortlist (NEON f32 FMA)
-            let mut scored: Vec<(usize, f32)> = match &pool {
-                None => {
-                    if active_n >= 512 {
-                        (0..n_rows)
-                            .into_par_iter()
-                            .filter_map(|i| {
-                                let row = &self.f32_rows[i * dims..(i + 1) * dims];
-                                let s = dot_f32(&q, row);
-                                (s > min_score).then_some((i, s))
-                            })
-                            .collect()
-                    } else {
-                        (0..n_rows)
-                            .filter_map(|i| {
-                                let row = &self.f32_rows[i * dims..(i + 1) * dims];
-                                let s = dot_f32(&q, row);
-                                (s > min_score).then_some((i, s))
-                            })
-                            .collect()
-                    }
-                }
-                Some(indices) => {
-                    if active_n >= 512 {
-                        indices
-                            .par_iter()
-                            .filter_map(|&i| {
-                                let row = &self.f32_rows[i * dims..(i + 1) * dims];
-                                let s = dot_f32(&q, row);
-                                (s > min_score).then_some((i, s))
-                            })
-                            .collect()
-                    } else {
-                        indices
-                            .iter()
-                            .filter_map(|&i| {
-                                let row = &self.f32_rows[i * dims..(i + 1) * dims];
-                                let s = dot_f32(&q, row);
-                                (s > min_score).then_some((i, s))
-                            })
-                            .collect()
-                    }
-                }
+            // Partial top-k is associative provided every cutoff tie survives.
+            // Trim inside each worker to keep the final selection small.
+            let exact = |pos| {
+                let i = pool.as_ref().map_or(pos, |ids| ids[pos]);
+                let score = exact_score(i);
+                (f64::from(score) > min_score).then_some((i, score))
             };
-
-            if scored.len() > k {
-                scored
-                    .select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-                let cutoff = scored[k - 1].1;
-                // Keep any exact-score ties at the boundary so Python can break ties by ID.
-                let mut kept: Vec<(usize, f32)> =
-                    scored.into_iter().filter(|&(_, s)| s >= cutoff).collect();
-                kept.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-                kept
+            let count = active(&pool);
+            let mut scored = if count >= 512 {
+                (0..count)
+                    .into_par_iter()
+                    .with_min_len(384)
+                    .fold(Vec::new, |mut rows, i| {
+                        if let Some(hit) = exact(i) {
+                            rows.push(hit)
+                        }
+                        rows
+                    })
+                    .map(|mut rows| {
+                        keep_best(&mut rows, k);
+                        rows
+                    })
+                    .reduce(Vec::new, |mut acc, mut chunk| {
+                        acc.append(&mut chunk);
+                        acc
+                    })
             } else {
-                scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-                scored
-            }
+                (0..count).filter_map(exact).collect()
+            };
+            keep_best(&mut scored, k);
+            scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            scored
         }))
     }
 }
@@ -813,5 +605,9 @@ mod tests {
             .map(|(&x, &y)| (x as i32) * (y as i32))
             .sum();
         assert_eq!(dot_i8(&a, &b), expected);
+        for n in [0, 1, 15, 16, 17, 64, 257] {
+            let edge = vec![i8::MIN; n];
+            assert_eq!(dot_i8(&edge, &edge), 16384 * n as i32);
+        }
     }
 }

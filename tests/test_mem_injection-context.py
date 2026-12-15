@@ -10,6 +10,16 @@ def _identity(session="session"):
     return SessionIdentity("t", "u", "agent", 1, agent_id="codex", session_id=session)
 
 
+def test_questions_keep_abbreviations_together_without_swallowing_facts():
+    assert is_conversational_request("Dr. Chen, can you help? What did Prof. Ali say?")
+    assert not is_conversational_request("Can you check? Dr. Chen owns Atlas.")
+    assert not is_conversational_request("My doctor is Dr.\nWhat time is it?")
+    assert not is_conversational_request("Atlas is offline. " + "Can you check? " * 200)
+    assert _content_free("OK! " * 6)
+    assert not _content_free("OK! " * 7)
+    assert not _content_free("OK! " * 5 + "東京")
+
+
 def test_content_free_prompts_inject_nothing_and_echoes_are_dropped():
     assert is_conversational_request("ok sounds good")
     assert not _content_free("PR?") and not _content_free("Biscuit") and not _content_free("merci")

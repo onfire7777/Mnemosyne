@@ -187,6 +187,11 @@ def test_learning_provenance_checks_one_batch_and_honors_independent_access(engi
     assert not runtime._sources_live(tenant, cids, "u")
     assert reads == [set(cids[1:]), set(cids)]
     reads.clear()
+    requests = [{"user_id": "u", "source_cids": [cid]} for cid in cids]
+    other = {"user_id": "another", "source_cids": [cids[1]]}
+    assert list(runtime._live_episodes(tenant, [other, *requests])) == requests[1:]
+    assert reads == [set(cids)]
+    reads.clear()
     events = [{"source": "tool", "name": "shell", "output": f"build outcome {i}"} for i in range(10)]
     key = runtime.observe_turn(tenant, "u", "s", "Run all checks", "Finished", tool_events=events)["episode_id"]
     episode = runtime.episode(tenant, key)

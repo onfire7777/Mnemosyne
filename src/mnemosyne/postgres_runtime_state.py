@@ -172,8 +172,7 @@ class PostgresRuntimeState(_PostgresConnections):
                     or getattr(learning.engine, "dsn", None)):
                 raise ValueError("native learning and evidence must be saved through their owning engine")
             from mnemosyne.postgres_engine import PostgresEngine
-            learning.engine = PostgresEngine(self.dsn, require_safe_role=self.require_safe_role)
-            learning._baselines = {}
+            learning._bind_engine(PostgresEngine(self.dsn, require_safe_role=self.require_safe_role))
 
     def load_learning(self, learning: LearningSystem) -> LearningSystem:
         self._bind_learning(learning)

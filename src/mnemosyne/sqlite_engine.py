@@ -24,6 +24,7 @@ import queue
 import re
 import secrets
 import sqlite3
+import sys
 import threading
 import time
 from collections import Counter, OrderedDict, defaultdict
@@ -77,6 +78,7 @@ from mnemosyne.engine import (
     trimmed_calibration,
 )
 from mnemosyne._engine_common import (
+    DenseSegment,
     audit_record,
     EvidenceReview,
     clone_record,
@@ -109,6 +111,8 @@ from mnemosyne._engine_custody import (
     projection_selection,
     ErasureLog,
     prepare_evidence_erasure,
+    sqlite_evidence_rows,
+    sqlite_ids,
     erase_observations_sql,
     erase_pages_sql,
     erased_metadata,
@@ -218,7 +222,7 @@ from mnemosyne.retrieval import (
     LocalSimilarityReranker,
     RetrievalAdapters,
     embed_query,
-    is_raptor_summary_item,
+    is_retired_summary_metadata,
 )
 from mnemosyne.sqlite_schema import (
     EMBEDDING_ALIGNED_SQL, EMBEDDING_DIMS_SQL,
@@ -473,7 +477,7 @@ def _relation_insert_values(rel: Relation, original: sqlite3.Row | None = None) 
 
 _PACKED_EMBEDDING_PRESENT: Any = (0.0,)
 _PENDING_EMBEDDING: Any = object()  # sentinel: queued for one batched on-read embed
-_SCHEMA_FAST_STAMP = 2026121410
+_SCHEMA_FAST_STAMP = 2026121411
 _FTS5_BYPASS_THRESHOLD = 2500
 _INTEGRITY_CHECK_MAX_BYTES = 16 * 1024 * 1024
 _GRAPH_EVIDENCE_COLUMNS = (
@@ -1329,17 +1333,12 @@ class SqliteEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin):
         conn: sqlite3.Connection, tenant_id: str, cids: Iterable[str], fields: tuple[str, ...],
     ) -> dict[str, dict[str, Any]]:
         sources = {}
-        for chunk in batched(dict.fromkeys(cids), 500):
-            for row in conn.execute(
-                f"SELECT cid, {', '.join(fields)} FROM evidence "
-                f"WHERE tenant_id = ? AND branch = 'main' AND cid IN ({','.join('?' * len(chunk))})",
-                (tenant_id, *chunk),
-            ):
-                source = dict(row)
-                source["capability_tags"] = json.loads(source["capability_tags"])
-                if "access_policy" in source:
-                    source["access_policy"] = json.loads(source["access_policy"])
-                sources[row["cid"]] = source
+        for row in sqlite_evidence_rows(conn, tenant_id, "main", dict.fromkeys(cids), "cid, " + ", ".join(fields)):
+            source = dict(row)
+            source["capability_tags"] = json.loads(source["capability_tags"])
+            if "access_policy" in source:
+                source["access_policy"] = json.loads(source["access_policy"])
+            sources[row["cid"]] = source
         return sources
 
     def _working_sources(
@@ -2309,11 +2308,11 @@ class SqliteEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin):
 
     _get_evidence_orig = get_evidence
 
-    def _citation_rows(self, tenant: str, branch: str, ids, *, dialogue=False):
-        return self._evidence_column(tenant, ids, branch, "custody", dialogue=dialogue)
+    def _citation_rows(self, tenant: str, branch: str, ids, *, dialogue=False, host_turns=False):
+        return self._evidence_column(tenant, ids, branch, "custody", dialogue=dialogue, host_turns=host_turns)
 
     def _evidence_column(
-        self, tenant_id: str, cids: Iterable[str], branch: str, field: str, *, dialogue=False
+        self, tenant_id: str, cids: Iterable[str], branch: str, field: str, *, dialogue=False, host_turns=False
     ) -> dict[str, Any]:
         """Read one small column without decoding content or embeddings."""
         wanted = list(dict.fromkeys(cid for cid in cids if cid))
@@ -2324,47 +2323,47 @@ class SqliteEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin):
             "turn": "user_id, actor, content_pointer, source_type, modality",
             "custody": ("user_id, source_type, metadata, document_segment_id, "
                         "trust_tier, sensitivity, capability_tags, access_policy"),
-            "metadata": "metadata", "created_at": "created_at",
+            "metadata": "metadata", "created_at": "created_at", "experiment": "1",
         }[field]
         if dialogue:
             projection += ", actor, session_id, created_at, CASE WHEN actor IN ('user','assistant') THEN content END AS content"
-        sql = f"SELECT cid, {projection} FROM evidence WHERE tenant_id = ? AND branch = ?"
-        if field != "capture":
-            sql += " AND erased = 0"
+        clause = "" if field == "capture" else "AND erased = 0"
+        if host_turns:
+            projection += ", actor, content"
+            clause = "AND actor = 'user' AND source_type = 'learning_turn' " + clause
         if field in {"created_at", "custody"}:
-            sql += " AND retired_at IS NULL"
+            clause += " AND retired_at IS NULL"
+        if field == "experiment":
+            clause += (r" AND retired_at IS NULL AND actor <> 'assistant' "
+                       r"AND (instr(content, 'python_expression') OR instr(content, '\u00'))")
         found: dict[str, Any] = {}
         # Only the internal citation reader can share repeated small ACLs and
         # empty metadata. Never retain text across requests or in a global cache.
         decoded = {}
         with self._source_operation(tenant_id, branch, writable=False):
             conn = self._connect(tenant_id)
-            # Stay below SQLITE_MAX_VARIABLE_NUMBER even on older SQLite builds.
-            for start in range(0, len(wanted), 500):
-                chunk = wanted[start : start + 500]
-                placeholders = ",".join("?" * len(chunk))
-                for row in conn.execute(
-                    f"{sql} AND cid IN ({placeholders})", (tenant_id, branch, *chunk)
-                ):
-                    if field == "custody":
-                        data = dict(row, tenant_id=tenant_id, branch=branch)
-                        if dialogue:
-                            data["created_at"] = parse_dt(data["created_at"])
-                        for name in ("metadata", "capability_tags", "access_policy"):
-                            raw = data[name]
-                            if len(raw) <= 256 and raw in decoded:
-                                data[name] = decoded[raw]
-                            else:
-                                data[name] = json.loads(raw)
-                                if len(decoded) < 16 and len(raw) <= 256:
-                                    decoded[raw] = data[name]
-                        found[row[0]] = data
-                    elif field in {"turn", "capture"}:
-                        found[row[0]] = row[1:]
-                    elif field == "metadata":
-                        found[row[0]] = json.loads(row[1])
-                    elif (stamp := parse_dt(row[1])) is not None:
-                        found[row[0]] = stamp
+            for row in sqlite_evidence_rows(conn, tenant_id, branch, wanted, "cid, " + projection, clause):
+                if field == "custody":
+                    data = dict(row, tenant_id=tenant_id, branch=branch)
+                    if dialogue:
+                        data["created_at"] = parse_dt(data["created_at"])
+                    for name in ("metadata", "capability_tags", "access_policy"):
+                        raw = data[name]
+                        if len(raw) <= 256 and raw in decoded:
+                            data[name] = decoded[raw]
+                        else:
+                            data[name] = json.loads(raw)
+                            if len(decoded) < 16 and len(raw) <= 256:
+                                decoded[raw] = data[name]
+                    found[row[0]] = data
+                elif field in {"turn", "capture"}:
+                    found[row[0]] = row[1:]
+                elif field == "experiment":
+                    found[row[0]] = True
+                elif field == "metadata":
+                    found[row[0]] = json.loads(row[1])
+                elif (stamp := parse_dt(row[1])) is not None:
+                    found[row[0]] = stamp
         return found
 
     def _citing(self, tenant_id, cids, branch, *, listing):
@@ -2388,8 +2387,11 @@ class SqliteEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin):
         (``_fetch_evidence`` is store-core: no erased/policy masking); a legal
         hard-delete removes the row and returns False.
         """
-        ev = self._fetch_evidence(tenant_id, cid, branch)
-        return bool(ev and ev.erased)
+        with self._lock:
+            row = self._connect(tenant_id).execute(
+                "SELECT erased FROM evidence WHERE tenant_id=? AND branch=? AND cid=?", (tenant_id, branch, cid),
+            ).fetchone()
+            return bool(row and row[0])
 
     def has_live_pointer_reference(self, content_pointer: str) -> bool:
         """See ``MemoryEngine.has_live_pointer_reference``: scans every tenant file."""
@@ -2515,28 +2517,28 @@ class SqliteEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin):
 
     def _segment_vector_map(
         self, tenant_id: str, branch: str
-    ) -> dict[tuple[str, str, str], list[tuple[int, int, int, list[float]]]]:
-        """The branch's segment vectors, re-read only when the table changed (count, max seq)."""
-        conn = self._connect(tenant_id)
+    ) -> dict[tuple[str, str, str], list[DenseSegment]]:
+        """Cache packed spans only at committed, tracked revisions."""
         with self._lock:
-            memo = self._segment_vector_memo
-            fingerprint = tuple(conn.execute(
-                "SELECT count(*), max(seq) FROM evidence_segment_vectors WHERE tenant_id = ? AND branch = ?",
-                (tenant_id, branch),
-            ).fetchone())
-            cached = memo.get((tenant_id, branch))
-            if cached is not None and cached[0] == fingerprint:
-                return cached[1]
-            segments: dict[tuple[str, str, str], list[tuple[int, int, int, list[float]]]] = {}
+            conn = self._connect(tenant_id)
+            key = tenant_id, branch
+            fingerprint = None
+            if not conn.in_transaction and (schema := conn.tracking_schema()) is not None:
+                fingerprint = id(conn), schema, self._derived_revision(conn, "segment_revision")
+                cached = self._segment_vector_memo.get(key)
+                if cached is not None and cached[0] == fingerprint:
+                    return cached[1]
+            segments: dict[tuple[str, str, str], list[DenseSegment]] = {}
             for row in conn.execute(
                 "SELECT cid, segment_index, char_start, char_end, embedding FROM evidence_segment_vectors "
                 "WHERE tenant_id = ? AND branch = ? ORDER BY cid, segment_index",
                 (tenant_id, branch),
             ):
-                segments.setdefault((tenant_id, branch, row[0]), []).append(
-                    (row[1], row[2], row[3], unpack_embedding(row[4]) or [])
-                )
-            memo[(tenant_id, branch)] = (fingerprint, segments)
+                vector = (memoryview(embedding_blob_to_f64_bytes(row[4])).cast("d")
+                          if sys.byteorder == "little" else unpack_embedding(row[4]))
+                segments.setdefault((tenant_id, branch, row[0]), []).append((row[1], row[2], row[3], vector))
+            if fingerprint is not None:
+                self._segment_vector_memo[key] = (fingerprint, segments)
             return segments
 
     @staticmethod
@@ -2545,12 +2547,9 @@ class SqliteEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin):
         row: Any = None, partition: str = "public",
     ) -> str:
         def fetch(ids):
-            marks = ",".join("?" for _ in ids)
-            rows = conn.execute(
-                f"SELECT cid, sensitivity, access_policy, metadata, source_type FROM evidence "
-                f"WHERE tenant_id = ? AND branch = ? AND erased = 0 AND retired_at IS NULL AND cid IN ({marks})",
-                (tenant_id, branch, *ids),
-            )
+            rows = sqlite_evidence_rows(conn, tenant_id, branch, ids,
+                                        "cid, sensitivity, access_policy, metadata, source_type",
+                                        "AND erased = 0 AND retired_at IS NULL")
             return {r["cid"]: {**r, "access_policy": json.loads(r["access_policy"]),
                                "metadata": json.loads(r["metadata"])} for r in rows}
 
@@ -2692,58 +2691,71 @@ class SqliteEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin):
             for spec in projection_scans():
                 yield from scan(*spec)
 
-    def list_raptor_summaries(
-        self, tenant_id: str, branch: str = "main"
-    ) -> list[Evidence]:
-        """Return RAPTOR rows without materializing the tenant export."""
-
-        conn = self._connect(tenant_id)
+    def _source_evidence(self, tenant_id, branch, source_type, identity=None):
+        query = "SELECT * FROM evidence WHERE tenant_id=? AND branch=? AND erased=0 AND source_type=?"
+        args = (tenant_id, branch, source_type)
+        if identity is not None:
+            query += " AND source_identity=?"
+            args += (identity,)
         with self._lock:
-            rows = [
-                _evidence_from_row(row)
-                for row in conn.execute(
-                    """
-                    SELECT * FROM evidence
-                    WHERE tenant_id = ? AND branch = ? AND erased = 0
-                      AND source_type = 'consolidation-summary'
-                    ORDER BY cid
-                    """,
-                    (tenant_id, branch),
-                )
-            ]
-        return [row for row in rows if is_raptor_summary_item(row)]
+            return [_evidence_from_row(row) for row in self._connect(tenant_id).execute(query + " ORDER BY rowid", args)]
+
+    def _branch_assertions(self, tenant_id, branch, cids=None):
+        clause, args = "tenant_id=? AND branch=?", (tenant_id, branch)
+        if cids is not None:
+            clause, args = f"rowid IN ({_CITING_ROWIDS})", (*args, sqlite_ids(cids))
+        with self._lock:
+            rows = self._connect(tenant_id).execute(
+                f"SELECT {_ASSERTION_COLUMNS} FROM assertions WHERE {clause} ORDER BY rowid", args,
+            )
+            return [_assertion_from_row(row).to_dict() for row in rows]
+
+    def _mutation_scope(self, tenant_id, branch):
+        with self._lock:
+            conn = self._connect(tenant_id)
+            facts = {r[0] for r in conn.execute(
+                "SELECT id FROM assertions WHERE tenant_id=? AND branch=? AND status='active'", (tenant_id, branch),
+            ) if r[0]}
+            rows = conn.execute(
+                "SELECT cid, CASE WHEN json_type(metadata, '$.summary')='object' "
+                "THEN json_extract(metadata, '$.summary') END FROM evidence "
+                "WHERE tenant_id=? AND branch=? AND erased=0 AND retired_at IS NULL", (tenant_id, branch),
+            )
+            live = {cid for cid, summary in rows
+                    if cid and not (summary and is_retired_summary_metadata({"summary": json.loads(summary)}))}
+        return facts, live
+
+    def superseded_fact_ids_on_branch(self, tenant_id, branch, fact_ids):
+        with self._lock:
+            return {r[0] for r in self._connect(tenant_id).execute(
+                "SELECT id FROM assertions WHERE tenant_id=? AND branch=? AND status='superseded' "
+                "AND id IN (SELECT value FROM json_each(?))", (tenant_id, branch, sqlite_ids(fact_ids)),
+            )}
 
     def export_tenant(self, tenant_id: str, ids: set[str] | None = None) -> dict[str, Any]:
         conn = self._connect(tenant_id)
         if ids is not None:
             # Keyed read for get/supersede: the named rows plus the evidence they cite.
-            by_id = f"WHERE tenant_id = ? AND id IN ({','.join('?' * len(ids))}) ORDER BY rowid"
+            args = (tenant_id, sqlite_ids(ids))
+
+            def keyed(table, columns="*"):
+                return conn.execute(f"SELECT {columns} FROM {table} WHERE tenant_id = ? "
+                                    "AND id IN (SELECT value FROM json_each(?)) ORDER BY rowid", args)
+
             with self._lock:
                 rows = {
-                    "assertions": [
-                        _assertion_from_row(row).to_dict()
-                        for row in conn.execute(f"SELECT * FROM assertions {by_id}", (tenant_id, *ids))
-                    ],
-                    "relations": [
-                        _relation_from_row(row).to_dict()
-                        for row in conn.execute(f"SELECT * FROM relations {by_id}", (tenant_id, *ids))
-                    ],
-                    "preferences": [
-                        json.loads(row["record"])
-                        for row in conn.execute(f"SELECT record FROM preferences {by_id}", (tenant_id, *ids))
-                    ],
+                    "assertions": [_assertion_from_row(r).to_dict() for r in keyed("assertions")],
+                    "relations": [_relation_from_row(r).to_dict() for r in keyed("relations")],
+                    "preferences": [json.loads(r[0]) for r in keyed("preferences", "record")],
                 }
-                wanted = set(ids).union(
-                    *(row.get("source_evidence_cids") or [] for group in rows.values() for row in group)
-                )
-                evidence = [
-                    _evidence_from_row(row).to_dict()
-                    for row in conn.execute(
-                        "SELECT * FROM evidence WHERE tenant_id = ? AND erased = 0 "
-                        f"AND cid IN ({','.join('?' * len(wanted))}) ORDER BY rowid",
-                        (tenant_id, *wanted),
-                    )
-                ]
+                wanted = set(ids)
+                for group in rows.values():
+                    for row in group:
+                        wanted.update(row.get("source_evidence_cids") or ())
+                evidence = [_evidence_from_row(r).to_dict() for r in conn.execute(
+                    "SELECT * FROM evidence WHERE tenant_id = ? AND erased = 0 "
+                    "AND cid IN (SELECT value FROM json_each(?)) ORDER BY rowid", (tenant_id, sqlite_ids(wanted)),
+                )]
             return {"tenant_id": tenant_id, "evidence": evidence, **rows}
         with self._lock:
             evidence = [
@@ -3020,14 +3032,14 @@ class SqliteEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin):
         )
 
     @staticmethod
-    def _page_revision(conn):
-        return tuple(conn.execute("SELECT value FROM meta WHERE key='page_revision'").fetchone() or ())
+    def _derived_revision(conn, key):
+        return tuple(conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone() or ())
 
     def _knowledge_watermark(self, tenant_id):
         with self._lock:
             conn = self._connect(tenant_id)
             if not conn.in_transaction and (schema := conn.tracking_schema()) is not None:
-                return id(conn), schema, self._page_revision(conn)
+                return id(conn), schema, self._derived_revision(conn, "page_revision")
 
     def _scan_oracle(
         self, filt: dict[str, Any], *, with_blobs: bool = False
@@ -3077,7 +3089,7 @@ class SqliteEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin):
                 )
                 entry = memo.get(scope_key)
                 if (entry is not None and include_synthesized and entry["fp"] != fp
-                        and entry["page_revision"] != self._page_revision(conn)):
+                        and entry["page_revision"] != self._derived_revision(conn, "page_revision")):
                     entry = None
                 if entry is not None:
                     if entry["fp"] == fp:
@@ -3724,7 +3736,7 @@ class SqliteEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin):
             with self._lock:
                 meta["source_rev"] = self._source_revision_unlocked(conn, tenant_id)
                 if include_synthesized:
-                    meta["page_revision"] = self._page_revision(conn)
+                    meta["page_revision"] = self._derived_revision(conn, "page_revision")
                 a_rows = conn.execute(
                     "SELECT rowid, * FROM assertions WHERE tenant_id = ? AND branch = ? "
                     "AND status IN ('active', 'contested') "
@@ -3846,13 +3858,10 @@ class SqliteEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin):
                         batch = list(pending)[:500]
                         pending.difference_update(batch)
                         seen_cids.update(batch)
-                        placeholders = ",".join("?" for _ in batch)
-                        op_rows = conn.execute(
-                            f"SELECT rowid, {_GRAPH_EVIDENCE_COLUMNS} FROM evidence "
-                            "WHERE tenant_id = ? AND branch = ? AND erased = 0 "
-                            f"AND trust_tier <= ? AND sensitivity <= ? AND cid IN ({placeholders})",
-                            (tenant_id, branch, max_trust, max_sensitivity, *batch),
-                        ).fetchall()
+                        op_rows = sqlite_evidence_rows(
+                            conn, tenant_id, branch, batch, "evidence.rowid, " + _GRAPH_EVIDENCE_COLUMNS,
+                            "AND erased = 0 AND trust_tier <= ? AND sensitivity <= ?", max_trust, max_sensitivity,
+                        )
                         for row in op_rows:
                             ev = _evidence_from_row_packed(row)
                             key = oracle._evidence_key(ev.tenant_id, ev.branch, ev.cid or "")
@@ -4117,14 +4126,8 @@ class SqliteEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin):
             pending.difference_update(keys)
             seen.update(keys)
             ev_cids_loaded.update(batch)
-            placeholders = ",".join("?" for _ in batch)
             with self._lock:
-                rows = conn.execute(
-                    f"SELECT {_GRAPH_EVIDENCE_COLUMNS} FROM evidence "
-                    "WHERE tenant_id = ? AND branch = ? "
-                    f"AND cid IN ({placeholders})",
-                    (target, source_branch, *batch),
-                ).fetchall()
+                rows = sqlite_evidence_rows(conn, target, source_branch, batch, _GRAPH_EVIDENCE_COLUMNS).fetchall()
             for row in rows:
                 ev = _evidence_from_row(row)
                 oracle.evidence[oracle._evidence_key(ev.tenant_id, ev.branch, ev.cid or "")] = ev
@@ -5987,10 +5990,7 @@ class SqliteEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin):
                         direct = direct.union(*(sources.get(i, ()) for i in assertion_ids))
                     cids.update(direct)
                 for batch in batched(cids, 500):
-                    rows = conn.execute(
-                        "SELECT cid, metadata FROM evidence WHERE tenant_id = ? AND branch = ? AND erased = 0 "
-                        f"AND cid IN ({','.join('?' * len(batch))})", (tenant, branch, *batch),
-                    ).fetchall()
+                    rows = sqlite_evidence_rows(conn, tenant, branch, batch, "cid, metadata", "AND erased = 0")
                     updates = []
                     for cid, raw in rows:
                         metadata = json.loads(raw)
@@ -6191,18 +6191,9 @@ class SqliteEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin):
                 # tombstone journal salted-hash — the UPDATE nulls content).
                 originals: dict[str, tuple[str, str]] = {}
                 original_metadata: dict[str, str] = {}
-                if affected_order:
-                    placeholders = ",".join("?" for _ in affected_order)
-                    for row in conn.execute(
-                        f"SELECT cid, content, user_id, metadata FROM evidence "
-                        f"WHERE tenant_id = ? AND branch = ? AND cid IN ({placeholders})",
-                        (tenant_id, branch, *affected_order),
-                    ).fetchall():
-                        originals[row["cid"]] = (
-                            row["content"] or "",
-                            row["user_id"] or "",
-                        )
-                        original_metadata[row["cid"]] = row["metadata"] or "{}"
+                for row in sqlite_evidence_rows(conn, tenant_id, branch, affected_order, "cid, content, user_id, metadata"):
+                    originals[row["cid"]] = (row["content"] or "", row["user_id"] or "")
+                    original_metadata[row["cid"]] = row["metadata"] or "{}"
                 if mode is ErasureMode.HARD_DELETE_LEGAL:
                     for affected_cid in affected_order:
                         conn.execute(
@@ -6249,11 +6240,8 @@ class SqliteEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin):
                         dependent_relations.add((row["subject"], row["predicate"], row["object"], frozenset(sources)))
                     surviving = [item for item in sources if item not in affected_cids]
                     if surviving and not conjunctive:
-                        live = dict(conn.execute(
-                            "SELECT cid, content FROM evidence WHERE tenant_id = ? AND branch = ? "
-                            "AND erased = 0 AND cid IN (SELECT value FROM json_each(?))",
-                            (tenant_id, branch, json_text(surviving)),
-                        ).fetchall())
+                        live = dict(sqlite_evidence_rows(conn, tenant_id, branch, surviving,
+                                                         "cid, content", "AND erased = 0"))
                         conn.execute(
                             "UPDATE assertions SET source_evidence_cids = ?, calibration = ? "
                             "WHERE tenant_id = ? AND branch = ? AND id = ?",

@@ -5,6 +5,7 @@ import pytest
 
 from mnemosyne.gate import RegressionCase
 from mnemosyne.hosts.codex_learning import advance
+from tests.records import sql_reads, trace_sql
 
 
 def host():
@@ -684,18 +685,22 @@ def test_enqueue_host_consolidation_filters_batches_watermarks_and_sleep(tmp_pat
                 )
             )
             ckpt = root / "consolidation-watermark.json"
-            res1 = enqueue_host_consolidation(
-                engine,
-                queue,
-                tenant_id="t-host",
-                user_id="jake",
-                checkpoint_path=ckpt,
-                runtime=rt,
-                max_batch_size=3,
-                max_batches_per_tick=1,
-                sleep_turn_threshold=6,
-                now=t0,
-            )
+            with trace_sql(engine, "t-host") as statements:
+                res1 = enqueue_host_consolidation(
+                    engine,
+                    queue,
+                    tenant_id="t-host",
+                    user_id="jake",
+                    checkpoint_path=ckpt,
+                    runtime=rt,
+                    max_batch_size=3,
+                    max_batches_per_tick=1,
+                    sleep_turn_threshold=6,
+                    now=t0,
+                )
+            if backend == "sqlite":
+                # A bounded read even when the episode includes tool results.
+                assert 1 <= len(sql_reads(statements, "evidence")) < 6
             assert res1["enqueued_cids"] == 3
             assert res1["evidence_jobs"] == 1
             assert res1["sleep_enqueued"] is False

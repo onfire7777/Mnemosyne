@@ -8,7 +8,11 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
+from itertools import batched, islice
 import json
+import re
+
+from mnemosyne.retrieval import _native_evidence_reader
 
 from .receipts import digest
 
@@ -70,27 +74,40 @@ def _claim(row):
     return {key: deepcopy(row.get(key)) for key in ("subject", "predicate", "object", "scope")}
 
 
+def _live_references(runtime, tenant, episodes, *, fixtures=False):
+    """Check each source under its referencing user before deduplication."""
+    seen = set()
+    refs = ((row, cid) for row in episodes for cid in row.get("source_cids", ()) if cid not in seen)
+    for batch in batched(refs, 256):
+        if fixtures and _native_evidence_reader(runtime.engine):
+            # A JSON string spelling python_expression must contain the literal
+            # or an escaped ASCII code point. This is only a cheap rejection test.
+            possible = runtime.engine._evidence_column(tenant, [cid for _, cid in batch], "main", "experiment")
+            batch = [(row, cid) for row, cid in batch if cid in possible]
+        for row, cid in batch:
+            if cid not in seen and runtime._sources_live(tenant, [cid], row.get("user_id")):
+                seen.add(cid)
+                yield row, cid
+
+
 def factual_proposals(runtime, tenant, episodes, *, limit=8):
     """Queue concrete source repairs, including evidence missed by old extractors."""
     from mnemosyne.memory_formation import preview_direct_user_memory
-    rows, seen = [], set()
-    for episode in sorted(episodes, key=lambda row: (row["created_at"], row["id"]), reverse=True):
-        for cid in episode.get("source_cids", []):
-            if cid in seen or not runtime._sources_live(tenant, [cid], episode.get("user_id")):
-                continue
-            seen.add(cid)
-            preview = preview_direct_user_memory(runtime.engine, tenant, cid, **_projection_options(runtime))
-            for assertion in preview.get("assertions", []):
-                claim = _claim(assertion)
-                row = {"id": "review:" + digest([tenant, episode["user_id"], cid, claim]),
-                       "content": assertion.get("calibration", {}).get("source_quote", ""),
-                       "source_cids": [cid], "source_episode_ids": [episode["id"]],
-                       "task_class": episode["task_class"], "user_id": episode["user_id"],
-                       "conditions": [], "instruction_authority": "none",
-                       "capability_tags": ["data-only", "no-write-authority"]}
-                rows.append(typed_hypothesis(runtime, tenant, row, kind="factual", claim=claim))
-                if len(rows) >= limit:
-                    return rows
+    rows = []
+    ordered = sorted(episodes, key=lambda row: (row["created_at"], row["id"]), reverse=True)
+    for episode, cid in _live_references(runtime, tenant, ordered):
+        preview = preview_direct_user_memory(runtime.engine, tenant, cid, **_projection_options(runtime))
+        for assertion in preview.get("assertions", []):
+            claim = _claim(assertion)
+            row = {"id": "review:" + digest([tenant, episode["user_id"], cid, claim]),
+                   "content": assertion.get("calibration", {}).get("source_quote", ""),
+                   "source_cids": [cid], "source_episode_ids": [episode["id"]],
+                   "task_class": episode["task_class"], "user_id": episode["user_id"],
+                   "conditions": [], "instruction_authority": "none",
+                   "capability_tags": ["data-only", "no-write-authority"]}
+            rows.append(typed_hypothesis(runtime, tenant, row, kind="factual", claim=claim))
+            if len(rows) >= limit:
+                return rows
     return rows
 
 
@@ -104,37 +121,32 @@ def experiment_proposals(runtime, tenant, episodes, *, limit=4):
     proposals = propose_observed_experiments(runtime, tenant, episodes, limit=limit)
     if len(proposals) >= limit:
         return proposals
-    seen = set()
     decoder = json.JSONDecoder()
-    for episode in episodes:
-        for cid in episode.get("source_cids", []):
-            if cid in seen or not runtime._sources_live(tenant, [cid], episode.get("user_id")):
+    for episode, cid in _live_references(runtime, tenant, episodes, fixtures=True):
+        source = runtime.engine.get_evidence(tenant, cid)
+        if source is None or source.actor == "assistant":
+            continue
+        content = source.content[:65536]
+        for match in islice(re.finditer("{", content), 64):
+            start = match.start()
+            try:
+                check, end = decoder.raw_decode(content, start)
+            except (ValueError, RecursionError):
                 continue
-            seen.add(cid)
-            source = runtime.engine.get_evidence(tenant, cid)
-            if source is None or source.actor == "assistant":
+            if (not isinstance(check, dict) or check.get("version") != 1
+                    or check.get("kind") != "python_expression"
+                    or not isinstance(check.get("expression"), str) or not isinstance(check.get("cases"), list)):
                 continue
-            content = source.content[:65536]
-            starts = [index for index, char in enumerate(content) if char == "{"][:64]
-            for start in starts:
-                try:
-                    check, end = decoder.raw_decode(content[start:])
-                except ValueError:
-                    continue
-                if (not isinstance(check, dict) or check.get("version") != 1
-                        or check.get("kind") != "python_expression"
-                        or not isinstance(check.get("expression"), str) or not isinstance(check.get("cases"), list)):
-                    continue
-                check = {"version": 1, "kind": "python_expression", "expression": check["expression"],
-                         "cases": check["cases"], "source_cid": cid, "source_quote": content[start:start + end]}
-                row = {"id": "experiment:" + digest([tenant, episode["user_id"], cid, check]),
-                       "content": check["expression"], "steps": [check["expression"]], "sandbox_check": check,
-                       "source_cids": [cid], "source_episode_ids": [episode["id"]],
-                       "task_class": episode["task_class"], "user_id": episode["user_id"], "conditions": [],
-                       "instruction_authority": "none", "capability_tags": ["data-only", "no-write-authority"]}
-                proposals.append(typed_hypothesis(runtime, tenant, row, kind="procedural"))
-                if len(proposals) >= limit:
-                    return proposals
+            check = {"version": 1, "kind": "python_expression", "expression": check["expression"],
+                     "cases": check["cases"], "source_cid": cid, "source_quote": content[start:end]}
+            row = {"id": "experiment:" + digest([tenant, episode["user_id"], cid, check]),
+                   "content": check["expression"], "steps": [check["expression"]], "sandbox_check": check,
+                   "source_cids": [cid], "source_episode_ids": [episode["id"]],
+                   "task_class": episode["task_class"], "user_id": episode["user_id"], "conditions": [],
+                   "instruction_authority": "none", "capability_tags": ["data-only", "no-write-authority"]}
+            proposals.append(typed_hypothesis(runtime, tenant, row, kind="procedural"))
+            if len(proposals) >= limit:
+                return proposals
     return proposals
 
 

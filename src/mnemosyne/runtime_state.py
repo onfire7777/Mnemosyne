@@ -142,47 +142,14 @@ def migrate_legacy_learning(runtime, learning: LearningSystem, tenant_id: str) -
     """Import compatibility objects into their canonical records exactly once."""
     before = runtime.writer.read(tenant_id)
     if learning.engine is runtime.engine:
-        # Without compatibility edits since the last clean walk, nothing can be pending.
-        view_unchanged = getattr(learning, "_view_unchanged", None)
-        pending = False
-        at_baseline = True
-        for name, collection in () if view_unchanged and view_unchanged(tenant_id) else (
-                                ("episodes", learning.trajectories),
-                                ("artifacts", learning.lessons),
-                                ("artifacts", learning.procedures)):
-            unmodified_check = getattr(learning, "_item_unmodified_from_baseline", None)
-            for item in collection.values():
-                if item.tenant_id != tenant_id:
-                    continue
-                if unmodified_check is not None and unmodified_check(tenant_id, name, item):
-                    continue
-                at_baseline = False
-                row = item.to_record()
-                if name == "episodes" and item.id in learning.attributions:
-                    row["failure_attribution"] = learning.attributions[item.id].to_dict()
-                if row != getattr(learning, "_baselines", {}).get((tenant_id, name, item.id)):
-                    pending = True
-                    break
-            if pending:
-                break
-        if not pending:
-            # A fresh host normally has nothing to migrate. Still refresh its
-            # compatibility view from the current owner, but avoid a no-op
-            # guarded write and two additional full learning-state copies.
-            learning._refresh(tenant_id, before)
-            mark = learning._view_mark(tenant_id, before) if at_baseline and view_unchanged else None
-            if mark is not None:
-                learning.__dict__.setdefault("_unchanged_views", {})[tenant_id] = mark
-            return {"archived": 0}
-        learning.persist_native([tenant_id])
-    else:
-        destination = LearningSystem(runtime.engine)
-        destination.import_legacy({
-            "trajectories": [item.to_dict() for item in learning.trajectories.values()],
-            "attributions": [item.to_dict() for item in learning.attributions.values()],
-            "lessons": [item.to_dict() for item in learning.lessons.values()],
-            "procedures": [item.to_dict() for item in learning.procedures.values()],
-        }, [tenant_id])
+        return {"archived": learning._sync_native(tenant_id, runtime.writer, before)}
+    destination = LearningSystem(runtime.engine)
+    destination.import_legacy({
+        "trajectories": [item.to_dict() for item in learning.trajectories.values()],
+        "attributions": [item.to_dict() for item in learning.attributions.values()],
+        "lessons": [item.to_dict() for item in learning.lessons.values()],
+        "procedures": [item.to_dict() for item in learning.procedures.values()],
+    }, [tenant_id])
     after = runtime.writer.read(tenant_id)
     return {"archived": len(after["episodes"].keys() - before["episodes"].keys())}
 
@@ -303,7 +270,7 @@ class RuntimeState:
                         _LOG.error("Learning checkpoint %s named by %s is missing; learning starts empty. "
                                    "Restore the file beside the runtime state to recover it.", path.name, self.path.name)
                         return learning
-                    learning.engine = LocalMemoryEngine.shared_writer(path)
+                    learning._bind_engine(LocalMemoryEngine.shared_writer(path))
             learning.load_native(learning_data["engine_tenants"])
             return learning
         learning.import_legacy(learning_data)

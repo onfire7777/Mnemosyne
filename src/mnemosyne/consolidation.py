@@ -15,6 +15,7 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from graphlib import TopologicalSorter
+from itertools import batched
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Protocol, Sequence
@@ -46,7 +47,7 @@ from mnemosyne.policy import OperatingPolicy, validate_cadence_tier
 from mnemosyne.privacy import detect_pii_tags, redact_pii_text
 from mnemosyne.retrieval import (
     HashingEmbeddingProvider, derived_source_cids, embedding_space_id, embeddings_writable,
-    is_retired_summary_metadata, source_embedding_partition,
+    is_retired_summary_metadata, source_embedding_partition, _native_evidence_reader,
 )
 from mnemosyne.security import SecurityPolicy, TrustTier
 from mnemosyne.standing import standing_from_authority_state
@@ -617,6 +618,34 @@ class _SummarySourceSnapshot:
     assertions: list[str]
 
 
+def _source_records(engine, tenant, branch, source_type, identity=None):
+    """Only matching rows, including retired records needed by supersession checks."""
+    reader = getattr(engine, "_source_evidence", None)
+    if callable(reader):
+        return [item.to_dict() for item in reader(tenant, branch, source_type, identity)]
+    return [row for row in engine.export_tenant(tenant).get("evidence", ())
+            if isinstance(row, dict) and row.get("branch", "main") == branch and not row.get("erased")
+            and row.get("source_type") == source_type and (identity is None or row.get("source_identity") == identity)]
+
+
+def _branch_assertions(engine, tenant, branch, cids=None):
+    """Custody needs every status, including candidate and superseded facts."""
+    reader = getattr(engine, "_branch_assertions", None)
+    if callable(reader):
+        return reader(tenant, branch, cids)
+    return [row for row in engine.export_tenant(tenant).get("assertions", ())
+            if isinstance(row, dict) and row.get("branch", "main") == branch
+            and (cids is None or not cids.isdisjoint(row.get("source_evidence_cids", ())))]
+
+
+def _support_by_cid(engine, tenant, branch, cids=None):
+    result = defaultdict(list)
+    for row in _branch_assertions(engine, tenant, branch, cids):
+        for cid in {str(value) for value in row.get("source_evidence_cids", ()) if value}:
+            result[cid].append(row)
+    return result
+
+
 class _SourceCustody:
     """Shared generation-time source snapshot for summaries and proposal replay."""
 
@@ -644,11 +673,8 @@ class _SourceCustody:
     def assertion_states(self, tenant_id: str, branch: str, cids: set[str]) -> list[str]:
         # A correction can supersede an assertion without editing its evidence
         # row. Bind those support records as well as the immutable source text.
-        rows = self.engine.export_tenant(tenant_id).get("assertions", [])
         states = []
-        for row in rows:
-            if row.get("branch", "main") != branch or not cids.intersection(row.get("source_evidence_cids", [])):
-                continue
+        for row in _branch_assertions(self.engine, tenant_id, branch, cids):
             state = {key: value for key, value in row.items() if key not in {"last_accessed", "access_count"}}
             states.append(json.dumps(state, sort_keys=True))
         return sorted(states)
@@ -1543,7 +1569,7 @@ class ConsolidationWorker:
                 touched[(str(item.user_id or ""), str(item.session_id))].append(str(item.cid))
         prior: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
         try:
-            summary_rows = self._summary_rows_on_branch(tenant_id, branch, export_tenant)
+            summary_rows = _source_records(self.engine, tenant_id, branch, "consolidation-summary")
         except Exception:
             summary_rows = []
         for row in summary_rows:
@@ -1560,12 +1586,7 @@ class ConsolidationWorker:
             ):
                 continue
             prior[(owner, str(summary_meta.get("session_id") or ""))].append(row)
-        assertions: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        if prior or touched:
-            for row in self._export_snapshot(tenant_id).get("assertions", []):
-                if isinstance(row, dict) and row.get("branch", "main") == branch:
-                    for cid in {str(value) for value in row.get("source_evidence_cids", []) if value}:
-                        assertions[cid].append(row)
+        assertions = _support_by_cid(self.engine, tenant_id, branch) if prior or touched else {}
         admitted_now = set(selected)
         # A digest whose cited turn this sleep refused, or whose facts were all superseded or
         # expired since, is re-derived without that turn even when its session got no new turn.
@@ -1715,12 +1736,7 @@ class ConsolidationWorker:
         now: datetime,
         user_id: str | None = None,
     ) -> tuple[list[str], dict[str, str], str | None]:
-        snapshot = self._export_snapshot(tenant_id)
-        assertions = [
-            row
-            for row in snapshot.get("assertions", [])
-            if isinstance(row, dict) and row.get("branch", "main") == branch
-        ]
+        assertions = _support_by_cid(self.engine, tenant_id, branch, set(source_evidence_cids))
         selected: list[str] = []
         exclusions: dict[str, str] = {}
         fail_closed: str | None = None
@@ -1729,7 +1745,7 @@ class ConsolidationWorker:
                 tenant_id,
                 branch,
                 cid,
-                assertions=assertions,
+                assertions=assertions.get(cid, []),
                 now=now,
                 user_id=user_id,
             )
@@ -1788,12 +1804,7 @@ class ConsolidationWorker:
         )
         if not decision.allowed or decision.redacted:
             return "unauthorized"
-        sourced = [
-            row
-            for row in assertions
-            if cid in {str(value) for value in row.get("source_evidence_cids", []) if value}
-        ]
-        return self._sleep_assertion_reason(sourced, now)
+        return self._sleep_assertion_reason(assertions, now)
 
     @staticmethod
     def _sleep_assertion_reason(sourced: list[dict[str, Any]], now: datetime) -> str | None:
@@ -1972,24 +1983,18 @@ class ConsolidationWorker:
         return any(self._is_derived_evidence_record(item) for item in rows)
 
     def _new_mutation_rail_budget(self, tenant_id: str, branch: str) -> MutationRailBudget:
-        snapshot = self._export_snapshot(tenant_id)
-        active_fact_ids = {
-            str(row.get("id"))
-            for row in snapshot.get("assertions", [])
-            if isinstance(row, dict)
-            and row.get("branch", "main") == branch
-            and row.get("status") == "active"
-            and row.get("id")
-        }
-        active_memory_cids = {
-            str(row.get("cid"))
-            for row in snapshot.get("evidence", [])
-            if isinstance(row, dict)
-            and row.get("branch", "main") == branch
-            and row.get("cid")
-            and row.get("retired_at") is None
-            and not is_retired_summary_metadata(row.get("metadata") if isinstance(row.get("metadata"), dict) else {})
-        }
+        # The safety limits count current IDs. A full export can be dominated by years of audit history.
+        lookup = getattr(self.engine, "_mutation_scope", None)
+        if callable(lookup):
+            active_fact_ids, active_memory_cids = lookup(tenant_id, branch)
+        else:
+            snapshot = self._export_snapshot(tenant_id)
+            active_fact_ids = {str(row["id"]) for row in snapshot.get("assertions", ())
+                               if isinstance(row, dict) and row.get("branch", "main") == branch
+                               and row.get("status") == "active" and row.get("id")}
+            active_memory_cids = {str(row["cid"]) for row in snapshot.get("evidence", ())
+                                  if isinstance(row, dict) and row.get("branch", "main") == branch and row.get("cid")
+                                  and row.get("retired_at") is None and not is_retired_summary_metadata(row.get("metadata"))}
         return MutationRailBudget(
             tenant_id=tenant_id,
             branch=branch,
@@ -2015,24 +2020,10 @@ class ConsolidationWorker:
         budget: MutationRailBudget,
         candidate_branch: str,
     ) -> set[str]:
-        """The only data the supersession rail reads, without copying the tenant.
-
-        Always equal to ``budget.branch_superseded_ids(self._export_snapshot(tenant_id),
-        candidate_branch)``. On the in-memory engine every assertion lives under
-        ``_branch_key(tenant, branch, id)`` (``upsert_assertion``, ``branch`` and the store
-        loader all key it that way), so each active fact of the budget is looked up on the
-        candidate branch directly. Exporting instead deep-copied every memory of the
-        tenant once per gate evaluation, which made batch consolidation quadratic in the
-        size of the store. Any other engine keeps the export path.
-        """
-        engine = self.engine
-        if (
-            isinstance(engine, LocalMemoryEngine)
-            and getattr(type(engine), "export_tenant", None) is LocalMemoryEngine.export_tenant
-        ):
-            # Keyed lookups of the budgeted facts; a thin canary answers for the facts it
-            # never copied with its parent's status (canary_overlay).
-            return engine.superseded_fact_ids_on_branch(tenant_id, candidate_branch, budget.active_fact_ids)
+        """Only charge the original active facts that the candidate would supersede."""
+        lookup = getattr(self.engine, "superseded_fact_ids_on_branch", None)
+        if callable(lookup):
+            return lookup(tenant_id, candidate_branch, budget.active_fact_ids)
         return budget.branch_superseded_ids(self._export_snapshot(tenant_id), candidate_branch)
 
     def _role_pipeline_report(self, pass_results: list[PassResult]) -> dict[str, Any]:
@@ -4584,28 +4575,6 @@ class ConsolidationWorker:
             **({"source_summary_cids": source_summary_cids} if source_summary_cids else {}),
         }
 
-    def _summary_rows_on_branch(self, tenant_id: str, branch: str, export_tenant: Any) -> list[Any]:
-        """The exported evidence rows the summary-retirement scan can act on.
-
-        That scan skips every row that is not a ``consolidation-summary`` on ``branch``. Where
-        the engine offers its evidence rows by branch, exactly those rows are converted - the
-        same dicts, in the same relative order as ``export_tenant(tenant_id)['evidence']``,
-        snapshotted before any of them is updated - instead of exporting the whole tenant
-        (every fact and relation with its full source list) once per new summary.
-        """
-        read_rows = getattr(self.engine, "evidence_rows_for_reading", None)
-        store = read_rows() if callable(read_rows) else None
-        in_branch = getattr(store, "in_branch", None)
-        if callable(in_branch):
-            return [
-                ev.to_dict()
-                for ev in list(in_branch(tenant_id, branch).values())
-                if getattr(ev, "tenant_id", None) == tenant_id
-                and not getattr(ev, "erased", False)
-                and getattr(ev, "source_type", None) == "consolidation-summary"
-            ]
-        return list(export_tenant(tenant_id).get("evidence", []))
-
     def _retire_superseded_summaries(
         self,
         tenant_id: str,
@@ -4624,7 +4593,7 @@ class ConsolidationWorker:
             return []
         source_fingerprint = _summary_source_fingerprint(source_cids, level=raptor_level)
         try:
-            summary_rows = self._summary_rows_on_branch(tenant_id, branch, export_tenant)
+            summary_rows = _source_records(self.engine, tenant_id, branch, "consolidation-summary")
         except Exception:
             return []
         retired: list[str] = []
@@ -5939,24 +5908,11 @@ class ProviderProposalLedger:
             )
 
     def _load(self, tenant_id: str, branch: str, source_identity: str) -> tuple[dict[str, Any], str, str | None] | None:
-        export_tenant = getattr(self.engine, "export_tenant", None)
-        if not callable(export_tenant):
-            return None
         try:
-            snapshot = export_tenant(tenant_id)
+            rows = _source_records(self.engine, tenant_id, branch, PROVIDER_PROPOSAL_SOURCE_TYPE, source_identity)
         except Exception:
             return None
-        for row in snapshot.get("evidence", []):
-            if not isinstance(row, dict):
-                continue
-            if row.get("branch") != branch:
-                continue
-            if row.get("source_type") != PROVIDER_PROPOSAL_SOURCE_TYPE:
-                continue
-            if row.get("source_identity") != source_identity:
-                continue
-            if row.get("erased"):
-                continue
+        for row in rows:
             metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
             record = metadata.get("provider_proposal") if isinstance(metadata.get("provider_proposal"), dict) else {}
             response = record.get("response")
@@ -8621,9 +8577,8 @@ def enqueue_host_consolidation(
         # adopt those pending jobs without scheduling them a second time.
         recovered = [cid for cid in active_capture_cids if cid not in recorded]
         seen_cids: set[str] = recorded | active_evidence_cids
-        pending_live: list[str] = []
         newly_discovered_cids: list[str] = []
-        discovered_evs: dict[str, Any] = {}
+        discovered_trust: dict[str, int] = {}
 
         def _get_evidence(cid: str) -> Any:
             get_ev = getattr(engine, "get_evidence", None)
@@ -8639,17 +8594,26 @@ def enqueue_host_consolidation(
             except Exception:
                 return None
 
-        has_get_evidence = callable(getattr(engine, "get_evidence", None))
-        for cid in state.get("pending_cids") or []:
-            if cid in seen_cids:
-                continue
-            if has_get_evidence:
-                ev = _get_evidence(cid)
-                if not _is_eligible_host_evidence(ev, tenant_id=tenant_id, user_id=user_id, branch=branch):
-                    continue
-                discovered_evs[cid] = ev
-            seen_cids.add(cid)
-            pending_live.append(cid)
+        def discover(cids, *, pending=False):
+            unchecked = pending and not callable(getattr(engine, "get_evidence", None))
+            unseen = (cid for cid in cids if cid and cid not in seen_cids)
+            for batch in batched(unseen, 256):
+                rows = None
+                if _native_evidence_reader(engine):
+                    # Most historical IDs are tool results. Read text and policy only for user turns.
+                    rows = engine._citation_rows(tenant_id, branch, batch, host_turns=True)
+                for cid in batch:
+                    if cid in seen_cids:
+                        continue
+                    if not unchecked:
+                        ev = rows.get(cid) if rows is not None else _get_evidence(cid)
+                        if not _is_eligible_host_evidence(ev, **scope):
+                            continue
+                        discovered_trust[cid] = int(_ev_field(ev, "trust_tier"))
+                    seen_cids.add(cid)
+                    yield cid
+
+        pending_live = list(discover(state.get("pending_cids") or (), pending=True))
 
         # 1. Fast-path discovery via runtime.writer.read(tenant_id)["episodes"].
         writer = getattr(runtime, "writer", None) if runtime is not None else None
@@ -8671,16 +8635,9 @@ def enqueue_host_consolidation(
                     and str(ep.get("status") or "") != "erased"
                 ]
                 eligible_eps.sort(key=lambda ep: (str(ep.get("created_at") or ""), str(ep.get("id") or "")))
-                for ep in eligible_eps:
-                    for raw_cid in ep.get("source_cids") or []:
-                        cid = str(raw_cid or "").strip()
-                        if not cid or cid in seen_cids:
-                            continue
-                        ev = _get_evidence(cid)
-                        if _is_eligible_host_evidence(ev, tenant_id=tenant_id, user_id=user_id, branch=branch):
-                            seen_cids.add(cid)
-                            newly_discovered_cids.append(cid)
-                            discovered_evs[cid] = ev
+                newly_discovered_cids.extend(discover(
+                    str(cid or "").strip() for ep in eligible_eps for cid in ep.get("source_cids") or ()
+                ))
             except Exception:
                 pass
 
@@ -8757,7 +8714,7 @@ def enqueue_host_consolidation(
                 scan_discovered.sort(key=lambda item: (item[0], item[1]))
                 for _, cid, row in scan_discovered:
                     newly_discovered_cids.append(cid)
-                    discovered_evs[cid] = row
+                    discovered_trust[cid] = int(row["trust_tier"])
             if scan_complete:
                 state["scanning"] = False
                 state["scan_cursor"] = ""
@@ -8783,15 +8740,7 @@ def enqueue_host_consolidation(
             batch_cids = to_enqueue[start : start + batch_size]
             if not batch_cids:
                 continue
-            trust_tiers: list[int] = []
-            for cid in batch_cids:
-                ev = discovered_evs.get(cid)
-                if ev is not None:
-                    try:
-                        trust_tiers.append(int(_ev_field(ev, "trust_tier", 1)))
-                    except (TypeError, ValueError):
-                        pass
-            max_trust_tier = max(trust_tiers) if trust_tiers else 1
+            max_trust_tier = max((discovered_trust[cid] for cid in batch_cids if cid in discovered_trust), default=1)
             passes = [name for name in DEFAULT_CONSOLIDATION_PASSES if name != "summarizer"]
             payload: dict[str, Any] = {
                 "tenant_id": tenant_id,

@@ -77,8 +77,11 @@ jobs:
             exit 0
           fi
           uv sync --locked --extra mcp --extra native --group dev
-          uv run --locked python -m pytest tests/test_native_parity.py tests/test_native_dispatch.py -q
-          MNEMOSYNE_PURE=1 uv run --locked python -m pytest tests/test_native_parity.py tests/test_native_dispatch.py -q
+          # A missing or stale wheel can otherwise turn parity tests into skips.
+          uv run --no-sync python -c 'from mnemosyne.text import NATIVE; assert NATIVE.NativeQuantizedIndex.ADAPTIVE_INT8'
+          parity=(tests/test_native_parity.py tests/test_native_dispatch.py)
+          uv run --no-sync python -m pytest "${parity[@]}" tests/test_quantized_vectors.py -q
+          MNEMOSYNE_PURE=1 uv run --no-sync python -m pytest "${parity[@]}" -q
 
   windows-file-lock:
     name: Windows file lock

@@ -16,7 +16,7 @@ import os
 import shutil
 import sqlite3
 from collections.abc import Iterable
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -37,13 +37,17 @@ _OBJECT_KEYS = ".keys.json"  # JsonKeyManager's default file inside the object s
 _TRANSIENT_SUFFIXES = ("-wal", "-shm", "-journal", ".lock", ".tmp")
 
 
+def _skills_path(backend, store):
+    return (store if backend == "sqlite" else store.parent) / "skills.sqlite"
+
+
 def data_paths(backend: str, store: Path) -> list[Path]:
     """Every live path holding this store's memory, in the order a consistent copy takes them."""
     if backend not in {"local", "sqlite"}:
         raise ValueError("Back up a Postgres store with pg_dump or point-in-time recovery")
     store = Path(store).expanduser().resolve()
     for name, default in (("MNEMOSYNE_OBJECT_STORE", store.parent / "objects"),
-                          ("MNEMOSYNE_SKILLS_DB", None)):
+                          ("MNEMOSYNE_SKILLS_DB", _skills_path(backend, store))):
         configured = os.environ.get(name)
         if configured and Path(configured).expanduser().resolve() != default:
             raise ValueError(f"{name} keeps part of this memory outside {store.parent}; unset it to back up "
@@ -88,30 +92,26 @@ def _is_cid(name: str) -> bool:
 
 def _object_refs(backend: str, store_copy: Path) -> dict[str, set[tuple[str, str]]] | None:
     """Payload cid -> (tenant, branch) of the copied store's non-erased rows pointing at it; None when unreadable."""
-    rows: list[tuple[Any, Any, Any]] = []
+    refs: dict[str, set[tuple[str, str]]] = {}
+
+    def collect(rows):
+        for tenant, branch, pointer in rows:
+            if cid := _object_cid(pointer):
+                refs.setdefault(cid, set()).add((tenant, branch))
+
     try:
         if backend == "sqlite":
             for db in sorted(store_copy.glob("*.db")):
-                conn = sqlite3.connect(f"{db.as_uri()}?mode=ro&immutable=1", uri=True)
-                try:
-                    rows += conn.execute(
-                        "SELECT DISTINCT tenant_id, branch, content_pointer FROM evidence WHERE erased = 0 "
-                        "AND COALESCE(content_pointer, '') != ''").fetchall()
-                except sqlite3.OperationalError as exc:
-                    if "no such table" not in str(exc):
-                        raise
-                finally:
-                    conn.close()
+                with closing(sqlite3.connect(f"{db.as_uri()}?mode=ro&immutable=1", uri=True)) as conn:
+                    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='evidence'").fetchone():
+                        collect(conn.execute("SELECT tenant_id, branch, content_pointer FROM evidence "
+                                             "WHERE erased = 0 AND content_pointer != ''"))
         elif store_copy.is_file():
             data = json.loads(store_copy.read_text(encoding="utf-8"))
-            rows += [(row.get("tenant_id"), row.get("branch") or "main", row.get("content_pointer"))
-                     for row in data.get("evidence", []) if isinstance(row, dict) and not row.get("erased")]
+            collect((row.get("tenant_id"), row.get("branch") or "main", row.get("content_pointer"))
+                    for row in data.get("evidence", []) if isinstance(row, dict) and not row.get("erased"))
     except (OSError, ValueError, AttributeError, sqlite3.Error):
         return None
-    refs: dict[str, set[tuple[str, str]]] = {}
-    for tenant, branch, pointer in rows:
-        if cid := _object_cid(pointer):
-            refs.setdefault(cid, set()).add((tenant, branch))
     return refs
 
 
@@ -404,51 +404,77 @@ def _quiesce(backend: str, store: Path, paths: list[Path], stack: ExitStack) -> 
     return locks
 
 
-def _export(backend: str, store: Path) -> dict[str, Any]:
-    from mnemosyne.engine import LocalMemoryEngine
-    from mnemosyne.sqlite_engine import SqliteEngine
+def _restore_rows(engine, locks=None):
+    """Read identities and deletion receipts under the restore locks. Never load SQL audit or payload history."""
+    if not hasattr(engine, "root_dir"):
+        return ([(e.tenant_id, e.branch or "main", e.cid) for e in engine.evidence.values() if not e.erased],
+                [(b.get("tenant_id"), b.get("name")) for b in engine._export_branches()], engine.deletion_log)
 
-    engine = SqliteEngine(store) if backend == "sqlite" else LocalMemoryEngine(store_path=store)
-    try:
-        return engine.export_all()
-    finally:
-        engine.close()
+    evidence, branches, deleted = [], [], []
+    for path in engine._iter_tenant_db_paths():
+        conn, owned = (locks[path], False) if locks is not None else engine._borrow_conn(path)
+        try:
+            owners = conn.execute("SELECT tenant_id, name FROM branches ORDER BY rowid").fetchall()
+            if not owners:  # The system database can have no tenant or branches.
+                if conn.execute("SELECT 1 FROM evidence UNION ALL SELECT 1 FROM deletion_log LIMIT 1").fetchone():
+                    raise ValueError("missing tenant ownership for evidence or deletion receipts")
+                continue
+            if engine._tenant_db_path(owners[0][0]) != path:
+                raise ValueError("tenant database ownership mismatch")
+            tenant = owners[0][0]
+            engine._validate_tenant_file_owner(conn, tenant)
+            branches.extend(map(tuple, owners))
+            for owner, branch, cid in conn.execute("SELECT tenant_id, branch, cid FROM evidence WHERE erased=0 ORDER BY rowid"):
+                if owner != tenant:
+                    raise ValueError("tenant database ownership mismatch")
+                evidence.append((owner, branch or "main", cid))
+            if locks is not None:  # only the live deletion history drives replay
+                for (record,) in conn.execute("SELECT record FROM deletion_log WHERE tenant_id=? ORDER BY seq", (tenant,)):
+                    row = json.loads(record)
+                    if row.get("tenant_id", tenant) != tenant:
+                        raise ValueError("deletion receipt ownership mismatch")
+                    deleted.append(row)
+        finally:
+            if owned:
+                conn.close()
+    return evidence, branches, deleted
 
 
 def _tools(backend: str, store: Path, objects: Path):
     from mnemosyne.mcp_server import MnemosyneMcpServer
 
-    return MnemosyneMcpServer(backend=backend, store_path=str(store), object_store=str(objects))
+    from mnemosyne.experience.integration import configure_learning
+
+    server = MnemosyneMcpServer(backend=backend, store_path=str(store), object_store=str(objects))
+    # A host may pin its live library in the environment. Erasure replay and
+    # backup scrubbing must use only the staged copy, even if it is empty.
+    configure_learning(server.engine, skills_db=_skills_path(backend, store))
+    return server
 
 
-def _reapply(tools: Any, live: dict[str, Any], since: datetime) -> dict[str, int]:
+def _reapply(tools: Any, live: tuple, since: datetime) -> dict[str, int]:
     """Repeat on the restored store each erasure and branch discard the current store records."""
     from mnemosyne.security import TrustTier
 
-    present = {(row["tenant_id"], row.get("branch") or "main", row["cid"])
-               for row in live["evidence"] if not row.get("erased")}
-    tenants = {key[0] for key in present} | {row.get("tenant_id") for row in live["deletion_log"]}
-    branches = {(row.get("tenant_id"), row.get("name")) for row in live["branches"]}
+    evidence, old_branches, deletion_log = live
+    present, branches = set(evidence), set(old_branches)
+    tenants = {key[0] for key in present} | {row.get("tenant_id") for row in deletion_log}
     # A tombstone's record keeps its cid; a legal hard delete keeps only an unlinkable id, so a
     # missing row counts as hard-deleted only in a tenant that hard-deleted since the backup.
     tombstoned_by = {(row.get("tenant_id"), row.get("evidence_cid")): row.get("requested_by") or "user"
-                     for row in live["deletion_log"] if row.get("erasure_mode") != "hard_delete_legal"}
+                     for row in deletion_log if row.get("erasure_mode") != "hard_delete_legal"}
     hard_by: dict[str, set[str]] = {}
-    for row in live["deletion_log"]:
+    for row in deletion_log:
         if row.get("erasure_mode") == "hard_delete_legal" and datetime.fromisoformat(str(row.get("at"))) >= since:
             hard_by.setdefault(row.get("tenant_id"), set()).add(row.get("requested_by") or "user")
-    restored = tools.engine.export_all()
+    restored, restored_branches, _ = _restore_rows(tools.engine)
     report = {"discarded_branches": 0, "tombstoned": 0, "hard_deleted": 0, "kept_missing_from_current": 0}
-    for row in restored["branches"]:
-        tenant, name = row.get("tenant_id"), row.get("name")
+    for tenant, name in restored_branches:
         if tenant in tenants and name != "main" and (tenant, name) not in branches:
             tools.discard(name, role="operator", source_trust_tier=int(TrustTier.USER_AUTHORED), tenant_id=tenant)
             report["discarded_branches"] += 1
-    for row in restored["evidence"]:
-        tenant, branch, cid = row["tenant_id"], row.get("branch") or "main", row["cid"]
-        if tools.engine.get_evidence(tenant, cid, branch) is None:  # erased, discarded, or cascaded above
-            continue
-        if (tenant, branch, cid) in present:
+    for tenant, branch, cid in restored:
+        if (tenant, branch, cid) in present or tools.engine.get_evidence(tenant, cid, branch) is None:
             continue
         if (tenant, cid) in tombstoned_by:
             mode, requested_by = "tombstone_recompute", tombstoned_by[(tenant, cid)]
@@ -476,17 +502,13 @@ def _replay(backend: str, store: Path, staging: Path, locks: dict[Path, sqlite3.
             since: datetime) -> dict[str, Any]:
     if not store.exists():
         return {"current_store": "absent"}
-    snapshot = staging / ".current" / store.name
-    snapshot.parent.mkdir(mode=0o700)
-    if backend == "sqlite":
-        snapshot.mkdir(mode=0o700)
-        for file, conn in locks.items():
-            if file.parent == store and file.suffix == ".db":
-                sqlite_online_backup(file, snapshot / file.name, conn)
-    else:
-        shutil.copyfile(store, snapshot)
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.sqlite_engine import SqliteEngine
+
     try:
-        live = _export(backend, snapshot)
+        # _quiesce already holds each live file exclusively.
+        with closing(SqliteEngine(store) if backend == "sqlite" else LocalMemoryEngine(store_path=store, read_only=True)) as engine:
+            live = _restore_rows(engine, locks)
     except Exception as exc:
         raise ValueError("The current store cannot be read, so erasures made after this backup cannot be "
                          "re-applied. Restore with --skip-erasure-replay to proceed anyway.") from exc
@@ -495,7 +517,7 @@ def _replay(backend: str, store: Path, staging: Path, locks: dict[Path, sqlite3.
         report: dict[str, Any] = _reapply(server.tools, live, since)
     finally:
         server.close()
-    skills = store / "skills.sqlite" if backend == "sqlite" else store.parent / "skills.sqlite"
+    skills = _skills_path(backend, store)
     staged = staging / skills.relative_to(store.parent)
     keep = _skill_ids(locks[skills]) if skills in locks else None
     if keep is not None and staged.is_file():
@@ -556,27 +578,33 @@ def _swap(backend: str, store: Path, paths: list[Path], staging: Path, owner: di
     aside = store.parent / "backups" / f"pre-restore-{stamp.strftime('%Y%m%dT%H%M%S%fZ')}"
     aside.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     moves: list[tuple[Path, Path]] = []
+    created = False
     try:
         for live in paths:
             # The current object store is the record of every shred since the backup, so it stays.
             if live.name == "objects" and live.exists():
                 continue
             if live.exists():
-                aside.mkdir(mode=0o700, exist_ok=True)
+                if not created:
+                    aside.mkdir(mode=0o700)
+                    created = True
                 live.rename(aside / live.name)
                 moves.append((aside / live.name, live))
             staged = staging / live.name
             if staged.exists():
                 staged.rename(live)
                 moves.append((live, staged))
+        if not created:
+            return None
+        files = {path.relative_to(aside).as_posix(): _sha256(path) for path in _files(aside)}
+        return _seal(aside, backend, store, owner, stamp, files)["backup"]
     except BaseException:
         for current, previous in reversed(moves):
             current.rename(previous)
+        if created:
+            (aside / MANIFEST).unlink(missing_ok=True)
+            aside.rmdir()
         raise
-    if not aside.exists():
-        return None
-    files = {path.relative_to(aside).as_posix(): _sha256(path) for path in _files(aside)}
-    return _seal(aside, backend, store, owner, stamp, files)["backup"]
 
 
 def _holds(backend: str, backup: Path, store_name: str, tenant_id: str, cid: str, branches: list[str]) -> bool:

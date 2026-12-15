@@ -146,11 +146,16 @@ _HTTP_CACHE_GENERATION = 0
 _HTTP_EMBEDDING_CACHE_LOCK = RLock()
 
 
+def _native_evidence_reader(ops):
+    """Custom readers must keep control of visibility, including during bulk reads."""
+    original = getattr(type(ops), "_get_evidence_orig", None)
+    return original is not None and getattr(ops.get_evidence, "__func__", None) is original
+
+
 def _citation_page(ops, tenant, branch, groups, **kwargs):
     """Read direct references together, preserving custom readers and transitive lookups."""
     load = getattr(ops, "_citation_rows", None)
-    original = getattr(type(ops), "_get_evidence_orig", None)
-    if not callable(load) or original is None or getattr(ops.get_evidence, "__func__", None) is not original:
+    if not callable(load) or not _native_evidence_reader(ops):
         return ops
     ids = {cid for refs in groups if isinstance(refs, (list, tuple)) for cid in refs if isinstance(cid, str) and cid}
     if not ids:
@@ -41204,12 +41209,7 @@ def _evidence_sources_readable(
     # Fast read-only path for un-monkeypatched LocalMemoryEngine instances:
     # avoids deep-copying every cited Evidence row during custody validation.
     ro_lookup = getattr(ops, "_get_evidence_readonly", None)
-    orig_get = getattr(type(ops), "_get_evidence_orig", None)
-    if (
-        callable(ro_lookup)
-        and orig_get is not None
-        and getattr(lookup, "__func__", None) is orig_get
-    ):
+    if callable(ro_lookup) and _native_evidence_reader(ops):
         lookup = ro_lookup
 
     def readable(row: Any) -> bool:

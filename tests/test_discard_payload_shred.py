@@ -15,7 +15,8 @@ from pathlib import Path
 
 import pytest
 
-from mnemosyne.backup import _export, backup_store, list_backups, verify_backup
+from tests.records import export_store
+from mnemosyne.backup import backup_store, list_backups, verify_backup
 from mnemosyne.mcp_server import MnemosyneMcpServer
 from mnemosyne.residue import residue_cleanup
 
@@ -199,7 +200,7 @@ def test_forget_scrubs_registered_backups_and_reports_unreachable_ones(tmp_path,
     assert result["backups"] == {"scrubbed": 1, "failed": 0, "unreachable": [drive]}
     assert tools.forget(TENANT, blob)["backups"]["scrubbed"] == 1
     verify_backup(offsite)
-    assert secret not in {row["cid"] for row in _export(backend, Path(offsite, store.name))["evidence"]
+    assert secret not in {row["cid"] for row in export_store(backend, Path(offsite, store.name))["evidence"]
                           if not row.get("erased")}
     assert _backup_copies(offsite, payload) == []
     report = residue_cleanup(tools.engine, object_store=tools.ingestion.object_store)

@@ -15,15 +15,17 @@ import random
 import time
 from datetime import timedelta
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
 from eval.g0.write_gating import _BudgetExtractor, _append, _budget_case, _worker
 from mnemosyne import models
-from mnemosyne.consolidation import ConsolidationWorker
+from mnemosyne.consolidation import ConsolidationWorker, ProviderProposalLedger
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.models import Assertion, utc_now
 from mnemosyne.security import TrustTier
+from tests.records import sql_reads, trace_sql
 
 TENANT = "rail-read-tenant"
 OTHER = "rail-read-other-tenant"
@@ -54,6 +56,65 @@ def _fact(tenant: str, subject: str, obj: str, cid: str, *, trust_tier: int, val
 
 
 # --------------------------------------------------------------------------- differential
+
+
+def _track_full_exports(engine, monkeypatch):
+    exports = []
+    original = engine.export_tenant
+
+    def measured(tenant_id, ids=None):
+        if ids is None:
+            exports.append(tenant_id)
+        return original(tenant_id, ids)
+
+    monkeypatch.setattr(engine, "export_tenant", measured)
+    return exports
+
+
+def test_worker_rechecks_sources_and_replays_proposals_without_exporting_history(engine, monkeypatch):
+    tenant = f"sleep-{uuid4()}"
+    worker = ConsolidationWorker(engine, [_budget_case()], consolidation_min_steps=0)
+    source = _append(engine, tenant, "delivery by train")
+    erased = _append(engine, tenant, "private draft")
+    engine.forget(tenant, erased)
+    engine.upsert_assertion(_fact(tenant, "Delivery", "train", source, trust_tier=int(TrustTier.NORMAL)))
+    ledger = ProviderProposalLedger(engine)
+    request = dict(tenant_id=tenant, branch="main", role="evidence_summarizer", strategy="rail",
+                   request={"evidence": [{"cid": source, "sensitivity": 0, "access_policy": {"tenant": tenant}}]})
+    first = ledger.load_or_run(**request, run=lambda: {"summary": "By train."})
+    exports = _track_full_exports(engine, monkeypatch)
+    with trace_sql(engine, tenant) as queries:
+        admitted = worker._select_sleep_cids(tenant, "main", [source, erased], now=utc_now(), user_id="g0-eval")
+        replay = ledger.load_or_run(**request, run=lambda: pytest.fail("live proposal was missed"))
+    assert admitted == ([source], {erased: "erased"}, None)
+    assert replay["summary"] == "By train."
+    assert replay["_proposal_record"]["replayed"] and replay["_proposal_record"]["cid"] == first["_proposal_record"]["cid"]
+    assert not exports and not sql_reads(queries, "audit_log", "deletion_log", "merge_log")
+
+
+def test_mutation_limits_exclude_retired_sources_without_exporting_the_tenant(engine, monkeypatch):
+    tenant = f"budget-{uuid4()}"
+    worker = ConsolidationWorker(engine, [_budget_case()], consolidation_min_steps=0)
+    live = _append(engine, tenant, "active")
+    expired = _append(engine, tenant, "retired")
+    erased = _append(engine, tenant, "erased")
+    engine.retire_evidence(tenant, expired)
+    engine.forget(tenant, erased)
+    for index, summary in enumerate(({"status": "StAlE"}, {"retired_at": "yesterday"}, {"superseded_by": live})):
+        _append(engine, tenant, f"obsolete {index}", metadata={"summary": summary})
+    fact = engine.upsert_assertion(_fact(tenant, "Atlas", "one", live, trust_tier=int(TrustTier.NORMAL)))
+    engine.branch("candidate", frm="main", kind="canary", tenant_id=tenant)
+    new = engine.append_evidence(models.Evidence(tenant, "g0-eval", "user", "chat", "correction"), branch="candidate")
+    engine.upsert_assertion(_fact(tenant, "Atlas", "two", new, trust_tier=int(TrustTier.DIRECT_USER)), branch="candidate")
+    snapshot = engine.export_tenant(tenant)
+    exports = _track_full_exports(engine, monkeypatch)
+    with trace_sql(engine, tenant) as queries:
+        budget = worker._new_mutation_rail_budget(tenant, "main")
+        superseded = worker._branch_superseded_fact_ids(tenant, budget, "candidate")
+    assert budget.active_fact_ids == {fact}
+    assert budget.active_memory_cids == {live}
+    assert superseded == budget.branch_superseded_ids(snapshot, "candidate")
+    assert not exports and not sql_reads(queries, "audit_log", "deletion_log", "merge_log")
 
 
 def test_rail_read_equals_the_export_snapshot_on_random_branch_states() -> None:

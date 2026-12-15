@@ -185,16 +185,24 @@ def test_scoped_writes_and_lookups_do_not_read_the_rest_of_the_store(tmp_path: P
             assert existing == conflict
             return existing
 
+        references = [engine.append_evidence(Evidence(TENANT, "u1", "user", "note", f"source {i}")) for i in range(4)]
+
+        def read_sources():
+            found = engine._citation_rows(TENANT, "main", references)
+            assert set(found) == set(references)
+            return found
+
         def measure(start, end):
             for i in range(start, end):
                 write(i)
                 preference(i)
+                engine.append_evidence(Evidence(TENANT, "u1", "user", "note", f"unrelated {i}"))
                 engine.add_contradiction(Contradiction(TENANT, "one", str(i)))
             return {
                 "fact": cost(lambda: write(end)), "aliases": cost(read_names),
                 "citations": cost(read_citations), "preference": cost(lambda: preference(end)),
                 "preference match": cost(find_preference),
-                "unordered contradiction": cost(find_conflict),
+                "unordered contradiction": cost(find_conflict), "sources": cost(read_sources),
             }
 
         early = measure(0, 24)
@@ -208,8 +216,20 @@ def test_citation_page_is_independent_of_the_sqlite_parameter_limit(tmp_path):
         fact = engine.upsert_assertion(Assertion(
             TENANT, "Atlas", "colour", "orange", status="active", source_evidence_cids=[ids[-1]],
         ))
+        live = engine.append_evidence(Evidence(TENANT, "u1", "user", "note", "requested"))
+        removed = engine.append_evidence(Evidence(TENANT, "u1", "user", "note", "removed"))
+        engine.forget(TENANT, removed)
         engine._connect(TENANT).setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, 32)
         assert [row.id for row in engine.assertions_citing(TENANT, ids)] == [fact]
+        page = engine._citation_rows(TENANT, "main", [live, *ids, removed, live])
+        assert list(page) == [live] and page[live]["user_id"] == "u1"
+        exported = engine.export_tenant(TENANT, {*ids, fact, live, removed})
+        assert [row["id"] for row in exported["assertions"]] == [fact]
+        assert [row["cid"] for row in exported["evidence"]] == [live]
+        malformed = [key + "\x00extra" for key in (fact, live)]
+        assert not engine._citation_rows(TENANT, "main", malformed)
+        filtered = engine.export_tenant(TENANT, set(malformed))
+        assert filtered["assertions"] == filtered["evidence"] == []
 
 
 def test_reinforcement_needs_neither_relation_scan_nor_vector_payloads(tmp_path):

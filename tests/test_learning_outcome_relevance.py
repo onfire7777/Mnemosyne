@@ -184,6 +184,27 @@ def test_recover_exact_tool_result_once_and_preserve_independent_diagnostic():
     assert updated["reward"] == 1 and updated["tool_events"] == episode["tool_events"]
     assert reprocessed_episode(updated, {}, {}, source_lookup=lookup) == updated
     assert calls == [source.cid]
+    updated["tool_events"][0].clear()
+    assert episode["tool_events"][0]["call_id"] == "verify"
+
+
+def test_outcome_repair_reads_only_sources_that_can_grade_a_completed_check():
+    from mnemosyne.experience.signals import reprocessed_episode
+
+    episode, source, _, _ = _retained_episode()
+    check, = episode["tool_events"]
+    for index, change in enumerate((
+        {"command": "cat pytest.log"}, {"command": "git status"}, {"source": "assistant"},
+        {"status": "running"}, {"exit_code": None}, {"exit_code": False},
+    )):
+        cid = f"ignored-{index}"
+        episode["source_cids"].append(cid)
+        episode["tool_events"].append({**check, "call_id": cid, "source_cid": cid, **change})
+    reads = []
+    repaired = reprocessed_episode(episode, {}, {}, source_lookup=lambda cid: reads.append(cid) or source)
+    assert reads == [source.cid]
+    assert repaired["tool_events"] == episode["tool_events"]
+    assert repaired["reward"] == 1 and [s["passed"] for s in repaired["signals"]] == [72]
 
 
 @pytest.mark.parametrize("conflict", ["sha", "added_stream", "source"])

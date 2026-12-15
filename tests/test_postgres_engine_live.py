@@ -516,37 +516,31 @@ class StaticMediaExtractor:
         )
 
 
-def test_postgres_lists_only_live_raptor_summaries_in_requested_branch() -> None:
-    engine = PostgresEngine(live_dsn())
-    tenant = f"tenant-raptor-list-live-{uuid4()}"
+def test_postgres_ranks_ordinary_memory_without_losing_explicit_tool_history(monkeypatch):
+    tenant = f"operational-{uuid4()}"
+    query = "starlite pyxis"
+    with PostgresEngine(live_dsn()) as engine:
+        checks, ensure = [], engine._ensure_evidence_vector_schema
 
-    def append_summary(content: str, *, branch: str = "main") -> str:
-        return engine.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id="user-raptor-list",
-                actor="system",
-                source_type="consolidation-summary",
-                content=content,
-                branch=branch,
-                trust_tier=2,
-                access_policy={"tenant": tenant},
-                metadata={"summary": {"raptor_level": 1, "source_evidence_cids": []}},
-            ),
-            branch=branch,
-        )
+        def counted(cur, **kw):
+            checks.append(kw)
+            return ensure(cur, **kw)
 
-    main_cid = append_summary("Main RAPTOR summary")
-    erased_cid = append_summary("Erased RAPTOR summary")
-    branch_cid = append_summary("Candidate RAPTOR summary", branch="candidate")
-    seed_evidence(
-        engine, tenant, "user-raptor-list", "Ordinary evidence is not a RAPTOR node.",
-        trust_tier=0, access_policy={"tenant": tenant},
-    )
-    assert engine.forget(tenant, erased_cid)["erased"] is True
-
-    assert [row.cid for row in engine.list_raptor_summaries(tenant)] == [main_cid]
-    assert [row.cid for row in engine.list_raptor_summaries(tenant, "candidate")] == [branch_cid]
+        monkeypatch.setattr(engine, "_ensure_evidence_vector_schema", counted)
+        with engine.source_transaction(tenant):
+            fact = seed_evidence(engine, tenant, "owner", f"{query} lake")
+            tools = {seed_evidence(engine, tenant, "owner", query, source_type=kind, actor="tool")
+                     for kind in ("learning_tool_result", "learning_host_amendment")}
+        writes = len(checks)
+        for search in (engine.lexical_search, engine.vector_search):
+            filt = {"tenant_id": tenant, "user_id": "owner"}
+            ordinary = search(query, 1, {**filt, "_exclude_operational_evidence": True})
+            assert [hit.id for hit in ordinary] == [fact]
+            history = search(query, 5, {**filt, "include_operational": True})
+            assert {hit.id for hit in history} == tools | {fact}
+            assert all(hit.provenance == [hit.id] for hit in history)
+        assert writes == 1
+        assert all(engine.get_evidence(tenant, cid).content == query for cid in tools)
 
 
 def test_postgres_engine_live_contract_smoke() -> None:

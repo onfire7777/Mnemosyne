@@ -45,7 +45,7 @@ from mnemosyne.runtime_state import RuntimeState
 from mnemosyne.sqlite_engine import SqliteEngine
 from mnemosyne.storage import LocalObjectStore
 from mnemosyne.text import hashing_embedding
-from tests.records import sample_hit, seed_assertion, seed_evidence, seed_relation, trace_sql
+from tests.records import sql_reads, sample_hit, seed_assertion, seed_evidence, seed_relation, trace_sql
 
 
 def _live_dsn() -> str | None:
@@ -399,7 +399,7 @@ def test_shared_reminder_delivery_batches_sources_and_preserves_deadlines(engine
     assert [h.id for h in hits] == [f"reminder-{i}" for i in range(11)]
     assert [h.provenance for h in hits] == [[sources[i % 4]] for i in range(11)]
     if not isinstance(engine, LocalMemoryEngine):
-        reads = [q for q in queries if "from evidence" in " ".join(q.lower().split())]
+        reads = sql_reads(queries, "evidence")
         assert 1 <= len(reads) <= 2
 
 
@@ -2358,6 +2358,26 @@ def test_shared_engine_contract_summary_refresh_retires_superseded_gist(
     assert second_cid in {hit.id for hit in active_retrieval.hits}
 
 
+def test_only_live_raptor_summaries_in_requested_branch(engine_bundle):
+    engine, tenant, user = engine_bundle
+    seed_evidence(engine, tenant, user, "Ordinary evidence is not a RAPTOR node.")
+    engine.branch("candidate", frm="main", kind="canary", tenant_id=tenant)
+
+    def summary(text, branch="main"):
+        return engine.append_evidence(Evidence(
+            tenant, user, "system", "consolidation-summary", text, branch=branch, trust_tier=2,
+            access_policy={"tenant": tenant}, metadata={"summary": {"raptor_level": 1, "source_evidence_cids": []}},
+        ), branch=branch)
+
+    main = summary("Main RAPTOR summary")
+    other = summary("Candidate RAPTOR summary", "candidate")
+    retired = summary("Retired RAPTOR summary")
+    assert engine.retire_evidence(tenant, retired)
+    assert engine.forget(tenant, summary("Erased RAPTOR summary"))["erased"] is True
+    assert [row.cid for row in engine.list_raptor_summaries(tenant)] == [main]
+    assert [row.cid for row in engine.list_raptor_summaries(tenant, "candidate")] == [other]
+
+
 def test_shared_engine_contract_builds_raptor_summary_hierarchy(
     engine_bundle: tuple[Any, str, str],
 ) -> None:
@@ -2945,7 +2965,7 @@ def test_cached_ppr_matches_live_without_rescanning_sources(engine_bundle) -> No
     assert cached == engine.graph_ppr(**query) == live
     queries = " ".join(" ".join(sql.lower().split()) for sql in reads)
     assert "from graph_ppr_cache" in queries
-    assert "from relations" not in queries and "from evidence" not in queries
+    assert not sql_reads(reads, "relations", "evidence")
 
 
 @_cached_backends
@@ -5498,7 +5518,7 @@ def test_model_source_changes_match_export_order_and_read_once_per_collection(en
     assert result == [{"key": key, "record": expected.get(key)} for key in changes]
     result[0]["record"]["metadata"]["touched"] = True
     assert "touched" not in result[-2]["record"]["metadata"]
-    reads = [q for q in statements if "FROM evidence" in q or "FROM assertions" in q]
+    reads = sql_reads(statements, "evidence", "assertions")
     assert len(reads) <= 2
 
 

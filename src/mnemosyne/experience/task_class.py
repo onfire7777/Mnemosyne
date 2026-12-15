@@ -90,19 +90,35 @@ def _semantic_equal(left, right):
                 == {k: v for k, v in right.items() if k != "available_tools"})
 
 
-def _required_tools(episode: dict, receipt: dict) -> set[str]:
+def _matching_tools(episode, receipts, available, risk, *, legacy=False) -> set[str] | None:
+    """Return the demonstrated requirements, or the compatible receipt's fallback."""
     from .candidates import EXCLUDED_SOURCES, observed_action
 
-    observed = {event["name"] for event in episode.get("tool_events", [])
-                if event.get("source") not in EXCLUDED_SOURCES
-                and event.get("name") != "benchmark_verifier"
-                and observed_action(event) is not None}
-    # Without an observed trace there is no basis to declare a tool incidental.
-    return observed or set(receipt.get("available_tools", []))
+    fallback = None
+    eligible = False
+    for key in episode.get("receipt_ids", []):
+        receipt = receipts.get(key)
+        if receipt is None or receipt.get("risk_level", "normal") != risk:
+            continue
+        eligible = True
+        declared = set(receipt.get("available_tools", []))
+        if declared <= available and (not legacy or declared == available):
+            fallback = declared
+            break
+    if legacy or not eligible:
+        return fallback
 
-
-def _compatible_tools(episode: dict, old: dict, tools: list[str]) -> bool:
-    return _required_tools(episode, old) <= set(tools)
+    # One valid completed action proves a tool was used. Never count a
+    # self-report or an unfinished step, even if it is the first occurrence.
+    observed = set()
+    for event in episode.get("tool_events", []):
+        name = event.get("name")
+        if (isinstance(name, str) and name not in observed and name != "benchmark_verifier"
+                and event.get("source") not in EXCLUDED_SOURCES and observed_action(event) is not None):
+            if name not in available:
+                return None
+            observed.add(name)
+    return observed or fallback
 
 
 def scope_query(episode: dict) -> str:
@@ -124,6 +140,7 @@ def resolve_task(query, tools, task_type, *, tenant_id, user_id, risk_level,
     can_propose = callable(proposer)
     if not (contract or semantic or can_propose):
         return task, query, None
+    available = set(tools)
     candidates = []
     proposal_candidates = []
     for episode in dict.values(state["episodes"]):  # read-only: skip copy-on-write wrapping
@@ -149,15 +166,11 @@ def resolve_task(query, tools, task_type, *, tenant_id, user_id, risk_level,
         # also use verified examples that do not match the bounded grammar.
         if not matches and not (can_propose and verified):
             continue
-        if not any(
-            (receipt := state["receipts"].get(key)) is not None
-            and receipt.get("risk_level", "normal") == (risk_level or "normal")
-            and _compatible_tools(episode, receipt, tools)
-            for key in episode.get("receipt_ids", [])
-        ) or not source_is_live(episode.get("source_cids", [])):
+        required = _matching_tools(episode, state["receipts"], available, risk_level or "normal")
+        if required is None or not source_is_live(episode.get("source_cids", [])):
             continue
         if matches:
-            candidates.append((episode, literal_match))
+            candidates.append((episode, literal_match, required))
         else:
             proposal_candidates.append(episode)
     if not candidates:
@@ -167,7 +180,7 @@ def resolve_task(query, tools, task_type, *, tenant_id, user_id, risk_level,
             prior, proof = proposed
             return prior["task_class"], scope_query(prior), proof
         return task, query, None
-    prior, literal_match = min(candidates, key=lambda pair: (
+    prior, literal_match, required = min(candidates, key=lambda pair: (
         not pair[1],
         (row := pair[0])["user_text"] != scope_query(row), row["user_text"] != query,
         row["created_at"], row["id"],
@@ -178,10 +191,7 @@ def resolve_task(query, tools, task_type, *, tenant_id, user_id, risk_level,
         "method": "bounded_request_equivalence:v2" if literal_match else "semantic_applicability:v1",
         "matched_episode_id": prior["id"],
         "source_cids": list(prior["source_cids"]),
-        **({"contract": semantic, "required_tools": sorted(_required_tools(
-            prior, next(state["receipts"][key] for key in prior["receipt_ids"]
-                        if key in state["receipts"]))) }
-           if not literal_match else {}),
+        **({} if literal_match else {"contract": semantic, "required_tools": sorted(required)}),
     }
 
 
@@ -220,17 +230,11 @@ def validated_scope_query(receipt: dict, state: dict) -> str | None:
                 or not any(s.get("kind") in {"tests", "verifier"} for s in prior.get("signals", []))
                 or not _semantic_equal(expected, reference)):
             return None
-    old_receipts = [state["receipts"][key] for key in prior.get("receipt_ids", [])
-                    if key in state["receipts"]]
-    if not any(
-        (_compatible_tools(prior, old, receipt.get("available_tools", []))
-         if proof.get("method") in {"bounded_request_equivalence:v2", "semantic_applicability:v1", "grounded_semantic_applicability:v1"}
-         else set(old.get("available_tools", [])) == set(receipt.get("available_tools", [])))
-        and old.get("risk_level", "normal") == receipt.get("risk_level", "normal")
-        for old in old_receipts
-    ):
-        return None
-    return canonical
+    required = _matching_tools(
+        prior, state["receipts"], set(receipt.get("available_tools", [])),
+        receipt.get("risk_level", "normal"), legacy=proof["method"] == "bounded_request_equivalence:v1",
+    )
+    return canonical if required is not None else None
 
 
 def classify(query: str, tools: list[str], task_type: str | None = None) -> str:

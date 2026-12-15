@@ -8,6 +8,7 @@ import math
 import os
 import random
 import re
+from contextlib import nullcontext
 from contextvars import copy_context
 from itertools import batched
 from types import SimpleNamespace
@@ -397,6 +398,15 @@ class LearningRuntime:
 
     def _sources_live(self, tenant: str, cids: list[str], user_id: str | None = None) -> bool:
         return self._source_check(tenant, user_id, (cids,))(cids)
+
+    def _live_episodes(self, tenant, episodes):
+        """Share only the source rows in a bounded pass. Each owner has a separate access check."""
+        for group in batched(episodes, 64):
+            page = _citation_page(self.engine, tenant, "main", (row.get("source_cids") for row in group))
+            for row in group:
+                live = self._source_check(tenant, row.get("user_id"), (), page=page)
+                if live(row.get("source_cids", [])):
+                    yield row
 
     def _session_dialogue(self, tenant, user, session, cids, *, mirror=False):
         """Ordered, owned and readable turns. Fetch no embeddings or unrelated tool bodies."""
@@ -1692,6 +1702,45 @@ class LearningRuntime:
         if replies or episode.get("signals"):
             self.resolve(tenant_id, episode["id"])
 
+    def _write_tool_sources(self, tenant, user, session, events, *, workspace=None, agent_id=None, amendment=None):
+        """Prepare outside the write lock. Each page commits together, in event order."""
+        if not events:
+            return []
+        from mnemosyne.project_observations import tool_source_trust_tier
+
+        segment = source_segment_id(tenant, user, session, "tool")
+
+        def source(event):
+            if amendment:
+                content = json.dumps(event, ensure_ascii=False, sort_keys=True)
+                key = digest(["host_amendment", tenant, user, session, amendment, event["call_id"]])
+                metadata = {"source_episode_id": amendment, "tool_observation": event}
+            else:
+                if event.get("source") in {"assistant", "self_generated", "provider_self_grade"}:
+                    return None
+                content = _tool_source_content(event)
+                if not content:
+                    return None
+                key = segment
+                metadata = {"tool_observation": _compact_tool_observation(event, content)}
+                if isinstance(event.get("experiment_environment"), dict):
+                    metadata["experiment_environment"] = copy.deepcopy(event["experiment_environment"])
+                if agent_id:
+                    metadata["agent_id"] = agent_id
+            return Evidence(
+                tenant_id=tenant, user_id=user, session_id=session, actor="tool", content=content,
+                source_type="learning_host_amendment" if amendment else "learning_tool_result",
+                document_segment_id=key, trust_tier=tool_source_trust_tier(event, workspace or event.get("cwd")),
+                metadata={"memory_role": "operational", **metadata},
+                access_policy={"tenant": tenant, "allow_principals": [user]},
+            )
+
+        cids = []
+        for page in batched(map(source, events), 128):
+            with self.engine.source_transaction(tenant) if len(page) > 1 else nullcontext():
+                cids.extend(self.engine.append_evidence(row) if row else None for row in page)
+        return cids
+
     def observe_turn(
         self,
         tenant_id: str,
@@ -1949,42 +1998,11 @@ class LearningRuntime:
                 message_cid=correction_source_cid or (raw_source.cid if raw_source else None),
                 metadata={"workspace": turn_workspace} if turn_workspace else None, **inherited,
             )))
-        compact_tool_events = []
-        for event in tool_events or []:
-            event_cid = None
-            if event.get("source") not in {
-                "assistant",
-                "self_generated",
-                "provider_self_grade",
-            }:
-                content = _tool_source_content(event)
-                if content:
-                    from mnemosyne.project_observations import tool_source_trust_tier
-                    event_cid = self.engine.append_evidence(
-                        Evidence(
-                            tenant_id=tenant_id,
-                            user_id=user_id,
-                            actor="tool",
-                            source_type="learning_tool_result",
-                            content=content,
-                            document_segment_id=source_segment_id(tenant_id, user_id, session_id, "tool"),
-                            session_id=session_id,
-                            trust_tier=tool_source_trust_tier(event, turn_workspace or event.get("cwd")),
-                            metadata={
-                                "memory_role": "operational",
-                                "tool_observation": _compact_tool_observation(event, content),
-                                **({"experiment_environment": copy.deepcopy(event["experiment_environment"])}
-                                   if isinstance(event.get("experiment_environment"), dict) else {}),
-                                **({"agent_id": agent_id} if agent_id else {}),
-                            },
-                            access_policy={
-                                "tenant": tenant_id,
-                                "allow_principals": [user_id],
-                            },
-                        )
-                    )
-                    cids.append(event_cid)
-            compact_tool_events.append(_compact_episode_tool_event(event, event_cid))
+        events = tool_events or []
+        tool_ids = self._write_tool_sources(tenant_id, user_id, session_id, events,
+                                            workspace=turn_workspace, agent_id=agent_id)
+        cids.extend(cid for cid in tool_ids if cid)
+        compact_tool_events = [_compact_episode_tool_event(event, cid) for event, cid in zip(events, tool_ids, strict=True)]
         # An engine may return a deterministic CID while deferring storage at
         # its self-generation budget. Only retained evidence is provenance.
         live = self._source_check(tenant_id, user_id, (cids,))
@@ -2434,8 +2452,6 @@ class LearningRuntime:
     def reconcile_host_tool_events(self, tenant_id: str, user_id: str, session_id: str,
                                    episode_id: str, tool_events: list[dict]) -> dict:
         """Append late trusted-host observations; never replace a finalized call."""
-        import json
-
         tool_events = redact_secret_tree(tool_events)
         episode = self.episode(tenant_id, episode_id)
         if (episode.get("tenant_id") != tenant_id or episode.get("user_id") != user_id
@@ -2459,22 +2475,9 @@ class LearningRuntime:
             additions.append(copy.deepcopy(event))
         if not additions:
             return {"amended": 0, "episode_id": episode_id}
-        from mnemosyne.project_observations import tool_source_trust_tier
-        cids = []
-        for event in additions:
-            source = Evidence(tenant_id=tenant_id, user_id=user_id, session_id=session_id,
-                actor="tool", source_type="learning_host_amendment",
-                trust_tier=tool_source_trust_tier(event, event.get("cwd")),
-                content=json.dumps(event, ensure_ascii=False, sort_keys=True),
-                document_segment_id=digest(["host_amendment", tenant_id, user_id,
-                                           session_id, episode_id, event["call_id"]]),
-                metadata={"memory_role": "operational", "source_episode_id": episode_id,
-                          "tool_observation": event},
-                access_policy={"tenant": tenant_id, "allow_principals": [user_id]})
-            cid = self.engine.append_evidence(source)
-            if not self._sources_live(tenant_id, [cid], user_id):
-                raise ValueError("late event evidence was not retained with live custody")
-            cids.append(cid)
+        cids = self._write_tool_sources(tenant_id, user_id, session_id, additions, amendment=episode_id)
+        if not self._sources_live(tenant_id, cids, user_id):
+            raise ValueError("late event evidence was not retained with live custody")
         result = self.reprocess_outcomes(tenant_id, _host_amendments={episode_id: cids})
         return {"amended": len(cids) if episode_id in result["episode_ids"] else 0,
                 "episode_id": episode_id, "reprocess": result}
@@ -2488,9 +2491,9 @@ class LearningRuntime:
             tasks = set()
             if _host_amendments and not _host_amendments.keys() <= state["episodes"].keys():
                 raise ValueError("late tool evidence refers to an unknown episode")
-            for key, episode in list(state["episodes"].items()):
+            for key, episode in state["episodes"].items():
                 updated = reprocessed_episode(episode, state["artifacts"], state["receipts"],
-                    amendment_cids=(_host_amendments or {}).get(key),
+                    amendment_cids=(_host_amendments or {}).get(key), share_history=True,
                     source_lookup=lambda cid: self.engine.get_evidence(tenant_id, cid))
                 if updated != episode:
                     state["episodes"][key] = updated
@@ -2556,7 +2559,19 @@ class LearningRuntime:
                 state["policy"].get("replayed", {}).pop(key, None)
             return {"reprocessed": len(changed), "episode_ids": changed}
 
-        result = self.writer.apply(tenant_id, "outcome_reprocess", repair)
+        # Replay and encryption can take longer than SQLite's busy timeout.
+        # Keep them in a WAL read snapshot until the first actual write. If
+        # another connection wins, rebuild once under the normal writer lock.
+        import sqlite3
+
+        try:
+            result = self.writer.apply(tenant_id, "outcome_reprocess", repair, defer_write=True)
+        except sqlite3.OperationalError as exc:
+            if (getattr(exc, "sqlite_errorcode", 0) & 0xff) != sqlite3.SQLITE_BUSY or getattr(
+                self.engine, "_source_transaction_state", None
+            ) is not None:
+                raise
+            result = self.writer.apply(tenant_id, "outcome_reprocess", repair)
         self._sync_library_revision_states(tenant_id)
         return result
 
@@ -3279,11 +3294,7 @@ class LearningRuntime:
             "credit": [
                 row for row in state["credit"].values() if row["target_id"] == target
             ],
-            "audit": [
-                row
-                for row in self.writer.store.history(tenant_id)
-                if any(change["key"] == target for change in row["changes"])
-            ],
+            "audit": self.writer.store.history(tenant_id, target=target),
         }
         if (folded := retention_summary(state)) is not None:
             from .retention import SESSIONS
