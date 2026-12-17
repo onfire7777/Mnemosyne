@@ -21,7 +21,7 @@ malformed-output and non-finite rejection checks also passed. The first native
 runtime configuration failed at process teardown; the replacement pin passed
 including clean process exit. See `services/answering-ort/README.md` for the
 exact reproduction command and limitations.
-[Raw validation evidence](../../../eval/reports/compact-onnx-native-development-2026-10-04/README.md)
+[Raw validation evidence](https://github.com/onfire7777/Mnemosyne/blob/801f7da1ad08ba8a094f6d0b166c96f26e15ae3a/eval/reports/compact-onnx-native-development-2026-10-04/README.md)
 retains successful clean-source checks plus the failed SDK invocation. A
 bounded Linux CI job now passed at `2dd2f243` (51 native tests, formatting,
 Clippy); see `eval/reports/compact-onnx-linux-ci-2026-10-04`.

@@ -8,11 +8,11 @@ It is no longer the active gap list.
 
 Use these current sources instead:
 
-- [ROADMAP-TO-100.md](/Users/admin/Mnemosyne/docs/ROADMAP-TO-100.md)
-- [STRICT-BLUEPRINT-PARITY-AUDIT.md](/Users/admin/Mnemosyne/.planning/STRICT-BLUEPRINT-PARITY-AUDIT.md)
-- [STATE.md](/Users/admin/Mnemosyne/.planning/STATE.md)
-- [PRODUCTION-EVIDENCE.md](/Users/admin/Mnemosyne/infra/PRODUCTION-EVIDENCE.md)
-- [Runbook index](/Users/admin/Mnemosyne/.planning/runbooks/README.md)
+- [ROADMAP-TO-100.md](../../ROADMAP-TO-100.md)
+- [STRICT-BLUEPRINT-PARITY-AUDIT.md](../../../.planning/STRICT-BLUEPRINT-PARITY-AUDIT.md)
+- [STATE.md](../../../.planning/STATE.md)
+- [PRODUCTION-EVIDENCE.md](../../../infra/PRODUCTION-EVIDENCE.md)
+- [Runbook index](../../../.planning/runbooks/README.md)
 
 ## Current Reconciliation State
 

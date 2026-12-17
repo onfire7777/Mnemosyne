@@ -1,5 +1,7 @@
 # Mnemosyne — Execution Plan B: Benchmarking & the Leaderboard
 
+This plan records an earlier stage of the benchmark project. Links to governance and evaluation material in the former checkout point to [the last revision before the split](https://github.com/onfire7777/Mnemosyne/tree/801f7da1ad08ba8a094f6d0b166c96f26e15ae3a). See [the separation record](benchmark/MNEMETRIC-REPOSITORY.md) for the current project boundary.
+
 ## Status reconciliation — 2026-10-04
 
 Current delivery and acceptance are tracked in `.planning/ROADMAP.md`.
@@ -25,7 +27,7 @@ and positive graph/PPR gates; Phases 13 through 16 own the remaining benchmark,
 reproduction, capability-column, and leaderboard work. Approval of any public
 number remains human-owned. External board seating and third-party reproduction
 are optional upgrades that gate nothing — see
-[`docs/governance/CREDIBILITY-MODEL.md`](governance/CREDIBILITY-MODEL.md).
+[`docs/governance/CREDIBILITY-MODEL.md`](https://github.com/onfire7777/Mnemosyne/blob/801f7da1ad08ba8a094f6d0b166c96f26e15ae3a/docs/governance/CREDIBILITY-MODEL.md).
 The physical-8-GiB full-capability and hardware-invariant product-quality path
 is governed by
 `docs/superpowers/specs/2026-07-13-8gb-full-capability-unblock-design.md`.
@@ -151,7 +153,7 @@ Update blueprint `§9.2.7` and the provider-bakeoff README to reference PBPP (§
 ---
 
 ### M5 — Memory-native benchmark (MNB) — *added v0.2.0*
-Existing public suites measure QA over long context. They do not score provenance integrity, calibrated abstention (they **penalise** it), bitemporal correctness, belief revision, deletion compliance, or write-path safety — the properties a memory compiler exists to provide. Spec: [`docs/benchmark/MEMORY-NATIVE-BENCHMARK.md`](benchmark/MEMORY-NATIVE-BENCHMARK.md).
+Existing public suites measure QA over long context. They do not score provenance integrity, calibrated abstention (they **penalise** it), bitemporal correctness, belief revision, deletion compliance, or write-path safety — the properties a memory compiler exists to provide. Spec: [`docs/benchmark/MEMORY-NATIVE-BENCHMARK.md`](https://github.com/onfire7777/Mnemosyne/blob/801f7da1ad08ba8a094f6d0b166c96f26e15ae3a/docs/benchmark/MEMORY-NATIVE-BENCHMARK.md).
 
 Nine dimensions D1–D9, each mapped to an existing CAP requirement so nothing is invented to flatter. Fully open-sourced under the repo licence: spec, generators, graders, fixtures, adapters, harness. Binding anti-self-dealing rules — spec frozen before any system runs, never headlined alone, adapter parity or "not measured", a standing published record of where Mnemosyne loses, held-out split with pre-published digest, open dispute channel, no tuning against MNB without disclosure.
 
@@ -162,7 +164,7 @@ Nine dimensions D1–D9, each mapped to an existing CAP requirement so nothing i
 Working name: **OpenMemBench** (final naming is a branding decision; recommendation: a neutral, non-Mnemosyne-branded identity to preserve independence).
 
 ### L0 — Verifiable neutrality FIRST (the credibility moat — build before any code)
-> **Revised v0.2.0.** The original L0 required a multi-institution board, legal steward, durable funding, external ratification, and a multi-owner archive. A solo maintainer cannot produce those by writing software, so Phase 16 could never open. Credibility now rests on **mechanical verifiability** — see [`docs/governance/CREDIBILITY-MODEL.md`](governance/CREDIBILITY-MODEL.md). The disclosure standard is unchanged; only *who vouches* changed.
+> **Revised v0.2.0.** The original L0 required a multi-institution board, legal steward, durable funding, external ratification, and a multi-owner archive. A solo maintainer cannot produce those by writing software, so Phase 16 could never open. Credibility now rests on **mechanical verifiability** — see [`docs/governance/CREDIBILITY-MODEL.md`](https://github.com/onfire7777/Mnemosyne/blob/801f7da1ad08ba8a094f6d0b166c96f26e15ae3a/docs/governance/CREDIBILITY-MODEL.md). The disclosure standard is unchanged; only *who vouches* changed.
 - **L0.1 Pre-registration.** Before any scored run, commit a signed `preregistration.json` (harness commit, adapter versions, dataset digests, metric definitions, held-out split digest, stopping rule). Off-registration scores are ineligible and labelled so.
 - **L0.2 One-harness rule.** Operator runs **every** system itself under one identical harness (the reused `eval/public/` core); vendor-submitted numbers are never accepted as-is. Unchanged from v0.1.0 and non-waivable.
 - **L0.3 Append-only signed run ledger.** Every run — including failed, aborted, and discarded — hash-chained and Ed25519-signed, reusing the v1.0 Tier-B evidence substrate. Never deleted, only superseded with a stated reason. This is what makes cherry-picking third-party-detectable, which is the property the board was there to provide.
@@ -193,7 +195,7 @@ Plain-language explainers of each major system's architecture (reuse `docs/resea
 ### L4 — Launch & community
 Seed by running **all major systems** (mem0, Zep/Graphiti, Letta, Cognee, MemOS, supermemory, HippoRAG, + Mnemosyne) under the one harness; publish the methods paper; open submissions + a public audit/dispute channel; **release raw head-to-head data** (LMArena's single most trust-restoring act). **DoD (revised v0.2.0):** public launch with every system for which a fair adapter exists, each absence disclosed with its reason, and a reproducible public methods write-up. Coverage is reported honestly rather than gated on a fixed count.
 
-**Part II exit gate (revised v0.2.0):** Register A of [`BOARD-STATUS.md`](governance/BOARD-STATUS.md) satisfied with verifiable evidence; the open stack published; a populated adversarial self-report; methods write-up public; Mnemosyne entered under identical rules and labelled as the operator entry. System coverage is reported honestly rather than gated on a fixed count — every absence is disclosed with its reason. Board seating is an optional upgrade that would permit the *neutral* label.
+**Part II exit gate (revised v0.2.0):** Register A of [`BOARD-STATUS.md`](https://github.com/onfire7777/Mnemosyne/blob/801f7da1ad08ba8a094f6d0b166c96f26e15ae3a/docs/governance/BOARD-STATUS.md) satisfied with verifiable evidence; the open stack published; a populated adversarial self-report; methods write-up public; Mnemosyne entered under identical rules and labelled as the operator entry. System coverage is reported honestly rather than gated on a fixed count — every absence is disclosed with its reason. Board seating is an optional upgrade that would permit the *neutral* label.
 
 ---
 

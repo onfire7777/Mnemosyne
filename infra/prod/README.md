@@ -2,7 +2,7 @@
 
 Turnkey bring-up for the **self-hosted, no-GPU** production profile. Architecture:
 [`docs/SELF-HOSTED-PRODUCTION-ARCHITECTURE.md`](../../docs/SELF-HOSTED-PRODUCTION-ARCHITECTURE.md).
-Plan: [`.planning/phases/08-self-hosted-first-production/`](../../.planning/phases/08-self-hosted-first-production/).
+[Phase 8 handoff index](../../.planning/milestones/v1.0-phases/08-self-hosted-first-production/08-HANDOFF-INDEX.md).
 
 > **Current evidence note:** the profile is now production-attested for Tier-B.
 > The 2026-07-07 `capture-bc10` bundle passed a 29-command `deployment-soak`,

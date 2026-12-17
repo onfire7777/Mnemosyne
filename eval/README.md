@@ -65,6 +65,32 @@ source-only route), and `real_use` (hand-authored everyday memories in
 runs). A schema 1.1 baseline adds per-lane nDCG, answer-turn coverage and
 answerable-abstention verdicts.
 
+### Compare individual questions
+
+Keep a complete JSON report from each revision. Supply the older one with
+`--baseline` and use `--assert-gate` to make an enforced failure stop the run.
+Use the same dataset, partition, backend, cutoff, seed and model settings.
+For reports with detailed results, `no_query_regressions` compares matched
+question IDs within each available view. A gain on one question cannot
+compensate for a loss on another.
+
+- The runner checks retrieval, ranking, answer coverage and abstention where
+  recorded. It also checks credited sources in the production-shaped view.
+  An older default-policy row can inherit the answerability label from the
+  matching wide-policy row. A conflicting label invalidates the comparison.
+- Everyday cases check both search and the context delivered to the agent.
+  Inspect stale answers, missing support and irrelevant tokens. On answerable
+  cases the comparison also checks irrelevant item counts when present. On
+  unanswerable cases it checks how many items reached the prompt.
+- A baseline with only aggregate results cannot establish per-question
+  agreement. Preserve both full reports and inspect the `regressions` entries
+  for any failing view. Compare calibration and latency separately.
+
+The dataset check requires entries for both question files, `poison_guard.json`
+and `integrity_cases.json`. It hashes every registered file, including registered
+everyday cases. The runner parses the selected questions from those checked
+bytes. A development run checks the held-out file's hash without scoring it.
+
 ## Quality-gate source provenance
 
 `python -m eval.run_quality_gate --split dev` permits dirty developer diagnostics.

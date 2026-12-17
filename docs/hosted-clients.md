@@ -8,10 +8,18 @@ Register each host as an OAuth client at your identity provider. Enable the auth
 
 Configure the resource audience to the complete public MCP URL, including the path. Issue a space-separated JWT `scope` claim with `memory:read`, plus `memory:write` when the owner grants permission to save or replace memories and `memory:delete` when the owner allows erasure. Mnemosyne checks the signature, issuer, audience and expiry before matching the subject and OAuth client registration. The token needs `sub` and either `client_id` or `azp`. Client secrets belong in the vendor's OAuth client settings.
 
-Create the server configuration from the selected profile, using your identity provider's issuer, signing-key URL, registration IDs and verified subject. Repeat `--subject` to link another login. For a named profile, add `--profile "PATH_TO_PROFILE_JSON"`. These example addresses and identifiers are placeholders.
+Install the locked dependencies from the checkout before creating the configuration. These commands work in PowerShell and POSIX shells.
 
 ```text
-uv run --locked --extra mcp mneme profile host-config --resource https://memory.example.com/mcp --issuer https://identity.example.com/realms/memory --jwks-url https://identity.example.com/realms/memory/protocol/openid-connect/certs --subject verified-subject-from-your-issuer --client chatgpt-client-id=chatgpt --client claude-client-id=claude --client gemini-client-id=gemini --out hosted.json
+uv sync --locked --extra mcp --extra native
+```
+
+The native extra builds the Rust kernels in `rust/mnemosyne-native` and requires Cargo. Omit `--extra native` to use Python alone. Include any other extras your installation uses, such as `--extra postgres` or `--extra sqlitevec`. An exact sync removes extras you leave out. The remaining commands use that environment unchanged. Run `uv run --no-sync mneme profile doctor` to check the active implementation.
+
+If this machine has no profile yet, follow [the profile setup](shared-profiles.md) first. Create the server configuration from the selected profile, using your identity provider's issuer, signing-key URL, registration IDs and verified subject. Repeat `--subject` to link another login. For a named profile, add `--profile "PATH_TO_PROFILE_JSON"`. These example addresses and identifiers are placeholders.
+
+```text
+uv run --no-sync mneme profile host-config --resource https://memory.example.com/mcp --issuer https://identity.example.com/realms/memory --jwks-url https://identity.example.com/realms/memory/protocol/openid-connect/certs --subject verified-subject-from-your-issuer --client chatgpt-client-id=chatgpt --client claude-client-id=claude --client gemini-client-id=gemini --out hosted.json
 ```
 
 The command writes the following structure using the profile's tenant and user.
@@ -32,7 +40,7 @@ The command writes the following structure using the profile's tenant and user.
 }
 ```
 
-A second AI subscription using the same identity-provider login shares this owner automatically. If your identity provider issues a different subject to the second registration, add that verified subject to `owners` with the same pair. For another person, assign a separate tenant and user. Startup checks the durable owner binding for each tenant. To use a local copy of the signing keys, replace `jwks_url` with `jwks_file`. Relative key paths resolve next to `hosted.json`.
+A second AI subscription using the same identity-provider login shares this owner automatically. If your identity provider issues a different subject to the second registration, add that verified subject to `owners` with the same pair. Keep other people out of a personal profile. Use a separate tenant and user for each owner on a multi-owner server, as described [below](#start-the-endpoint). Startup checks the durable owner binding for each tenant. To use a local copy of the signing keys, replace `jwks_url` with `jwks_file`. Relative key paths resolve next to `hosted.json`.
 
 ### Authorize automatically registered clients
 
@@ -42,16 +50,13 @@ For a **Client ID Metadata Document (CIMD)**, the registration ID is the full do
 
 ## Start the endpoint
 
-From the repository checkout, install the locked MCP extra. Start the existing personal profile with the same OAuth mappings and store as your local clients. These commands work in PowerShell and POSIX shells.
+From the same checkout, start the existing personal profile with the OAuth mappings you created and the same store as your local clients.
 
 ```text
-uv sync --locked --extra mcp --extra native
-uv run --locked --extra mcp mneme profile host --oauth-config hosted.json
+uv run --no-sync mneme profile host --oauth-config hosted.json
 ```
 
-`--extra native` builds the Rust kernels in `rust/mnemosyne-native` with maturin and needs `cargo`. Without a Rust toolchain, drop `--extra native` and Mnemosyne runs the slower pure-Python path; `mneme profile doctor` reports which one is active. `uv sync` is exact: re-running it without an extra you installed earlier (native, postgres, sqlite-vec) removes that extra.
-
-If you created a named profile, add `--profile "PATH_TO_PROFILE_JSON"`. The command verifies that all configured OAuth subjects map to this profile's owner. A deployment serving several owners can use `uv run --locked --extra mcp mneme-mcp --sdk-streamable-http --backend sqlite --store "ABSOLUTE_STORE_DIRECTORY" --hosted-oauth hosted.json` with a separate tenant per owner.
+If you created a named profile, add `--profile "PATH_TO_PROFILE_JSON"`. The command verifies that all configured OAuth subjects map to this profile's owner. A deployment serving several owners can use `uv run --no-sync mneme-mcp --sdk-streamable-http --backend sqlite --store "ABSOLUTE_STORE_DIRECTORY" --hosted-oauth hosted.json` with a separate tenant per owner.
 
 Mnemosyne listens on `127.0.0.1:8765`. Route the public HTTPS hostname through a TLS reverse proxy on that machine. For example, with DNS pointing to your server and Caddy installed, run the following in a second terminal. Keep the HTTP service and proxy running while the hosted clients need access. [Caddy reverse proxy](https://caddyserver.com/docs/quick-starts/reverse-proxy)
 

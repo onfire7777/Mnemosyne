@@ -8,7 +8,7 @@ preparation; it does not close those deliverables or replace Plans A/B.
 Latest sink continuation: the previous `c0b8be9b`/`a9854178` turn made progress
 by retaining a replayable timing execution. `56049007` adds the durable inert
 sink, concurrent/reopen/rollback checks and the optional replayed sink annex.
-The [committed-source execution](../../eval/reports/m12-inert-sink-development-2026-10-04/README.md)
+The [committed-source execution](https://github.com/onfire7777/Mnemosyne/blob/801f7da1ad08ba8a094f6d0b166c96f26e15ae3a/eval/reports/m12-inert-sink-development-2026-10-04/README.md)
 retains 30 records and 60 attempts without hidden retries. Thirty-four tests
 passed, followed by 12 sink tests after snapshot transaction tightening.
 Public operation idempotency and remaining full M12 acceptance are not closed.
@@ -20,7 +20,7 @@ Latest persisted-execution continuation: the preceding `be962e9f` turn made
 progress with public observations and scoring. `c0b8be9b` adds the deterministic
 five-seed runner, partial-failure retention and operation-bound replay. Twenty
 tests passed, followed by a separate committed-source CLI run and replay. Its
-[raw development evidence](../../eval/reports/m12-exact-time-development-2026-10-04/README.md)
+[raw development evidence](https://github.com/onfire7777/Mnemosyne/blob/801f7da1ad08ba8a094f6d0b166c96f26e15ae3a/eval/reports/m12-exact-time-development-2026-10-04/README.md)
 is retained with all 145 operations and the deliberately late observations.
 Source delivery and this bounded development execution do not close M12's
 registered corpus, other trigger families, calibrated baseline, full sink,
@@ -29,7 +29,7 @@ named local branches. CI `37225669534` was rechecked and remains live in
 unit/drift; later local work has not superseded that run.
 
 Latest timing continuation: the prior `520c12ae` turn made progress by fixing
-duplicate-observation suppression. The next [M12 diagnostic implementation](../../eval/reports/m12-exact-time-diagnostic-2026-10-04.md)
+duplicate-observation suppression. The next [M12 diagnostic implementation](https://github.com/onfire7777/Mnemosyne/blob/801f7da1ad08ba8a094f6d0b166c96f26e15ae3a/eval/reports/m12-exact-time-diagnostic-2026-10-04.md)
 adds opt-in public firing observations and an independent descriptive
 exact-time scorer, exercised by the five seeded four-week real-CLI sequences.
 57 action/scorer checks and 55 renderer/documentation checks passed. Missing,
@@ -41,7 +41,7 @@ Later local commits remain outside that head. No push, restart or merge was
 used to interrupt the active run.
 
 Latest action continuation: the preceding offline-tokenizer turn made progress
-at `ee12404e`. The [M12 follow-up](../../eval/reports/m12-action-observation-integrity-2026-10-04.md)
+at `ee12404e`. The [M12 follow-up](https://github.com/onfire7777/Mnemosyne/blob/801f7da1ad08ba8a094f6d0b166c96f26e15ae3a/eval/reports/m12-action-observation-integrity-2026-10-04.md)
 fixes a real observation-integrity bug: the public adapter silently deduplicated
 firing evidence before the benchmark could reject it. Two regressions prove
 the fix, and five seeded four-week real-CLI cases cover delayed polling,
@@ -773,7 +773,7 @@ it did not change authoritative implementation state. This continuation adds
 `eval.public.action_trigger_run`: a versioned five-seed, four-week structured
 workload and complete ordered-operation replay. It uses existing public CLI
 translation and window scoring without changing production APIs or BurnOS.
-The [retained execution](../../eval/reports/m12-explicit-trigger-development-2026-10-04/README.md)
+The [retained execution](https://github.com/onfire7777/Mnemosyne/blob/801f7da1ad08ba8a094f6d0b166c96f26e15ae3a/eval/reports/m12-explicit-trigger-development-2026-10-04/README.md)
 completed 525 operations: 130 eligible occurrences fired once, 70 without
 eligible observed windows remained unfired, and no false positives, misses,
 duplicates or due drift were observed. All reports replayed exactly. Source was

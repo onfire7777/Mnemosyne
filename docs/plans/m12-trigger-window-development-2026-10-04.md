@@ -103,7 +103,7 @@ corpus: overload, implicit intention formation, calibrated reference comparison,
 measured resource/cost gates and admission remain open. Revision-keyed mutation
 recovery now has a separate retained four-week capture, including a sink-enabled
 variant; those measurements are not silently included in this workload's result.
-The [acceptance evidence ledger](m12-acceptance-evidence-2026-10-04.md) maps each
+The [acceptance evidence ledger](https://github.com/onfire7777/Mnemosyne/blob/801f7da1ad08ba8a094f6d0b166c96f26e15ae3a/docs/plans/m12-acceptance-evidence-2026-10-04.md) maps each
 original requirement to current evidence and remaining work. The
 existing exact-time captures and registered benchmark formats remain unchanged.
 

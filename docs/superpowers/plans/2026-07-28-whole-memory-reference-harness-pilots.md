@@ -112,15 +112,15 @@ PR #84 delivered the dependent M15 development slice, as recorded below.
 2026-10-04 later continuation: source now includes exact-time and five-trigger
 window scoring, a versioned four-week five-trigger workload, a separate durable
 inert sink capture and a separate versioned response-loss recovery workload.
-The [recovery capture](../../../eval/reports/m12-operation-recovery-development-2026-10-04/README.md)
+The [recovery capture](https://github.com/onfire7777/Mnemosyne/blob/801f7da1ad08ba8a094f6d0b166c96f26e15ae3a/eval/reports/m12-operation-recovery-development-2026-10-04/README.md)
 retains 360 operations, 50 lost successful responses and 50 adapter resets.
-The [five-trigger capture](../../../eval/reports/m12-explicit-trigger-development-2026-10-04/README.md)
+The [five-trigger capture](https://github.com/onfire7777/Mnemosyne/blob/801f7da1ad08ba8a094f6d0b166c96f26e15ae3a/eval/reports/m12-explicit-trigger-development-2026-10-04/README.md)
 retains 525 operations. These are development diagnostics, not the integrated
 admitted M12 corpus. Every-firing sink integration, overload, implicit formation,
 calibrated absolute floors/reference margins and full resource/cost admission
 remain open. The original acceptance conditions below remain unchanged.
 
-2026-10-04 continuation: [action observation integrity regressions](../../../eval/reports/m12-action-observation-integrity-2026-10-04.md)
+2026-10-04 continuation: [action observation integrity regressions](https://github.com/onfire7777/Mnemosyne/blob/801f7da1ad08ba8a094f6d0b166c96f26e15ae3a/eval/reports/m12-action-observation-integrity-2026-10-04.md)
 repair duplicate suppression in `ActionCLI` and exercise real public-CLI
 recurrence across five seeded four-week timelines, including delayed polls and
 midstream cancellation. This is source/regression evidence, not an expanded
