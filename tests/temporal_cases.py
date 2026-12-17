@@ -57,11 +57,15 @@ def check_cases(
     adapters: RetrievalAdapters | None = None,
 ) -> None:
     with make_engine(backend, tmp_path, adapters) as engine:
+        checked = False
         for case in cases:
             check_result(engine, backend, group, case, zones=zones)
+            checked = True
+        assert checked, f"{group} had no calendar cases"
 
 
 def check_result(engine, backend, group, case: CalendarCase, *, zones=_ZONES, calibrator=None, no_reranker=False):
+    assert zones, f"{group} had no query time zones"
     label, query, docs, expect_abstain, evaluated_at, distractors = case
     tenant = f"t_{group}_{label}_{backend}_{uuid4().hex[:6]}"
     if calibrator is not None:
