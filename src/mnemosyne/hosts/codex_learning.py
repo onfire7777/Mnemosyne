@@ -4,44 +4,35 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import time
 from pathlib import Path
+
+from mnemosyne._file_lock import write_private_json
 
 
 def learning_progress(state):
     """Describe observed learning evidence without equating enablement with learning."""
-    artifacts = state.get("artifacts", {})
-    episodes = [row for row in state.get("episodes", {}).values()
-                if row.get("status") != "erased"]
-    resolved = [row for row in episodes if row.get("status") == "resolved"]
-    applied = []
-    verified = []
-    for row in resolved:
-        applied_ids = set()
-        for key in ("cited_cids", "used_lessons", "used_skills"):
-            applied_ids.update(row.get(key) or ())
-        for event in row.get("tool_events") or ():
-            if not isinstance(event, dict) or event.get("source") != "tool":
-                continue
-            for tid in event.get("target_ids") or ():
-                if artifacts.get(tid, {}).get("kind") in {"procedure", "skill", "chunk"}:
-                    applied_ids.add(tid)
-        if applied_ids:
-            applied.append(row)
-            outcomes = row.get("target_outcomes") or {}
-            if applied_ids & set(outcomes.keys()):
-                verified.append(row)
-    trials = [row for row in state.get("stats", {}).values()
-              if row.get("randomized_served_n") or row.get("randomized_control_n")]
-    from mnemosyne.experience.retention import progress
+    from mnemosyne.experience.retention import application_evidence, progress
 
-    # Episodes learning-history retention folded still count as observed evidence.
+    artifacts = state.get("artifacts", {})
+
+    # Folded episodes still count. Visit live records read-only without building
+    # copy-on-write views for every row and nested tool event.
     folded = progress(state) if "policy" in state else {}
-    captured_n = len(episodes) + folded.get("captured", 0)
-    resolved_n = len(resolved) + folded.get("resolved", 0)
-    applied_n = len(applied) + folded.get("applied", 0)
-    verified_n = len(verified) + folded.get("verified", 0)
+    captured_n, resolved_n = folded.get("captured", 0), folded.get("resolved", 0)
+    applied_n, verified_n = folded.get("applied", 0), folded.get("verified", 0)
+    for row in dict.values(state.get("episodes", {})):
+        status = row.get("status")
+        if status == "erased":
+            continue
+        captured_n += 1
+        if status != "resolved":
+            continue
+        resolved_n += 1
+        applied, verified = application_evidence(row, artifacts)
+        applied_n += applied
+        verified_n += verified
+    trials = dict.values(state.get("stats", {}))
     if not resolved_n:
         stage = "awaiting_task_outcomes"
     elif not applied_n:
@@ -59,55 +50,57 @@ def learning_progress(state):
         "applied_memory_episodes": applied_n,
         "verified_memory_episodes": verified_n,
         "credit_rows": len(state.get("credit", {})),
-        "controlled_served_trials": sum(row.get("randomized_served_n", 0) for row in trials),
-        "controlled_withheld_trials": sum(row.get("randomized_control_n", 0) for row in trials),
+        "controlled_served_trials": sum(row.get("randomized_served_n") or 0 for row in trials),
+        "controlled_withheld_trials": sum(row.get("randomized_control_n") or 0 for row in trials),
     }
 
 
-def _fingerprint(facade, runtime, tenant):
-    state = runtime.writer.read(tenant)
-    status = runtime.status(tenant)
+def _gate_rows(cases):
+    return [case.to_dict() for case in sorted(cases, key=lambda case: case.id)]
+
+
+def _fingerprint(facade, state, controls, proposer_available, gate_rows=None):
+    from mnemosyne.experience.store import experiment_events
+
+    trainer = getattr(facade.tools.parametric, "trainer", None)
+    resolved, experiments = {}, []
+    # A failed experiment can teach us before its enclosing task resolves.
+    for key, row in dict.items(state["episodes"]):
+        status = row["status"]
+        if status == "erased":
+            continue
+        if status == "resolved":
+            # Large SQLite transcripts are lazy mappings until first use.
+            resolved[key] = row if isinstance(row, dict) else dict(row)
+        events = experiment_events(row)
+        if events:
+            experiments.append([key, status, row.get("source_cids", []), events])
+    hypotheses = sorted(dict.items(state["policy"].get("hypotheses", {})))
     payload = {
         "pipeline_version": 5,
-        "trainer": type(getattr(facade.tools.parametric, "trainer", None)).__qualname__,
-        "trainer_configuration": getattr(getattr(facade.tools.parametric, "trainer", None),
-                                         "configuration_fingerprint", lambda: None)(),
-        "episodes": [
-            row for _, row in sorted(state["episodes"].items())
-            if row["status"] == "resolved"
-        ],
-        # An authentic failed attempt can be useful before its enclosing task
-        # resolves, or after that task recovers. Do not strand these snapshots
-        # behind a fingerprint that only observes finalized task rewards.
-        "captured_experiments": [
-            [key, row.get("status"), row.get("source_cids", []),
-             [event for event in row.get("tool_events", [])
-              if event.get("experiment_environment")]]
-            for key, row in sorted(state["episodes"].items())
-            if row.get("status") != "erased" and any(
-                event.get("experiment_environment") for event in row.get("tool_events", []))
-        ],
-        "artifacts": state["artifacts"],
-        "modes": status["modes"],
-        "enabled": status["enabled"],
-        "frozen": status["frozen"],
+        "trainer": type(trainer).__qualname__,
+        "trainer_configuration": getattr(trainer, "configuration_fingerprint", lambda: None)(),
+        "episodes": [resolved[key] for key in sorted(resolved)],
+        "captured_experiments": sorted(experiments),
+        # A shallow table for the encoder avoids wrapping every nested artifact
+        # for edits. These borrowed rows never leave this read-only calculation.
+        "artifacts": dict(dict.items(state["artifacts"])),
+        **controls,
         "pending_reviews": [
             [key, row.get("status"), row.get("next_review_at"), row.get("lease_until")]
-            for key, row in sorted(state["policy"].get("hypotheses", {}).items())
+            for key, row in hypotheses
             if row.get("status") not in {"verified", "rejected"}
         ],
         "environment_reviews": [
             [key, row.get("environment_cohort"), row.get("review_complete"),
              row.get("status"), row.get("environment_result")]
-            for key, row in sorted(state["policy"].get("hypotheses", {}).items())
+            for key, row in hypotheses
             if row.get("environment_cohort")
         ],
-        "protected_cases": [
-            case.to_dict() for case in sorted(
-                facade.runtime_state.load_gate_cases(), key=lambda case: case.id
-            )
-        ],
+        "protected_cases": gate_rows if gate_rows is not None else _gate_rows(facade.runtime_state.load_gate_cases()),
     }
+    if experiments and proposer_available:
+        payload["environment_proposer"] = True
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
@@ -117,28 +110,32 @@ def advance(facade, tenant, state_path):
     The caller owns the host lock. A failed pass leaves the previous checkpoint
     intact so the next worker can retry it.
     """
+    from mnemosyne.experience.environment_experiments import environment_proposer, environment_retry_at
+    from mnemosyne.experience.retention import progress
+    from mnemosyne.experience.signals import OUTCOME_VERSION
+
     state_path = Path(state_path)
     runtime = facade.tools._learning_runtime()
     previous = json.loads(state_path.read_text()) if state_path.exists() else {}
     state = runtime.writer.read(tenant)
-    from mnemosyne.experience.signals import OUTCOME_VERSION
+    proposer_available = callable(environment_proposer(runtime))
     migration = None
     if callable(getattr(runtime, "reprocess_outcomes", None)) and any(
         row.get("status") in {"resolved", "unknown"}
         and row.get("outcome_version", 1) < OUTCOME_VERSION
-        for row in state["episodes"].values()
+        for row in dict.values(state["episodes"])
     ):
         migration = runtime.reprocess_outcomes(tenant)
         state = runtime.writer.read(tenant)
-    if previous.get("fingerprint") == _fingerprint(facade, runtime, tenant) and (
-        not previous.get("retry_after") or time.time() < previous["retry_after"]
-    ):
+    if (previous.get("fingerprint")
+            and (not previous.get("retry_after") or time.time() < previous["retry_after"])
+            and previous["fingerprint"] == _fingerprint(facade, state, runtime._controls(state), proposer_available)):
         return {**previous, "progress": learning_progress(state)}
-    from mnemosyne.experience.retention import progress
 
+    observed = state["episodes"]
     report = {
         "resolved_episodes": sum(
-            row["status"] == "resolved" for row in state["episodes"].values()
+            row["status"] == "resolved" for row in dict.values(state["episodes"])
         ) + progress(state).get("resolved", 0),
         "consolidation": runtime.consolidate(tenant),
     }
@@ -148,22 +145,24 @@ def advance(facade, tenant, state_path):
     lessons = list(facade.tools.learning.lessons.values())
     procedures = list(facade.tools.learning.procedures.values())
     tier = facade.tools.parametric
-    eligible = [item for item in lessons if tier._eligible_source(item, tenant, {"active"})]
-    eligible += [
-        item for item in procedures
-        if tier._eligible_source(item, tenant, {"active", "validated"})
-    ]
-    report["eligible_training_sources"] = len(eligible)
+    report["eligible_training_sources"] = sum(
+        1 for items, allowed in ((lessons, {"active"}), (procedures, {"active", "validated"}))
+        for item in items if tier._eligible_source(item, tenant, allowed)
+    )
     retryable = False
-    status = runtime.status(tenant)
-    if not status["enabled"] or status["frozen"]:
+    gate_rows = None
+    # Consolidation or a peer may have paused training. Refresh before proposing.
+    state = runtime.writer.read(tenant)
+    controls = runtime._controls(state)
+    if not controls["enabled"] or controls["frozen"]:
         report["training"] = {"status": "paused"}
-    elif eligible:
+    elif report["eligible_training_sources"]:
         try:
             artifact = tier.propose_from_lessons(tenant, lessons, procedures)
-            cases = [case for case in facade.runtime_state.load_gate_cases()
-                     if case.protected and case.mode == "active"]
-            decision = tier.evaluate_measured(artifact, cases)
+            cases = list(facade.runtime_state.load_gate_cases())
+            gate_rows = _gate_rows(cases)
+            protected = [case for case in cases if case.protected and case.mode == "active"]
+            decision = tier.evaluate_measured(artifact, protected)
             report["training"] = {
                 "status": artifact.status,
                 "artifact_id": artifact.id,
@@ -178,12 +177,14 @@ def advance(facade, tenant, state_path):
         except ValueError as error:
             report["training"] = {"status": "waiting_for_evidence", "reason": str(error)}
             retryable = True
+        state = runtime.writer.read(tenant)
+        controls = runtime._controls(state)
     else:
         report["training"] = {"status": "waiting_for_validated_sources"}
     from datetime import datetime
     # The worker must wake queued/leased reviews even if no new task finishes.
     # Previously a matching episode fingerprint could strand them indefinitely.
-    pending = runtime.writer.read(tenant)["policy"].get("hypotheses", {}).values()
+    pending = dict.values(state["policy"].get("hypotheses", {}))
     review_times = []
     for row in pending:
         if row.get("status") in {"verified", "rejected"}:
@@ -200,23 +201,18 @@ def advance(facade, tenant, state_path):
             review_times.append(time.time() + 60)
     if review_times:
         report["retry_after"] = min(report.get("retry_after", float("inf")), max(time.time() + 60, min(review_times)))
-    from mnemosyne.experience.environment_experiments import environment_retry_at
-    retry_at = environment_retry_at(runtime.writer.read(tenant))
-    if retry_at is not None and runtime._enabled(runtime.writer.read(tenant), "dreamer"):
+    if runtime._enabled(state, "dreamer") and (
+        retry_at := environment_retry_at(state, proposer_available=proposer_available)
+    ) is not None:
         # A provider timeout or empty proposal is not proof that a captured
         # failure is unlearnable. Retry with the recorded bounded backoff,
         # without fabricating another task outcome.
         report["retry_after"] = min(report.get("retry_after", float("inf")),
                                     max(time.time() + 300, retry_at))
-    # Trainer validation errors may also describe a temporary provider failure.
-    # Preserve the diagnostic but let the next worker tick retry the inputs.
-    report["fingerprint"] = None if retryable else _fingerprint(facade, runtime, tenant)
-    report["progress"] = learning_progress(runtime.writer.read(tenant))
-    temporary = state_path.with_suffix(".tmp")
-    with temporary.open("w") as stream:
-        temporary.chmod(0o600)
-        json.dump(report, stream, sort_keys=True)
-        stream.flush()
-        os.fsync(stream.fileno())
-    temporary.replace(state_path)
+    # Never acknowledge a correction that arrived after consolidation or a
+    # protected case added after evaluation. Retry transient provider errors too.
+    report["fingerprint"] = (None if retryable or observed != state["episodes"]
+                             else _fingerprint(facade, state, controls, proposer_available, gate_rows))
+    report["progress"] = learning_progress(state)
+    write_private_json(state_path, report, sort_keys=True)
     return report

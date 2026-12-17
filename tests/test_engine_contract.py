@@ -9,7 +9,7 @@ import pytest
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.eval import assert_seed_suite_passes
 from mnemosyne.mcp_tools import MemoryTools
-from mnemosyne.models import Assertion, Evidence, Preference, Relation
+from mnemosyne.models import Assertion, Evidence, Preference
 from mnemosyne.policy import OperatingPolicy
 from tests.records import seed_assertion, seed_evidence, seed_relation
 
@@ -26,17 +26,9 @@ def _graph_source_cid(
     content: str = "Graph relation backing evidence.",
     branch: str = "main",
 ) -> str:
-    return engine.append_evidence(
-        Evidence(
-            tenant_id=tenant_id,
-            user_id=user_id,
-            actor="user",
-            source_type="chat",
-            content=content,
-            trust_tier=0,
-            access_policy={"tenant": tenant_id},
-        ),
-        branch=branch,
+    return seed_evidence(
+        engine, tenant_id, user_id, content,
+        trust_tier=0, access_policy={"tenant": tenant_id}, store_branch=branch,
     )
 
 
@@ -444,10 +436,13 @@ def test_operator_hard_delete_permitted_when_corroborated_by_two_sources() -> No
     assert result["erased"] is True
     assert engine.get_evidence(TENANT, cid_a) is None
     assert engine.get_evidence(TENANT, cid_b) is not None
+    facts = engine.assertions_citing(TENANT, [cid_b])
+    assert [(fact.object, fact.status, fact.source_evidence_cids) for fact in facts] == [("paid", "active", [cid_b])]
 
 
 def test_hard_delete_erasure_removes_evidence_row_and_logs_mode() -> None:
     engine = LocalMemoryEngine()
+    keep = seed_evidence(engine, TENANT, USER, "Keep this independent record.")
     cid = seed_evidence(
         engine, TENANT, USER, "Delete this legal erasure request.",
         source_type="legal", trust_tier=0, access_policy={"tenant": TENANT},
@@ -458,7 +453,7 @@ def test_hard_delete_erasure_removes_evidence_row_and_logs_mode() -> None:
 
     assert result["erased"] is True
     assert result["erasure_mode"] == "hard_delete_legal"
-    assert all(item["cid"] != cid for item in exported["evidence"])
+    assert [item["cid"] for item in exported["evidence"]] == [keep]
     assert exported["deletion_log"][-1]["erasure_mode"] == "hard_delete_legal"
 
 
@@ -565,16 +560,9 @@ def test_deep_search_graph_channel_respects_tenant_and_branch_isolation() -> Non
         content="Tenant A draft graph relation backing evidence.",
         branch="draft",
     )
-    engine.add_relation(
-        Relation(
-            tenant_id="tenant-a",
-            source="TenantA",
-            predicate="uses",
-            target="DraftOnly",
-            source_evidence_cids=[draft_cid],
-            access_policy={"tenant": "tenant-a"},
-        ),
-        branch="draft",
+    seed_relation(
+        engine, "tenant-a", "TenantA", "uses", "DraftOnly",
+        source_evidence_cids=[draft_cid], access_policy={"tenant": "tenant-a"}, store_branch="draft",
     )
 
     main_result = engine.deep_search("TenantA", "tenant-a", branch="main")

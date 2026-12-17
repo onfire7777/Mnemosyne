@@ -421,7 +421,8 @@ def test_working_tools_enforce_the_items_own_policy(engine_bundle, operation):
 
 @pytest.mark.parametrize("operation", ["put", "touch", "expire"])
 def test_orphan_working_receipt_never_commits_a_new_transition(engine_bundle, operation):
-    from mnemosyne._engine_working_memory import working_receipt, working_touch_audit
+    from mnemosyne._engine_working_memory import working_receipt
+    from mnemosyne.ids import content_cid
 
     engine, tenant, user = engine_bundle
     now = datetime.now(UTC)
@@ -435,10 +436,10 @@ def test_orphan_working_receipt_never_commits_a_new_transition(engine_bundle, op
     if operation != "put":
         engine.put_working(item)
     if operation == "touch":
-        _, event = working_touch_audit(
-            item, dict(access_count=1, last_accessed_at=now, salience=0.5, expires_at=deadline),
-            include_clock=backend == "postgres",
-        )
+        key = dict(tenant_id=tenant, session_id=SESSION, item_id=item.item_id, access_count=1, op="touch_working")
+        if backend == "postgres":
+            key["clock"] = now.isoformat()
+        event = content_cid("working_memory_audit", key)
     else:
         if operation == "expire":
             item.expired_at, item.status = deadline, "expired"
@@ -505,6 +506,10 @@ def test_late_touch_cannot_write_an_invalid_item_before_the_expiry_sweep(engine_
     engine.put_working(item)
     late = end + timedelta(seconds=1)
     assert engine.touch_working(tenant, SESSION, item.item_id, accessed_at=late) is None
+    assert engine.get_working(tenant, SESSION, item.item_id, as_of=end) is None
+    assert engine.touch_working(tenant, SESSION, item.item_id, touched_at=late, extend_ttl_seconds=60) is None
+    assert engine.get_working(tenant, SESSION, item.item_id, as_of=late) is None
+    assert engine.touch_working(tenant, SESSION, item.item_id, accessed_at=end) is None
     expired, = engine.expire_working(tenant, expired_at=late)
     assert expired.item_id == item.item_id and expired.access_count == 0
     assert not any(event["op"] == "touch_working" for event in engine.export_tenant(tenant)["audit_log"])

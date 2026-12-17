@@ -290,4 +290,4 @@ def test_local_engine_without_journal_dir_writes_no_journal(monkeypatch: pytest.
     monkeypatch.setattr(engine_mod, "CIDJournal", ForbiddenJournal)
     engine = LocalMemoryEngine()
     cid = engine.append_evidence(_evidence("t-a", "No journal configured."))
-    assert cid  # append succeeded without ever touching the journal path
+    assert engine.get_evidence("t-a", cid).content == "No journal configured."

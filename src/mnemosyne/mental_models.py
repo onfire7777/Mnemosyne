@@ -205,14 +205,22 @@ class _EvidenceTerms:
     """Tokenize each new source just once, even for a batch of saved questions."""
 
     def __init__(self, *texts: str):
-        self.words = set()
-        for text in texts:
-            entities, predicates = _extract_tokens_from_text(text)
-            self.words.update(entities, predicates)
-            if isinstance(text, str) and not text.isascii():
-                self.words.update(_language_terms(text))
-        self.stems = {w[:5] for w in self.words if len(w) >= 5}
         self.texts = texts
+        self.words = None
+        # Join only for negative checks. Shared batches stop at 16,384 characters.
+        preview = " ".join(texts) if len(texts) > 1 else None
+        self.preview = preview.lower() if preview and preview.isascii() else None
+
+    def parse(self) -> None:
+        words = set()
+        for text in self.texts:
+            entities, predicates = _extract_tokens_from_text(text)
+            words.update(entities, predicates)
+            if isinstance(text, str) and not text.isascii():
+                words.update(_language_terms(text))
+        self.stems = {w[:5] for w in words if len(w) >= 5}
+        self.words = words
+        self.preview = None
 
 
 class _Dependencies:
@@ -230,6 +238,9 @@ class _Dependencies:
         # displace matches previously grounded in the answer or predicate.
         anchors.update(q_terms)
         self.words = anchors
+        # Every ASCII token, identifier part, stem or literal phrase contains
+        # this prefix. A hit still needs validation against an individual source.
+        self.prefixes = {w[:5] for w in anchors} if len(anchors) <= 24 else None
         self.phrases = {w for w in anchors if _PHRASE.search(w)}
         self.stems = {w[:5] for w in anchors - self.phrases if len(w) >= 5}
 
@@ -237,7 +248,14 @@ class _Dependencies:
     def _tokens(values: Any) -> set[str]:
         return {_normalize_dep_token(str(v)) for v in values or () if str(v).strip()}
 
+    def possible(self, lower_ascii: str | None) -> bool:
+        return lower_ascii is None or self.prefixes is None or any(map(lower_ascii.__contains__, self.prefixes))
+
     def matches(self, terms: _EvidenceTerms) -> bool:
+        if terms.words is None:
+            if not self.possible(terms.preview):
+                return False
+            terms.parse()
         return (not self.words.isdisjoint(terms.words) or not self.stems.isdisjoint(terms.stems)
                 or any(phrase in text.lower() for phrase in self.phrases
                        for text in terms.texts if isinstance(text, str)))
@@ -527,7 +545,7 @@ class MentalModelService:
         for collection, branch, item_id in changes:
             if collection != "evidence" and collection not in fields:
                 return None
-            if branch not in {context.branch, "*"}:
+            if branch not in (context.branch, "*"):
                 continue
             cids.add(item_id)
             if collection == "evidence":
@@ -579,7 +597,8 @@ class MentalModelService:
             return False
         if isinstance(terms, _EvidenceTerms):
             return not deps.matches(terms)
-        return not any(deps.matches(_EvidenceTerms(text)) for text in terms)
+        return not any(deps.matches(_EvidenceTerms(text)) for text in terms
+                       if not text.isascii() or deps.possible(text.lower()))
 
     def _read_snapshot(self, context: AnswerReadContext) -> _ModelRead:
         """Reuse only source rows. Each view independently checks its saved answer."""
@@ -604,6 +623,14 @@ class MentalModelService:
         try:
             if not isinstance(answer.get("claims"), list) or not 1 <= len(answer["claims"]) <= 20:
                 return False
+            sources = record.get("source_evidence_cids")
+            if not isinstance(sources, list) or not 1 <= len(sources) <= 10000:
+                return False
+            # Replay against exactly the saved dependencies still readable in
+            # this snapshot. Missing, duplicate and non-string IDs fail closed.
+            contents = {cid: evidence[cid]["content"] for cid in sources if isinstance(cid, str)}
+            if len(contents) != len(sources):
+                return False
             proposals = []
             for claim in answer["claims"]:
                 if not isinstance(claim, dict) or set(claim) != {"text", "spans", "evidence_cids", "derivation"}:
@@ -614,7 +641,7 @@ class MentalModelService:
                 for span in claim["spans"]:
                     if not isinstance(span, dict) or set(span) != {"cid", "start", "end", "slice_sha256"}:
                         return False
-                    content = evidence[span["cid"]]["content"]
+                    content = contents[span["cid"]]
                     start, end = span["start"], span["end"]
                     if type(start) is not int or type(end) is not int or not 0 <= start < end <= len(content):
                         return False
@@ -637,15 +664,9 @@ class MentalModelService:
                     return False
             validated = GroundedAnswerOrchestrator._claims(
                 {"claims": proposals, "unresolved": False},
-                {cid: row["content"] for cid, row in evidence.items()},
-                dates=_record_days(list(evidence.values())),
+                contents,
+                dates=_record_days(evidence[cid] for cid in sources),
             )
-            sources = record.get("source_evidence_cids")
-            if (not isinstance(sources, list) or not 1 <= len(sources) <= 10000
-                    or any(not isinstance(cid, str) or cid not in evidence for cid in sources)
-                    or len(sources) != len(set(sources))
-                    or not {cid for claim in validated for cid in claim.evidence_cids}.issubset(sources)):
-                return False
             return (answer.get("abstained") is False
                     and answer["answer"] == "\n".join(claim.text for claim in validated)
                     and len(validated) == len(answer["claims"])

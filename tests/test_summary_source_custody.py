@@ -11,6 +11,7 @@ from mnemosyne.consolidation import ConsolidationWorker
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.models import Assertion, Evidence
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.records import seed_evidence
 
 
 @pytest.fixture(params=["local", "sqlite"])
@@ -23,10 +24,7 @@ def engine(request: Any, tmp_path: Any):
 
 
 def _source(engine: Any, content: str = "The launch code is amber.") -> str:
-    return engine.append_evidence(Evidence(
-        tenant_id="t", user_id="u", actor="user", source_type="episode", content=content,
-        access_policy={"tenant": "t"},
-    ))
+    return seed_evidence(engine, "t", "u", content, source_type="episode", access_policy={"tenant": "t"})
 
 
 class _Summarizer:
@@ -230,3 +228,26 @@ def test_hierarchy_cannot_cite_unsupplied_sibling_cluster(engine: Any) -> None:
 
     assert _details(result)["materialized"] is False
     assert _summaries(engine) == []
+
+
+@pytest.mark.parametrize("expire_before", [True, False], ids=["before-disclosure", "before-persist"])
+def test_expiry_without_a_storage_change_invalidates_ancestor(engine, expire_before):
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime(2035, 1, 1, tzinfo=UTC)
+    cutoff = now + timedelta(seconds=1)
+    raw = _source(engine)
+    engine.update_evidence_metadata("t", raw, {"expires_at": cutoff.isoformat()})
+    child = _details(_run(engine, [raw], _Summarizer()))["summary_cid"]
+
+    def advance():
+        nonlocal now
+        now = cutoff
+
+    if expire_before:
+        advance()
+    recorder = _Summarizer(advance)
+    worker = ConsolidationWorker(engine, [], summarizer=recorder, clock=lambda: now)
+    worker.run_queue_payload({"tenant_id": "t", "source_evidence_cids": [child], "passes": ["summarizer"]})
+    assert recorder.calls == (0 if expire_before else 1)
+    assert [row["cid"] for row in _summaries(engine)] == [child]

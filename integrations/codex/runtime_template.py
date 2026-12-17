@@ -84,8 +84,11 @@ PREFERRED_LOCAL_RERANKERS = (
 )
 
 RERANKER_SERVICE_TEMPLATE = '''"""Loopback cross-encoder service with MPS float16 + 2-bucket length batching."""
+from collections import OrderedDict
+import hashlib
 import math
 import os
+import secrets
 import threading
 
 import torch
@@ -116,33 +119,16 @@ DTYPE_NAME = 'float16' if USE_FP16 else 'float32'
 
 def _load_cross_encoder(candidate: str):
     # Identity keeps raw logits for every model; the client applies the sigmoid itself.
-    if USE_FP16:
-        try:
-            loaded = CrossEncoder(
-                candidate,
-                local_files_only=True,
-                trust_remote_code=False,
-                device=DEVICE,
-                activation_fn=torch.nn.Identity(),
-                model_kwargs={'dtype': torch.float16},
-            )
-        except TypeError:
-            loaded = CrossEncoder(
-                candidate,
-                local_files_only=True,
-                trust_remote_code=False,
-                device=DEVICE,
-                activation_fn=torch.nn.Identity(),
-            )
-            loaded.model = loaded.model.to(dtype=torch.float16)
-    else:
-        loaded = CrossEncoder(
-            candidate,
-            local_files_only=True,
-            trust_remote_code=False,
-            device=DEVICE,
-            activation_fn=torch.nn.Identity(),
-        )
+    options = dict(local_files_only=True, trust_remote_code=False, device=DEVICE,
+                   activation_fn=torch.nn.Identity())
+    try:
+        precision = {'model_kwargs': {'dtype': torch.float16}} if USE_FP16 else {}
+        loaded = CrossEncoder(candidate, **options, **precision)
+    except TypeError:
+        if not USE_FP16:
+            raise
+        loaded = CrossEncoder(candidate, **options)
+        loaded.model = loaded.model.to(dtype=torch.float16)
     loaded.model.eval()
     return loaded
 
@@ -195,13 +181,34 @@ def health():
     }
 
 
-def _score_bucket(pairs):
-    raw_scores = model.predict(pairs, show_progress_bar=False)
-    cleaned = []
-    for score in raw_scores:
-        value = float(score)
-        cleaned.append(value if math.isfinite(value) else 0.0)
-    return cleaned
+# Model and cache have the same lifetime. Never retain query or document text.
+# Match the whole ordered batch so padding and floating-point arithmetic agree.
+_DIGEST = hashlib.sha256(secrets.token_bytes(32))
+_SCORES = OrderedDict()
+
+
+def _score_bucket(pairs, scope):
+    key = None
+    if isinstance(scope, str) and len(scope) == 32 and len(pairs) <= 128:
+        digest = _DIGEST.copy()
+        for text in (scope, pairs[0][0], *(doc for _, doc in pairs)):
+            data = text.encode('utf-8', 'surrogatepass')
+            digest.update(len(data).to_bytes(4, 'big'))
+            digest.update(data)
+        key = digest.digest()
+        if key in _SCORES:
+            _SCORES.move_to_end(key)
+            return _SCORES[key]
+    scores = tuple(map(float, model.predict(pairs, show_progress_bar=False)))
+    if len(scores) != len(pairs):
+        raise HTTPException(503, 'incomplete reranker scores')
+    if not all(map(math.isfinite, scores)):
+        return [s if math.isfinite(s) else 0.0 for s in scores]
+    if key is not None:
+        _SCORES[key] = scores
+        if len(_SCORES) > 64:
+            _SCORES.popitem(last=False)
+    return scores
 
 
 @app.post('/rerank')
@@ -214,24 +221,16 @@ def rerank(payload: dict):
     if not isinstance(count, int) or count < 0:
         raise HTTPException(400, 'top_n must be a nonnegative integer')
     q = query[:MAX_QUERY_CHARS]
-    short_indices, short_pairs = [], []
-    long_indices, long_pairs = [], []
+    buckets = ([], [])
     for index, document in enumerate(documents):
         clipped = document[:MAX_DOC_CHARS]
-        if len(clipped) <= SHORT_BUCKET_CHARS:
-            short_indices.append(index)
-            short_pairs.append([q, clipped])
-        else:
-            long_indices.append(index)
-            long_pairs.append([q, clipped])
+        buckets[len(clipped) > SHORT_BUCKET_CHARS].append((index, [q, clipped]))
     scores = [0.0] * len(documents)
-    if short_pairs or long_pairs:
-        with _PREDICT_LOCK, torch.inference_mode():
-            if short_pairs:
-                for idx, score in zip(short_indices, _score_bucket(short_pairs)):
-                    scores[idx] = score
-            if long_pairs:
-                for idx, score in zip(long_indices, _score_bucket(long_pairs)):
+    with _PREDICT_LOCK, torch.inference_mode():
+        for bucket in buckets:
+            if bucket:
+                values = _score_bucket([pair for _, pair in bucket], payload.get('batch_scope'))
+                for (idx, _), score in zip(bucket, values):
                     scores[idx] = score
     results = sorted(
         ({'index': i, 'score': score} for i, score in enumerate(scores)),
@@ -651,8 +650,8 @@ class LocalRecallReranker:
         return list(hits)[:k]
 
 
-def configure_retrieval(facade):
-    if os.environ.get('MNEMOSYNE_LOCAL_RECALL') == '1':
+def configure_retrieval(facade, *, local=False):
+    if local or os.environ.get('MNEMOSYNE_LOCAL_RECALL') == '1':
         # Preserve lexical, graph, working and prospective source checks. Do not
         # substitute embeddings from another model into the persistent index.
         from mnemosyne.retrieval import HashingEmbeddingProvider
@@ -678,8 +677,11 @@ def configure_retrieval(facade):
     # This adapter binds every request to TENANT/USER and the configured cache
     # already belongs to that local owner. Private source/page vectors bypass it.
     embedding = ScopedQueryEmbeddingProvider(embedding, owner_query_cache=True)
-    reranker_url = os.environ.get('MNEMOSYNE_LOCAL_RERANKER_URL', 'http://127.0.0.1:8766/rerank')
+    local = 'http://127.0.0.1:8766/rerank'
+    reranker_url = os.environ.get('MNEMOSYNE_LOCAL_RERANKER_URL', local)
     reranker = HttpReranker(reranker_url,
+        loopback_only=reranker_url == local,
+        local_batch_scope=secrets.token_hex(16) if reranker_url == local else '',
         model=configured_reranker_model(), query_prefix='', timeout_seconds=2.5,
         score_kind='logit', max_query_chars=640)
     facade.engine.adapters = replace(facade.engine.adapters, embedding=embedding, reranker=reranker,

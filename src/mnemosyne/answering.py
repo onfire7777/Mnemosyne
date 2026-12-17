@@ -5,13 +5,16 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import math
 import re
 import unicodedata
-from contextvars import ContextVar
-from dataclasses import asdict, dataclass, replace
+from bisect import bisect_left
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, date, datetime
-from typing import Any, Literal, Mapping, Sequence
+from functools import cache
+from itertools import batched, pairwise
+from operator import itemgetter
+from typing import Any, Literal
 
 from mnemosyne.algorithms import cosine
 from mnemosyne.answer_context import (
@@ -21,9 +24,9 @@ from mnemosyne.answer_context import (
     QueryDecomposer as QueryDecomposer,
 )
 from mnemosyne.engine import MemoryEngine
-from mnemosyne.event_ledger import EventLedger, canonical_speaker_spans
+from mnemosyne.event_ledger import EventLedger, _user_ranges, canonical_speaker_spans
 from mnemosyne.premise_verifier import PremiseConsistencyVerifier
-from mnemosyne.providers.deterministic_synthesis import DeterministicSynthesizer
+from mnemosyne.providers.deterministic_synthesis import ARITHMETIC_OPERATIONS, DeterministicSynthesizer
 from mnemosyne.retrieval import (
     QUERY_SUPPORT_STOPWORDS,
     dense_background,
@@ -31,7 +34,7 @@ from mnemosyne.retrieval import (
     embed_query,
     normalise_query_term,
 )
-from mnemosyne.text import BUDGET_MARKER, bm25_lexical_scan, tokenize
+from mnemosyne.text import BUDGET_MARKER, bm25_lexical_scan, coerce_vector, tokenize
 
 
 type _Window = str | tuple[str, Mapping[str, Any]]
@@ -133,21 +136,36 @@ def locate_quote(content: str, quote: str, *, unique: bool = False) -> tuple[int
     return offsets[at], offsets[at + len(needle) - 1] + 1
 
 
-_ARITHMETIC_OPERATIONS = frozenset({"add", "subtract", "multiply", "divide"})
-_NUMBER_CONTINUES_RIGHT = re.compile(r"[0-9]|\.[0-9]|,[0-9]{3}(?![0-9])")
-_NUMBER_CONTINUES_LEFT = re.compile(r"[0-9]\.?\Z")
-_GROUP_BEFORE = re.compile(r"[0-9],\Z")
-_LEADING_GROUP = re.compile(r"[$€£¥]?[0-9]{3}(?![0-9])")
+_NUMBER_CONTINUES_RIGHT = re.compile(r"\d|\.\d|,\d{3}(?!\d)|[eE][+−-]?\d")
+_NUMBER_CONTINUES_LEFT = re.compile(r"(?:\d(?:\.|[eE][+−-]?)?|(?<![\w.])\.|(?<!\w)-|−)\Z")
+_GROUP_BEFORE = re.compile(r"\d,\Z")
+_LEADING_GROUP = re.compile(r"[$€£¥]?\d{3}(?!\d)")
+_CURRENCY = re.compile(r"[$€£¥]")
+_SUFFIX_CURRENCY = re.compile(r"[^\S\r\n]*([$€£¥])(?!\d)")
+_OMITTED_NEGATION = re.compile(
+    r"\s*(?:never|no(?:\s+longer)?|(?:not|n?['’]t)(?:\s+yet)?)\s*", re.IGNORECASE
+)
 
 
-def _partial_number(content: str, start: int, end: int, quote: str) -> bool:
-    """An arithmetic quote cut from a longer number ('1,250' of '1,250,000', '25' of '250') has another value."""
-    before = content[:start]
-    return bool(
+def _check_amount(content: str, start: int, end: int, quote: str, currencies: set[str]) -> None:
+    """Check the source too. A reader can quote '12' from '-$12' or hide a currency."""
+    currencies.update(_CURRENCY.findall(quote))
+    left = start
+    while left and content[left - 1] in " \t\xa0\u202f":
+        left -= 1
+    if left and content[left - 1] in "$€£¥":
+        start = left - 1
+        currencies.add(content[start])
+    if suffix := _SUFFIX_CURRENCY.match(content, end):
+        currencies.add(suffix[1])
+    if (
         _NUMBER_CONTINUES_RIGHT.match(content, end)
-        or _NUMBER_CONTINUES_LEFT.search(before)
-        or (_GROUP_BEFORE.search(before) and _LEADING_GROUP.match(quote))
-    )
+        or _NUMBER_CONTINUES_LEFT.search(content, max(0, start - 3), start)
+        or (_GROUP_BEFORE.search(content, max(0, start - 2), start) and _LEADING_GROUP.match(quote))
+    ):
+        raise ValueError("claim quote is part of a longer number")
+    if len(currencies) > 1:
+        raise ValueError("mixed currency symbols in arithmetic")
 
 
 def _required_content(row: Mapping[str, Any]) -> str:
@@ -616,11 +634,14 @@ class _EvidenceReplayError(RuntimeError):
     """The evidence replay could not complete."""
 
 
-# Set only while answer() runs: it re-assembles after the reader and compares
-# both assemblies hop by hop, which subsumes _assemble's own per-hop replay.
-_ANSWER_REPLAYS_ASSEMBLY: ContextVar[bool] = ContextVar(
-    "_ANSWER_REPLAYS_ASSEMBLY", default=False
-)
+type _Sources = dict[str, tuple[str, int]]
+
+
+@dataclass(frozen=True, slots=True)
+class _AnswerPass(AnswerRequest):
+    """answer() replays this request itself. Independently nested lookups still replay."""
+
+    sources: _Sources | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -822,21 +843,7 @@ class GroundedAnswerOrchestrator:
                         )
                     except Exception:
                         h_claims = ()
-                    offsets = {row.cid: row.content_start for row in h_evidence}
-                    h_claims = tuple(
-                        replace(
-                            claim,
-                            spans=tuple(
-                                replace(
-                                    span,
-                                    start=span.start + offsets[span.cid],
-                                    end=span.end + offsets[span.cid],
-                                )
-                                for span in claim.spans
-                            ),
-                        )
-                        for claim in h_claims
-                    )
+                    h_claims = _source_claims(h_claims, h_evidence)
                 if disp is not None:
                     h_claims = h_claims[: disp.max_claims(len(h_claims))]
                 if h_claims and h_evidence:
@@ -858,33 +865,25 @@ class GroundedAnswerOrchestrator:
                         ),
                         abstained=False,
                     )
-        assembled = self._answer_assembly(request)
+        assembled = self.assemble(_AnswerPass(request.question, request.context))
         if assembled.abstained:
             return assembled
-        use_adaptive_intent = bool(
-            adaptive_synthesis
-            or reader is None
-            or (
-                disp is not None
-                and disp.abstraction > 0.6
-                and detect_synthesis_intent(request.question)
-                in {"count", "timeline", "state_diff", "comparison"}
-            )
-        )
         proposal: Any = None
+        sources: _Sources | None = None
         if reader is not None:
             try:
                 proposal = reader.read(
                     {"question": request.question, "evidence": _reader_rows(assembled.evidence)}
                 )
+                # Only synthesis can need a number's context beyond the selected passage.
+                rows = proposal.get("claims") if isinstance(proposal, dict) else None
+                if isinstance(rows, list) and len(rows) <= 20 and any(
+                    isinstance(row, dict) and "synthesis" in row for row in rows
+                ):
+                    sources = {}
             except Exception:
                 return self._abstain("reader_error")
-        elif use_adaptive_intent:
-            synth = adaptive_synthesize(
-                request.question, assembled.evidence, disposition=disp
-            )
-            proposal = _adaptive_quote_proposal(synth)
-        replayed = self._answer_assembly(request)
+        replayed = self.assemble(_AnswerPass(request.question, request.context, sources))
         if replayed.failure_kind is not None:
             return self._abstain(
                 "replay_drift"
@@ -901,36 +900,21 @@ class GroundedAnswerOrchestrator:
         ):
             return self._abstain("replay_drift")
         try:
-            replayed_map = {row.cid: row.content for row in replayed.evidence}
-            claims = self._claims(
-                proposal, replayed_map, partial=True, dates=_record_days(replayed.evidence)
-            ) if proposal is not None else ()
-            dropped = len(proposal["claims"]) - len(claims) if claims else 0
-            if not claims and use_adaptive_intent and adaptive_synthesis:
-                synth_fallback = adaptive_synthesize(
-                    request.question, replayed.evidence, disposition=disp
+            claims = ()
+            dropped = 0
+            if proposal is not None:
+                claims = self._claims(
+                    proposal, {row.cid: row.content for row in replayed.evidence},
+                    partial=True, dates=_record_days(replayed.evidence), sources=sources,
                 )
-                if not synth_fallback.get("abstained") and synth_fallback.get("claims"):
-                    claims = self._claims(_adaptive_quote_proposal(synth_fallback), replayed_map, partial=True)
+                dropped = len(proposal["claims"]) - len(claims) if claims else 0
+                claims = _source_claims(claims, replayed.evidence)
+            if not claims and (reader is None or adaptive_synthesis):
+                claims = _adaptive_claims(request.question, replayed.evidence, disp)
             if disp is not None and claims:
                 claims = _apply_disposition_to_claims(claims, disp, replayed.evidence)
             if not claims:
                 return self._reader_abstain(replayed)
-            offsets = {row.cid: row.content_start for row in replayed.evidence}
-            claims = tuple(
-                replace(
-                    claim,
-                    spans=tuple(
-                        replace(
-                            span,
-                            start=span.start + offsets[span.cid],
-                            end=span.end + offsets[span.cid],
-                        )
-                        for span in claim.spans
-                    ),
-                )
-                for claim in claims
-            )
             return GroundedAnswer(
                 answer="\n".join(claim.text for claim in claims),
                 claims=claims,
@@ -942,13 +926,6 @@ class GroundedAnswerOrchestrator:
             )
         except Exception:
             return self._reader_abstain(replayed, "invalid_reader_proposal")
-
-    def _answer_assembly(self, request: AnswerRequest) -> GroundedAnswer:
-        token = _ANSWER_REPLAYS_ASSEMBLY.set(True)
-        try:
-            return self.assemble(request)
-        finally:
-            _ANSWER_REPLAYS_ASSEMBLY.reset(token)
 
     @staticmethod
     def _reader_abstain(
@@ -967,6 +944,8 @@ class GroundedAnswerOrchestrator:
         )
 
     def _assemble(self, request: AnswerRequest) -> GroundedAnswer:
+        skip_replay = isinstance(request, _AnswerPass)
+        sources = request.sources if skip_replay else None
         if len(request.question) > self.limits.max_query_characters:
             raise ValueError("question budget exceeded")
         anchors = self._queries(
@@ -994,7 +973,7 @@ class GroundedAnswerOrchestrator:
                 raise ValueError("query budget exceeded")
             seen_queries.update(_comparison(query) for query in fresh_queries)
             current, channels = self._admit_hop(
-                fresh_queries, request.context, authorized, hop_index, left_out
+                fresh_queries, request.context, authorized, hop_index, left_out, sources
             )
             hop_maps.append(current)
             for cid, row in current.items():
@@ -1020,10 +999,10 @@ class GroundedAnswerOrchestrator:
                 ],
             }
             response = self.decomposer.decompose(payload)
-            sources = tuple(row["content"] for row in payload["evidence"])
             proposals = self._query_proposals(response)
             queries = _later_hop_anchors(
-                proposals, sources, seen_queries, self.limits, question=request.question
+                proposals, tuple(row["content"] for row in authorized.values()),
+                seen_queries, self.limits, question=request.question
             )
             if not queries:
                 break
@@ -1031,7 +1010,6 @@ class GroundedAnswerOrchestrator:
             raise _NoAuthorizedEvidence("no authorized evidence")
         fingerprint = _fingerprint(authorized)
         # answer() re-assembles after the reader and compares every hop itself.
-        skip_replay = _ANSWER_REPLAYS_ASSEMBLY.get()
         replayed: dict[str, dict[str, Any]] = dict(authorized) if skip_replay else {}
         try:
             for hop, original_hop_map in (
@@ -1087,6 +1065,7 @@ class GroundedAnswerOrchestrator:
         prior: Mapping[str, Mapping[str, Any]],
         hop_index: int,
         left_out: set[str] | None = None,
+        sources: _Sources | None = None,
     ) -> tuple[dict[str, dict[str, Any]], set[str]]:
         """Retrieve, authorize and admit one hop's rows in rank order within budget.
 
@@ -1108,7 +1087,8 @@ class GroundedAnswerOrchestrator:
             for refs in ranked_per_query:
                 if rank < len(refs):
                     ranked.setdefault(refs[rank])
-        rows = self._authorized_rows(context, set(ranked), windows=windows)
+        clipped = {} if sources is not None else None
+        rows = self._authorized_rows(context, set(ranked), windows=windows, clipped=clipped)
         for cid, successors in superseded.items():
             if cid in rows:
                 rows[cid]["_superseded_by"] = successors
@@ -1135,6 +1115,8 @@ class GroundedAnswerOrchestrator:
                     left_out.add(cid)
                 continue
             current[cid] = row
+            if sources is not None and clipped and cid in clipped:
+                sources[cid] = clipped[cid]
             new_rows += 1
             admitted += 1
             characters += len(row["content"])
@@ -1142,7 +1124,7 @@ class GroundedAnswerOrchestrator:
 
     def _authorized_rows(
         self, context: AnswerReadContext, referenced: set[str] | None,
-        *, windows: Mapping[str, _Window] | None = None,
+        *, windows: Mapping[str, _Window] | None = None, clipped: _Sources | None = None,
     ) -> dict[str, dict[str, Any]]:
         if referenced is not None and not referenced:
             return {}
@@ -1197,6 +1179,8 @@ class GroundedAnswerOrchestrator:
                         continue
                     authorized["content"] = content[start:end]
                     authorized["content_start"] = start
+                    if clipped is not None and (start or end < len(content)):
+                        clipped[cid] = content, start
                     authorized["_source_content_sha256"] = hashlib.sha256(
                         content.encode("utf-8")
                     ).hexdigest()
@@ -1335,100 +1319,53 @@ class GroundedAnswerOrchestrator:
         source_cids: Sequence[str],
     ) -> dict[str, str] | None:
         """Custody-check a synthesized observation or knowledge_page hit and map verified quotes."""
+        from mnemosyne._engine_custody import _readable_citations, direct_citations, visible_projection_row
+        from mnemosyne.knowledge_maintenance import SCHEMA, automatic_page_current
+
         meta = hit.metadata if isinstance(hit.metadata, Mapping) else {}
-        if meta.get("status", "active") != "active" or bool(meta.get("stale", False)):
+        if meta.get("status", "active") != "active" or meta.get("stale"):
             return None
-        allowed_cids = set(source_cids)
-        quote_windows: dict[str, str] = {}
-        if hit.kind == "observation":
-            obs_obj = None
-            get_obs = getattr(self.engine, "observation_get", None)
-            if callable(get_obs):
-                try:
-                    obs_obj = get_obs(context.tenant_id, str(hit.id), context.branch)
-                except TypeError:
-                    try:
-                        obs_obj = get_obs(context.tenant_id, str(hit.id))
-                    except Exception:
-                        obs_obj = None
-                except Exception:
-                    obs_obj = None
-            if obs_obj is not None:
-                obs_dict = (
-                    obs_obj.to_dict()
-                    if hasattr(obs_obj, "to_dict")
-                    else (dict(obs_obj) if isinstance(obs_obj, Mapping) else {})
-                )
-                if obs_dict.get("status", "active") != "active":
+        page = hit.kind == "knowledge_page"
+        lookup = getattr(self.engine, "knowledge_page_get" if page else "observation_get", None)
+        if not callable(lookup):
+            return None
+        try:
+            try:
+                scope = {"user_id": context.user_id or None} if page else {}
+                item = lookup(context.tenant_id, str(hit.id), context.branch, **scope)
+            except TypeError:
+                item = lookup(context.tenant_id, str(hit.id))
+            if item is None:
+                return None
+            row = item.to_dict() if hasattr(item, "to_dict") else dict(item)
+            filt = context.to_filter()
+            if row.get("stale") or not visible_projection_row(self.engine, row, filt, context.branch):
+                return None
+            current = _readable_citations(
+                self.engine, filt, context.branch, direct_citations(row), row.get("source_observation_ids") or (),
+                row.get("source_assertion_ids") or (),
+            )
+            if current is None or set(current) != set(source_cids):
+                return None
+            if page:
+                maint = row.get("maintenance") or {}
+                if maint.get("schema") == SCHEMA and not automatic_page_current(self.engine, item, context):
                     return None
-                if (
-                    context.user_id
-                    and obs_dict.get("user_id")
-                    and obs_dict.get("user_id") != context.user_id
-                ):
-                    return None
-                for raw_pq in obs_dict.get("proof_quotes") or []:
-                    if isinstance(raw_pq, Mapping):
-                        cid = str(raw_pq.get("cid") or "")
-                        quote = raw_pq.get("quote")
-                        if cid in allowed_cids and isinstance(quote, str) and quote.strip():
-                            quote_windows.setdefault(cid, quote)
-            return quote_windows
-
-        if hit.kind == "knowledge_page":
-            page_obj = None
-            get_page = getattr(self.engine, "knowledge_page_get", None)
-            if callable(get_page):
-                try:
-                    page_obj = get_page(context.tenant_id, str(hit.id), context.branch,
-                                        user_id=context.user_id or None)
-                except TypeError:
-                    try:
-                        page_obj = get_page(context.tenant_id, str(hit.id))
-                    except Exception:
-                        page_obj = None
-                except Exception:
-                    page_obj = None
-            if page_obj is not None:
-                page_dict = (
-                    page_obj.to_dict()
-                    if hasattr(page_obj, "to_dict")
-                    else (dict(page_obj) if isinstance(page_obj, Mapping) else {})
-                )
-                if page_dict.get("status", "active") != "active" or bool(
-                    page_dict.get("stale", False)
-                ):
-                    return None
-                if (
-                    context.user_id
-                    and page_dict.get("user_id")
-                    and page_dict.get("user_id") != context.user_id
-                ):
-                    return None
-                maint = page_dict.get("maintenance")
-                if isinstance(maint, Mapping):
-                    from mnemosyne.knowledge_maintenance import SCHEMA as automatic_schema
-
-                    if maint.get("schema") == automatic_schema:
-                        try:
-                            from mnemosyne.knowledge_maintenance import automatic_page_current
-
-                            if not automatic_page_current(self.engine, page_obj, context):
-                                return None
-                        except Exception:
-                            return None
-                    for raw_claim in maint.get("claims") or []:
-                        if not isinstance(raw_claim, Mapping):
-                            continue
-                        for raw_span in raw_claim.get("spans") or []:
-                            if not isinstance(raw_span, Mapping):
-                                continue
-                            cid = str(raw_span.get("cid") or "")
-                            quote = raw_span.get("quote")
-                            if cid in allowed_cids and isinstance(quote, str) and quote.strip():
-                                quote_windows.setdefault(cid, quote)
-            return quote_windows
-        return None
+                spans = (span for claim in maint.get("claims") or () if isinstance(claim, Mapping)
+                         for span in claim.get("spans") or ())
+            else:
+                spans = row.get("proof_quotes") or ()
+            windows = {}
+            for span in spans:
+                if not isinstance(span, Mapping):
+                    continue
+                cid, quote = span.get("cid"), span.get("quote")
+                if cid in source_cids and isinstance(quote, str) and quote.strip():
+                    windows.setdefault(cid, quote)
+            return windows
+        except Exception:
+            # A stale search hit cannot substitute for an unavailable or unreadable current row.
+            return None
 
     def _queries(self, value: object, *, sources: tuple[str, ...]) -> tuple[str, ...]:
         return _source_bound_anchors(self._query_proposals(value), sources, self.limits)
@@ -1458,7 +1395,7 @@ class GroundedAnswerOrchestrator:
     @staticmethod
     def _claims(
         value: object, evidence: dict[str, str], *, partial: bool = False,
-        dates: Mapping[str, date] | None = None,
+        dates: Mapping[str, date] | None = None, sources: _Sources | None = None,
     ) -> tuple[AnswerClaim, ...]:
         """Validate reader claims; partial=True drops ungrounded claims instead of all.
 
@@ -1490,25 +1427,23 @@ class GroundedAnswerOrchestrator:
             try:
                 if not isinstance(row, dict) or set(row) not in ({"spans"}, {"synthesis"}):
                     raise ValueError("invalid claim schema")
-                synthesis = row["synthesis"] if "synthesis" in row else None
+                synthesis = row.get("synthesis")
+                operation = None
                 if "synthesis" in row:
-                    if not isinstance(synthesis, dict) or set(synthesis) != {
-                        "operation",
-                        "spans",
-                    }:
+                    if not isinstance(synthesis, dict) or set(synthesis) != {"operation", "spans"}:
                         raise ValueError("invalid synthesis schema")
+                    operation = synthesis["operation"]
+                    if not isinstance(operation, str):
+                        raise ValueError("invalid synthesis operation")
                     raw_spans = synthesis["spans"]
-                    max_spans = 16
                 else:
                     raw_spans = row["spans"]
-                    max_spans = 3
-                if (
-                    not isinstance(raw_spans, list)
-                    or not raw_spans
-                    or len(raw_spans) > max_spans
-                ):
+                if not isinstance(raw_spans, list) or not 1 <= len(raw_spans) <= (16 if synthesis else 3):
                     raise ValueError("claim spans are invalid")
+                arithmetic = operation in ARITHMETIC_OPERATIONS
+                currencies: set[str] = set()
                 spans: list[AnswerSpan] = []
+                parts: list[str] = []
                 occupied: dict[str, list[tuple[int, int]]] = {}
                 for raw in raw_spans:
                     if not isinstance(raw, dict) or set(raw) != {"cid", "quote"}:
@@ -1522,37 +1457,25 @@ class GroundedAnswerOrchestrator:
                         or len(quote) > 2_000
                     ):
                         raise ValueError("claim quote is invalid")
-                    located = locate_quote(evidence[cid], quote, unique=synthesis is not None)
+                    content = evidence[cid]
+                    located = locate_quote(content, quote, unique=synthesis is not None)
                     if located is None:
                         raise ValueError("claim quote is outside authorized evidence or ambiguous")
                     start, end = located
-                    if (
-                        synthesis is not None
-                        and isinstance(synthesis["operation"], str)
-                        and synthesis["operation"] in _ARITHMETIC_OPERATIONS
-                        and _partial_number(evidence[cid], start, end, quote)
-                    ):
-                        raise ValueError("claim quote is part of a longer number")
-                    if any(
-                        start < right and left < end
-                        for left, right in occupied.setdefault(cid, [])
-                    ):
+                    if arithmetic:
+                        source, offset = sources[cid] if sources and cid in sources else (content, 0)
+                        _check_amount(source, offset + start, offset + end, quote, currencies)
+                    prior = occupied.setdefault(cid, [])
+                    if any(start < right and left < end for left, right in prior):
                         raise ValueError("claim spans overlap")
-                    occupied[cid].append((start, end))
-                    spans.append(
-                        AnswerSpan(
-                            cid,
-                            start,
-                            end,
-                            hashlib.sha256(
-                                evidence[cid][start:end].encode("utf-8")
-                            ).hexdigest(),
-                        )
-                    )
-                if synthesis is not None and isinstance(synthesis["operation"], str) and (
-                    synthesis["operation"] in _RECORD_DATE_OPERATIONS
-                ):
-                    rendered = _record_date_answer(synthesis["operation"], spans, dates)
+                    if synthesis is None and prior and _OMITTED_NEGATION.fullmatch(content, prior[-1][1], start):
+                        raise ValueError("joining claim quotes would omit a negation")
+                    prior.append(located)
+                    part = content[start:end]
+                    parts.append(part)
+                    spans.append(AnswerSpan(cid, start, end, hashlib.sha256(part.encode()).hexdigest()))
+                if operation in _RECORD_DATE_OPERATIONS:
+                    rendered = _record_date_answer(operation, spans, dates)
                 elif synthesis is not None:
                     try:
                         result = DeterministicSynthesizer().synthesize(synthesis)
@@ -1560,30 +1483,21 @@ class GroundedAnswerOrchestrator:
                         raise ValueError("invalid synthesis proposal") from exc
                     if (
                         set(result) != {"answer", "operation", "provenance", "unresolved"}
-                        or result["operation"] != synthesis["operation"]
+                        or result["operation"] != operation
                         or result["provenance"] != raw_spans
                         or result["unresolved"] is not False
                     ):
                         raise ValueError("invalid synthesis result")
                     rendered = result["answer"]
                 else:
-                    rendered = " ".join(
-                        evidence[span.cid][span.start : span.end] for span in spans
-                    )
+                    rendered = " ".join(parts)
                 if (
                     not isinstance(rendered, str)
                     or not rendered.strip()
                     or len(rendered) > 2_000
                 ):
                     raise ValueError("claim span rendering is invalid")
-                claims.append(
-                    AnswerClaim(
-                        rendered,
-                        tuple(dict.fromkeys(span.cid for span in spans)),
-                        tuple(spans),
-                        synthesis["operation"] if synthesis is not None else None,
-                    )
-                )
+                claims.append(AnswerClaim(rendered, tuple(occupied), tuple(spans), operation))
             except ValueError:
                 if not partial:
                     raise
@@ -1659,42 +1573,65 @@ def episode_metadata(
     }
 
 
-def _adaptive_quote_proposal(synth: Mapping[str, Any]) -> dict[str, Any]:
-    """Adapt internal rich spans without promoting generated text to proof.
+def _source_claims(claims, evidence):
+    """Only reader claims start relative to their authorized window."""
+    offsets = {row.cid: row.content_start for row in evidence if row.content_start}
+    if not claims or not offsets:
+        return claims
 
-    A many-source aggregation is not a single bounded quotation. Keep every
-    support in its own strict claim; if all support cannot fit, abstain rather
-    than silently returning a partial total or comparison.
+    def shift(span):
+        offset = offsets.get(span.cid, 0)
+        return replace(span, start=span.start + offset, end=span.end + offset) if offset else span
+
+    return tuple(replace(claim, spans=tuple(map(shift, claim.spans))) for claim in claims)
+
+
+def _adaptive_claims(question, evidence, disp) -> tuple[AnswerClaim, ...]:
+    """Replay each internal quote at its exact source position, never generated text.
+
+    Re-locating by words alone can silently substitute a different speaker.
+    Abstain on incomplete support or an indivisible oversized sentence.
     """
-    unresolved = {"claims": [], "unresolved": True}
+    synth = adaptive_synthesize(question, evidence, disposition=disp)
     if synth.get("abstained"):
-        return unresolved
-    claims: list[dict[str, Any]] = []
-    seen: set[tuple[str, str]] = set()
-    for claim in synth.get("claims", []):
-        for span in claim.get("spans", []):
-            cid, quote = span["cid"], span["quote"]
-            if (cid, quote) in seen:
+        return ()
+    sources = {row.cid: row for row in evidence}
+    claims = []
+    seen = set()
+    for claim in synth["claims"]:
+        for raw in claim["spans"]:
+            cid, start, end = raw["cid"], raw["start"], raw["end"]
+            row = sources.get(cid)
+            if row is None or type(start) is not int or type(end) is not int:
+                return ()
+            left, right = start - row.content_start, end - row.content_start
+            quote, digest = raw["quote"], raw["slice_sha256"]
+            if (not 0 <= left < right <= len(row.content) or row.content[left:right] != quote
+                    or not quote.strip() or hashlib.sha256(quote.encode()).hexdigest() != digest):
+                return ()
+            if (cid, start, end) in seen:
                 continue
-            seen.add((cid, quote))
-            # Split only at sentence boundaries. Cutting an arbitrary prefix can
-            # erase a qualification; an indivisible oversized sentence abstains.
-            remaining = quote.strip()
-            while len(remaining) > 2000:
-                boundaries = list(re.finditer(r"[.!?](?=\s|$)", remaining[:2001]))
-                boundaries = [m for m in boundaries if m.end() <= 2000]
-                if not boundaries:
-                    return unresolved
-                end = boundaries[-1].end()
-                claims.append({"spans": [{"cid": cid, "quote": remaining[:end]}]})
-                remaining = remaining[end:].lstrip()
+            seen.add((cid, start, end))
+            while left < right:
                 if len(claims) >= 20:
-                    return unresolved
-            if remaining:
-                claims.append({"spans": [{"cid": cid, "quote": remaining}]})
-    if not claims or len(claims) > 20:
-        return unresolved
-    return {"claims": claims, "unresolved": False}
+                    return ()
+                stop = right
+                if right - left > 2000:
+                    stop = max((m.end() for m in _CLAIM_END.finditer(row.content, left, left + 2001)
+                                if m.end() <= left + 2000), default=0)
+                    if not stop:
+                        return ()
+                part = row.content[left:stop]
+                sha = digest if part == quote else hashlib.sha256(part.encode()).hexdigest()
+                span = AnswerSpan(cid, row.content_start + left, row.content_start + stop, sha)
+                claims.append(AnswerClaim(part, (cid,), (span,)))
+                left = stop
+                while left < right and row.content[left].isspace():
+                    left += 1
+    return tuple(claims)
+
+
+_CLAIM_END = re.compile(r"[.!?](?=\s|$)")
 
 
 class _ProjectionWindow(str):
@@ -1772,29 +1709,33 @@ def _fingerprint(rows: Mapping[str, Mapping[str, Any]]) -> str:
     ).hexdigest()
 
 
-def _record_days(evidence: Sequence[AnswerEvidence | Mapping[str, Any]]) -> dict[str, date]:
-    """Each row's recorded day (valid_from, else created_at), as UTC; rows may be export dicts."""
+def _record_times(evidence: Iterable[AnswerEvidence | Mapping[str, Any]]):
+    """Use the same UTC instants for reader order and date arithmetic, including saved rows."""
     from mnemosyne.compiler_context import _coerce_utc_datetime
 
-    days = {}
     for row in evidence:
-        field = row.get if isinstance(row, Mapping) else lambda name, row=row: getattr(row, name)
-        when = _coerce_utc_datetime(field("valid_from") or field("created_at"))
-        if when is not None:
-            days[field("cid")] = when.date()
-    return days
+        if isinstance(row, Mapping):
+            cid, stamp = row.get("cid"), row.get("valid_from") or row.get("created_at")
+        else:
+            cid, stamp = row.cid, row.valid_from or row.created_at
+        if (when := _coerce_utc_datetime(stamp)) is not None:
+            yield cid, when
+
+
+def _record_days(evidence: Iterable[AnswerEvidence | Mapping[str, Any]]) -> dict[str, date]:
+    return {cid: when.date() for cid, when in _record_times(evidence)}
 
 
 def _reader_rows(evidence: Sequence[AnswerEvidence]) -> list[dict[str, object]]:
     """Reader payload rows, oldest first: date and superseded are metadata, never quotable."""
-    days = _record_days(evidence)
-    # Stable sort: rows of one day keep the assembly's episode order.
-    ordered = sorted(evidence, key=lambda row: (row.cid not in days, days.get(row.cid, date.min)))
+    times = dict(_record_times(evidence))
+    # Preserve episode order at equal instants. Undated rows still come last.
+    ordered = sorted(evidence, key=lambda row: (row.cid not in times, times.get(row.cid)))
     return [
         {
             "cid": row.cid,
             "content": row.content,
-            "date": days[row.cid].isoformat() if row.cid in days else None,
+            "date": times[row.cid].date().isoformat() if row.cid in times else None,
             "superseded": bool(row.superseded_by),
         }
         for row in ordered
@@ -1920,13 +1861,7 @@ def _query_substantive_terms(text: str) -> set[str]:
         term for term in map(normalise_query_term, tokenize(text))
         if len(term) > 2 and term not in QUERY_SUPPORT_STOPWORDS
     }
-    if not terms:
-        terms = {
-            normalise_query_term(token)
-            for token in tokenize(text)
-            if normalise_query_term(token)
-        }
-    return terms
+    return terms or {term for term in map(normalise_query_term, tokenize(text)) if term}
 
 
 def _apply_disposition_to_claims(
@@ -2042,15 +1977,10 @@ def _verify_live_authorized_evidence(
 
 def _finite_vector(value: Any) -> list[float] | None:
     if isinstance(value, (list, tuple)) and value:
-        out: list[float] = []
-        for x in value:
-            if isinstance(x, bool) or not isinstance(x, (int, float)):
-                return None
-            fx = float(x)
-            if not math.isfinite(fx):
-                return None
-            out.append(fx)
-        return out
+        try:
+            return coerce_vector(value, field="embedding")
+        except ValueError:
+            pass
     return None
 
 
@@ -2096,14 +2026,18 @@ _ALL_OBSERVATIONS = 1_000_000
 _OBSERVATION_CACHE_KEYS = 16
 
 
-def cached_active_observations(
-    engine: Any, tenant_id: str, branch: str, user_id: str | None, filt: Mapping[str, Any]
-) -> list[tuple[dict[str, Any], str, list[float] | None]]:
-    """Every active observation of ``user_id`` as ``(row, layer text, stored vector)``.
+def cached_active_observations(engine, tenant_id, branch, user_id, filt, *, with_terms=False):
+    """Return (row, layer text, vector) in storage order, optionally with precomputed query terms."""
+    from mnemosyne._engine_custody import visible_projection_row
 
-    Loaded without a cap and reused until the engine's observation watermark
-    moves. Readability is never cached: erasure changes evidence, not the
-    observation row, so callers check custody per prompt on what they return."""
+    entries, policies = _cached_observation_rows(engine, tenant_id, branch, user_id, filt)
+    # Group identical policies, never their decisions. Expiry and reader permissions are live on each call.
+    allowed = [visible_projection_row(engine, row, filt, branch) for row in policies]
+    return [entry if with_terms else entry[:3] for entry, group in entries if allowed[group]]
+
+
+def _cached_observation_rows(engine, tenant_id, branch, user_id, filt):
+    """Keep search terms with their rows only until the observation watermark moves."""
     watermark_fn = getattr(engine, "observation_watermark", None)
     try:
         watermark = watermark_fn(tenant_id, branch) if callable(watermark_fn) else None
@@ -2132,23 +2066,30 @@ def cached_active_observations(
                     pass
             except Exception:
                 pass
-    prepared = []
+    entries, policies = [], []
+    groups = {}
     for item in raw:
-        obs_dict = (
-            item.to_dict()
-            if hasattr(item, "to_dict")
-            else (dict(item) if isinstance(item, Mapping) else None)
-        )
-        if not isinstance(obs_dict, dict) or obs_dict.get("status", "active") != "active":
+        row = item.to_dict() if hasattr(item, "to_dict") else dict(item) if isinstance(item, Mapping) else None
+        if not row or row.get("status", "active") != "active":
             continue
-        if user_id and obs_dict.get("user_id") and obs_dict.get("user_id") != user_id:
+        if user_id and row.get("user_id") and row.get("user_id") != user_id:
             continue
-        obs_id = str(obs_dict.get("observation_id") or obs_dict.get("id") or "")
-        prepared.append((
-            obs_dict,
-            f"{obs_dict.get('subject', '')} {obs_dict.get('topic', '')} {obs_dict.get('content', '')}",
-            _stored_item_embedding(engine, tenant_id, branch, "observation", obs_id, obs_dict, filt=filt),
-        ))
+        # Keep JSON types distinct (true, 1 and 1.0 can have different authorization semantics).
+        try:
+            signature = json.dumps([
+                row.get("tenant_id", tenant_id), row.get("branch", branch), row.get("user_id"),
+                row.get("trust_tier"), row.get("sensitivity"), row.get("access_policy"),
+            ], sort_keys=True)
+            group = groups.setdefault(signature, len(policies))
+        except (TypeError, ValueError):
+            group = len(policies)
+        if group == len(policies):
+            policies.append(row)
+        obs_id = str(row.get("observation_id") or row.get("id") or "")
+        text = f"{row.get('subject', '')} {row.get('topic', '')} {row.get('content', '')}"
+        vector = _stored_item_embedding(engine, tenant_id, branch, "observation", obs_id, row, filt=filt)
+        entries.append(((row, text, vector, _query_substantive_terms(text)), group))
+    prepared = entries, policies
     if watermark is not None and cache is not None:
         cache.pop(key, None)
         while len(cache) >= _OBSERVATION_CACHE_KEYS:  # one entry holds a user's every observation
@@ -2181,18 +2122,20 @@ def _hybrid_layer_scores(
     q_terms: set[str],
     mission_terms: set[str],
     query_vec: list[float] | None,
+    terms=None,
 ) -> list[tuple[int, float, float, float]]:
     """Return (term_overlap, bm25_score, dense_cos, hybrid_score) per candidate."""
     if not texts:
         return []
     try:
-        bm25_scores = list(bm25_lexical_scan(question, list(texts)))
+        bm25_scores = bm25_lexical_scan(question, texts)
     except Exception:
         bm25_scores = [0.0] * len(texts)
     max_bm25 = max(bm25_scores, default=0.0)
     results: list[tuple[int, float, float, float]] = []
-    for text, vec, bm25 in zip(texts, vectors, bm25_scores, strict=True):
-        c_terms = _query_substantive_terms(text)
+    if terms is None:
+        terms = map(_query_substantive_terms, texts)
+    for c_terms, vec, bm25 in zip(terms, vectors, bm25_scores, strict=True):
         overlap = len(q_terms & c_terms)
         mission_ov = len(mission_terms & c_terms) if mission_terms else 0
         dense_cos = 0.0
@@ -2297,6 +2240,85 @@ def _query_windows(
 _HIERARCHY_LAYER_TOP_K = 5
 
 
+def _layer_ranker(engine, question, q_terms, mission_terms=(), *, prompt=False):
+    """Rank each complete layer once. Preserve input order on ties and share one lazy query embedding."""
+    @cache
+    def query_vector():
+        return _query_embedding_if_semantic(engine, question)
+
+    def rank(kind, candidates):
+        if not candidates:
+            return []
+        vectors = [entry[2] for entry in candidates]
+        query_vec = query_vector() if any(v is not None for v in vectors) else None
+        scores = _hybrid_layer_scores(
+            question, [entry[1] for entry in candidates], vectors,
+            q_terms=q_terms, mission_terms=mission_terms, query_vec=query_vec,
+            terms=(entry[3] for entry in candidates) if kind == "observation" else None,
+        )
+        floor = _layer_dense_floor(vectors, scores, query_vec)
+        prefer_exact = kind == "mental_model" and not prompt
+        target = _comparison(question) if prefer_exact else None
+        minimum = min(2, len(q_terms)) if prompt else int(prefer_exact or bool(q_terms))
+        ranked = []
+        for entry, (overlap, _, dense, score) in zip(candidates, scores, strict=True):
+            row = entry[0]
+            exact = prefer_exact and _comparison(str(row.get("question", ""))) == target
+            if not exact and overlap < minimum and dense < floor:
+                continue
+            standing = float(row.get("standing", 0.51)) if kind == "observation" else 0.0
+            ranked.append(((not exact, -score, -standing), row, dense if dense >= floor else None))
+        ranked.sort(key=lambda match: match[0])
+        return [(row, not key[0], dense) for key, row, dense in ranked]
+
+    return rank
+
+
+def _verified_matches(engine, context, disposition, ranked, *, observations=False):
+    """Fetch evidence in ranked windows. Failed custody or quotes leave a slot open for a later match."""
+    from mnemosyne._engine_custody import current_observation_citations
+
+    for window in batched(ranked, _HIERARCHY_LAYER_TOP_K):
+        rows = [row for row, _, _ in window]
+        groups = (current_observation_citations(engine, context.tenant_id, context.branch, context.to_filter(), rows)
+                  if observations else [row.get("source_evidence_cids") or () for row in rows])
+        live = _verify_live_authorized_evidence(
+            engine, context, [cid for group in groups for cid in group], disposition=disposition,
+        )
+        for (row, exact, _), cids in zip(window, groups, strict=True):
+            if cids and all(cid in live for cid in cids):
+                yield row, exact, {cid: live[cid] for cid in cids}
+
+
+def _grounded_spans(spans, live, *, quotes=False):
+    """Validate model digests or page quotes against the same live source slices."""
+    checked = []
+    for span in spans or ():
+        if not isinstance(span, Mapping):
+            continue
+        cid = str(span.get("cid") or "")
+        start, end = span.get("start"), span.get("end")
+        if cid not in live or not isinstance(start, int) or not isinstance(end, int):
+            continue
+        source = live[cid]["content"]
+        if not 0 <= start < end <= len(source):
+            continue
+        text = source[start:end]
+        digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        expected = span.get("quote" if quotes else "slice_sha256")
+        if expected is None or expected == (text if quotes else digest):
+            checked.append(AnswerSpan(cid, start, end, digest))
+    return checked
+
+
+def _span_claim(spans, live, text="", operation=None):
+    return AnswerClaim(
+        text=text or " ".join(live[s.cid]["content"][s.start:s.end] for s in spans).strip(),
+        evidence_cids=tuple(dict.fromkeys(s.cid for s in spans)), spans=tuple(spans),
+        synthesis_operation=operation,
+    )
+
+
 def resolve_hierarchical_evidence(
     engine: Any,
     question: str = "",
@@ -2323,15 +2345,7 @@ def resolve_hierarchical_evidence(
     mission_terms = (
         _query_substantive_terms(disp.mission) if disp and disp.mission else set()
     )
-    query_vec: list[float] | None = None
-    query_vec_loaded = False
-
-    def _get_query_vec() -> list[float] | None:
-        nonlocal query_vec, query_vec_loaded
-        if not query_vec_loaded:
-            query_vec = _query_embedding_if_semantic(engine, question)
-            query_vec_loaded = True
-        return query_vec
+    rank = _layer_ranker(engine, question, q_terms, mission_terms)
 
     layers_checked: list[str] = []
     matched_models: list[dict[str, Any]] = []
@@ -2353,234 +2367,82 @@ def resolve_hierarchical_evidence(
             models = mm_service.deliverable(context)
         except Exception:
             models = []
-        ready_models: list[dict[str, Any]] = []
-        model_texts: list[str] = []
-        model_vecs: list[list[float] | None] = []
-        for model in models:
-            if not isinstance(model, Mapping):
-                continue
-            if model.get("status") != "ready" or bool(model.get("stale", False)):
-                continue
-            m_dict = dict(model)
-            ready_models.append(m_dict)
-            model_texts.append(
-                f"{m_dict.get('name', '')} {m_dict.get('question', '')} {m_dict.get('answer', '')}"
-            )
-            model_vecs.append(_finite_vector(m_dict.get("embedding")))
-        q_vec_mm = _get_query_vec() if any(v is not None for v in model_vecs) else None
-        mm_scores = _hybrid_layer_scores(
-            question,
-            model_texts,
-            model_vecs,
-            q_terms=q_terms,
-            mission_terms=mission_terms,
-            query_vec=q_vec_mm,
-        )
-        scored_models: list[
-            tuple[bool, float, dict[str, Any], list[AnswerClaim], dict[str, dict[str, Any]]]
-        ] = []
-        mm_floor = _layer_dense_floor(model_vecs, mm_scores, q_vec_mm)
-        for model, (overlap, bm25, dense_cos, hybrid_sc) in zip(
-            ready_models, mm_scores, strict=True
-        ):
-            exact_q = _comparison(str(model.get("question", ""))) == _comparison(
-                question
-            )
-            # BM25 also matches words the substantive-term set excludes, so it is not an admit signal.
-            if not exact_q and overlap == 0 and dense_cos < mm_floor:
-                continue
-            cids = list(model.get("source_evidence_cids") or [])
-            if not cids:
-                continue
-            live_map = _verify_live_authorized_evidence(
-                engine, context, cids, disposition=disp
-            )
-            if len(live_map) != len(set(cids)):
-                continue
-            model_claims: list[AnswerClaim] = []
-            for raw_claim in model.get("claims") or []:
-                if not isinstance(raw_claim, Mapping):
+        ready_models = [
+            (dict(model), f"{model.get('name', '')} {model.get('question', '')} {model.get('answer', '')}",
+             _finite_vector(model.get("embedding")))
+            for model in models
+            if isinstance(model, Mapping) and model.get("status") == "ready" and not model.get("stale")
+        ]
+        for model, exact, live_map in _verified_matches(engine, context, disp, rank("mental_model", ready_models)):
+            if exact_question_match and not exact:
+                break
+            model_claims = []
+            for raw in model.get("claims") or ():
+                if not isinstance(raw, Mapping):
                     continue
-                c_text = str(raw_claim.get("text") or "").strip()
-                c_spans: list[AnswerSpan] = []
-                for raw_span in raw_claim.get("spans") or []:
-                    if not isinstance(raw_span, Mapping):
-                        continue
-                    scid = str(raw_span.get("cid") or "")
-                    start = raw_span.get("start")
-                    end = raw_span.get("end")
-                    sha = raw_span.get("slice_sha256")
-                    if (
-                        scid in live_map
-                        and isinstance(start, int)
-                        and isinstance(end, int)
-                        and 0 <= start < end <= len(live_map[scid]["content"])
-                    ):
-                        actual_slice = live_map[scid]["content"][start:end]
-                        actual_sha = hashlib.sha256(
-                            actual_slice.encode("utf-8")
-                        ).hexdigest()
-                        if sha is None or sha == actual_sha:
-                            c_spans.append(AnswerSpan(scid, start, end, actual_sha))
-                if c_text and c_spans:
-                    deriv = raw_claim.get("derivation")
-                    op = deriv.get("operation") if isinstance(deriv, Mapping) else None
-                    model_claims.append(
-                        AnswerClaim(
-                            text=c_text,
-                            evidence_cids=tuple(dict.fromkeys(s.cid for s in c_spans)),
-                            spans=tuple(c_spans),
-                            synthesis_operation=op if isinstance(op, str) else None,
-                        )
-                    )
-            if model_claims:
-                scored_models.append((exact_q, hybrid_sc, model, model_claims, live_map))
-        scored_models.sort(key=lambda item: (not item[0], -item[1]))
-        exact_question_match = bool(scored_models and scored_models[0][0])
-        if exact_question_match:
-            scored_models = [item for item in scored_models if item[0]]
-        for _, _, model, model_claims, live_map in scored_models[:_HIERARCHY_LAYER_TOP_K]:
+                text = str(raw.get("text") or "").strip()
+                spans = _grounded_spans(raw.get("spans"), live_map)
+                if text and spans:
+                    derivation = raw.get("derivation")
+                    op = derivation.get("operation") if isinstance(derivation, Mapping) else None
+                    model_claims.append(_span_claim(spans, live_map, text, op if isinstance(op, str) else None))
+            if not model_claims:
+                continue
+            exact_question_match = exact
             matched_models.append(model)
             verified_rows.update(live_map)
             claims.extend(model_claims)
+            if len(matched_models) == _HIERARCHY_LAYER_TOP_K:
+                break
         if matched_models and claims:
             resolved_layer = "mental_model"
 
     # Layer 2: Active corroborated Observations (hybrid dense + BM25)
     if resolved_layer == "none":
         layers_checked.append("observation")
-        from mnemosyne.observations import ProofQuote, verify_proof_quote
+        from mnemosyne.observations import ProofQuote, ProofQuoteValidationError, proof_quote_span
 
-        candidate_obs: list[dict[str, Any]] = []
-        obs_texts: list[str] = []
-        obs_vecs: list[list[float] | None] = []
-        # Live evidence custody is verified per candidate below, on every call.
-        for obs_dict, obs_text, obs_vec in cached_active_observations(
-            engine, context.tenant_id, context.branch, context.user_id, context.to_filter()
-        ):
-            indep_sources = int(obs_dict.get("independent_source_count", 1) or 1)
-            standing = float(obs_dict.get("standing", 0.51) or 0.51)
-            if (
-                disp is not None
-                and disp.skepticism > 0.7
-                and (indep_sources < 2 and standing < 0.6)
-            ):
-                continue
-            candidate_obs.append(obs_dict)
-            obs_texts.append(obs_text)
-            obs_vecs.append(obs_vec)
-
-        q_vec_obs = _get_query_vec() if any(v is not None for v in obs_vecs) else None
-        obs_scores = _hybrid_layer_scores(
-            question,
-            obs_texts,
-            obs_vecs,
-            q_terms=q_terms,
-            mission_terms=mission_terms,
-            query_vec=q_vec_obs,
+        candidates = cached_active_observations(
+            engine, context.tenant_id, context.branch, context.user_id, context.to_filter(), with_terms=True,
         )
-        scored_obs: list[
-            tuple[
-                float, float, dict[str, Any], list[AnswerClaim], dict[str, dict[str, Any]]
-            ]
-        ] = []
-        obs_floor = _layer_dense_floor(obs_vecs, obs_scores, q_vec_obs)
-        for obs_dict, (overlap, bm25, dense_cos, hybrid_sc) in zip(
-            candidate_obs, obs_scores, strict=True
+        if disp is not None and disp.skepticism > 0.7:
+            candidates = [entry for entry in candidates
+                          if int(entry[0].get("independent_source_count", 1)) >= 2
+                          or float(entry[0].get("standing", 0.51)) >= 0.6]
+        for obs_dict, _, live_map in _verified_matches(
+            engine, context, disp, rank("observation", candidates), observations=True,
         ):
-            if q_terms and overlap == 0 and dense_cos < obs_floor:
-                continue
-            standing = float(obs_dict.get("standing", 0.51) or 0.51)
-            raw_quotes = [
-                ProofQuote.from_dict(q) for q in (obs_dict.get("proof_quotes") or [])
-            ]
-            # Preserve multimodal block_index ordering
-            raw_quotes.sort(
-                key=lambda q: (
-                    (0, q.block_index) if q.block_index is not None else (1, 0)
-                )
-            )
-            obs_cids = list(
-                dict.fromkeys(
-                    [
-                        *(obs_dict.get("source_evidence_cids") or []),
-                        *(q.cid for q in raw_quotes if q.cid),
-                    ]
-                )
-            )
-            if not obs_cids:
-                continue
-            live_map = _verify_live_authorized_evidence(
-                engine, context, obs_cids, disposition=disp
-            )
-            if len(live_map) != len(set(obs_cids)):
-                continue
-            valid_spans: list[AnswerSpan] = []
-            quotes_valid = True
-            for pq in raw_quotes:
-                if pq.cid not in live_map:
-                    quotes_valid = False
-                    break
-                ev_content = live_map[pq.cid]["content"]
-                try:
-                    verify_proof_quote(
-                        pq, ev_content, is_erased=False, is_retired=False
-                    )
-                except Exception:
-                    quotes_valid = False
-                    break
-                start = pq.start if pq.start is not None else ev_content.find(pq.quote)
-                end = pq.end if pq.end is not None else (start + len(pq.quote))
-                if 0 <= start < end <= len(ev_content):
-                    slice_text = ev_content[start:end]
-                    valid_spans.append(
-                        AnswerSpan(
-                            pq.cid,
-                            start,
-                            end,
-                            hashlib.sha256(slice_text.encode("utf-8")).hexdigest(),
-                        )
-                    )
-            if not quotes_valid:
+            raw_quotes = [ProofQuote.from_dict(q) for q in obs_dict.get("proof_quotes") or ()]
+            raw_quotes.sort(key=lambda q: (q.block_index is None, q.block_index or 0))
+            valid_spans = []
+            try:
+                for pq in raw_quotes:
+                    start, end = proof_quote_span(pq, live_map[pq.cid]["content"])
+                    digest = pq.sha256.lower() if pq.sha256 else hashlib.sha256(pq.quote.encode()).hexdigest()
+                    valid_spans.append(AnswerSpan(pq.cid, start, end, digest))
+            except (KeyError, ProofQuoteValidationError):
                 continue
             if not valid_spans:
-                first_cid = obs_cids[0]
-                ev_content = live_map[first_cid]["content"]
-                start, end, quote_text = _concise_query_span(ev_content, q_terms)
-                valid_spans.append(
-                    AnswerSpan(
-                        first_cid,
-                        start,
-                        end,
-                        hashlib.sha256(quote_text.encode("utf-8")).hexdigest(),
-                    )
-                )
-            contradictions = obs_dict.get("contradiction_history") or []
-            if contradictions and (disp is None or disp.skepticism >= 0.5):
-                for c in contradictions:
-                    if isinstance(c, Mapping) and c.get("content"):
-                        contested_caveats.append(
-                            f"Supersedes prior observation: {c['content']}"
-                        )
-            claim_text = (
-                " ".join(
-                    live_map[s.cid]["content"][s.start : s.end] for s in valid_spans
-                ).strip()
-                or str(obs_dict.get("content") or "").strip()
-            )
-            obs_claim = AnswerClaim(
-                text=claim_text,
-                evidence_cids=tuple(dict.fromkeys(s.cid for s in valid_spans)),
-                spans=tuple(valid_spans),
-                synthesis_operation=None,
-            )
-            scored_obs.append((-hybrid_sc, -standing, obs_dict, [obs_claim], live_map))
-
-        scored_obs.sort(key=lambda item: (item[0], item[1]))
-        for _, _, obs_dict, obs_claims, live_map in scored_obs[:_HIERARCHY_LAYER_TOP_K]:
-            matched_observations.append(copy.deepcopy(obs_dict))  # the row is the shared cache's
+                first_cid = next(iter(live_map))
+                start, end, text = _concise_query_span(live_map[first_cid]["content"], q_terms)
+                valid_spans.append(AnswerSpan(first_cid, start, end, hashlib.sha256(text.encode()).hexdigest()))
+            claim = _span_claim(valid_spans, live_map)
+            if not claim.text:
+                claim = replace(claim, text=str(obs_dict.get("content") or "").strip())
+            claims.append(claim)
             verified_rows.update(live_map)
-            claims.extend(obs_claims)
+            matched_observations.append(copy.deepcopy(obs_dict))
+            if len(matched_observations) == _HIERARCHY_LAYER_TOP_K:
+                break
+        if any(row.get("contradiction_history") for row in matched_observations):
+            from mnemosyne._engine_custody import observation_window
+
+            matched_observations, _ = observation_window(engine, matched_observations, context.to_filter(), context.branch)
+            if disp is None or disp.skepticism >= 0.5:
+                contested_caveats.extend(
+                    f"Supersedes prior observation: {c['content']}" for row in matched_observations
+                    for c in row.get("contradiction_history") or () if c.get("content")
+                )
         if matched_observations and claims:
             resolved_layer = "observation"
 
@@ -2605,9 +2467,10 @@ def resolve_hierarchical_evidence(
                         pass
                 except Exception:
                     pass
-        candidate_pages: list[tuple[Any, dict[str, Any]]] = []
-        page_texts: list[str] = []
-        page_vecs: list[list[float] | None] = []
+        candidate_pages = []
+        from mnemosyne._engine_custody import _readable_citations, visible_projection_row
+
+        page_filter = context.to_filter()
         for page in raw_pages:
             page_dict = (
                 page.to_dict()
@@ -2616,14 +2479,11 @@ def resolve_hierarchical_evidence(
             )
             if not isinstance(page_dict, dict):
                 continue
-            if page_dict.get("status", "active") != "active" or bool(
-                page_dict.get("stale", False)
-            ):
+            if page_dict.get("stale") or not visible_projection_row(engine, page_dict, page_filter, context.branch):
                 continue
-            if (
-                context.user_id
-                and page_dict.get("user_id")
-                and page_dict.get("user_id") != context.user_id
+            if (page_dict.get("source_observation_ids") or page_dict.get("source_assertion_ids")) and (
+                _readable_citations(engine, page_filter, context.branch, (), page_dict.get("source_observation_ids") or (),
+                                    page_dict.get("source_assertion_ids") or ()) is None
             ):
                 continue
             maint = page_dict.get("maintenance")
@@ -2647,167 +2507,41 @@ def resolve_hierarchical_evidence(
                 if isinstance(maint, Mapping)
                 else ""
             )
-            candidate_pages.append((page, page_dict))
-            page_texts.append(
-                f"{page_dict.get('path', '')} {page_dict.get('title', '')} "
-                f"{maint_claim_text or page_dict.get('content_markdown', '')}"
-            )
-            page_vecs.append(
-                _stored_item_embedding(
-                    engine,
-                    context.tenant_id,
-                    context.branch,
-                    "knowledge_page",
-                    page_id,
-                    page_dict,
-                    filt=context.to_filter(),
-                )
-            )
+            text = (f"{page_dict.get('path', '')} {page_dict.get('title', '')} "
+                    f"{maint_claim_text or page_dict.get('content_markdown', '')}")
+            vec = _stored_item_embedding(engine, context.tenant_id, context.branch, "knowledge_page",
+                                         page_id, page_dict, filt=page_filter)
+            candidate_pages.append((page_dict, text, vec))
 
-        q_vec_kp = _get_query_vec() if any(v is not None for v in page_vecs) else None
-        kp_scores = _hybrid_layer_scores(
-            question,
-            page_texts,
-            page_vecs,
-            q_terms=q_terms,
-            mission_terms=mission_terms,
-            query_vec=q_vec_kp,
-        )
-        scored_pages: list[
-            tuple[float, dict[str, Any], list[AnswerClaim], dict[str, dict[str, Any]]]
-        ] = []
-        kp_floor = _layer_dense_floor(page_vecs, kp_scores, q_vec_kp)
-        for (_, page_dict), (overlap, bm25, dense_cos, hybrid_sc) in zip(
-            candidate_pages, kp_scores, strict=True
-        ):
-            if q_terms and overlap == 0 and dense_cos < kp_floor:
-                continue
-            p_cids = list(page_dict.get("source_evidence_cids") or [])
-            if not p_cids:
-                continue
-            live_map = _verify_live_authorized_evidence(
-                engine, context, p_cids, disposition=disp
-            )
-            if len(live_map) != len(set(p_cids)):
-                continue
-
-            page_claims: list[AnswerClaim] = []
+        for page_dict, _, live_map in _verified_matches(engine, context, disp, rank("knowledge_page", candidate_pages)):
             maint = page_dict.get("maintenance")
-            raw_maint_claims = (
-                list(maint.get("claims") or []) if isinstance(maint, Mapping) else []
-            )
-            if raw_maint_claims:
-                ranked_maint_claims: list[tuple[int, int, AnswerClaim]] = []
-                for idx_c, raw_claim in enumerate(raw_maint_claims):
-                    if not isinstance(raw_claim, Mapping):
-                        continue
-                    c_spans: list[AnswerSpan] = []
-                    for raw_span in raw_claim.get("spans") or []:
-                        if not isinstance(raw_span, Mapping):
-                            continue
-                        scid = str(raw_span.get("cid") or "")
-                        start = raw_span.get("start")
-                        end = raw_span.get("end")
-                        expected_quote = raw_span.get("quote")
-                        if (
-                            scid in live_map
-                            and isinstance(start, int)
-                            and isinstance(end, int)
-                            and 0 <= start < end <= len(live_map[scid]["content"])
-                        ):
-                            actual_slice = live_map[scid]["content"][start:end]
-                            if (
-                                expected_quote is None
-                                or expected_quote == actual_slice
-                            ):
-                                c_spans.append(
-                                    AnswerSpan(
-                                        scid,
-                                        start,
-                                        end,
-                                        hashlib.sha256(
-                                            actual_slice.encode("utf-8")
-                                        ).hexdigest(),
-                                    )
-                                )
-                    if not c_spans:
-                        continue
-                    c_text = (
-                        str(raw_claim.get("text") or "").strip()
-                        or " ".join(
-                            live_map[s.cid]["content"][s.start : s.end]
-                            for s in c_spans
-                        ).strip()
-                    )
-                    if not c_text:
-                        continue
-                    claim_ov = (
-                        len(q_terms & _query_substantive_terms(c_text))
-                        if q_terms
-                        else 1
-                    )
-                    ranked_maint_claims.append(
-                        (
-                            -claim_ov,
-                            idx_c,
-                            AnswerClaim(
-                                text=c_text,
-                                evidence_cids=tuple(
-                                    dict.fromkeys(s.cid for s in c_spans)
-                                ),
-                                spans=tuple(c_spans),
-                                synthesis_operation=None,
-                            ),
-                        )
-                    )
-                if ranked_maint_claims:
-                    ranked_maint_claims.sort(key=lambda item: (item[0], item[1]))
-                    relevant_only = [
-                        item[2] for item in ranked_maint_claims if item[0] < 0
-                    ]
-                    page_claims = (
-                        relevant_only[:10]
-                        if relevant_only
-                        else [item[2] for item in ranked_maint_claims[:10]]
-                    )
-            if not page_claims:
-                # Legacy / manual knowledge pages without maintenance["claims"]:
-                # emit concise query-centered verified spans rather than dumping
-                # multi-KB raw source transcripts into a single concatenated claim.
-                page_spans: list[AnswerSpan] = []
-                for cid in p_cids[:8]:
-                    ev_content = live_map[cid]["content"]
-                    start, end, quote_text = _concise_query_span(ev_content, q_terms)
-                    page_spans.append(
-                        AnswerSpan(
-                            cid,
-                            start,
-                            end,
-                            hashlib.sha256(quote_text.encode("utf-8")).hexdigest(),
-                        )
-                    )
-                if page_spans:
-                    page_claims.append(
-                        AnswerClaim(
-                            text=" ".join(
-                                live_map[s.cid]["content"][s.start : s.end]
-                                for s in page_spans
-                            ),
-                            evidence_cids=tuple(
-                                dict.fromkeys(s.cid for s in page_spans)
-                            ),
-                            spans=tuple(page_spans),
-                            synthesis_operation=None,
-                        )
-                    )
-            if page_claims:
-                scored_pages.append((-hybrid_sc, page_dict, page_claims, live_map))
-
-        scored_pages.sort(key=lambda item: item[0])
-        for _, page_dict, page_claims, live_map in scored_pages[:_HIERARCHY_LAYER_TOP_K]:
+            raw_claims = (maint.get("claims") or ()) if isinstance(maint, Mapping) else ()
+            ranked_claims = []
+            for raw in raw_claims:
+                if not isinstance(raw, Mapping):
+                    continue
+                spans = _grounded_spans(raw.get("spans"), live_map, quotes=True)
+                if not spans:
+                    continue
+                claim = _span_claim(spans, live_map, str(raw.get("text") or "").strip())
+                if claim.text:
+                    overlap = len(q_terms & _query_substantive_terms(claim.text)) if q_terms else 1
+                    ranked_claims.append((overlap, claim))
+            if ranked_claims:
+                ranked_claims.sort(key=lambda item: -item[0])
+                relevant = [claim for overlap, claim in ranked_claims if overlap or not ranked_claims[0][0]]
+                claims.extend(relevant[:10])
+            else:
+                # Legacy and manual pages still need concise, verifiable source spans.
+                spans = []
+                for cid in page_dict["source_evidence_cids"][:8]:
+                    start, end, text = _concise_query_span(live_map[cid]["content"], q_terms)
+                    spans.append(AnswerSpan(cid, start, end, hashlib.sha256(text.encode("utf-8")).hexdigest()))
+                claims.append(_span_claim(spans, live_map))
             matched_pages.append(page_dict)
             verified_rows.update(live_map)
-            claims.extend(page_claims)
+            if len(matched_pages) == _HIERARCHY_LAYER_TOP_K:
+                break
         if matched_pages and claims:
             resolved_layer = "knowledge_page"
 
@@ -2876,22 +2610,10 @@ def resolve_hierarchical_evidence(
 
 
 _COUNT_INTENT_RE = re.compile(
-    r"\b(?:"
-    r"how many|"
-    r"count\b|"
-    r"total number|"
-    r"number of|"
-    r"how often|"
-    r"frequency of|"
-    r"(?:how much|what)\s+(?:money\s+)?"
-    r"(?:did\s+(?:i|we|you|they)\s+(?:spend|pay)|was\s+spent|did\s+(?:it|the\b[^\n?]+?|a\b[^\n?]+?|an\b[^\n?]+?|my\b[^\n?]+?)\s+cost|does\s+(?:it|the\b[^\n?]+?|a\b[^\n?]+?|an\b[^\n?]+?|my\b[^\n?]+?)\s+cost|spent|cost)|"
-    r"how much\s+(?:did\s+(?:i|we|you|they)\s+spend|did\s+(?:the\b[^\n?]+?|a\b[^\n?]+?|an\b[^\n?]+?|my\b[^\n?]+?|it)\s+cost|was\s+spent)|"
-    r"total\s+(?:cost|spending|spent|expenses?|expenditure)|"
-    r"spending\s+on|"
-    r"spent\s+on|"
-    r"cost\s+of"
-    r")\b",
-    re.IGNORECASE,
+    r"\b(?:how many|count|total number|number of|how often|frequency of|"
+    r"(?:how much|what) (?:money )?(?:did (?:i|we|you|they|he|she) (?:spend|pay)|"
+    r"was spent|(?:did|does) (?:it|(?:the|a|an|my|our) [^\n?]+?) cost|spent|cost)|"
+    r"total (?:cost|spending|spent|expenses?|expenditure)|(?:spending|spent) on|cost of)\b"
 )
 _TIMELINE_INTENT_RE = re.compile(
     r"\b(?:timeline|chronolog(?:y|ical|ically)|order of events|sequence of events|when did .* happen|history of|progression of|over time|step[- ]by[- ]step history)\b",
@@ -2951,6 +2673,51 @@ def _extract_temporal_sort_key(
     return (3, f"{index:09d}", index)
 
 
+def _source_span(cid, start, quote):
+    return {
+        "cid": cid, "start": start, "end": start + len(quote), "quote": quote,
+        "slice_sha256": hashlib.sha256(quote.encode("utf-8")).hexdigest(),
+    }
+
+
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+|[\n;]+")
+
+
+def _event_spans(entries, rows):
+    """Quote the supporting user sentences, even when a source contains several speakers."""
+    targets = {}
+    for entry in entries:
+        targets.setdefault(entry.evidence_cid, {})[entry.quote_start] = entry
+    spans = []
+    for row in rows:
+        cid = row["cid"]
+        if not (events := targets.get(cid)):
+            continue
+        text, offset = row["content"], row.get("content_start", 0)
+        positions = sorted(events)
+        for start, stop in _user_ranges(text, row.get, offset):
+            index = bisect_left(positions, start)
+            left, limit = start - offset, stop - offset
+            while index < len(positions) and positions[index] < stop:
+                entry = events[positions[index]]
+                pos = entry.quote_start - offset
+                index += 1
+                if not text.startswith(entry.quote_span, pos, limit):
+                    continue
+                del events[entry.quote_start]
+                if pos < left:
+                    continue  # Already quoted another event from this sentence.
+                for boundary in _SENTENCE_END.finditer(text, left, pos):
+                    left = boundary.end()
+                end = _SENTENCE_END.search(text, pos + len(entry.quote_span), limit)
+                right = end.start() if end else limit
+                quote = text[left:right].strip()
+                spans.append(row["span"].copy() if quote == row["quote"]
+                             else _source_span(cid, offset + text.index(quote, left, right), quote))
+                left = right
+    return [] if any(targets.values()) else spans
+
+
 def adaptive_synthesize(
     question: str,
     evidence_rows: Sequence[Mapping[str, Any] | AnswerEvidence],
@@ -2964,20 +2731,17 @@ def adaptive_synthesize(
     )
 
     normalized_rows: list[dict[str, Any]] = []
-    for idx, item in enumerate(evidence_rows):
-        if isinstance(item, AnswerEvidence):
-            row_dict: dict[str, Any] = asdict(item)
+    for item in evidence_rows:
+        if type(item) is AnswerEvidence:
+            row_dict = {key: getattr(item, key) for key in AnswerEvidence.__slots__}
         elif isinstance(item, Mapping):
             row_dict = dict(item)
         else:
-            row_dict = {
-                "cid": getattr(item, "cid", ""),
-                "content": getattr(item, "content", ""),
-                "created_at": getattr(item, "created_at", None),
-                "turn_index": getattr(item, "turn_index", None),
-                "trust_tier": getattr(item, "trust_tier", None),
-                "actor": getattr(item, "actor", None),
-            }
+            row_dict = {key: value for key in (*AnswerEvidence.__slots__, "speaker_role", "role", "speaker", "subject", "trust_tier")
+                        if (value := getattr(item, key, None)) is not None}
+        offset = row_dict.get("content_start", 0)
+        if type(offset) is not int or offset < 0:
+            continue
         cid = str(row_dict.get("cid") or "").strip()
         content = str(row_dict.get("content") or "")
         if not cid or not content.strip() or _contains_control_label(content):
@@ -2987,32 +2751,15 @@ def adaptive_synthesize(
             if isinstance(trust_tier, int) and trust_tier >= 4:
                 continue
         quote = content.strip()
-        start = content.find(quote) + row_dict.get("content_start", 0)
-        end = start + len(quote)
-        slice_sha256 = hashlib.sha256(quote.encode("utf-8")).hexdigest()
-        span_dict = {
-            "cid": cid,
-            "start": start,
-            "end": end,
-            "slice_sha256": slice_sha256,
-            "quote": quote,
-        }
+        span_dict = _source_span(cid, offset + content.find(quote), quote)
         mission_overlap = (
             len(_query_substantive_terms(content) & mission_terms)
             if mission_terms
             else 0
         )
-        normalized_rows.append(
-            {
-                **row_dict,
-                "cid": cid,
-                "content": content,
-                "quote": quote,
-                "span": span_dict,
-                "_index": idx,
-                "_mission_overlap": mission_overlap,
-            }
-        )
+        row_dict.update(cid=cid, content=content, quote=quote, span=span_dict,
+                        _mission_overlap=mission_overlap)
+        normalized_rows.append(row_dict)
 
     if mission_terms and any(r["_mission_overlap"] > 0 for r in normalized_rows):
         normalized_rows = [r for r in normalized_rows if r["_mission_overlap"] > 0]
@@ -3040,25 +2787,21 @@ def adaptive_synthesize(
     claims: list[dict[str, Any]] = []
     count_value: int | None = None
 
-    ordered_for_time = sorted(
-        normalized_rows,
-        key=lambda r: _extract_temporal_sort_key(r["content"], r, r["_index"]),
-    )
+    for idx, row in enumerate(normalized_rows):
+        row["_time"] = _extract_temporal_sort_key(row["content"], row, idx)
+    ordered_for_time = sorted(normalized_rows, key=itemgetter("_time"))
     for r in ordered_for_time:
-        sort_key = _extract_temporal_sort_key(r["content"], r, r["_index"])
-        timestamp_label = sort_key[1] if sort_key[0] in (0, 1) else None
+        kind, stamp, _ = r.pop("_time")
         timeline_events.append(
             {
                 "cid": r["cid"],
-                "timestamp": timestamp_label,
+                "timestamp": stamp if kind <= 1 else None,
                 "turn_index": r.get("turn_index"),
                 "summary": r["quote"],
                 "span": r["span"],
             }
         )
 
-    # Extract state transitions across consecutive temporal events and inline transition phrases
-    for r in ordered_for_time:
         inline_match = _TRANSITION_INLINE_RE.search(r["quote"])
         if inline_match:
             from_state = inline_match.group(1).strip()
@@ -3073,59 +2816,27 @@ def adaptive_synthesize(
                     "spans": [r["span"]],
                 }
             )
-    if len(ordered_for_time) >= 2:
-        for prev_row, curr_row in zip(ordered_for_time[:-1], ordered_for_time[1:]):
-            if prev_row["quote"] != curr_row["quote"]:
-                state_transitions.append(
-                    {
-                        "from_state": prev_row["quote"],
-                        "to_state": curr_row["quote"],
-                        "from_cid": prev_row["cid"],
-                        "to_cid": curr_row["cid"],
-                        "evidence_cids": list(
-                            dict.fromkeys([prev_row["cid"], curr_row["cid"]])
-                        ),
-                        "spans": [prev_row["span"], curr_row["span"]],
-                    }
-                )
+    for prev_row, curr_row in pairwise(ordered_for_time):
+        if prev_row["quote"] == curr_row["quote"]:
+            continue
+        state_transitions.append({
+            "from_state": prev_row["quote"], "to_state": curr_row["quote"],
+            "from_cid": prev_row["cid"], "to_cid": curr_row["cid"],
+            "evidence_cids": list(dict.fromkeys((prev_row["cid"], curr_row["cid"]))),
+            "spans": [prev_row["span"], curr_row["span"]],
+        })
 
     is_literal = bool(disp is not None and disp.literalism > 0.7)
 
     if intent == "count":
         ledger = EventLedger()
         ledger.extract_from_evidence(normalized_rows)
-        cost_target = re.search(
-            r"\bhow much\s+(?:did|does)\s+(?:the|a|an|my)\s+(.+?)\s+cost\b",
-            question,
-            re.IGNORECASE,
-        )
-        agg = ledger.aggregate(
-            question, target_category=cost_target.group(1) if cost_target else None
-        )
-        if agg.total_entries_found > 0:
-            count_value = agg.strict_count
-            matched_cids = list(
-                dict.fromkeys(
-                    e.evidence_cid
-                    for e in agg.strict_entries + agg.borderline_entries
-                    if e.evidence_cid
-                )
-            )
-            matched_spans = [
-                r["span"] for r in normalized_rows if r["cid"] in matched_cids
-            ]
-            if not matched_spans:
-                matched_spans = [r["span"] for r in normalized_rows[:16]]
-            if not matched_cids:
-                matched_cids = list(
-                    dict.fromkeys(r["cid"] for r in normalized_rows[:16])
-                )
-
-            text = (
-                " ".join(r["quote"] for r in normalized_rows[:3])
-                if is_literal
-                else agg.synthesis_text
-            )
+        agg = ledger.aggregate(question)
+        entries = agg.strict_entries + agg.borderline_entries
+        if agg.synthesis_text and entries and (matched_spans := _event_spans(entries, normalized_rows)):
+            count_value = agg.answer_count
+            matched_cids = list(dict.fromkeys(span["cid"] for span in matched_spans))
+            text = " ".join(span["quote"] for span in matched_spans) if is_literal else agg.synthesis_text
             claims.append(
                 {
                     "text": _clean_hedging_headers(text),
@@ -3946,16 +3657,10 @@ class AgenticReflectController:
                         failure_kind="invalid_reader_proposal",
                     )
             if not candidate_claims and adaptive_synthesis:
-                synth = adaptive_synthesize(
-                    request.question, evidence_tuple, disposition=disp
-                )
-                if not synth.get("abstained") and synth.get("claims"):
-                    try:
-                        candidate_claims = GroundedAnswerOrchestrator._claims(
-                            _adaptive_quote_proposal(synth), evidence_map, partial=True
-                        )
-                    except Exception:
-                        candidate_claims = ()
+                try:
+                    candidate_claims = _adaptive_claims(request.question, evidence_tuple, disp)
+                except Exception:
+                    candidate_claims = ()
 
         if disp is not None and candidate_claims:
             candidate_claims = _apply_disposition_to_claims(

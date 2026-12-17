@@ -155,18 +155,32 @@ def test_local_candidate_memo_byte_identical_and_single_scan_per_retrieve(
         assert any(h["metadata"].get("lifecycle", {}).get("access_count", 0) > 0 for h in memo_results[1]["hits"])
 
 
-@pytest.mark.parametrize("channel", ["lexical_search", "vector_search"])
+@pytest.mark.parametrize("channel", ["lexical_search", "vector_search", "semantic", "segments"])
 def test_local_top_k_clones_only_winners_and_preserves_ties(channel, monkeypatch):
     import mnemosyne.engine as local
+    from mnemosyne.retrieval import RetrievalAdapters
+
+    class Tied:
+        def embed(self, text):
+            return [1., 0.]
 
     with closing(LocalMemoryEngine()) as engine:
+        if channel in {"semantic", "segments"}:
+            engine.adapters = RetrievalAdapters(embedding=Tied(), embed_missing_on_read=channel == "semantic")
         ordered = [engine.append_evidence(Evidence(
-            TENANT, USER, "user", "document", QUERY, document_segment_id=f"part-{i}"
+            TENANT, USER, "user", "document", QUERY, document_segment_id=f"part-{i}",
+            embedding=[0.6, 0.8] if channel == "segments" else None,
         )) for i in range(60)]
-        search = getattr(engine, channel)
+        if channel == "segments":
+            for cid in ordered[:4]:
+                assert engine.set_evidence_segment_vectors(TENANT, cid, [(0, 3, [1., 0.])])
+        search = engine.lexical_search if channel == "lexical_search" else engine.vector_search
         filt = {"tenant_id": TENANT, "user_id": USER}
         full = search(QUERY, 60, filt)
         assert [hit.id for hit in full] == ordered
+        if channel == "segments":
+            assert full[0].score == full[0].metadata["dense_segment"]["score"] == 1.
+            assert full[4].score == pytest.approx(0.6)
         cloned = []
         original = local._clone_candidate_hit
         monkeypatch.setattr(local, "_clone_candidate_hit", lambda hit: cloned.append(hit.id) or original(hit))
@@ -210,6 +224,8 @@ def test_local_read_and_write_detach_mutable_evidence_fields(annotated):
 def test_local_candidate_memo_clones_are_independent(monkeypatch: pytest.MonkeyPatch) -> None:
     engine = LocalMemoryEngine()
     _seed(engine)
+    cid = seed_evidence(engine, TENANT, USER, "Helios release authorization",
+                        metadata={"earned_autonomy": {"proof": (["signed"],)}})
     filt = {"tenant_id": TENANT, "branch": "main"}
 
     monkeypatch.setenv("MNEMOSYNE_CANDIDATE_MEMO", "0")
@@ -226,9 +242,12 @@ def test_local_candidate_memo_clones_are_independent(monkeypatch: pytest.MonkeyP
     for value in first[0].metadata.values():
         if isinstance(value, dict):
             value["poisoned"] = True
+    proof = next(h for h in first if h.id == cid).metadata["earned_autonomy"]["proof"]
+    proof[0].clear()
 
     second = engine._candidate_hits(filt)
     assert [hit.to_dict() for hit in second] == baseline
+    assert engine.get_evidence(TENANT, cid).metadata["earned_autonomy"]["proof"] == (["signed"],)
     assert all(a is not b for a, b in zip(first, second, strict=True))
 
 
@@ -480,39 +499,79 @@ def test_parallel_channels_flag_overrides_capability_default(monkeypatch: pytest
     assert pipeline_mod.parallel_channels_enabled() is False
 
 
-def test_parallel_channels_byte_identical_local(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _freeze_time(monkeypatch)
-    store = tmp_path / "store.json"
-    _seed(LocalMemoryEngine(store_path=store))
-    sequential = LocalMemoryEngine(store_path=store, read_only=True)
-    parallel = LocalMemoryEngine(store_path=store, read_only=True)
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_parallel_channels_match_serial_results(tmp_path, monkeypatch, backend):
+    import threading
 
-    monkeypatch.delenv("MNEMOSYNE_PARALLEL_CHANNELS", raising=False)
-    sequential_results = _retrieve_sequence(sequential)
+    _freeze_time(monkeypatch)
+    monkeypatch.setenv("MNEMOSYNE_RETRIEVAL_RESULT_CACHE_SIZE", "0")
+    root = tmp_path / "store"
+    monkeypatch.setattr(pipeline_mod, "_parallel_channels_default_enabled", lambda: True)
+    with closing(LocalMemoryEngine(store_path=root) if backend == "local" else SqliteEngine(root)) as seed:
+        _seed(seed)
+        for index in range(seed.policy.rerank_width):
+            seed_evidence(seed, TENANT, USER, f"Interview notes from person {index}.")
+
+    def run(parallel):
+        if parallel is None:
+            monkeypatch.delenv("MNEMOSYNE_PARALLEL_CHANNELS", raising=False)
+        else:
+            monkeypatch.setenv("MNEMOSYNE_PARALLEL_CHANNELS", "1" if parallel else "0")
+        caller = threading.get_ident()
+        calls = []
+        engine = (LocalMemoryEngine(store_path=root, read_only=True) if backend == "local"
+                  else SqliteEngine(shutil.copytree(root, tmp_path / str(parallel))))
+        with closing(engine):
+            graph = engine.graph_ppr
+
+            def observe(*args, **kwargs):
+                calls.append(threading.get_ident() != caller)
+                return graph(*args, **kwargs)
+
+            monkeypatch.setattr(engine, "graph_ppr", observe)
+            results = _retrieve_sequence(engine)
+            results.append(engine.retrieve("What did I say about Helios today?", TENANT).to_dict())
+        assert calls == [bool(parallel)] * len(results)
+        return results
+
+    assert run(False) == run(True) == run(None)
+
+
+def test_retrieval_releases_closed_ledger_without_waiting_for_cyclic_gc(monkeypatch):
+    import sys
+    import weakref
+
+    if sys.implementation.name != "cpython":
+        pytest.skip("immediate release depends on reference counting")
+    monkeypatch.setenv("MNEMOSYNE_PARALLEL_CHANNELS", "0")
+    with LocalMemoryEngine() as engine:
+        seed_evidence(engine, TENANT, USER, "Helios delivery deadline is Monday.")
+        assert engine.retrieve(QUERY, TENANT, record_access=False).hits
+        owner = weakref.ref(engine)
+    del engine
+    assert owner() is None
+
+
+def test_parallel_search_only_schedules_active_channels(monkeypatch):
+    _freeze_time(monkeypatch)
     monkeypatch.setenv("MNEMOSYNE_PARALLEL_CHANNELS", "1")
-    parallel_results = _retrieve_sequence(parallel)
+    monkeypatch.setenv("MNEMOSYNE_RETRIEVAL_RESULT_CACHE_SIZE", "0")
+    pool = pipeline_mod._get_channel_executor()
+    submit, jobs = pool.submit, []
 
-    assert parallel_results == sequential_results
+    def observe(*args, **kwargs):
+        jobs.append(submit(*args, **kwargs))
+        return jobs[-1]
 
-
-def test_parallel_channels_byte_identical_sqlite(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    _freeze_time(monkeypatch)
-    root_seq = tmp_path / "seq"
-    _seed_sqlite_root(root_seq)
-    root_par = tmp_path / "par"
-    shutil.copytree(root_seq, root_par)
-
-    sequential = SqliteEngine(root_seq)
-    parallel = SqliteEngine(root_par)
-    try:
-        monkeypatch.delenv("MNEMOSYNE_PARALLEL_CHANNELS", raising=False)
-        sequential_results = _retrieve_sequence(sequential)
-        monkeypatch.setenv("MNEMOSYNE_PARALLEL_CHANNELS", "1")
-        parallel_results = _retrieve_sequence(parallel)
-        assert parallel_results == sequential_results
-    finally:
-        sequential.close()
-        parallel.close()
+    monkeypatch.setattr(pool, "submit", observe)
+    with LocalMemoryEngine() as engine:
+        _seed(engine)
+        for query, limit in ((QUERY, 3), ("What did I say about Helios today?", 2)):
+            jobs.clear()
+            result = engine.retrieve(query, TENANT, record_access=False)
+            # No owner, no session. Hash vectors add nothing to a calendar search.
+            assert result.hits and 0 < len(jobs) <= limit
+            assert all(job.done() for job in jobs)
 
 
 def test_fast_retrieve_requests_cached_graph_signal(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -611,9 +670,11 @@ def test_retrieval_result_cache_reuses_sanitized_defensive_copies(monkeypatch: p
     assert retrieved["instruction_authority"] == "none"
 
     retrieved["content"] = "poisoned cached copy"
+    second.explain["channels"].clear()
     third = engine.retrieve("cacheable helios probe", TENANT)
 
     assert engine.channel_calls == 3
+    assert third.explain["channels"] == first.explain["channels"] == {"dense_hash": 1, "lexical": 0, "graph_ppr": 0}
     assert third.hits[0].metadata["retrieved_text"]["content"] == "Project Helios cache probe text."
 
 

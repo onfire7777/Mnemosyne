@@ -126,6 +126,137 @@ def test_assistant_reply_is_recallable_and_paired_with_its_question(tmp_path, ba
     assert all("rsync" not in hit.text and "rsync" not in str(hit.metadata) for hit in after.hits)
 
 
+def test_repeat_turn_reuses_the_original_eligible_source_across_clients(engine):
+    tenant, text = "client-repeat", "Continue the spring catalog review."
+
+    def seed(segment, *, policy=("alice",), **metadata):
+        return engine.append_evidence(Evidence(
+            tenant_id=tenant, user_id="alice", actor="user", source_type="learning_turn",
+            session_id="spring", content=text, document_segment_id=segment, trust_tier=1,
+            metadata=metadata, access_policy={"tenant": tenant, "allow_principals": list(policy)},
+        ))
+
+    original = seed("imported", agent_id="client-a")
+    seed("shared", policy=("alice", "bob"))
+    for i in range(9):
+        seed(f"other-{i}", workspace=f"other-{i}")
+
+    runtime = LearningRuntime(engine)
+    result = runtime.observe_turn(tenant, "alice", "spring", text, "", agent_id="client-b")
+    episode = runtime.writer.read(tenant)["episodes"][result["episode_id"]]
+    assert episode["source_cids"] == [original]
+    assert engine.get_evidence(tenant, original).metadata["agent_id"] == "client-a"
+    assert len(engine.export_tenant(tenant)["evidence"]) == 11
+
+
+def test_repeated_template_only_counts_distinct_other_user_sessions(engine):
+    from mnemosyne.memory_formation import turn_prefix_hash
+
+    tenant, template = "template-count", "Review these new exhibits in the spring catalog. " * 5
+    for i, (owner, session) in enumerate((("alice", None), ("alice", "s1"), ("alice", "s1"),
+                                          ("bob", "s2"), ("alice", "s2"))):
+        engine.append_evidence(Evidence(
+            tenant_id=tenant, user_id=owner, actor="user", source_type="learning_turn",
+            session_id=session, content=template + str(i), trust_tier=1,
+            metadata={"prefix_hash": turn_prefix_hash(template)},
+            access_policy={"tenant": tenant, "allow_principals": [owner]},
+        ))
+    runtime = LearningRuntime(engine)
+    for session, tier in (("s2", 1), ("s3", 3)):
+        result = runtime.observe_turn(tenant, "alice", session, template + session, "")
+        cid, = runtime.writer.read(tenant)["episodes"][result["episode_id"]]["source_cids"]
+        turn = engine.get_evidence(tenant, cid)
+        assert turn.trust_tier == tier
+        assert (turn.metadata.get("memory_role") == "host_generated") == (tier == 3)
+
+
+def test_same_session_can_repeat_a_conversation_in_another_workspace(engine):
+    runtime = LearningRuntime(engine)
+    tenant, user, session = "moved-conversation", "alice", "review"
+    turns = []
+    for path in ("/work/a", "/work/b", "/work/a"):
+        context = runtime.prepare_context(tenant, user, session, "Check the catalog.", workspace=path)
+        result = runtime.observe_turn(tenant, user, session, "Check the catalog.", "The catalog is ready.",
+                                      receipt_ids=[context["receipt_id"]])
+        ids = runtime.writer.read(tenant)["episodes"][result["episode_id"]]["source_cids"]
+        pair = {row.actor: row for cid in ids if (row := engine.get_evidence(tenant, cid))}
+        question, answer = pair["user"], pair["assistant"]
+        assert question.metadata["workspace"] == answer.metadata["workspace"] == path
+        assert question.metadata["reply_cid"] == answer.cid
+        assert answer.metadata["reply_to_cid"] == question.cid
+        turns.append(ids)
+    assert turns[0] == turns[2]
+    assert set(turns[0]).isdisjoint(turns[1])
+
+
+def test_turn_order_uses_the_committed_session_when_another_client_finishes_first(engine, monkeypatch):
+    tenant, session = "racing-turns", "review"
+    first, second = LearningRuntime(engine), LearningRuntime(engine)
+    save = first.writer.apply
+
+    def interleave(owner, operation, mutation, **options):
+        if operation == "observe":
+            second.observe_turn(owner, "alice", session, "Check the catalog.", "", agent_id="second")
+        return save(owner, operation, mutation, **options)
+
+    monkeypatch.setattr(first.writer, "apply", interleave)
+    first.observe_turn(tenant, "alice", session, "Continue the review.", "", agent_id="first")
+    state = second.writer.read(tenant)
+    assert {row["agent_id"]: row["turn_index"] for row in state["episodes"].values()} == {"second": 0, "first": 1}
+    assert state["policy"]["turns"][session] == 2
+
+
+def test_failed_reply_write_cannot_leave_a_half_paired_turn(engine, monkeypatch):
+    tenant, write = "pair-rollback", engine.append_evidence
+    runtime = LearningRuntime(engine)
+
+    def interrupted(row, *args, **kwargs):
+        if row.actor == "assistant":
+            raise OSError("interrupted")
+        return write(row, *args, **kwargs)
+
+    monkeypatch.setattr(engine, "append_evidence", interrupted)
+    with pytest.raises(OSError, match="interrupted"):
+        runtime.observe_turn(tenant, "alice", "review", "Check the catalog.", "Working on it.")
+    assert not engine.export_tenant(tenant)["evidence"]
+    assert not runtime.writer.read(tenant)["episodes"]
+
+
+def test_a_split_import_cannot_borrow_the_users_identical_turn(engine):
+    tenant, text = "split-import", "Summarise this report."
+    runtime = LearningRuntime(engine)
+    runtime.observe_turn(tenant, "alice", "review", text, "")
+    raw = "<system-reminder>Imported context.</system-reminder>\n" + text
+    parent = engine.append_evidence(Evidence(
+        tenant_id=tenant, user_id="alice", actor="user", source_type="chat", session_id="review",
+        content=raw, trust_tier=4, metadata={"imported": True},
+        access_policy={"tenant": tenant, "allow_principals": ["alice"]},
+    ))
+    runtime.observe_turn(tenant, "alice", "review", raw, "", source_cids=[parent])
+    rows = [row for row in engine.export_tenant(tenant)["evidence"] if row["content"] == text]
+    assert sorted(row["trust_tier"] for row in rows) == [1, 4]
+    imported = next(row for row in rows if row["trust_tier"] == 4)
+    assert imported["metadata"]["source_evidence_cid"] == parent
+    assert engine.forget(tenant, parent)["erased"]
+    assert not engine.get_evidence(tenant, imported["cid"])
+    assert engine.get_evidence(tenant, next(row["cid"] for row in rows if row["trust_tier"] == 1))
+
+
+def test_workspace_change_cannot_replay_a_forgotten_turn(engine):
+    runtime = LearningRuntime(engine)
+    for old, new in ((None, "/work/b"), ("/work/a", "/work/b"), ("/work/a", None)):
+        tenant, text = "forgotten-workspace", f"Review the minutes of the meeting for {old} and {new}."
+        for path in (old, new):
+            context = runtime.prepare_context(tenant, "alice", "s", text, workspace=path)
+            result = runtime.observe_turn(tenant, "alice", "s", text, "", receipt_ids=[context["receipt_id"]])
+            ids = runtime.writer.read(tenant)["episodes"][result["episode_id"]]["source_cids"]
+            if path == old:
+                assert engine.forget(tenant, ids[0])["erased"]
+            else:
+                assert ids == []
+                assert not any(row["content"] == text for row in engine.export_tenant(tenant)["evidence"])
+
+
 def test_sdk_turn_capture_stores_the_reply_as_low_trust_self_generated():
     from mnemosyne.frameworks import AutoMemorySession
 
@@ -192,3 +323,42 @@ def test_ordinary_sentences_with_wrong_or_not_right_do_not_fail_the_prior_turn(t
     runtime.observe_turn("t", "u", "s", text, "")
     prior = runtime.episode("t", first["episode_id"])
     assert prior["status"] == "open" and prior["reward"] is None and prior["signals"] == []
+
+
+def test_paired_turns_keep_the_same_speaker_context_and_batch_reads(engine, monkeypatch):
+    from mnemosyne.models import Hit
+    from mnemosyne.pipeline import _attach_paired_turns
+
+    tenant, hits, pages = "linked-turns", [], []
+    private = engine.append_evidence(Evidence(tenant, "v", "user", "note", "Withheld.",
+                                             access_policy={"tenant": tenant, "allow_principals": ["v"]}))
+    for case, fields in [
+        ("valid", {}), ("wrong owner", {"user_id": "v"}), ("wrong session", {"session_id": "elsewhere"}),
+        ("wrong speaker", {"actor": "user"}), ("unrelated source", {"source_type": "import"}),
+        ("wrong direction", {}), ("reverse", {"actor": "user"}),
+        ("another project", {"metadata": {"workspace": "/elsewhere"}}),
+        ("private origin", {"metadata": {"source_evidence_cid": private}}),
+    ]:
+        turn = dict(tenant_id=tenant, user_id="u", actor="assistant", session_id="s", source_type="learning_turn")
+        cid = engine.append_evidence(Evidence(**(turn | fields), content=f"Linked {case}."))
+        direction = "reply_to_cid" if case in ("reverse", "wrong direction") else "reply_cid"
+        turn["actor"] = "assistant" if case == "reverse" else "user"
+        source = Evidence(**turn, content=f"Ask about {case}.", metadata={direction: cid})
+        hits.append(Hit(engine.append_evidence(source), "evidence", tenant, "main", source.content, 1, "lexical",
+                        metadata={"source_type": source.source_type, "actor": source.actor}))
+
+    read = engine._citation_rows
+
+    def counted(*args, **kwargs):
+        if kwargs.get("cur") is None:
+            pages.append(len(args[2]))
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "_citation_rows", counted)
+    used = _attach_paired_turns(engine, hits, tenant_id=tenant, branch="main", filt={"user_id": "u"},
+                                policy=engine.policy, budget=1000, used=0)
+    assert {h.text: h.metadata["paired_turn"]["text"] for h in hits if "paired_turn" in h.metadata} == {
+        "Ask about valid.": "Linked valid.", "Ask about reverse.": "Linked reverse.",
+    }
+    assert 0 < used < 1000
+    assert len(pages) == 2

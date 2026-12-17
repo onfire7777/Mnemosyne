@@ -358,17 +358,9 @@ def test_reembed_store_multibranch_wal_backup_and_phase1_rollback(tmp_path):
             engine, "t1", "u1", "Excluded tool output",
             actor="tool", source_type="learning_tool_result", branch="main",
         )
-        a_id = engine.upsert_assertion(
-            Assertion(
-                tenant_id="t1",
-                user_id="u1",
-                subject="Mnemosyne",
-                predicate="uses",
-                object="bge-small",
-                status="active",
-                branch="main",
-            ),
-            branch="main",
+        a_id = seed_assertion(
+            engine, "t1", "Mnemosyne", "uses", "bge-small",
+            user_id="u1", status="active", branch="main", store_branch="main",
         )
         engine.set_assertion_embedding("t1", a_id, old_vec, "main", only_if_missing=False)
         o_id = engine.observation_upsert(
@@ -418,17 +410,10 @@ def test_reembed_store_multibranch_wal_backup_and_phase1_rollback(tmp_path):
         engine.set_knowledge_page_embedding("t1", kp_id, old_vec, "main", only_if_missing=False)
         # Seed a second branch ('gbrain-history') with 4-d embedding.
         engine.branch("gbrain-history", frm="main", tenant_id="t1")
-        cid_gb = engine.append_evidence(
-            Evidence(
-                tenant_id="t1",
-                user_id="u1",
-                actor="import",
-                source_type="gbrain_fact",
-                content="Historical branch memory",
-                embedding=old_vec,
-                branch="gbrain-history",
-            ),
-            branch="gbrain-history",
+        cid_gb = seed_evidence(
+            engine, "t1", "u1", "Historical branch memory",
+            actor="import", source_type="gbrain_fact", embedding=old_vec, branch="gbrain-history",
+            store_branch="gbrain-history",
         )
         conn = engine._connect("t1")
         with conn:

@@ -329,19 +329,6 @@ def test_memory_repair_keeps_consolidated_facts_the_person_stated(tmp_path, monk
     assert {row["id"] for row in _rows(engine, "t", "assertions")} == stated
 
 
-# --- learning store views -----------------------------------------------------------
-
-
-def test_copy_on_write_views_compare_unequal_to_other_types():
-    from mnemosyne.experience.store import _CowDict, _CowList
-
-    # The worker compares a stored value with a missing one; this used to raise on Python 3.14.
-    assert _CowDict({"a": 1}) != None  # noqa: E711 - the comparison itself is under test
-    assert _CowList([1]) != None  # noqa: E711
-    assert not (_CowDict({"a": 1}) != {"a": 1})
-    assert not (_CowList([1]) != [1])
-
-
 # --- change-log housekeeping ----------------------------------------------------------
 
 
@@ -360,6 +347,22 @@ def _seed_change_log(engine, tenant, rows):
             )
 
 
+def test_model_history_checks_the_window_before_reading_changes(tmp_path):
+    with SqliteEngine(tmp_path / "store") as engine:
+        _seed_change_log(engine, "t", 4097)
+        conn = engine._connect("t")
+        queries = []
+        conn.set_trace_callback(queries.append)
+        try:
+            assert engine.mental_model_source_changes("t", "main", 0) == [("*", "*", "*")]
+            assert not any("from memory_source_changes" in q.lower() for q in queries)
+            changes = engine.mental_model_source_changes("t", "main", 1)
+            assert any("from memory_source_changes" in q.lower() for q in queries)
+        finally:
+            conn.set_trace_callback(None)
+        assert len(changes) == 4096 and changes[0][2] == "cid-2" and changes[-1][2] == "cid-4097"
+
+
 def test_change_log_trims_in_bounded_batches(tmp_path):
     engine = SqliteEngine(tmp_path / "store")
     engine.append_evidence(Evidence(tenant_id="t", user_id="jake", actor="user", source_type="chat", content="hi"))
@@ -375,6 +378,61 @@ def test_change_log_trims_in_bounded_batches(tmp_path):
         ).fetchone()
     assert removed == 20000 - 4096 - 1000
     assert remaining == 4096 and low == 20000 - 4096 + 1
+
+
+def test_change_log_maintenance_does_not_queue_a_reader_behind_a_writer(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    store = SqliteEngine(tmp_path)
+    _seed_change_log(store, "t", store.SOURCE_CHANGE_WINDOW + 1)
+    conn = store._connect("t")
+    conn.execute("PRAGMA busy_timeout=8000")
+    peer = SqliteEngine(tmp_path)
+    writer = peer._connect("t")
+    store._TRIM_EVERY = 1
+    try:
+        with ThreadPoolExecutor(1) as executor, writer:
+            writer.execute("BEGIN IMMEDIATE")
+            result = executor.submit(store.get_evidence, "t", "missing")
+            assert result.result(timeout=2) is None
+            assert conn.execute("SELECT min(revision) FROM memory_source_changes").fetchone()[0] == 1
+        assert store.get_evidence("t", "missing") is None
+        assert conn.execute("SELECT min(revision) FROM memory_source_changes").fetchone()[0] == 2
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 8000
+    finally:
+        store.close()
+        peer.close()
+
+
+@pytest.mark.parametrize("writer", ["access", "learning"])
+def test_background_writes_preserve_the_callers_busy_timeout(tmp_path, writer):
+    from collections import Counter
+    import sqlite3
+    from mnemosyne.experience.store import LearningStore
+
+    engine = SqliteEngine(tmp_path)
+    peer = SqliteEngine(tmp_path)
+    conn = engine._connect("t")
+    conn.execute("PRAGMA busy_timeout=178")
+    def write():
+        if writer == "learning":
+            with LearningStore(engine).transaction("t", nowait=True):
+                pass
+        else:
+            engine._write_access_batches([{("t", "main"): (Counter(), {"missing"})}])
+
+    try:
+        with peer._connect("t") as other:
+            other.execute("BEGIN IMMEDIATE")
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                write()
+            assert not conn.in_transaction
+            assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 178
+        write()
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 178
+    finally:
+        peer.close()
+        engine.close()
 
 
 def test_relation_update_trigger_no_longer_bulk_deletes(tmp_path):

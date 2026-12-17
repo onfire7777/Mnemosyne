@@ -16,6 +16,7 @@ that a hostile/unknown branch raises ``ValueError`` before any FK fires.
 from __future__ import annotations
 
 import copy
+from contextlib import closing
 import json
 from pathlib import Path
 
@@ -23,8 +24,8 @@ import pytest
 
 from mnemosyne.calibration import CalibrationSet
 from mnemosyne.engine import LocalMemoryEngine
-from mnemosyne.models import Assertion, Evidence, Preference, Relation, RetrievalResult, dt_to_json, parse_dt
-from mnemosyne.sqlite_engine import SqliteEngine
+from mnemosyne.models import Assertion, Evidence, Preference, RetrievalResult, dt_to_json, parse_dt
+from mnemosyne.sqlite_engine import SqliteEngine, _assertion_from_row
 from tests.records import seed_relation
 
 FIXED_CREATED = parse_dt("2026-07-02T03:04:05.123456Z")
@@ -231,6 +232,27 @@ def test_upsert_assertion_matrix_export_parity_vs_local(tmp_path: Path, name: st
     scenario(sqlite, tenant)
     scenario(local, tenant)
     assert _normalise(sqlite.export_tenant(tenant)) == _normalise(local.export_tenant(tenant))
+
+
+def test_sqlite_assertion_views_normalize_offsets_and_preserve_custody(tmp_path: Path):
+    with closing(SqliteEngine(tmp_path / "store")) as db:
+        _plain_insert(db, "tenant")
+        conn = db._connect("tenant")
+        with conn:
+            conn.execute("UPDATE assertions SET valid_from='2025-11-02T01:30:00.012-07:00'")
+        row = conn.execute("SELECT * FROM assertions").fetchone()
+        expected = _assertion_from_row(row).to_dict()
+        assert expected["valid_from"] == "2025-11-02T08:30:00.012000Z"
+        for view in (db.export_tenant("tenant")["assertions"], db.export_tenant("tenant", {"idA"})["assertions"],
+                     db.knowledge_source_batch("tenant"), db._branch_assertions("tenant", "main")):
+            assert list(view[0].items()) == list(expected.items())
+            view[0]["source_evidence_cids"].clear()
+        assert db.knowledge_source_batch("tenant") == [expected]
+        for required in ("trust_tier", "expired_at", "valid_to"):
+            incomplete = dict(row)
+            del incomplete[required]
+            with pytest.raises(KeyError):
+                _assertion_from_row(incomplete)
 
 
 def test_contest_rebalances_hypothesis_prob_on_both_engines(tmp_path: Path):
@@ -600,10 +622,7 @@ def test_add_relation_hostile_branch_raises_valueerror_before_fk(tmp_path: Path)
     sqlite, _ = _engines(tmp_path)
     tenant = "t-hostile-rel"
     with pytest.raises(ValueError, match="unknown branch: nope"):
-        sqlite.add_relation(
-            Relation(tenant_id=tenant, source="a", predicate="p", target="b", id="r1"),
-            branch="nope",
-        )
+        seed_relation(sqlite, tenant, "a", "p", "b", id="r1", store_branch="nope")
     conn = sqlite._connect(tenant)
     assert conn.execute("SELECT COUNT(*) FROM relations").fetchone()[0] == 0
 

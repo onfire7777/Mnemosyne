@@ -34,6 +34,8 @@ if TYPE_CHECKING:
     from mnemosyne.storage import LocalObjectStore
 
 
+_BACKENDS = ("local", "postgres", "sqlite")
+
 # Revisions reached through the initialize handshake; 2026-07-28 is the stateless era, served by the SDK transports.
 HANDSHAKE_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25")
 PROTOCOL_VERSION = HANDSHAKE_PROTOCOL_VERSIONS[-1]
@@ -87,7 +89,7 @@ class MnemosyneMcpServer:
         source_timezone: str | None = None,
         local_file_ingest: bool = False,
     ):
-        if backend not in {"local", "postgres", "sqlite"}:
+        if backend not in _BACKENDS:
             raise ValueError(f"Unsupported MCP backend: {backend}")
         self.tool_profile = tool_profile or os.environ.get("MNEMOSYNE_MCP_TOOL_PROFILE") or "full"
         if self.tool_profile not in {"full", "agent"}:
@@ -96,14 +98,16 @@ class MnemosyneMcpServer:
             queue_backend
             or os.environ.get("MNEMOSYNE_MCP_QUEUE_BACKEND")
             or os.environ.get("MNEMOSYNE_QUEUE_BACKEND")
-            or ("postgres" if backend == "postgres" else "sqlite" if backend == "sqlite" else "local")
+            or backend
         )
-        if resolved_queue_backend not in {"local", "postgres", "sqlite"}:
+        if resolved_queue_backend not in _BACKENDS:
             raise ValueError(f"Unsupported MCP queue backend: {resolved_queue_backend}")
         if stateless and backend == "local" and not store_path:
             raise ValueError("Stateless local MCP mode requires a durable store_path.")
         if backend == "sqlite" and not store_path:
             raise ValueError("SQLite MCP backend requires a durable store_path (per-tenant DB root).")
+        if resolved_queue_backend == "sqlite" and (backend == "local" or not store_path):
+            raise ValueError("SQLite queue requires a store directory, e.g. --backend sqlite --store ./memory")
         self.store_path = store_path
         self.backend = backend
         self.postgres_dsn = postgres_dsn
@@ -2050,8 +2054,8 @@ def _load_object_store(
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="mneme-mcp", description="Run the Mnemosyne stdio MCP server")
-    parser.add_argument("--store", default=str(default_store()), help="Path to local JSON store")
-    parser.add_argument("--backend", choices=["local", "postgres", "sqlite"], default=default_backend(), help="Storage backend for MCP tools")
+    parser.add_argument("--store", default=str(default_store()), help="Local JSON file or SQLite store directory")
+    parser.add_argument("--backend", choices=_BACKENDS, default=default_backend(), help="Storage backend for MCP tools")
     parser.add_argument("--postgres-dsn", default=default_postgres_dsn(), help="Postgres DSN for --backend postgres")
     parser.add_argument("--object-store", default=os.environ.get("MNEMOSYNE_OBJECT_STORE"))
     parser.add_argument(
@@ -2125,14 +2129,14 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument(
         "--queue-backend",
-        choices=["local", "postgres"],
+        choices=_BACKENDS,
         default=os.environ.get("MNEMOSYNE_MCP_QUEUE_BACKEND") or os.environ.get("MNEMOSYNE_QUEUE_BACKEND"),
         help="Runtime job queue backend for MCP ingestion",
     )
     parser.add_argument(
         "--queue-tenant",
         default=os.environ.get("MNEMOSYNE_MCP_QUEUE_TENANT") or os.environ.get("MNEMOSYNE_QUEUE_TENANT"),
-        help="Fallback tenant scope for MCP Postgres queue jobs",
+        help="Fallback tenant for MCP queue jobs",
     )
     parser.add_argument("--stateless", action="store_true", help="Rebuild engine and tool state for each JSON-RPC tool call")
     parser.add_argument("--sdk", action="store_true", help="Use the official MCP Python SDK stdio transport")

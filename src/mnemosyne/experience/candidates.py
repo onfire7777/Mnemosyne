@@ -1029,6 +1029,8 @@ def verification_requests(
     tools=None, risk=None, workspace=None,
 ) -> list[dict]:
     """Expose data-only test requests to the host's real tool execution loop."""
+    from .hypotheses import source_versions
+
     state = state if state is not None else runtime.writer.read(tenant)
     timestamp = datetime.now(UTC)
     requests = []
@@ -1079,9 +1081,10 @@ def verification_requests(
             or item.get("review_exhausted") and item.get("review_complete") and not item.get("steps")
         ):
             continue
-        if not applicable(item) or not runtime._sources_live(
-            tenant, item["source_cids"], user
-        ):
+        if not applicable(item):
+            continue
+        versions = source_versions(runtime, tenant, item)
+        if not versions or (item.get("source_versions") and item["source_versions"] != versions):
             continue
         requests.append(
             {

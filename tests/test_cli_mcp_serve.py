@@ -28,8 +28,17 @@ def _argv_for(capsys, *extra: str) -> list[str]:
 
 def test_default_transport_is_plain_stdio(capsys) -> None:
     argv = _argv_for(capsys)
-    assert "--sdk" not in argv
+    assert not {"--sdk", "--queue-backend", "--queue-tenant"}.intersection(argv)
     assert not [flag for flag in argv if flag.startswith(("--http", "--sdk-streamable"))]
+
+
+def test_mcp_serve_forwards_queue_flags_without_copying_the_inherited_dsn(capsys, monkeypatch):
+    monkeypatch.setenv("MNEMOSYNE_POSTGRES_DSN", "inherited-database")
+    assert cli.main(["--queue-backend", "postgres", "--queue-tenant", "office", *_BASE]) == 0
+    argv = json.loads(capsys.readouterr().out)["argv"]
+    assert argv[argv.index("--queue-backend") + 1] == "postgres"
+    assert argv[argv.index("--queue-tenant") + 1] == "office"
+    assert "--postgres-dsn" not in argv and "inherited-database" not in argv
 
 
 def test_sdk_stdio_transport(capsys) -> None:

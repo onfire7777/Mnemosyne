@@ -136,15 +136,16 @@ def test_from_hit_diverges_from_raw_confidence_alias() -> None:
     assert fused < 0.95
 
 
-def test_bounded_unit_rejects_nan_and_inf() -> None:
-    assert fuse_calibrated_confidence(raw_confidence=float("nan")) == fuse_calibrated_confidence(
-        raw_confidence=0.0
-    )
-    assert fuse_calibrated_confidence(raw_confidence=float("inf")) == fuse_calibrated_confidence(
-        raw_confidence=0.0
-    )
-    # Non-finite raw must not inflate fused score toward 1.0
-    assert fuse_calibrated_confidence(raw_confidence=float("nan"), provenance_strength=0.0) < 0.8
+def test_nonfinite_and_oversize_signals_keep_their_documented_defaults() -> None:
+    empty = explain_calibrated_confidence(raw_confidence=0.0)
+    for bad in (float("nan"), float("inf"), float("-inf"), 10**400):
+        data = dict(raw_confidence=bad, semantic_entropy=bad, retrieval_agreement=bad,
+                    provenance_strength=bad, fidelity_score=bad)
+        assert explain_calibrated_confidence(**data) == empty
+        assert fuse_calibrated_confidence(**data) == empty["calibrated_confidence"]
+        assert fuse_calibrated_confidence_from_hit(
+            metadata={"confidence": bad, "activation": {"score": bad}}, trust_tier=bad,
+        ) == empty["calibrated_confidence"]
 
 
 def test_none_aliases_fall_through_to_lower_priority_keys() -> None:

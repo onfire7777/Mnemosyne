@@ -8,8 +8,10 @@ import os
 
 import pytest
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+
+from tests.identity_fixtures import b64url, signed_oidc_token
 
 from mnemosyne.security import (
     OidcAuthorizationPolicy,
@@ -43,39 +45,6 @@ def sign_payload(payload: dict[str, object]) -> str:
         hmac.new(SECRET.encode("utf-8"), encoded_payload.encode("ascii"), hashlib.sha256).digest()
     ).decode("ascii").rstrip("=")
     return f"{encoded_payload}.{signature}"
-
-
-def b64url(data: bytes) -> str:
-    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
-
-
-def signed_oidc_token(
-    payload: dict[str, object],
-    *,
-    kid: str = "idp-key-1",
-    alg: str = "RS256",
-    private_key: rsa.RSAPrivateKey | None = None,
-) -> tuple[dict[str, object], str]:
-    key = private_key or rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    public_numbers = key.public_key().public_numbers()
-    jwks = {
-        "keys": [
-            {
-                "kty": "RSA",
-                "kid": kid,
-                "alg": "RS256",
-                "use": "sig",
-                "n": b64url(public_numbers.n.to_bytes((public_numbers.n.bit_length() + 7) // 8, "big")),
-                "e": b64url(public_numbers.e.to_bytes((public_numbers.e.bit_length() + 7) // 8, "big")),
-            }
-        ]
-    }
-    header = {"alg": alg, "kid": kid, "typ": "JWT"}
-    header_b64 = b64url(json.dumps(header, sort_keys=True, separators=(",", ":")).encode("utf-8"))
-    payload_b64 = b64url(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8"))
-    signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
-    signature = key.sign(signing_input, padding.PKCS1v15(), hashes.SHA256())
-    return jwks, f"{header_b64}.{payload_b64}.{b64url(signature)}"
 
 
 def signed_es256_oidc_token(payload: dict[str, object], *, kid: str = "idp-ec-key-1") -> tuple[dict[str, object], str]:

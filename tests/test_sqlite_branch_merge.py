@@ -302,9 +302,16 @@ def test_branch_preserves_persisted_evidence_and_fts_order(tmp_path: Path) -> No
     operational.source_type = "learning_tool_result"
     engine.append_evidence(operational)
     conn = engine._connect(TENANT)
+    from mnemosyne.sqlite_engine import _EVIDENCE_INSERT, _evidence_insert_values
+
     with conn:
         conn.execute("UPDATE evidence SET embedding=? WHERE tenant_id=? AND branch='main' AND cid=?",
                      (pack_embedding([0.25, 0.5], dtype="f16"), TENANT, first))
+        # Cross several copy chunks with keys deliberately out of insertion order.
+        conn.executemany(_EVIDENCE_INSERT, (
+            _evidence_insert_values(Evidence(TENANT, USER, "user", "chat", f"Note {i}", cid=f"{i:064x}"))
+            for i in range(150, 0, -1)
+        ))
     engine.branch("canary", kind="canary", tenant_id=TENANT)
     def rows(branch):
         return [{key: value for key, value in dict(row).items() if key != "branch"}
@@ -315,6 +322,8 @@ def test_branch_preserves_persisted_evidence_and_fts_order(tmp_path: Path) -> No
         "SELECT cid FROM evidence_fts WHERE evidence_fts MATCH 'beacon' AND tenant_id=? AND branch=?",
         (TENANT, "canary"),
     )] == [first]
+    assert not engine.merge("canary", tenant_id=TENANT).evidence_added
+    assert rows("canary") == rows("main")
 
 
 @pytest.mark.parametrize(("column", "invalid"), [
@@ -624,3 +633,61 @@ def test_merge_assertion_id_map_persists_across_sqlite_reopen(tmp_path: Path) ->
     merge_log = reopened.export_tenant(TENANT)["merge_log"]
     assert len(merge_log) == 1
     assert merge_log[0]["assertion_id_map"] == report.assertion_id_map
+
+
+def test_discarded_canary_releases_its_search_data(tmp_path, monkeypatch):
+    import gc
+    import weakref
+
+    monkeypatch.setenv("MNEMOSYNE_CANDIDATE_MEMO", "1")
+    engine, _ = _engines(tmp_path)
+    engine.append_evidence(_evidence(TENANT, "Shared audit trail."))
+    name = "weekly-check"
+    engine.branch(name, tenant_id=TENANT, kind="canary")
+    private = engine.append_evidence(_evidence(TENANT, "Temporarily testing Indigo."), branch=name)
+    scope = {"tenant_id": TENANT, "branch": name, "include_operational": True}
+    # The same branch name in a different tenant must stay warm.
+    engine.append_evidence(_evidence("green", "Other tenant."))
+    engine.branch(name, tenant_id="green")
+    sibling = {**scope, "tenant_id": "green"}
+    other = engine._scan_oracle(sibling)
+    scan = weakref.ref(engine._scan_oracle(scope))
+    graph = weakref.ref(engine._graph_oracle(TENANT, name, scope))
+    engine._segment_vector_map(TENANT, name)
+    assert scan() and graph() and (TENANT, name) in engine._segment_vector_memo
+    assert engine.lexical_search("Indigo", 1, scope)[0].id == private
+
+    engine.discard(name, tenant_id=TENANT)
+    gc.collect()
+    assert scan() is None and graph() is None
+    assert (TENANT, name) not in engine._segment_vector_memo
+    assert engine._scan_oracle(sibling) is other
+    engine.branch(name, tenant_id=TENANT, kind="canary")
+    assert private not in {hit.id for hit in engine.lexical_search("Indigo", 4, scope)}
+    engine.close()
+
+
+def test_discard_protects_the_validated_snapshot_from_other_writers(tmp_path, monkeypatch):
+    import sqlite3
+
+    engine, _ = _engines(tmp_path)
+    engine.branch("review", tenant_id=TENANT)
+    peer = SqliteEngine(engine.root_dir)
+    writer = peer._connect(TENANT)
+    writer.execute("PRAGMA busy_timeout=0")
+    original = engine._require_branch
+    attempted = []
+
+    def interleave(*args):
+        original(*args)
+        with writer, pytest.raises(sqlite3.OperationalError) as exc:
+            writer.execute("UPDATE branches SET kind='protected' WHERE name='review'")
+        attempted.append(exc.value.sqlite_errorcode)
+
+    monkeypatch.setattr(engine, "_require_branch", interleave)
+    try:
+        engine.discard("review", tenant_id=TENANT)
+        assert attempted == [sqlite3.SQLITE_BUSY]
+        assert "review" not in peer.list_branches(TENANT)
+    finally:
+        peer.close()

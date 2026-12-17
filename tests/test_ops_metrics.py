@@ -6,9 +6,10 @@ import http.server
 import json
 import subprocess
 import sys
-import threading
 
 import pytest
+
+from tests.http_support import serving
 
 from mnemosyne.ops_metrics import (
     ops_report_fingerprint,
@@ -90,14 +91,9 @@ def test_push_posts_exposition_to_local_endpoint() -> None:
             return
 
     server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
+    with serving(server):
         url = f"http://127.0.0.1:{server.server_port}/api/v1/import/prometheus"
         status = push_ops_metrics(url, 'mnemosyne_release_gate_open{tenant="t"} 0\n')
-    finally:
-        server.shutdown()
-        thread.join(timeout=5)
     assert status == 204
     assert b"mnemosyne_release_gate_open" in received["body"]
 
@@ -135,9 +131,7 @@ def test_cli_ops_metrics_push_once_against_local_store(tmp_path) -> None:
             return
 
     server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
+    with serving(server):
         url = f"http://127.0.0.1:{server.server_port}/api/v1/import/prometheus"
         result = subprocess.run(
             [
@@ -160,9 +154,6 @@ def test_cli_ops_metrics_push_once_against_local_store(tmp_path) -> None:
             text=True,
             capture_output=True,
         )
-    finally:
-        server.shutdown()
-        thread.join(timeout=5)
     report = json.loads(result.stdout)
     assert report["ok"] is True
     assert report["status"] == 204

@@ -30,12 +30,12 @@ from mnemosyne.hosts.query_embedding import (
 )
 from mnemosyne.knowledge_pages import KnowledgePage
 from mnemosyne.mcp_server import MnemosyneMcpServer
-from mnemosyne.models import Assertion, Preference
+from mnemosyne.models import Preference
 from mnemosyne.observations import Observation
 from mnemosyne.retrieval import RetrievalAdapters, retrieval_adapters_from_env
 from mnemosyne.sqlite_engine import SqliteEngine
 from tests.recall_host import load_recall_server
-from tests.records import seed_evidence
+from tests.records import seed_assertion, seed_evidence
 from tests.e2e_mnemosyne.harness import (
     DeterministicReranker,
     build_codex_hook_payload,
@@ -876,18 +876,10 @@ def test_tier1_f13_reembed_store_migrates_all_tables_via_unix_socket(
             engine, "personal", "jake", "Migrated evidence text for local 384-d embeddings.",
             embedding=old_vec, branch="main",
         )
-        aid = engine.upsert_assertion(
-            Assertion(
-                tenant_id="personal",
-                user_id="jake",
-                subject="Mnemosyne",
-                predicate="uses",
-                object="local_socket",
-                status="active",
-                source_evidence_cids=[cid],
-                branch="main",
-            ),
-            branch="main",
+        aid = seed_assertion(
+            engine, "personal", "Mnemosyne", "uses", "local_socket",
+            user_id="jake", status="active", source_evidence_cids=[cid], branch="main",
+            store_branch="main",
         )
         engine.set_assertion_embedding("personal", aid, old_vec, "main", only_if_missing=False)
         oid = engine.observation_upsert(

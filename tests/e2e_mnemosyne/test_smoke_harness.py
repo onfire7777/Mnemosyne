@@ -251,8 +251,10 @@ def test_grounded_stub_semantic_projection_observed_claims_and_read_abstention(
         "output": obs_body,
         "workspace": "/tmp/mnemosyne-e2e",
     }
+    obs_cid = local_engine.append_evidence(obs_src)
     claims, rejected, _ = _provider_claims(
-        obs_src,
+        local_engine,
+        local_engine.get_evidence(e2e_tenant_id, obs_cid),
         obs_event,
         "/tmp/mnemosyne-e2e",
         stub,
@@ -263,7 +265,6 @@ def test_grounded_stub_semantic_projection_observed_claims_and_read_abstention(
         (c.subject, c.predicate, c.object) == ("PostgreSQL", "supports", "MVCC for concurrent transactions")
         for c in claims
     )
-    obs_cid = local_engine.append_evidence(obs_src)
     obs_report = project_observed_memory(
         local_engine,
         e2e_tenant_id,
@@ -275,6 +276,13 @@ def test_grounded_stub_semantic_projection_observed_claims_and_read_abstention(
     )
     assert obs_report["provider_attempted"] is True
     assert not obs_report.get("rejected")
+    stored = local_engine.knowledge_source_batch(e2e_tenant_id, ids=obs_report["assertion_ids"])
+    assert any(
+        (row["subject"], row["predicate"], row["object"]) == ("PostgreSQL", "supports", "MVCC for concurrent transactions")
+        and row["source_evidence_cids"] == [obs_cid]
+        and row["calibration"]["epistemic_class"] == "observed_tool"
+        for row in stored
+    )
 
     direct_obs = stub.propose_memory(
         {
@@ -285,24 +293,13 @@ def test_grounded_stub_semantic_projection_observed_claims_and_read_abstention(
     assert direct_obs["claims"][0]["epistemic_class"] == "observed_tool"
 
     # Unrelated queries with stopwords or short-only tokens must abstain (unresolved=True).
-    assert stub.read(
-        {
-            "question": "Go or C?",
-            "evidence": [{"cid": "c1", "content": "Alice eats pasta for dinner."}],
-        }
-    ) == {"claims": [], "unresolved": True}
-    assert stub.read(
-        {
-            "question": "What is the fastest route?",
-            "evidence": [{"cid": "c2", "content": "The train was delayed."}],
-        }
-    ) == {"claims": [], "unresolved": True}
-    assert stub.read(
-        {
-            "question": "What is it?",
-            "evidence": [{"cid": "c3", "content": "It is green."}],
-        }
-    ) == {"claims": [], "unresolved": True}
+    for cid, question, content in (
+        ("c1", "Go or C?", "Alice eats pasta for dinner."),
+        ("c2", "What is the fastest route?", "The train was delayed."),
+        ("c3", "What is it?", "It is green."),
+    ):
+        result = stub.read({"question": question, "evidence": [{"cid": cid, "content": content}]})
+        assert result == {"claims": [], "unresolved": True}, question
     # Short non-stopword content token ("Go") still matches relevant evidence.
     go_hit = stub.read(
         {

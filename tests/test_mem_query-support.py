@@ -14,6 +14,54 @@ def _hit(text: str, hit_id: str = "h1") -> Hit:
     )
 
 
+@pytest.mark.parametrize(("question", "supported", "incomplete"), [
+    ("Does Mia play chess every Monday and Tuesday?",
+     "Mia plays chess on Tuesdays and Mondays.", "Mia plays chess every Monday."),
+    ("Does Mia play chess every week?",
+     "Mia plays chess twice a week.", "Mia plays chess."),
+    ("Does Mia play chess every Monday morning?",
+     "Mia plays chess on Monday mornings.", "Mia plays chess every Monday night."),
+    ("Does Mia play chess every other week?",
+     "Mia plays chess every two weeks.", "Mia plays chess weekly."),
+    ("Is my rent paid every month?",
+     "My rent is paid monthly.", "My rent is paid every other month."),
+    ("Did I run every day?",
+     "I ran daily.", "I ran yesterday. Omar runs daily."),
+    ("Does our group meet every Monday and Friday?",
+     "Every Monday and Friday, Our group meets.", "Our group meets on Mondays."),
+    ("Does Mia play chess every day?",
+     "Mia and Omar play chess every morning.", "Mia plays chess, but Omar plays chess daily."),
+    ("Does Omar swim every week?",
+     "Omar swims weekly.", "Omar swims and Mia swims every week."),
+    ("Did I call Mia every week?",
+     "Mia was called by me every week.", "I called Mia while she called me every week."),
+    ("Does Paul swim weekly?",
+     "Paul swims on Thursdays.", "Paul swims monthly."),
+    ("Does Sara practice guitar every Sunday?",
+     "Sara practices guitar weekly on Sunday.", "Sara practices guitar weekly on Wednesday."),
+    ("Does Mia play chess every month?",
+     "Mia plays chess each month.", "Mia plays chess. She goes hiking every month."),
+])
+def test_schedule_confirmation_needs_the_recurrence_for_that_activity(question, supported, incomplete):
+    assert query_support(question, [_hit(supported)])["score"] >= QUERY_SUPPORT_THRESHOLD
+    report = query_support(question, [_hit(incomplete)])
+    assert report["score"] < QUERY_SUPPORT_THRESHOLD
+    assert "recurrence" in report["anchor_grounding"]["missing_arguments"]
+
+
+@pytest.mark.parametrize(("question", "verb", "supported", "wrong_roles"), [
+    ("Does Kai call Sam every week?", "call", "Kai calls Sam on Fridays.",
+     "Kai calls Sam while Sam calls Kai weekly."),
+    ("Does Ada meet Ian every Monday?", "meet", "Ada and Ian meet every Monday.",
+     "Ada and Ian meet every student on Mondays."),
+])
+def test_scheduled_action_needs_the_correct_participants(question, verb, supported, wrong_roles):
+    assert query_support(question, [_hit(supported)])["score"] >= QUERY_SUPPORT_THRESHOLD
+    report = query_support(question, [_hit(wrong_roles)])
+    assert report["score"] < QUERY_SUPPORT_THRESHOLD
+    assert verb in report["anchor_grounding"]["missing_focal"]
+
+
 def test_month_comparison_keeps_years_and_anchor_provenance_separate():
     from mnemosyne.retrieval import _hit_query_anchor_matches
 
@@ -80,8 +128,52 @@ def test_a_directed_action_requires_the_right_participants(question, reversed_, 
         assert query_support(question, [_hit(t, str(i)) for i, t in enumerate(texts)])["score"] >= QUERY_SUPPORT_THRESHOLD
 
 
-def test_reciprocal_actions_can_be_reported_in_either_direction():
-    assert query_support("Did Mia meet Omar?", [_hit("Omar met Mia.")])["score"] >= QUERY_SUPPORT_THRESHOLD
+@pytest.mark.parametrize(("question", "supported", "unrelated"), [
+    ("Did Mia meet Omar?", "Omar met Mia.", "Mia met Ana. Omar met Ben."),
+    ("Did Mia meet Omar?", "Omar never met Mia.", "Mia met Omar’s manager."),
+    ("Did Mia meet Omar?", "Omar met with Mia after work.", "Mia met Ana in Omar's office."),
+    ("Did Mia meet Omar?", "Mia and Omar met.", "Nora met Omar. Mia was there."),
+    ("Did Mia meet Omar?", "Omar met Jen and Mia.", "I met Mia and Omar."),
+    ("Did Mia meet Omar?", "Omar was met by Mia.", "Mia was met by Ben. Omar left."),
+    ("Did I meet Omar?", "Omar met me.", "I met Omar’s sister."),
+    ("Did Omar meet me?", "I met Omar.", "Omar met my mother."),
+    ("Did Mia marry Omar?", "Omar married Mia.", "Mia married Ana. Omar moved away."),
+    ("Did Mia Chen meet Omar Jones?", "Omar Jones met Mia Chen.", "Mia Chen left. Omar Jones met Mia Evans."),
+    ("Did Mia call Omar?", "Mia called Ben and Omar.", "Mia called Ava before Omar arrived."),
+    ("Did Mia hire Omar?", "Omar was hired by Mia.", "Mia hired Omar's assistant."),
+    ("Did Mia call Omar?", "Mia called Omar.", "Mia called Alex and Omar left."),
+    ("Did Mia lead Omar?", "Omar was led by Mia.", "Mia’s manager led Omar."),
+    ("Did Mia lead Omar?", "Mia led Omar.", "Mia bought an LED lamp for Omar."),
+    ("Did Mia hire Omar?", "Omar was recently hired by Mia.", "Mia was recently hired by Omar."),
+    ("Did Mia call Omar?", "Mia called Ben, Omar and Lee.", "Mia called Ben and Omar soon left."),
+    ("Did Mia meet Omar?", "Mia and Omar met in May.", "Mia and Omar met Ben."),
+    ("Did Mia meet Omar?", "Mia met Omar and Luke.", "Mia met Omar or Luke."),
+    ("Did Mia marry Omar?", "Mia and Omar got married.", "Mia married Omar to Sam."),
+])
+def test_both_participants_belong_to_the_same_action(question, supported, unrelated):
+    assert query_support(question, [_hit(supported)])["score"] >= QUERY_SUPPORT_THRESHOLD
+    assert query_support(question, [_hit(unrelated)])["score"] < QUERY_SUPPORT_THRESHOLD
+
+
+def test_other_speakers_can_clarify_names_without_attesting_to_my_action(monkeypatch):
+    from mnemosyne import retrieval
+
+    seen = []
+    tokenize = retrieval._action_words
+
+    def trace(clause):
+        if "Leona" in clause:
+            seen.append(clause)
+        return tokenize(clause)
+
+    monkeypatch.setattr(retrieval, "_action_words", trace)
+    hits = ["assistant: I met Leona and Rose.", "user: I planted a rose."]
+    personal = [retrieval._extract_user_grounding_text(t, require_user=True) for t in hits]
+    names, rows = retrieval._verb_context(["Did", "I", "meet"], ["did", "i", "meet"], [(2,)], hits, personal)
+    assert not any(candidates for _, candidates in rows)
+    assert not seen
+    assert "leona" in names and "rose" not in names
+    assert len(seen) == 1
 
 
 # Answer-type slot: "which/what <type>" is answered by evidence naming an instance.
@@ -141,6 +233,11 @@ def test_current_activity_respects_attribution_and_inverted_statements():
         ("Which city did I move to?", "I moved to a standing desk."),
         ("What messages did Nora delete yesterday?", "Nora deleted a draft yesterday."),
         ("What conversations did I say Nora recorded yesterday?", "Nora recorded a video yesterday."),
+    ("What brand of detergent do I use?", "I use the Lotus brand of soap."),
+    ("Which model of camera do I currently use?", "I use the North model of printer."),
+    ("What color of jacket do I wear?", "I wear the green color of hoodie."),
+    ("What make of truck do I drive?", "I drive the Socket make of tractor."),
+    ("What brand of paint do I use?", "user: I use the Lake brand of varnish.\nassistant: Try this paint."),
     ],
 )
 def test_wh_type_slot_without_a_named_instance_still_abstains(query: str, evidence: str) -> None:
@@ -163,11 +260,7 @@ def test_content_words_off_the_stoplist_count_as_missing(query: str, evidence: s
     assert res["missing_terms"]
 
 
-@pytest.mark.parametrize(
-    ("ending", "missing"),
-    [("My mother adopted a hamster.", []), ("My mother adopted a vase.", ["pet"])],
-)
-def test_long_hits_preserve_category_matches_and_skip_unrelated_words(monkeypatch, ending, missing):
+def _support_with_distractors(monkeypatch, query, texts, *, supported):
     from mnemosyne import retrieval
 
     similar = retrieval.similar_query_terms
@@ -179,11 +272,54 @@ def test_long_hits_preserve_category_matches_and_skip_unrelated_words(monkeypatc
         return similar(left, right)
 
     monkeypatch.setattr(retrieval, "similar_query_terms", count)
-    noise = " ".join(f"quartz{i}" for i in range(300))
-    report = query_support("Which pets did my parents adopt?", [_hit(f"{noise}. {ending}")])
-    assert report["missing_terms"] == missing
-    assert (report["score"] >= QUERY_SUPPORT_THRESHOLD) == (not missing)
+    hits = [_hit(text, str(i)) for i, text in enumerate(texts)]
+    report = query_support(query, hits)
+    assert (report["score"] >= QUERY_SUPPORT_THRESHOLD) == supported
     assert unrelated < 10
+    return report
+
+
+@pytest.mark.parametrize(
+    ("ending", "missing"),
+    [("My mother adopted a hamster.", []), ("My mother adopted a vase.", ["pet"])],
+)
+def test_long_hits_preserve_category_matches_and_skip_unrelated_words(monkeypatch, ending, missing):
+    noise = " ".join(f"quartz{i}" for i in range(300))
+    report = _support_with_distractors(
+        monkeypatch, "Which pets did my parents adopt?", [f"{noise}. {ending}"], supported=not missing,
+    )
+    assert report["missing_terms"] == missing
+
+
+@pytest.mark.parametrize(("phrase", "supported"), [("the longest", True), ("in the forest", False)])
+def test_superlative_work_does_not_scale_with_unrelated_words(monkeypatch, phrase, supported):
+    text = "Bob slept in a tent. " + " ".join(f"quartz{i}" for i in range(256))
+    _support_with_distractors(
+        monkeypatch, "Did Alice sleep better than Bob?", [f"Alice slept {phrase}.", text], supported=supported,
+    )
+
+
+def test_long_term_list_keeps_typos_at_both_ends_and_rejects_unrelated_words(monkeypatch):
+    labels = " ".join(f"document{i}" for i in range(24))
+    noise = " ".join(f"quartz{i}" for i in range(300))
+    report = _support_with_distractors(
+        monkeypatch, f"questionnaire quicksand quantity quietude {labels}",
+        [f"qestionnaire quicksnad quantities {labels} {noise}"], supported=True,
+    )
+    assert report["missing_terms"] == ["quietude"]
+
+
+def test_numbered_names_accept_extensions_but_not_different_numbers():
+    # The invalid suffix sorts before the real file. A prefix search must keep looking.
+    for count in (0, 40, 300):
+        noise = " ".join(f"registry{i}" for i in range(200, 200 + count))
+        for name, found in (
+            ("registry13", True), ("registry13.csv", True), ("registry13.0 and registry13.txt.bak", True),
+            ("registry139.csv", False), ("registry013", False), ("registry130", False),
+        ):
+            report = query_support("Where did I save registry13?", [_hit(f"I saved {name} in the blue folder. {noise}")])
+            assert (report["score"] >= QUERY_SUPPORT_THRESHOLD) is found, (count, name)
+            assert ("registry13" in report["matched_terms"]) is found, (count, name)
 
 
 def test_term_matching_survives_cold_and_warm_caches() -> None:
@@ -195,10 +331,14 @@ def test_term_matching_survives_cold_and_warm_caches() -> None:
         for word, stem in (("running", "run"), ("ran", "run"), ("told", "tell"), ("co2", "carbon"),
                            ("studied", "study"), ("cats", "cat"), ("api_port", "api_port")):
             assert retrieval.normalise_query_term(word) == stem
-        for left, right in (("ate", "eat"), ("owned", "own"), ("dad", "father"), ("api.post", "api")):
-            assert retrieval.similar_query_terms(left, right)
-        for left, right in (("co2", "carbon"), ("re-run", "run"), ("v1.2", "v1"), ("10:30", "10")):
-            assert not retrieval.similar_query_terms(left, right)
+        for left, right in (("ate", "eat"), ("owned", "own"), ("dad", "father"), ("api.post", "api"),
+                            ("panic", "panicked"), ("vote", "voting"), ("dye", "dyeing"), ("die", "dying"),
+                            ("ship", "shipping"), ("approve", "approval"), ("signal", "signalling")):
+            assert retrieval.similar_query_terms(left, right) and retrieval.similar_query_terms(right, left)
+        for left, right in (("co2", "carbon"), ("re-run", "run"), ("v1.2", "v1"), ("10:30", "10"),
+                            ("dye", "dying"), ("apart", "apartment"), ("quest", "question"),
+                            ("politic", "political"), ("v1", "v11")):
+            assert not (retrieval.similar_query_terms(left, right) or retrieval.similar_query_terms(right, left))
 
     hits = [_hit("I ran the staging api on port 8443 and told Dana about it on Friday.", "c1"),
             _hit("My cats studied the colour of the carbon filter.", "c2")]
@@ -428,23 +568,27 @@ def test_support_reuses_the_same_hit_across_token_lengths(monkeypatch):
     from mnemosyne import retrieval
 
     conversions = []
-    expand = retrieval._numeral_extras
+    expand = retrieval._support_words
 
-    def count(text):
+    def count(canon, text):
         conversions.append(text)
-        return expand(text)
+        return expand(canon, text)
 
-    monkeypatch.setattr(retrieval, "_numeral_extras", count)
+    monkeypatch.setattr(retrieval, "_support_words", count)
     hit = _hit("I met Liam in Boston. My mother adopted a hamster.")
     report = query_support("Do my parents have any pets?", [hit])
     assert report["matched_terms"] == ["parent", "pet"]
-    assert conversions.count(hit.text) <= 1
+    assert conversions == [hit.text]
 
 
 @pytest.mark.parametrize(
     ("first", "second", "supported"),
     [
         ("Alice slept on 2026-04-10.", "Bob slept on 2026-04-11.", False),
+        ("Alice slept on Jan. 3rd.", "Bob slept on 4 February.", False),
+        ("Alice slept ３ days ago.", "Bob slept 5 days ago.", False),
+        ("Alice slept 8 hours on May 1.", "Bob slept 8 hours on June 2.", False),
+        ("Alice slept 8 hours on May 1.", "Bob slept 7 hours on June 2.", True),
         ("Alice slept last Monday.", "Bob slept last Friday.", False),
         ("Alice slept 8 hours on 2026-04-10.", "Bob slept 7 hours on 2026-04-11.", True),
         ("Alice slept well.", "Bob slept poorly.", True),
@@ -475,6 +619,7 @@ def test_comparison_masks_dates_once_and_requires_a_real_difference(monkeypatch,
     ("recover", "recovered", "rarely recovered well"),
     ("work", "worked", "didn’t work well"),
     ("perform", "performed", "performed not very well"),
+    ("sleep", "slept", "slept not as well"),
 ])
 def test_comparison_distinguishes_positive_and_negated_predicates(verb, past, negative):
     def supported(left, right):
@@ -585,40 +730,28 @@ def test_comparison_attributes_a_modifier_to_its_object(phrase, supported):
         assert report["score"] >= QUERY_SUPPORT_THRESHOLD
 
 
-def test_superlative_work_does_not_scale_with_unrelated_words(monkeypatch):
-    from mnemosyne import retrieval
-
-    roots = retrieval._er_positive_roots
-    calls = []
-
-    def track(word):
-        calls.append(word)
-        return roots(word)
-
-    monkeypatch.setattr(retrieval, "_er_positive_roots", track)
-    text = "Bob slept in a tent. " + " ".join(f"quartz{i}" for i in range(256))
-    hits = [_hit("Alice slept the longest.", "a"), _hit(text, "b")]
-    assert query_support("Did Alice sleep better than Bob?", hits)["score"] >= QUERY_SUPPORT_THRESHOLD
-    assert calls.count("longer") < 10
-
-
 def test_repeated_compounds_have_bounded_normalization_cost(monkeypatch):
     from mnemosyne import retrieval
 
-    normalize = retrieval._normalise_token_variants
-    calls = 0
+    normalize = retrieval.normalise_query_term
+    calls = []
 
     def count(token):
-        nonlocal calls
-        if token.lower() == "database":
-            calls += 1
+        if token in {"data", "database"}:
+            calls.append(token)
         return normalize(token)
 
-    monkeypatch.setattr(retrieval, "_normalise_token_variants", count)
-    hit = _hit("data base. " * 200 + "The data base runs on SQLite.")
-    report = query_support("Which database runs on SQLite?", [hit])
-    assert "database" in report["matched_terms"]
-    assert calls < 10
+    monkeypatch.setattr(retrieval, "normalise_query_term", count)
+
+    def work(repeats):
+        calls.clear()
+        hit = _hit("data base. " * repeats + "The data base runs on SQLite.")
+        report = query_support("Which database runs on SQLite?", [hit])
+        assert "database" in report["matched_terms"]
+        assert set(calls) == {"data", "database"}
+        return len(calls)
+
+    assert work(200) <= work(2)
     split = query_support("Which database runs on SQLite?", [_hit("data. Base runs on SQLite.")])
     assert "database" not in split["matched_terms"]
 
@@ -639,3 +772,157 @@ def test_comparison_skips_impossible_verb_patterns(monkeypatch):
     hits = [_hit("Mia slept well.", "a"), _hit("Chloe slept poorly.", "b")]
     assert query_support("Did Mia sleep better than Chloe?", hits)["score"] >= QUERY_SUPPORT_THRESHOLD
     assert not templates
+
+
+def test_linked_fact_extends_a_dated_hit_but_cannot_supply_its_date():
+    query = "Who was Arthur's father on May 1, 2024?"
+    dated = _hit("On May 1, 2024 Arthur was born in Tintagel.")
+    wrong_day = _hit("On May 2, 2024 Arthur was born in Tintagel.")
+    fact = "Arthur was the son of Uther, his biological father."
+    assert query_support(query, [dated])["score"] < QUERY_SUPPORT_THRESHOLD
+    complete = query_support(query, [dated], [fact])
+    assert complete["date_specs_matched"] and complete["score"] >= QUERY_SUPPORT_THRESHOLD
+    for hits in ([], [wrong_day], [_hit("Arthur was born in Tintagel.")]):
+        partial = query_support(query, hits, [dated.text, fact])
+        assert not partial["date_specs_matched"] and not partial["syntactic_nli_eligible"]
+        assert partial["score"] < QUERY_SUPPORT_THRESHOLD
+
+
+@pytest.mark.parametrize("question", [
+    "In our previous chat about the north greenhouse, how many panels did you recommend?",
+    "When we talked about the north greenhouse, how many panels did you recommend?",
+    "How many panels did you recommend in our last conversation about the north greenhouse?",
+])
+def test_distinct_conversations_cannot_jointly_confirm_one_exchange(question):
+    place = _hit("The north greenhouse needs ventilation.", "a")
+    advice = _hit("I recommended six panels for the south greenhouse.", "b")
+    place.metadata["session_id"] = "spring"
+    advice.metadata["session_id"] = "summer"
+    assert query_support(question, [place, advice])["score"] < QUERY_SUPPORT_THRESHOLD
+    advice.text = "I recommended six panels."
+    advice.metadata["session_id"] = "spring"
+    assert query_support(question, [place, advice])["score"] >= QUERY_SUPPORT_THRESHOLD
+    place.metadata["user_id"] = "alex"
+    advice.metadata["user_id"] = "sam"
+    assert query_support(question, [place, advice])["score"] < QUERY_SUPPORT_THRESHOLD
+    del place.metadata["user_id"], advice.metadata["user_id"]
+    del place.metadata["session_id"], advice.metadata["session_id"]
+    assert query_support(question, [place, advice])["score"] < QUERY_SUPPORT_THRESHOLD
+
+
+def test_unmentioned_terms_still_count_against_each_conversations_coverage():
+    query = "cedar orchard harvest recipe stove copper basket plum"
+    # Both pairs establish six of eight terms about the same project. Only
+    # the second has enough support within a single record.
+    for left, right, coherent in [
+        ("cedar orchard harvest", "recipe stove copper", False),
+        ("cedar orchard harvest recipe", "stove copper", True),
+    ]:
+        report = query_support(query, [_hit(f"The Arbor project: {left}"), _hit(f"The Arbor records: {right}", "b")])
+        assert set(report["missing_terms"]) == {"basket", "plum"}
+        assert (report["score"] >= QUERY_SUPPORT_THRESHOLD) is coherent
+
+
+def test_a_shared_subject_does_not_merge_different_topics_or_hide_an_actual_answer():
+    question = "In our earlier conversation about the oak dining table, which finish did you suggest?"
+    partial = [_hit("We built the oak bookcase.", "a"), _hit("I suggested a satin finish for a pine dining table.", "b")]
+    assert query_support(question, partial)["score"] < QUERY_SUPPORT_THRESHOLD
+    answer = _hit("For the oak dining table I suggested a wax finish.", "c")
+    assert query_support(question, [*partial, answer])["score"] >= QUERY_SUPPORT_THRESHOLD
+
+
+@pytest.mark.parametrize(("name", "other"), [
+    ("Al", "Alice"), ("Li", "Alison"), ("Jo", "Major"), ("Ed", "Redwood"),
+    ("Ann", "Joanne"), ("Eve", "Steve"), ("Ada", "Adams"), ("AI", "Trail"),
+])
+def test_embedded_letters_cannot_stand_in_for_a_named_subject(name, other):
+    question = f"Where does {name} work?"
+    for subject in (other, name):
+        report = query_support(question, [_hit(f"{subject} works at the red bicycle shop in Madrid.")])
+        assert (name in report["anchor_grounding"]["missing_proper"]) is (subject == other)
+        assert (report["score"] >= QUERY_SUPPORT_THRESHOLD) is (subject == name)
+
+
+@pytest.mark.parametrize(("name", "actual"), [
+    ("O'Neill", "O’Neill"), ("O’Neill", "O'Neill"), ("O’Neill", "O’Neill"),
+    ("D'Arcy", "D’Arcy"), ("Li", "Li’s team"), ("Al", "Al-Hassan"), ("Al", "AlSmith"),
+    ("Al", "AL_WORK"), ("Al", "Al.Smith"), ("Íris", "Íris"),
+])
+def test_proper_name_boundaries_preserve_equivalent_spelling_and_identifier_parts(name, actual):
+    report = query_support(f"Where does {name} work?", [_hit(f"{actual} works at the new shop.")])
+    assert not report["anchor_grounding"]["missing_proper"]
+    assert report["score"] >= QUERY_SUPPORT_THRESHOLD
+
+
+@pytest.mark.parametrize(("name", "actual"), [
+    ("O’Neill", "O'Neill"), ("D'Arcy", "D’Arcy"), ("Zoë", "Zoë"),
+    ("Álvaro", "A\u0301lvaro"), ("Íris", "Íris"), ("Al", "Al"),
+])
+def test_possessive_and_multiword_names_require_a_single_witness(name, actual):
+    item = f"What color is {name}'s bike?"
+    work = f"Where does Ada {name} work?"
+    for query, fact, wrong, fragment in [
+        (item, f"{actual}’s bike is red.", "Alice’s bike is red.", f"{actual} has a tent."),
+        (work, f"Ada {actual} works at the library.", "Ada Allen works at the library.", f"{actual} plays drums."),
+    ]:
+        assert query_support(query, [_hit(fact)])["score"] >= QUERY_SUPPORT_THRESHOLD
+        split = [_hit(wrong), _hit(fragment, "h2")]
+        assert query_support(query, split)["score"] < QUERY_SUPPORT_THRESHOLD
+    far = f"Ada works at the library in the village near {actual}."
+    assert query_support(work, [_hit(far)])["score"] < QUERY_SUPPORT_THRESHOLD
+
+
+@pytest.mark.parametrize(("name", "text", "grounded"), [
+    ("Ada Stone", "Stone employs Ada.", True),
+    ("Ada Evelyn Stone", "word " * 63 + "Stone works for Evelyn and her Ada.", True),
+    ("Ada Evelyn Stone", "word " * 63 + "Stone works for Evelyn and also for Ada.", False),
+    ("Ada Stone", "Stone Labs tried to employ Ada.", False),
+    ("Ada Evelyn Stone", "Stone Evelyn works for Ada.", True),
+    ("Ada Evelyn Stone", "Evelyn works for Ada at Stone.", False),
+    ("Ada Ada", "Ada works there.", False),
+    ("Ada Ada", "Ada Ada works there.", True),
+])
+def test_short_names_need_a_chain_of_nearby_words(name, text, grounded):
+    report = query_support(f"Where does {name} work?", [_hit(text)])
+    assert (name not in report["anchor_grounding"]["missing_proper"]) is grounded
+    assert (report["score"] >= QUERY_SUPPORT_THRESHOLD) is grounded
+
+
+def test_long_identifier_names_require_one_witness_without_pairwise_expansion(monkeypatch):
+    from mnemosyne import retrieval
+
+    words = [f"item{1000 + i}" for i in range(48)]
+    name = " ".join(words)
+    variants, calls = retrieval._normalise_token_variants, 0
+
+    def track(token):
+        nonlocal calls
+        calls += 1
+        return variants(token)
+
+    monkeypatch.setattr(retrieval, "_normalise_token_variants", track)
+    together = query_support(name, [_hit(" ".join(reversed(words)))])
+    assert together["score"] >= QUERY_SUPPORT_THRESHOLD
+    assert calls <= 2 * len(words)
+
+    split = query_support(name, [_hit(" ".join(words[:24])), _hit(" ".join(words[24:]), "h2")])
+    assert name in split["anchor_grounding"]["missing_proper"]
+    assert split["score"] < QUERY_SUPPORT_THRESHOLD
+
+
+def test_known_name_at_start_avoids_testing_unrelated_words_for_proximity(monkeypatch):
+    from mnemosyne import retrieval
+
+    visited = []
+    variants = retrieval._normalise_token_variants
+
+    def track(token):
+        if token.startswith("unrelated"):
+            visited.append(token)
+        return variants(token)
+
+    monkeypatch.setattr(retrieval, "_normalise_token_variants", track)
+    tail = "the " * 100 + " ".join(f"unrelated{i}" for i in range(256))
+    report = query_support("Where does Ada Stone work?", [_hit(f"Ada Stone works at the hospital. {tail}")])
+    assert report["score"] >= QUERY_SUPPORT_THRESHOLD
+    assert not visited

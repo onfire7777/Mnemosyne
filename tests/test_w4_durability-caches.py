@@ -228,30 +228,36 @@ def test_prefetch_keeps_no_copy_of_forgotten_memory():
 
 
 def test_query_embedding_waiter_shares_the_owner_failure_without_caching_it():
-    import time
+    from threading import Event
+
+    import pytest
 
     from mnemosyne.hosts.query_embedding import ScopedQueryEmbeddingProvider
 
     calls = []
+    started, waiting = Event(), Event()
 
     class DownEmbedder:
-        dims, name, query_prefix = 4, "down-test", "q: "
+        query_prefix = "q: "
+
+        @property
+        def timeout_seconds(self):
+            waiting.set()  # A reader has joined the running call with its own deadline.
+            return 5
 
         def embed_sensitive(self, text):
             calls.append(text)
-            time.sleep(0.3)
+            started.set()
+            assert waiting.wait(5)
             raise TimeoutError("provider timed out")
 
-        embed = embed_query = embed_sensitive
-
     provider = ScopedQueryEmbeddingProvider(DownEmbedder())
-    provider.prefetch_query("who is my dentist")
-    time.sleep(0.05)  # the background prefetch owns the call
-    for expected_calls in (1, 2):  # a later call still reaches the provider: failures are never cached
-        try:
-            provider.embed_query("who is my dentist")
-        except TimeoutError:
-            pass
-        else:
-            raise AssertionError("embed_query must raise the provider failure")
-        assert len(calls) == expected_calls
+    try:
+        provider.prefetch_query("who is my dentist")
+        assert started.wait(5)
+        for attempts in (1, 2):
+            with pytest.raises(TimeoutError, match="provider timed out"):
+                provider.embed_query("who is my dentist")
+            assert calls == ["q: who is my dentist"] * attempts
+    finally:
+        provider.close()

@@ -8,13 +8,13 @@ cannot drift into a wider disclosure boundary than the other.
 from __future__ import annotations
 
 import json
-from copy import deepcopy
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from mnemosyne.cid_lists import JSON_LISTS, JSON_MAPS, copy_field
 from mnemosyne.ids import stable_uuid
 
 
@@ -103,7 +103,7 @@ _PRIVATE_VECTOR_DATA_CLASSES = {
 _EMPTY_MAP: dict[str, Any] = {}
 _OWNER_POLICY = frozenset({"tenant", "tenant_id", "allow_principals"})
 _NO_TERMS: frozenset[str] = frozenset()
-_PRINCIPAL_KEYS = ("user_id", "subject", "principal", "source_identity")
+PRINCIPAL_KEYS = ("user_id", "subject", "principal", "source_identity")
 _RESIDENCY_KEYS = ("residency", "residencies", "region", "regions", "allowed_residencies", "runtime_residency")
 _ACTIVE_STATUSES = frozenset({"active", "candidate", "contested"})
 
@@ -149,7 +149,7 @@ def _restricted(policy: Mapping[str, Any]) -> bool:
 def unknown_access_policy_keys(access_policy: Mapping[str, Any] | None) -> tuple[str, ...]:
     """Return policy keys this runtime cannot enforce."""
 
-    if not access_policy or (type(access_policy) is dict and access_policy.keys() <= ALLOWED_ACCESS_POLICY_KEYS):
+    if not access_policy or (type(access_policy) in JSON_MAPS and access_policy.keys() <= ALLOWED_ACCESS_POLICY_KEYS):
         return ()
     return tuple(
         sorted(
@@ -158,6 +158,21 @@ def unknown_access_policy_keys(access_policy: Mapping[str, Any] | None) -> tuple
             if not isinstance(key, str) or (key not in ALLOWED_ACCESS_POLICY_KEYS and not key.startswith("hold:"))
         )
     )
+
+
+def same_json_object(left, right) -> bool:
+    """A replay must preserve JSON types. Readers distinguish 1, 1.0 and true."""
+    if left is right:
+        return True
+    try:
+        return type(left) is type(right) and left == right and (
+            not left or json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+        )
+    except (TypeError, ValueError):
+        return False  # Never authorize reuse using a non-JSON policy.
+
+
+same_access_policy = same_json_object
 
 
 def validate_access_policy(
@@ -173,9 +188,9 @@ def validate_access_policy(
     never policy values.
     """
 
-    if access_policy is None:
+    if access_policy is None or (type(access_policy) in JSON_MAPS and not access_policy):
         return {}
-    if not isinstance(access_policy, Mapping):
+    if type(access_policy) not in JSON_MAPS and not isinstance(access_policy, Mapping):
         raise ValueError(f"{location} must be a JSON object")
     policy = dict(access_policy)
     unknown = unknown_access_policy_keys(policy)
@@ -192,7 +207,7 @@ def validate_access_policy(
     if tenant_id is not None and policy_tenants and next(iter(policy_tenants)) != str(tenant_id):
         raise ValueError(f"{location} tenant does not match row tenant")
     # Callers can reuse or mutate lists after the write. Persist a private snapshot.
-    return deepcopy(policy) if policy else policy
+    return copy_field(policy, {}) if policy else policy
 
 
 def may_embed_item(
@@ -218,7 +233,7 @@ _VECTOR_UNGUARDED_KEYS = ALLOWED_ACCESS_POLICY_KEYS - {"embed_ok", "hold", "rest
 def _embedding_allowed(policy: Mapping[str, Any] | None) -> bool:
     if policy is None:
         return True
-    if type(policy) is not dict and not isinstance(policy, Mapping):
+    if type(policy) not in JSON_MAPS and not isinstance(policy, Mapping):
         return False
     if policy.keys() <= _VECTOR_UNGUARDED_KEYS:
         return True
@@ -270,12 +285,12 @@ def may_use_stored_embedding(
 def _principal_allowed(value: Any, ctx: Mapping[str, Any]) -> bool:
     if value is None:
         return True
-    if type(value) is list and len(value) == 1 and type(value[0]) is str and value[0] == ctx.get("user_id"):
+    if type(value) in JSON_LISTS and len(value) == 1 and type(value[0]) is str and value[0] == ctx.get("user_id"):
         return True
     principals = _str_set(value)
     return not principals or any(
         str(identity).strip().lower() in principals
-        for key in _PRINCIPAL_KEYS if (identity := ctx.get(key)) is not None
+        for key in PRINCIPAL_KEYS if (identity := ctx.get(key)) is not None
     )
 
 
@@ -301,7 +316,7 @@ def may_read_item(
     ceiling = _ceiling(ctx, role, policy_max_sensitivity)
     if role not in ROLE_RANK:
         return AccessDecision(False, "invalid_role", role, ceiling)
-    if type(policy) is not dict and not isinstance(policy, Mapping):
+    if type(policy) not in JSON_MAPS and not isinstance(policy, Mapping):
         return AccessDecision(False, "invalid_access_policy", role, ceiling)
     # Most captured rows carry only the tenant and an owner allow list.
     # A new key must always take the complete validation path.
@@ -490,9 +505,12 @@ def apply_record_redactions(
 
 def valid_citations(cids: Any) -> bool:
     """Missing and malformed references must never become source-free records."""
-    return isinstance(cids, (list, tuple)) and all(
-        isinstance(cid, str) and cid and cid == cid.strip() for cid in cids
-    )
+    if not isinstance(cids, (list, tuple)):
+        return False
+    for cid in cids:
+        if not isinstance(cid, str) or not cid or cid != cid.strip():
+            return False
+    return True
 
 
 def _evidence_omission(item, ctx, gate) -> str | None:
@@ -692,6 +710,12 @@ def merge_access_policies(policies: Sequence[Mapping[str, Any] | None], *, tenan
         merged["tenant"] = sorted(tenants)[0]
         merged["restricted"] = True
         merged["hold"] = "tenant-conflict"
+
+    # Ordinary personal captures restrict the owner only. Keep the same
+    # principal intersection, including denial on disjoint owner lists.
+    if all(row.keys() <= _OWNER_POLICY for row in rows):
+        _merge_intersection(merged, "allow_principals", [row.get("allow_principals") or None for row in rows])
+        return merged
 
     _merge_union(merged, rows, "require_capabilities")
     _merge_union(merged, rows, "redact_fields")
@@ -971,27 +995,25 @@ def evidence_expiry_deadline(
     access-policy expiry, without modifying the stored record. A populated
     malformed expiry is already expired, so it cannot silently become durable.
     """
-    deadlines: list[datetime] | None = None
-    if access_policy is not None and (type(access_policy) is dict or isinstance(access_policy, Mapping)):
-        value = access_policy.get("expires_at")
-        if value is not None and value != "":
-            deadline = expiry_deadline(value)
-            if deadline is None:
-                return datetime.min.replace(tzinfo=UTC)
-            deadlines = [deadline]
-    if metadata is not None and (type(metadata) is dict or isinstance(metadata, Mapping)):
-        for key in ("expires_at", "valid_until"):
-            value = metadata.get(key)
+    if (
+        (access_policy is None or type(access_policy) in JSON_MAPS and "expires_at" not in access_policy)
+        and (metadata is None or type(metadata) in JSON_MAPS and "expires_at" not in metadata and "valid_until" not in metadata)
+    ):
+        return None
+    earliest = None
+    for data, keys in ((access_policy, ("expires_at",)), (metadata, ("expires_at", "valid_until"))):
+        if data is None or not (type(data) is dict or isinstance(data, Mapping)):
+            continue
+        for key in keys:
+            value = data.get(key)
             if value is None or value == "":
                 continue
             deadline = expiry_deadline(value)
             if deadline is None:
                 return datetime.min.replace(tzinfo=UTC)
-            if deadlines is None:
-                deadlines = [deadline]
-            else:
-                deadlines.append(deadline)
-    return min(deadlines) if deadlines else None
+            if earliest is None or deadline < earliest:
+                earliest = deadline
+    return earliest
 
 
 def _expired(value: Any) -> bool:
@@ -1016,7 +1038,7 @@ def _str_list(value: Any) -> list[str]:
         return []
     if isinstance(value, str):
         return [item] if (item := value.strip().lower()) else []
-    if type(value) not in (list, tuple, set):
+    if type(value) not in JSON_LISTS and type(value) not in (tuple, set):
         if isinstance(value, Mapping):
             value = (key for key, enabled in value.items() if enabled)
         elif not isinstance(value, Sequence):

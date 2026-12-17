@@ -89,6 +89,60 @@ def test_atomic_only_if_missing_allows_exactly_one_concurrent_writer(tmp_path, b
     engine.close()
 
 
+def test_inactive_dense_search_never_sends_a_query_to_the_provider(engine):
+    class Disabled:
+        def embed(self, text):
+            pytest.fail("an inactive vector channel sent a query to the provider")
+
+    scope = {"tenant_id": f"disabled-{uuid4()}", "user_id": "u"}
+    engine.adapters = replace(engine.adapters, embedding=Disabled())
+    assert engine.vector_search("private query", 0, scope) == []
+    engine.adapters = replace(engine.adapters, reuse_stored_embeddings=False, embed_missing_on_read=False)
+    assert engine.vector_search("private query", 3, scope) == []
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_proxy_uses_the_most_restrictive_source_even_when_a_sibling_matches(tmp_path, backend):
+    engine = _engine(tmp_path, backend)
+    public = engine.append_evidence(Evidence("t", "u", "user", "chat", "River crossing"))
+    other = engine.append_evidence(Evidence("t", "u", "user", "chat", "Route via the ford",
+                                            access_policy={"embed_ok": False}))
+    assert engine.set_evidence_embedding("t", public, HashingEmbeddingProvider().embed("River crossing"))
+    items = [
+        Preference("t", "u", "workflow", "River crossing on foot", source_evidence_cids=[public]),
+        Preference("t", "u", "workflow", "River crossing at the ford", source_evidence_cids=[public, other]),
+    ]
+    allowed, blocked = (engine.add_preference(item) for item in items)
+    engine.adapters = replace(engine.adapters, embed_missing_on_read=False)
+    filt = {"tenant_id": "t", "user_id": "u", "role": "reader"}
+    assert blocked in {h.id for h in engine.lexical_search("ford", 5, filt)}
+    hits = engine.vector_search("River crossing", 5, filt)
+    assert {h.id for h in hits} == {public, allowed}
+    engine.close()
+
+
+@pytest.mark.parametrize("backend", ["local", "sqlite"])
+def test_projection_already_in_the_top_results_keeps_its_score_and_leaves_room(tmp_path, backend):
+    class Query:
+        def embed(self, text):
+            return [1., 0.]
+
+    engine = _engine(tmp_path, backend)
+    source, guide = (
+        engine.append_evidence(Evidence("t", "u", "user", "chat", text, embedding=vec))
+        for text, vec in [("River routes", [1., 0.]), ("Trail guide", [0.6, 0.8])]
+    )
+    key = engine.add_preference(Preference("t", "u", "workflow", "Take the ferry", source_evidence_cids=[source]))
+    assert engine.set_preference_embedding("t", key, [0.8, 0.6])
+    engine.adapters = replace(engine.adapters, embedding=Query(), embed_missing_on_read=False)
+    filt = {"tenant_id": "t", "user_id": "u"}
+    hits = engine.vector_search("River routes", 3, filt)
+    assert [hit.id for hit in hits] == [source, key, guide]
+    assert hits[1].metadata["stored_embedding_used"] and hits[1].score == pytest.approx(0.8)
+    assert engine.vector_search("River routes", 2, filt) == hits[:2]
+    engine.close()
+
+
 @pytest.mark.parametrize("backend", ["local", "sqlite"])
 def test_dense_projection_candidates_survive_without_embedding_them_on_read(tmp_path, backend):
     engine = _engine(tmp_path, backend)

@@ -5,7 +5,7 @@ against ``SqliteEngine``, asserting byte-identical audit records and the same
 deterministic / idempotent / fail-closed / tenant-scoped behavior as the
 frozen ``LocalMemoryEngine`` oracle. The originating episode is written via
 ``SqliteEngine.append_evidence`` (the real ledger path) so the evidence rows,
-cids, and provenance are exercise the actual SQLite store.
+cids, and provenance exercise the actual SQLite store.
 """
 from __future__ import annotations
 
@@ -24,7 +24,6 @@ from mnemosyne.audit_chain import (
     verify_audit_chain,
 )
 from mnemosyne.engine import (
-    Evidence,
     Intention,
     LocalMemoryEngine,
     ProspectiveOperatingPoint,
@@ -33,12 +32,11 @@ from mnemosyne.engine import (
 from mnemosyne.policy import OperatingPolicy
 from mnemosyne.privacy import ErasureMode
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.prospective import (
+    AGENT_ID, EVALUATED_AT, TENANT_ID, USER_ID,
+    intention as _intention, originating_episode as _originating_episode, trigger_context as _context,
+)
 
-
-TENANT_ID = "tenant-prospective"
-USER_ID = "user-prospective"
-AGENT_ID = "agent-prospective"
-EVALUATED_AT = datetime(2026, 7, 16, 12, 0, tzinfo=timezone.utc)
 OPERATING_POINT = ProspectiveOperatingPoint(
     operating_point_id="sqlite-test-op",
     threshold=0.8,
@@ -46,15 +44,6 @@ OPERATING_POINT = ProspectiveOperatingPoint(
     measured_recall=0.9,
     measurement_cid="sqlite-test-measurement",
 )
-
-
-def _context(tenant_id: str = TENANT_ID) -> TriggerEvaluationContext:
-    return TriggerEvaluationContext(
-        infrastructure_available=True,
-        tenant_id=tenant_id,
-        events=[],
-        conditions={},
-    )
 
 
 def _evaluate(
@@ -76,61 +65,13 @@ def _audit_log(engine: SqliteEngine, tenant_id: str = TENANT_ID) -> list[dict[st
     return engine.export_tenant(tenant_id)["audit_log"]
 
 
-def _originating_episode(
-    engine: SqliteEngine | LocalMemoryEngine,
-    *,
-    tenant_id: str = TENANT_ID,
-    user_id: str = USER_ID,
-    agent_id: str = AGENT_ID,
-    trust_tier: int = 2,
-    capability_tags: list[str] | None = None,
-    branch: str = "main",
-) -> str:
-    return engine.append_evidence(
-        Evidence(
-            tenant_id=tenant_id,
-            user_id=user_id,
-            actor=agent_id,
-            source_type="episode",
-            source_identity="conversation:prospective-memory-contract",
-            content="Remind me to submit the report.",
-            trust_tier=trust_tier,
-            capability_tags=capability_tags or ["prospective-memory"],
-            access_policy={"tenant": tenant_id},
-        ),
-        branch=branch,
-    )
-
-
-def _intention(*, evidence_id: str, due_at: datetime, **overrides: Any) -> Intention:
-    values: dict[str, Any] = {
-        "intention_id": "intention-submit-report",
-        "tenant_id": TENANT_ID,
-        "user_id": USER_ID,
-        "agent_id": AGENT_ID,
-        "trigger_type": "exact_time",
-        "trigger_expression": {"at": due_at.isoformat()},
-        "action": {"type": "remind", "message": "Submit the report."},
-        "status": "scheduled",
-        "priority": "normal",
-        "due_at": due_at,
-        "dependencies": [],
-        "reschedule_history": [],
-        "cancellation_state": None,
-        "evidence_ids": [evidence_id],
-    }
-    values.update(overrides)
-    return Intention(**values)
-
-
 def test_sqlite_update_intention_matches_local_and_persists_session(tmp_path: Path) -> None:
     sqlite = SqliteEngine(tmp_path / "sqlite")
     local = LocalMemoryEngine()
     for engine in (sqlite, local):
         evidence_id = _originating_episode(engine)
         engine.schedule_intention(_intention(
-            evidence_id=evidence_id, due_at=EVALUATED_AT + timedelta(hours=1),
-            session_id="session-a",
+            evidence_id, EVALUATED_AT + timedelta(hours=1), session_id="session-a",
         ))
         engine.update_intention(
             TENANT_ID, "intention-submit-report", user_id=USER_ID, agent_id=AGENT_ID,
@@ -151,7 +92,7 @@ def test_sqlite_recurrence_and_update_replay_match_local(tmp_path: Path) -> None
         evidence_id = _originating_episode(engine)
         due = EVALUATED_AT
         engine.schedule_intention(_intention(
-            evidence_id=evidence_id, due_at=due, session_id="session-a",
+            evidence_id, due, session_id="session-a",
             recurrence_policy={"type": "interval", "interval_seconds": 60, "max_occurrences": 2},
         ))
         for index in range(2):
@@ -166,8 +107,7 @@ def test_sqlite_recurrence_and_update_replay_match_local(tmp_path: Path) -> None
         )
         due = EVALUATED_AT + timedelta(hours=1)
         engine.schedule_intention(_intention(
-            evidence_id=evidence_id, due_at=due, tenant_id="tenant-replay",
-            intention_id="replay", session_id="session-a",
+            evidence_id, due, tenant_id="tenant-replay", intention_id="replay", session_id="session-a",
         ))
         engine.update_intention(
             "tenant-replay", "replay", user_id=USER_ID, agent_id=AGENT_ID,
@@ -193,7 +133,7 @@ def test_sqlite_recurring_fire_keeps_due_at_column_in_sync(tmp_path: Path) -> No
     evidence_id = _originating_episode(engine)
     due = EVALUATED_AT
     engine.schedule_intention(_intention(
-        evidence_id=evidence_id, due_at=due, session_id="session-a",
+        evidence_id, due, session_id="session-a",
         recurrence_policy={"type": "interval", "interval_seconds": 3600},
     ))
     assert len(_evaluate(engine, TENANT_ID, evaluated_at=due)) == 1
@@ -214,7 +154,7 @@ def test_sqlite_legacy_sessionless_update_binds_persists_and_rejects_rebinding(
     engine = SqliteEngine(root)
     evidence_id = _originating_episode(engine)
     due = EVALUATED_AT + timedelta(hours=1)
-    engine.schedule_intention(_intention(evidence_id=evidence_id, due_at=due))
+    engine.schedule_intention(_intention(evidence_id, due))
     bound = engine.update_intention(
         TENANT_ID,
         "intention-submit-report",
@@ -250,7 +190,7 @@ def test_sqlite_recurring_event_watermark_survives_reload(tmp_path: Path) -> Non
     engine = SqliteEngine(root)
     evidence_id = _originating_episode(engine)
     engine.schedule_intention(_intention(
-        evidence_id=evidence_id, due_at=due, trigger_type="event",
+        evidence_id, due, trigger_type="event",
         trigger_expression={"event_type": "report.submitted", "match": {}},
         recurrence_policy={"type": "interval", "interval_seconds": 60},
     ))
@@ -291,9 +231,7 @@ def test_sqlite_legacy_sessionless_cancel_binds_persists_and_stays_session_bound
     root = tmp_path / "legacy-cancel-session"
     engine = SqliteEngine(root)
     evidence_id = _originating_episode(engine)
-    intention = _intention(
-        evidence_id=evidence_id, due_at=EVALUATED_AT + timedelta(hours=1)
-    )
+    intention = _intention(evidence_id, EVALUATED_AT + timedelta(hours=1))
     engine.schedule_intention(intention)
     engine.cancel_intention(
         TENANT_ID,
@@ -332,9 +270,7 @@ def test_due_exact_time_intention_fires_once_with_provenance_and_audit(
 ) -> None:
     engine = SqliteEngine(tmp_path / "root")
     evidence_id = _originating_episode(engine)
-    intention = _intention(
-        evidence_id=evidence_id, due_at=EVALUATED_AT - timedelta(minutes=1)
-    )
+    intention = _intention(evidence_id, EVALUATED_AT - timedelta(minutes=1))
 
     engine.schedule_intention(intention)
     first_firings = _evaluate(engine, TENANT_ID, evaluated_at=EVALUATED_AT)
@@ -370,7 +306,7 @@ def test_sqlite_intention_provenance_uses_main_branch_only(tmp_path: Path) -> No
     main_cid = _originating_episode(engine, branch="main")
     assert scratch_cid == main_cid
 
-    engine.schedule_intention(_intention(evidence_id=main_cid, due_at=EVALUATED_AT))
+    engine.schedule_intention(_intention(main_cid, EVALUATED_AT))
 
 
 def test_fire_audit_byte_matches_local_oracle(tmp_path: Path) -> None:
@@ -378,14 +314,14 @@ def test_fire_audit_byte_matches_local_oracle(tmp_path: Path) -> None:
     inputs (deterministic id, at, diff, actor, source, trust_tier, tags)."""
     local = LocalMemoryEngine()
     leid = _originating_episode(local)
-    li = _intention(evidence_id=leid, due_at=EVALUATED_AT)
+    li = _intention(leid, EVALUATED_AT)
     local.schedule_intention(li)
     _evaluate(local, TENANT_ID, evaluated_at=EVALUATED_AT)
     laudit = next(r for r in local.audit_log if r["op"] == "fire_intention")
 
     engine = SqliteEngine(tmp_path / "root")
     seid = _originating_episode(engine)
-    si = _intention(evidence_id=seid, due_at=EVALUATED_AT)
+    si = _intention(seid, EVALUATED_AT)
     engine.schedule_intention(si)
     _evaluate(engine, TENANT_ID, evaluated_at=EVALUATED_AT)
     saudit = next(r for r in _audit_log(engine) if r["op"] == "fire_intention")
@@ -396,9 +332,7 @@ def test_fire_audit_byte_matches_local_oracle(tmp_path: Path) -> None:
 def test_future_exact_time_intention_does_not_fire(tmp_path: Path) -> None:
     engine = SqliteEngine(tmp_path / "root")
     evidence_id = _originating_episode(engine)
-    intention = _intention(
-        evidence_id=evidence_id, due_at=EVALUATED_AT + timedelta(minutes=1)
-    )
+    intention = _intention(evidence_id, EVALUATED_AT + timedelta(minutes=1))
 
     engine.schedule_intention(intention)
 
@@ -409,9 +343,7 @@ def test_future_exact_time_intention_does_not_fire(tmp_path: Path) -> None:
 def test_cancelled_intention_never_fires(tmp_path: Path) -> None:
     engine = SqliteEngine(tmp_path / "root")
     evidence_id = _originating_episode(engine)
-    intention = _intention(
-        evidence_id=evidence_id, due_at=EVALUATED_AT - timedelta(minutes=1)
-    )
+    intention = _intention(evidence_id, EVALUATED_AT - timedelta(minutes=1))
 
     engine.schedule_intention(intention)
     engine.cancel_intention(TENANT_ID, intention.intention_id, cancelled_by=USER_ID, session_id="session-a")
@@ -457,22 +389,19 @@ def test_intention_rejects_invalid_phase_one_state(
     overrides: dict[str, Any], message: str
 ) -> None:
     with pytest.raises(ValueError, match=message):
-        _intention(evidence_id="evidence", due_at=EVALUATED_AT, **overrides)
+        _intention("evidence", EVALUATED_AT, **overrides)
 
 
 def test_intention_rejects_naive_clocks_and_evaluator_accepts_equal_offset_time(
     tmp_path: Path,
 ) -> None:
     with pytest.raises(ValueError, match="due_at must be timezone-aware"):
-        _intention(
-            evidence_id="evidence",
-            due_at=EVALUATED_AT.replace(tzinfo=None),
-        )
+        _intention("evidence", EVALUATED_AT.replace(tzinfo=None))
 
     engine = SqliteEngine(tmp_path / "root")
     evidence_id = _originating_episode(engine)
     offset_due = EVALUATED_AT.astimezone(timezone(timedelta(hours=-7)))
-    intention = _intention(evidence_id=evidence_id, due_at=offset_due)
+    intention = _intention(evidence_id, offset_due)
     engine.schedule_intention(intention)
 
     fired = _evaluate(engine, TENANT_ID, evaluated_at=EVALUATED_AT)
@@ -493,7 +422,7 @@ def test_intention_rejects_naive_clocks_and_evaluator_accepts_equal_offset_time(
 ])
 def test_sqlite_rejects_malformed_persisted_intentions(tmp_path, changes, message):
     engine = SqliteEngine(tmp_path / "root")
-    item = _intention(evidence_id=_originating_episode(engine), due_at=EVALUATED_AT)
+    item = _intention(_originating_episode(engine), EVALUATED_AT)
     engine.schedule_intention(item)
     with engine._connect(TENANT_ID) as conn:
         conn.execute("UPDATE intentions SET record = ?", (json.dumps(item.to_dict() | changes),))
@@ -529,11 +458,7 @@ def test_schedule_rejects_invalid_provenance_without_mutation(
     overrides: dict[str, Any] = {}
     if case == "wrong_user":
         overrides["user_id"] = "other-user"
-    intention = _intention(
-        evidence_id=evidence_id,
-        due_at=EVALUATED_AT,
-        **overrides,
-    )
+    intention = _intention(evidence_id, EVALUATED_AT, **overrides)
     audit_count = len(_audit_log(engine))
 
     error = PermissionError if case in {"over_ceiling", "tainted"} else ValueError
@@ -547,7 +472,7 @@ def test_schedule_rejects_invalid_provenance_without_mutation(
 def test_intention_tenant_scope_and_cancellation_ownership(tmp_path: Path) -> None:
     engine = SqliteEngine(tmp_path / "root")
     evidence_id = _originating_episode(engine)
-    intention = _intention(evidence_id=evidence_id, due_at=EVALUATED_AT)
+    intention = _intention(evidence_id, EVALUATED_AT)
     engine.schedule_intention(intention)
 
     assert engine.list_intentions("other-tenant") == []
@@ -603,7 +528,7 @@ def test_forget_removes_intentions_derived_from_erased_evidence(
 ) -> None:
     engine = SqliteEngine(tmp_path / "root")
     evidence_id = _originating_episode(engine)
-    intention = _intention(evidence_id=evidence_id, due_at=EVALUATED_AT)
+    intention = _intention(evidence_id, EVALUATED_AT)
     engine.schedule_intention(intention)
 
     report = engine.forget(
@@ -622,7 +547,7 @@ def test_forget_removes_intentions_derived_from_erased_evidence(
 def test_evaluation_fails_closed_if_provenance_becomes_invalid(tmp_path: Path) -> None:
     engine = SqliteEngine(tmp_path / "root")
     evidence_id = _originating_episode(engine)
-    intention = _intention(evidence_id=evidence_id, due_at=EVALUATED_AT)
+    intention = _intention(evidence_id, EVALUATED_AT)
     engine.schedule_intention(intention)
     # Mark the evidence erased via SQL WITHOUT going through forget (which would
     # cascade-remove the intention). This leaves the intention row in place but
@@ -666,16 +591,10 @@ def test_evaluation_prevalidates_all_due_provenance_before_firing(
         agent_id="agent-invalid",
     )
     valid = _intention(
-        evidence_id=valid_evidence_id,
-        due_at=EVALUATED_AT,
-        intention_id="intention-a-valid",
-        agent_id="agent-valid",
+        valid_evidence_id, EVALUATED_AT, intention_id="intention-a-valid", agent_id="agent-valid",
     )
     invalid = _intention(
-        evidence_id=invalid_evidence_id,
-        due_at=EVALUATED_AT,
-        intention_id="intention-b-invalid",
-        agent_id="agent-invalid",
+        invalid_evidence_id, EVALUATED_AT, intention_id="intention-b-invalid", agent_id="agent-invalid",
     )
     engine.schedule_intention(valid)
     engine.schedule_intention(invalid)
@@ -707,7 +626,7 @@ def test_audit_custody_is_complete_deterministic_and_hash_chain_compatible(
     def _fire_audit_from_fresh_engine(root: Path) -> dict[str, Any]:
         engine = SqliteEngine(root)
         evidence_id = _originating_episode(engine)
-        intention = _intention(evidence_id=evidence_id, due_at=EVALUATED_AT)
+        intention = _intention(evidence_id, EVALUATED_AT)
         engine.schedule_intention(intention)
         _evaluate(engine, TENANT_ID, evaluated_at=EVALUATED_AT)
         return next(row for row in _audit_log(engine) if row["op"] == "fire_intention")
@@ -730,7 +649,7 @@ def test_audit_custody_is_complete_deterministic_and_hash_chain_compatible(
     # shared chain builder/verifier exactly like Local's do.
     engine = SqliteEngine(tmp_path / "root-chain")
     evidence_id = _originating_episode(engine)
-    intention = _intention(evidence_id=evidence_id, due_at=EVALUATED_AT)
+    intention = _intention(evidence_id, EVALUATED_AT)
     engine.schedule_intention(intention)
     _evaluate(engine, TENANT_ID, evaluated_at=EVALUATED_AT)
     entries = _audit_log(engine)
@@ -756,21 +675,9 @@ def test_concurrent_evaluation_fires_each_intention_once_in_stable_order(
     engine = SqliteEngine(tmp_path / "root")
     evidence_id = _originating_episode(engine)
     intentions = [
-        _intention(
-            evidence_id=evidence_id,
-            due_at=EVALUATED_AT - timedelta(minutes=2),
-            intention_id="intention-b",
-        ),
-        _intention(
-            evidence_id=evidence_id,
-            due_at=EVALUATED_AT - timedelta(minutes=2),
-            intention_id="intention-a",
-        ),
-        _intention(
-            evidence_id=evidence_id,
-            due_at=EVALUATED_AT - timedelta(minutes=1),
-            intention_id="intention-c",
-        ),
+        _intention(evidence_id, EVALUATED_AT - timedelta(minutes=2), intention_id="intention-b"),
+        _intention(evidence_id, EVALUATED_AT - timedelta(minutes=2), intention_id="intention-a"),
+        _intention(evidence_id, EVALUATED_AT - timedelta(minutes=1), intention_id="intention-c"),
     ]
     for intention in intentions:
         engine.schedule_intention(intention)
@@ -798,7 +705,7 @@ def test_concurrent_evaluation_fires_each_intention_once_in_stable_order(
 def test_intention_values_are_isolated_from_caller_mutation(tmp_path: Path) -> None:
     engine = SqliteEngine(tmp_path / "root")
     evidence_id = _originating_episode(engine)
-    intention = _intention(evidence_id=evidence_id, due_at=EVALUATED_AT)
+    intention = _intention(evidence_id, EVALUATED_AT)
     engine.schedule_intention(intention)
 
     intention.action["message"] = "changed by caller"
@@ -821,7 +728,7 @@ def test_intention_values_are_isolated_from_caller_mutation(tmp_path: Path) -> N
 def test_duplicate_schedule_raises_without_mutation_or_audit(tmp_path: Path) -> None:
     engine = SqliteEngine(tmp_path / "root")
     evidence_id = _originating_episode(engine)
-    intention = _intention(evidence_id=evidence_id, due_at=EVALUATED_AT)
+    intention = _intention(evidence_id, EVALUATED_AT)
     engine.schedule_intention(intention)
     audit_count = len(_audit_log(engine))
 
@@ -835,7 +742,7 @@ def test_duplicate_schedule_raises_without_mutation_or_audit(tmp_path: Path) -> 
 def test_cancel_fired_intention_raises(tmp_path: Path) -> None:
     engine = SqliteEngine(tmp_path / "root")
     evidence_id = _originating_episode(engine)
-    intention = _intention(evidence_id=evidence_id, due_at=EVALUATED_AT)
+    intention = _intention(evidence_id, EVALUATED_AT)
     engine.schedule_intention(intention)
     _evaluate(engine, TENANT_ID, evaluated_at=EVALUATED_AT)
 
@@ -849,7 +756,7 @@ def test_persistence_survives_reopen(tmp_path: Path) -> None:
     root = tmp_path / "root"
     engine = SqliteEngine(root)
     evidence_id = _originating_episode(engine)
-    intention = _intention(evidence_id=evidence_id, due_at=EVALUATED_AT)
+    intention = _intention(evidence_id, EVALUATED_AT)
     engine.schedule_intention(intention)
     _evaluate(engine, TENANT_ID, evaluated_at=EVALUATED_AT)
     engine.close()
@@ -871,38 +778,25 @@ def test_all_five_canonical_trigger_types_fire_with_sqlite_parity(tmp_path: Path
     engine = SqliteEngine(tmp_path / "root")
     evidence_id = _originating_episode(engine)
     due_at = EVALUATED_AT - timedelta(minutes=5)
-    prerequisite = _intention(
-        evidence_id=evidence_id,
-        due_at=due_at,
-        intention_id="intention-prerequisite",
-    )
+    prerequisite = _intention(evidence_id, due_at, intention_id="intention-prerequisite")
     intentions = [
         prerequisite,
         _intention(
-            evidence_id=evidence_id,
-            due_at=due_at,
-            intention_id="intention-window",
-            trigger_type="time_window",
+            evidence_id, due_at, intention_id="intention-window", trigger_type="time_window",
             trigger_expression={
                 "start": due_at.isoformat(),
                 "end": (EVALUATED_AT + timedelta(minutes=1)).isoformat(),
             },
         ),
         _intention(
-            evidence_id=evidence_id,
-            due_at=due_at,
-            intention_id="intention-event",
-            trigger_type="event",
+            evidence_id, due_at, intention_id="intention-event", trigger_type="event",
             trigger_expression={
                 "event_type": "report.submitted",
                 "match": {"report_id": "r-1"},
             },
         ),
         _intention(
-            evidence_id=evidence_id,
-            due_at=due_at,
-            intention_id="intention-condition",
-            trigger_type="condition",
+            evidence_id, due_at, intention_id="intention-condition", trigger_type="condition",
             trigger_expression={
                 "condition_id": "report-ready",
                 "operator": "eq",
@@ -910,11 +804,8 @@ def test_all_five_canonical_trigger_types_fire_with_sqlite_parity(tmp_path: Path
             },
         ),
         _intention(
-            evidence_id=evidence_id,
-            due_at=EVALUATED_AT,
-            intention_id="intention-dependent",
-            trigger_type="dependency_completion",
-            trigger_expression={"require": "all"},
+            evidence_id, EVALUATED_AT, intention_id="intention-dependent",
+            trigger_type="dependency_completion", trigger_expression={"require": "all"},
             dependencies=["intention-prerequisite"],
         ),
     ]
@@ -970,7 +861,7 @@ def test_separate_sqlite_connections_create_one_fire_receipt(tmp_path: Path) -> 
     engine_a = SqliteEngine(root)
     engine_b = SqliteEngine(root)
     evidence_id = _originating_episode(engine_a)
-    intention = _intention(evidence_id=evidence_id, due_at=EVALUATED_AT)
+    intention = _intention(evidence_id, EVALUATED_AT)
     engine_a.schedule_intention(intention)
     barrier = Barrier(2)
 
@@ -1001,7 +892,7 @@ def test_separate_connection_cancel_and_fire_have_one_winner(tmp_path: Path) -> 
     engine_a = SqliteEngine(root)
     engine_b = SqliteEngine(root)
     evidence_id = _originating_episode(engine_a)
-    intention = _intention(evidence_id=evidence_id, due_at=EVALUATED_AT)
+    intention = _intention(evidence_id, EVALUATED_AT)
     engine_a.schedule_intention(intention)
     barrier = Barrier(2)
 
@@ -1047,7 +938,7 @@ def test_separate_connection_update_and_terminal_transition_have_one_winner(
     engine_a = SqliteEngine(root)
     engine_b = SqliteEngine(root)
     evidence_id = _originating_episode(engine_a)
-    intention = _intention(evidence_id=evidence_id, due_at=EVALUATED_AT)
+    intention = _intention(evidence_id, EVALUATED_AT)
     engine_a.schedule_intention(intention)
     barrier = Barrier(2)
 
@@ -1112,7 +1003,7 @@ def test_separate_connection_update_and_terminal_transition_have_one_winner(
 def test_fire_transaction_rolls_back_status_audit_and_receipt(tmp_path: Path, monkeypatch):
     engine = SqliteEngine(tmp_path / "root")
     evidence_id = _originating_episode(engine)
-    intention = _intention(evidence_id=evidence_id, due_at=EVALUATED_AT)
+    intention = _intention(evidence_id, EVALUATED_AT)
     engine.schedule_intention(intention)
     audit_count = len(_audit_log(engine))
 
@@ -1136,9 +1027,7 @@ def test_update_transaction_rolls_back_state_history_audit_and_retries(
     engine = SqliteEngine(tmp_path / "update-rollback")
     evidence_id = _originating_episode(engine)
     due = EVALUATED_AT + timedelta(hours=1)
-    intention = _intention(
-        evidence_id=evidence_id, due_at=due, session_id="session-a"
-    )
+    intention = _intention(evidence_id, due, session_id="session-a")
     engine.schedule_intention(intention)
     before = engine.list_intentions(TENANT_ID)[0]
     audit_before = list(_audit_log(engine))

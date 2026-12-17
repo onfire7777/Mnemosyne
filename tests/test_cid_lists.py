@@ -53,6 +53,26 @@ def test_shared_maps_are_read_only_copy_free_and_serialise_plain() -> None:
     assert type(pickle.loads(pickle.dumps(shared))) is dict
 
 
+def test_export_detaches_nested_shared_values_without_mutating_sibling_records():
+    from mnemosyne.cid_lists import shared_map
+    from mnemosyne.models import snapshot_value
+    from mnemosyne.semantic_memory import SourceSpan
+
+    sources = intern_cids(["first", "second"])
+    span = SourceSpan("first", 0, 3, "Ada")
+    shared = shared_map({"proof": [span], "references": sources})
+    row = Assertion("t", "user", "knows", "Ada", calibration={"sources": shared}, source_evidence_cids=sources)
+    exported = row.to_dict()
+    proof = exported["calibration"]["sources"]
+    assert type(proof) is dict and proof == {"proof": [asdict(span)], "references": list(sources)}
+    proof["proof"][0]["quote"] = "Eve"
+    proof["references"].reverse()
+    exported["source_evidence_cids"].clear()
+    assert row.to_dict()["calibration"]["sources"] == {"proof": [asdict(span)], "references": ["first", "second"]}
+    assert snapshot_value(shared, export=False) is shared
+    assert snapshot_value(sources, export=False) is sources
+
+
 def test_rows_store_shared_lists_and_serialise_plain_lists() -> None:
     engine = LocalMemoryEngine()
     sources = ["c2", "c1"]
@@ -126,6 +146,121 @@ def test_relation_security_memo_equals_the_computation_and_sees_evidence_changes
     one = engine._relation_hit_security(relation, **inputs)
     assert one == reference_relation_security(engine, relation, **inputs)
     assert engine._relation_hit_security(relation, **inputs) is not one
+
+
+@pytest.mark.parametrize("edit", [
+    "policy", "drop", "replace", "reattach", "detached_child", "swap_store", "clear", "popitem",
+])
+def test_in_place_policy_edits_apply_to_already_warmed_results(monkeypatch, edit):
+    from tests.records import seed_assertion, seed_evidence, seed_relation
+
+    monkeypatch.setenv("MNEMOSYNE_RETRIEVAL_RESULT_CACHE_SIZE", "32")
+    engine = LocalMemoryEngine()
+    text = "Denise remembers yellow daisies."
+    cid = seed_evidence(engine, "t", "alice", text, access_policy={"allow_principals": ["alice", "bob"]})
+    fact = "t", "Denise", "remembers", "yellow daisies"
+    seed_assertion(engine, *fact, status="active", source_evidence_cids=[cid])
+    seed_relation(engine, *fact, source_evidence_cids=[cid])
+    row = engine.evidence[engine._evidence_key("t", "main", cid)]
+    filt = {"tenant_id": "t", "user_id": "bob", "principal": "bob", "role": "reader"}
+
+    def visible(expected):
+        assert bool(engine.get_evidence_for_read("t", cid, access_context=filt)) is expected
+        for hits in (engine.graph_ppr(["Denise"], 5, tenant_id="t", use_cache=True, filt=filt),
+                     engine.lexical_search(text, 5, filt), engine.vector_search(text, 5, filt),
+                     engine.retrieve(text, tenant_id="t", filt=filt, record_access=False).hits):
+            assert bool(hits) is expected
+            if expected:
+                assert {h.kind for h in hits} in ({"evidence", "relation"}, {"evidence", "assertion"})
+
+    visible(True)
+    key = engine._evidence_key("t", "main", cid)
+    if edit == "drop":
+        engine.evidence.pop(key)
+    elif edit == "clear":
+        engine.evidence.clear()
+    elif edit == "popitem":
+        engine.evidence.popitem()
+    elif edit in {"replace", "swap_store"}:
+        private = copy.deepcopy(row)
+        private.access_policy["allow_principals"].remove("bob")
+        if edit == "replace":
+            engine.evidence[key] = private
+        else:
+            engine.evidence = {key: private}
+    elif edit in {"reattach", "detached_child"}:
+        engine.evidence.pop(key)
+        row.access_policy["allow_principals"] = ["alice"] if edit == "reattach" else ["alice", "bob"]
+        engine.evidence[key] = row
+        if edit == "detached_child":
+            row.metadata.update(invalidate_before_warming_again=True)
+            visible(True)
+            row.access_policy["allow_principals"].remove("bob")
+    if edit != "policy":
+        visible(False)
+        return
+    readers = row.access_policy["allow_principals"]
+    readers.remove("bob")
+    visible(False)
+    readers.append("bob")
+    visible(True)
+    row.metadata.update(quarantine_reason="hold")
+    visible(False)
+    row.metadata.pop("quarantine_reason")
+    visible(True)
+    # A failed bulk edit may already have restricted the first entry.
+    with pytest.raises(ValueError):
+        row.access_policy.update([("restricted", True), ("incomplete",)])
+    visible(False)
+
+
+def test_editing_a_returned_vote_cannot_rewrite_the_next_source_report():
+    from tests.records import seed_evidence
+
+    engine = LocalMemoryEngine()
+    cid = seed_evidence(engine, "t", "alice", "Daisies are yellow.")
+
+    def read():
+        return engine._independent_corroboration_report(
+            tenant_id="t", branch="main", source_evidence_cids=[cid, "missing"],
+        )
+
+    first = read()
+    first["accepted_corroborators"][0]["weight"] = -1
+    first["rejected_corroborators"][0]["reason"] = "altered"
+    actual = read()
+    assert actual["accepted_corroborators"][0]["weight"] > 0
+    assert actual["rejected_corroborators"] == [{"cid": "missing", "reason": "missing", "reality_class": "unknown"}]
+
+
+def test_in_place_source_edits_recheck_votes_without_changing_export_types():
+    from tests.records import sample_hit, seed_evidence
+
+    engine = LocalMemoryEngine()
+    cid = seed_evidence(engine, "t", "alice", "Daisies are yellow.")
+    row = engine.evidence[engine._evidence_key("t", "main", cid)]
+    hit = sample_hit(cid, row.content, 1.0, tenant_id="t")
+
+    def reason():
+        report = next(engine._standing_sources([hit]))[1]
+        return [item["reason"] for item in report["rejected_corroborators"]]
+
+    assert not reason()
+    row.metadata["valid_until"] = "2000-01-01"
+    assert reason() == ["expired"]
+    del row.metadata["valid_until"]
+    assert not reason()
+    row.capability_tags.append("data-only")
+    assert reason() == ["sanitized_data_only"]
+    row.capability_tags.clear()
+    assert not reason()
+    row.metadata.setdefault("details", {})["nested"] = [1]
+    before = evidence_epoch()
+    for data in (asdict(row), row.to_dict(), copy.deepcopy(row).to_dict(), pickle.loads(pickle.dumps(row)).to_dict()):
+        more = data["metadata"]["details"]["nested"]
+        assert type(data["metadata"]) is dict and type(more) is list
+        more.append(2)
+    assert row.metadata["details"]["nested"] == [1] and evidence_epoch() == before
 
 
 def test_derived_citation_views_do_not_pin_an_abandoned_batch():

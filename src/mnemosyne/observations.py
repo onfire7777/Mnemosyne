@@ -9,9 +9,10 @@ custody invalidation.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 import hashlib
+from itertools import chain
 import math
 from typing import Any, Iterable, Literal
 
@@ -57,31 +58,30 @@ class ProofQuote:
     attachment_cid: str | None = None
 
     def __post_init__(self) -> None:
-        if not self.cid and (self.source_evidence_cid or self.source_cid):
-            self.cid = str(self.source_evidence_cid or self.source_cid)
-        if self.cid and not self.source_evidence_cid:
-            self.source_evidence_cid = self.cid
-        if self.cid and not self.source_cid:
-            self.source_cid = self.cid
-
-        if not self.sha256 and self.slice_sha256:
+        if not self.cid:
+            self.cid = str(self.source_evidence_cid or self.source_cid or "")
+        if self.cid:
+            self.source_evidence_cid = self.source_evidence_cid or self.cid
+            self.source_cid = self.source_cid or self.cid
+        if self.sha256 is None:
             self.sha256 = self.slice_sha256
-        elif self.sha256 and not self.slice_sha256:
+        if self.slice_sha256 is None:
             self.slice_sha256 = self.sha256
-
         if not self.quote and self.exact_quote:
             self.quote = self.exact_quote
-        elif self.quote and not self.exact_quote:
+        if self.quote and not self.exact_quote:
             self.exact_quote = self.quote
 
-        if self.start is None and self.byte_start is not None:
+        # Historical records repeat character offsets in both fields. Only a
+        # byte-only input explicitly selects UTF-8 offsets.
+        self._utf8 = self.start is None and self.end is None and (self.byte_start is not None or self.byte_end is not None)
+        if self.start is None:
             self.start = self.byte_start
-        elif self.start is not None and self.byte_start is None:
-            self.byte_start = self.start
-
-        if self.end is None and self.byte_end is not None:
+        if self.end is None:
             self.end = self.byte_end
-        elif self.end is not None and self.byte_end is None:
+        if self.byte_start is None:
+            self.byte_start = self.start
+        if self.byte_end is None:
             self.byte_end = self.end
 
         if not self.modality or not isinstance(self.modality, str):
@@ -98,11 +98,12 @@ class ProofQuote:
             "modality": self.modality or "text",
         }
         if self.start is not None:
-            res["start"] = self.start
-            res["byte_start"] = self.start
+            res["start"] = res["byte_start"] = self.start
         if self.end is not None:
-            res["end"] = self.end
-            res["byte_end"] = self.end
+            res["end"] = res["byte_end"] = self.end
+        if self._utf8:
+            res.pop("start", None)
+            res.pop("end", None)
         if self.sha256 is not None:
             res["sha256"] = self.sha256
         if self.block_index is not None:
@@ -115,32 +116,15 @@ class ProofQuote:
     def from_dict(cls, data: dict[str, Any] | ProofQuote) -> ProofQuote:
         if isinstance(data, ProofQuote):
             return data
-        cid = str(data.get("cid") or data.get("source_evidence_cid") or "")
-        quote = str(data.get("quote") or data.get("exact_quote") or "")
-        start = data.get("start") if data.get("start") is not None else data.get("byte_start")
-        end = data.get("end") if data.get("end") is not None else data.get("byte_end")
-        raw_block_idx = data.get("block_index")
-        block_index = (
-            int(raw_block_idx)
-            if raw_block_idx is not None and not isinstance(raw_block_idx, bool)
-            else None
-        )
-        modality = str(data.get("modality") or "text")
-        raw_attachment = data.get("attachment_cid")
-        attachment_cid = str(raw_attachment) if raw_attachment else None
+        block = data.get("block_index")
         return cls(
-            cid=cid,
-            quote=quote,
-            start=start,
-            end=end,
-            sha256=data.get("sha256"),
-            source_evidence_cid=cid,
-            exact_quote=quote,
-            byte_start=start,
-            byte_end=end,
-            block_index=block_index,
-            modality=modality,
-            attachment_cid=attachment_cid,
+            str(data.get("cid") or data.get("source_evidence_cid") or data.get("source_cid") or ""),
+            str(data.get("quote") or data.get("exact_quote") or ""),
+            data.get("start"), data.get("end"), data.get("sha256"),
+            byte_start=data.get("byte_start"), byte_end=data.get("byte_end"), slice_sha256=data.get("slice_sha256"),
+            block_index=None if isinstance(block, bool) else block,
+            modality=str(data.get("modality") or "text"),
+            attachment_cid=str(data["attachment_cid"]) if data.get("attachment_cid") else None,
         )
 
 
@@ -294,31 +278,46 @@ def verify_proof_quote(
         raise ProofQuoteValidationError(f"Evidence {quote.cid} has been erased")
     if is_retired:
         raise ProofQuoteValidationError(f"Evidence {quote.cid} is retired")
-    if not quote.quote or not isinstance(quote.quote, str):
+    proof_quote_span(quote, evidence_content)
+
+
+def proof_quote_span(quote: ProofQuote, content: str) -> tuple[int, int]:
+    """Verify the declared coordinates and return the exact character range used by the reader."""
+    text = quote.quote
+    if not text or not isinstance(text, str):
         raise ProofQuoteValidationError("Proof quote cannot be empty")
-
-    if quote.start is not None and quote.end is not None:
-        if not (0 <= quote.start < quote.end <= len(evidence_content)):
-            raise ProofQuoteValidationError(
-                f"Proof quote slice [{quote.start}:{quote.end}] out of bounds for content length {len(evidence_content)}"
-            )
-        actual = evidence_content[quote.start:quote.end]
-        if actual != quote.quote:
-            raise ProofQuoteValidationError(
-                f"Proof quote text mismatch at [{quote.start}:{quote.end}]: expected {quote.quote!r}, found {actual!r}"
-            )
+    start, end = quote.start, quote.end
+    if start is None and end is None:
+        start = content.find(text)
+        if start < 0:
+            raise ProofQuoteValidationError(f"Proof quote is not a substring of evidence {quote.cid}")
+        end = start + len(text)
     else:
-        if quote.quote not in evidence_content:
-            raise ProofQuoteValidationError(
-                f"Proof quote {quote.quote!r} is not a substring of evidence {quote.cid}"
-            )
+        if (type(start) is not int and start is not None) or (type(end) is not int and end is not None):
+            raise ProofQuoteValidationError("Proof quote offsets must be integers")
+        source, needle = content, text
+        if quote._utf8 and not content.isascii():
+            needle = text.encode()
+            # Even a multibyte prefix contains at most one character per byte.
+            source = content[:end if end is not None else start + len(needle)].encode()
+        if start is None:
+            start = end - len(needle)
+        elif end is None:
+            end = start + len(needle)
+        if not 0 <= start < end <= len(source):
+            raise ProofQuoteValidationError(f"Proof quote slice [{start}:{end}] out of bounds for content length {len(source)}")
+        if end - start != len(needle) or not source.startswith(needle, start):
+            raise ProofQuoteValidationError(f"Proof quote text mismatch at [{start}:{end}]")
+        if source is not content:
+            start = len(source[:start].decode())
+            end = start + len(text)
 
-    if quote.sha256 is not None:
-        computed_sha256 = hashlib.sha256(quote.quote.encode("utf-8")).hexdigest()
-        if computed_sha256.lower() != quote.sha256.lower():
-            raise ProofQuoteValidationError(
-                f"Proof quote sha256 mismatch: expected {quote.sha256}, computed {computed_sha256}"
-            )
+    if quote.sha256 is not None or quote.slice_sha256 is not None:
+        digest = hashlib.sha256(text.encode()).hexdigest()
+        if quote.sha256 != digest or quote.slice_sha256 != digest:
+            if any(str(value).lower() != digest for value in (quote.sha256, quote.slice_sha256) if value is not None):
+                raise ProofQuoteValidationError("Proof quote sha256 mismatch")
+    return start, end
 
 
 def verify_observation_proof_quotes(
@@ -347,34 +346,57 @@ def verify_observation_proof_quotes(
 
 
 def compute_independent_source_count(evidence_rows: Iterable[Any]) -> int:
-    """Algorithmic independent source accounting.
+    """Count independent, grounded user reports. Replayed text adds no support."""
+    from mnemosyne._engine_common import classify_source, corroboration_rejection
 
-    Origins set is collected from user actors across distinct sessions,
-    source identities, or CIDs.
-    """
-    origins: set[str] = set()
-    seen_content: set[str] = set()
+    first = {}
+    alternatives = {}
     for row in evidence_rows:
-        if getattr(row, "actor", None) == "user":
-            metadata = getattr(row, "metadata", None) or {}
-            if (
-                metadata.get("memory_role") in {"operational", "conversational_request", "host_generated"}
-                or metadata.get("reality_class") == "externally_suggested"
-            ):
-                continue
-            # The same text repeated across sessions (a template) is one origin, not corroboration.
-            content = " ".join(str(getattr(row, "content", "") or "").split())
-            if content and content in seen_content:
-                continue
-            seen_content.add(content)
-            origin = (
-                getattr(row, "source_identity", None)
-                or getattr(row, "session_id", None)
-                or getattr(row, "cid", None)
-            )
-            if origin:
-                origins.add(str(origin))
-    return max(1, len(origins)) if origins else 0
+        if getattr(row, "actor", None) != "user":
+            continue
+        reality = classify_source("user", getattr(row, "source_type", ""), getattr(row, "trust_tier", 0),
+                                  getattr(row, "metadata", {}))
+        if corroboration_rejection(row, reality):
+            continue
+        origin = getattr(row, "source_identity", None) or getattr(row, "session_id", None) or getattr(row, "cid", None)
+        if not origin:
+            continue
+        origin = str(origin)
+        content = str(getattr(row, "content", None) or "")
+        clean = " ".join(content.split())
+        # Reuse already normalized text. Distinguish textless sources by origin.
+        key = (content if content == clean else clean) or (origin,)
+        if (prior := first.setdefault(key, origin)) != origin:
+            alternatives.setdefault(key, [prior]).append(origin)
+    distinct = len(set(first.values()))
+    if not alternatives or distinct == len(first):
+        return distinct
+
+    # A source with its own unique text needs no template. Assign repeated
+    # texts to the remaining origins, at most once on each side.
+    fixed = {origin for key, origin in first.items() if key not in alternatives}
+    assigned = {}
+    for key in alternatives:
+        pending = [key]
+        via = {key: (None, None)}
+        while pending:
+            text = pending.pop()
+            for source in alternatives[text]:
+                if source in fixed:
+                    continue
+                previous = assigned.get(source)
+                if previous is None:
+                    # Follow the augmenting path back, moving earlier assignments
+                    # to free one place for the new report. No recursive depth limit.
+                    while text is not None:
+                        assigned[source] = text
+                        text, source = via[text]
+                    pending.clear()
+                    break
+                if previous not in via:
+                    via[previous] = text, source
+                    pending.append(previous)
+    return len(fixed) + len(assigned)
 
 
 def compute_dynamic_standing(
@@ -464,120 +486,59 @@ def reconcile_observation(
     if evidence_getter is not None:
         verify_observation_proof_quotes(incoming, evidence_getter)
 
-    existing_norm = " ".join(existing.content.split()).casefold()
-    incoming_norm = " ".join(incoming.content.split()).casefold()
-    is_reinforcement = reconciliation_mode in {"corroborate", "refine"} or (
-        reconciliation_mode == "auto" and existing_norm == incoming_norm
+    same = existing.content == incoming.content or (
+        " ".join(existing.content.split()).casefold() == " ".join(incoming.content.split()).casefold()
     )
-
-    # Check if contents are identical or explicitly marked as corroboration/refinement
-    if is_reinforcement:
-        all_cids = list(dict.fromkeys(list(existing.source_evidence_cids) + list(incoming.source_evidence_cids)))
-        existing_quotes: dict[tuple[str, int | None, str], ProofQuote] = {
-            (q.cid, q.block_index, q.quote): q for q in existing.proof_quotes
-        }
-        for q in incoming.proof_quotes:
-            # Replace if same cid and block_index (or both None), else preserve ordered multimodal blocks
-            if q.block_index is None:
-                existing_quotes = {
-                    k: v for k, v in existing_quotes.items() if not (k[0] == q.cid and k[1] is None)
-                }
-            existing_quotes[(q.cid, q.block_index, q.quote)] = q
-        merged_quotes = sorted(
-            existing_quotes.values(),
-            key=lambda q: (0, q.block_index) if q.block_index is not None else (1, 0),
-        )
-
-        old_sources = existing.independent_source_count
-        if evidence_getter is None:
-            new_sources = old_sources
-        else:
+    if reconciliation_mode in {"corroborate", "refine"} or (reconciliation_mode == "auto" and same):
+        all_cids = list(dict.fromkeys([*existing.source_evidence_cids, *incoming.source_evidence_cids]))
+        new_sources = existing.independent_source_count
+        if evidence_getter is not None:
             new_sources = compute_independent_source_count(
                 row for cid in all_cids if (row := evidence_getter(cid)) is not None
             )
+        delta = new_sources - existing.independent_source_count
+        refine = reconciliation_mode == "refine"
+        if delta <= 0 and (not refine or same):
+            return existing, False
 
-        delta_sources = max(0, new_sources - old_sources)
-        updated_content = incoming.content if reconciliation_mode == "refine" else existing.content
-        if delta_sources == 0:
-            if reconciliation_mode != "refine" or existing_norm == incoming_norm:
-                # Repeated evidence does not earn standing or refresh salience.
-                return existing, False
-            # Refinement with no new independent source preserves standing/salience
-            # without read/self-amplification while updating the refined wording.
-            refined = Observation(
-                tenant_id=existing.tenant_id,
-                user_id=existing.user_id,
-                subject=existing.subject,
-                topic=existing.topic,
-                content=updated_content,
-                branch=existing.branch,
-                observation_id=existing.observation_id,
-                proof_quotes=merged_quotes,
-                source_evidence_cids=all_cids,
-                independent_source_count=existing.independent_source_count,
-                corroboration_velocity=existing.corroboration_velocity,
-                contradiction_history=list(existing.contradiction_history),
-                standing=existing.standing,
-                salience=existing.salience,
-                access_velocity=existing.access_velocity,
-                access_count=existing.access_count,
-                last_accessed_at=existing.last_accessed_at,
-                status="active",
-                version=existing.version + 1,
-                freshness_watermark=dt_to_json(now),
-                trust_tier=max(existing.trust_tier, incoming.trust_tier),
-                sensitivity=max(existing.sensitivity, incoming.sensitivity),
-                access_policy=dict(existing.access_policy),
-                created_at=existing.created_at,
-                updated_at=now,
+        # Ordinary quotes replace the prior quote for that source, in last-write order.
+        # Numbered blocks keep all distinct excerpts, stably ordered by block.
+        latest = {}
+        for quote in incoming.proof_quotes:
+            if quote.block_index is None:
+                latest.pop(quote.cid, None)
+                latest[quote.cid] = quote
+        kept = {
+            (q.cid, q.block_index, q.quote): q for q in chain(existing.proof_quotes, incoming.proof_quotes)
+            if q.block_index is not None or q.cid not in latest
+        }
+        merged = list(kept.values())
+        if len(merged) > 1:
+            merged.sort(key=lambda q: q.block_index if q.block_index is not None else math.inf)
+        merged.extend(latest.values())
+        result = Observation(
+            existing.tenant_id, existing.user_id, existing.subject, existing.topic, incoming.content if refine else existing.content,
+            branch=existing.branch, observation_id=existing.observation_id, proof_quotes=merged,
+            independent_source_count=existing.independent_source_count, corroboration_velocity=existing.corroboration_velocity,
+            contradiction_history=existing.contradiction_history, standing=existing.standing,
+            salience=existing.salience, access_velocity=existing.access_velocity, access_count=existing.access_count,
+            last_accessed_at=existing.last_accessed_at, created_at=existing.created_at,
+            source_evidence_cids=all_cids, version=existing.version + 1,
+            freshness_watermark=dt_to_json(now), updated_at=now, access_policy=dict(existing.access_policy),
+            trust_tier=max(existing.trust_tier, incoming.trust_tier), sensitivity=max(existing.sensitivity, incoming.sensitivity),
+        )
+        if delta > 0:
+            velocity = delta / max(0.01, (now - existing.updated_at).total_seconds() / 3600.0)
+            result.independent_source_count = new_sources
+            result.corroboration_velocity = round(velocity, 4)
+            result.standing = compute_dynamic_standing(
+                new_sources, velocity, len(existing.contradiction_history), existing.access_velocity,
             )
-            return refined, False
-
-        hours_elapsed = max(0.01, (now - existing.updated_at).total_seconds() / 3600.0)
-        v_c = delta_sources / hours_elapsed
-
-        standing = compute_dynamic_standing(
-            independent_source_count=new_sources,
-            corroboration_velocity=v_c,
-            contradiction_count=len(existing.contradiction_history),
-            access_velocity=existing.access_velocity,
-        )
-        salience, v_acc = compute_dynamic_salience(
-            base_salience=existing.salience,
-            access_count=existing.access_count,
-            created_at=existing.created_at,
-            last_accessed_at=now,
-            now=now,
-        )
-
-        reconciled = Observation(
-            tenant_id=existing.tenant_id,
-            user_id=existing.user_id,
-            subject=existing.subject,
-            topic=existing.topic,
-            content=updated_content,
-            branch=existing.branch,
-            observation_id=existing.observation_id,
-            proof_quotes=merged_quotes,
-            source_evidence_cids=all_cids,
-            independent_source_count=new_sources,
-            corroboration_velocity=round(v_c, 4),
-            contradiction_history=list(existing.contradiction_history),
-            standing=standing,
-            salience=salience,
-            access_velocity=v_acc,
-            access_count=existing.access_count,
-            last_accessed_at=now,
-            status="active",
-            version=existing.version + 1,
-            freshness_watermark=dt_to_json(now),
-            trust_tier=max(existing.trust_tier, incoming.trust_tier),
-            sensitivity=max(existing.sensitivity, incoming.sensitivity),
-            access_policy=dict(existing.access_policy),
-            created_at=existing.created_at,
-            updated_at=now,
-        )
-        return reconciled, False
+            result.salience, result.access_velocity = compute_dynamic_salience(
+                existing.salience, existing.access_count, existing.created_at, last_accessed_at=now, now=now,
+            )
+            result.last_accessed_at = now
+        return result, False
 
     # Contradiction or temporal evolution: incoming supersedes existing while
     # preserving the full prior contradiction history chain.
@@ -615,31 +576,27 @@ def reconcile_observation(
         last_accessed_at=now,
         now=now,
     )
-    superseding = Observation(
-        tenant_id=incoming.tenant_id,
-        user_id=incoming.user_id,
-        subject=incoming.subject,
-        topic=incoming.topic,
-        content=incoming.content,
-        branch=incoming.branch,
-        observation_id=incoming.observation_id or new_id(),
-        proof_quotes=incoming.proof_quotes,
-        source_evidence_cids=incoming.source_evidence_cids,
-        independent_source_count=incoming.independent_source_count,
-        corroboration_velocity=incoming.corroboration_velocity,
-        contradiction_history=new_history,
-        standing=standing,
-        salience=salience,
-        access_velocity=v_acc,
-        access_count=incoming.access_count,
-        last_accessed_at=now,
-        status="active",
-        version=1,
-        freshness_watermark=dt_to_json(now),
-        trust_tier=incoming.trust_tier,
-        sensitivity=incoming.sensitivity,
-        access_policy=dict(incoming.access_policy),
-        created_at=now,
-        updated_at=now,
+    superseding = replace(
+        incoming, observation_id=incoming.observation_id or new_id(), contradiction_history=new_history,
+        standing=standing, salience=salience, access_velocity=v_acc, last_accessed_at=now,
+        status="active", superseded_by=None, version=1, freshness_watermark=dt_to_json(now),
+        access_policy=dict(incoming.access_policy), created_at=now, updated_at=now,
     )
     return superseding, True
+
+
+def apply_synthesis_standing(previous: Observation, current: Observation, mode: str) -> None:
+    """Apply the worker's classification after verifying the sources, before publishing either row."""
+    refine = (mode == "refine" and previous.independent_source_count == current.independent_source_count
+              and previous.corroboration_velocity == current.corroboration_velocity)
+    # A genuine change of circumstances starts a new run of contradiction penalties.
+    for count, snapshot in enumerate(reversed(current.contradiction_history)):
+        if str(snapshot.rationale).startswith("Belief evolved from "):
+            current.standing = compute_dynamic_standing(
+                current.independent_source_count, current.corroboration_velocity, count, current.access_velocity,
+            )
+            if refine:
+                current.standing = max(previous.standing, current.standing)
+            return
+    if refine:
+        current.standing = previous.standing

@@ -78,7 +78,7 @@ def changed_records(before: dict, after: dict) -> dict[str, set]:
     Copy-on-write rows that were never written are skipped by identity, so the
     cost follows what a mutation touched rather than ledger size.
     """
-    from .store import _CowDict, _CowList
+    from .store import _CowDict, _CowList, _touched_keys
 
     changed = {}
     for collection, rows in after.items():
@@ -89,8 +89,10 @@ def changed_records(before: dict, after: dict) -> dict[str, set]:
         if isinstance(rows, _CowDict) and not rows._dirty and rows._origin is old_rows:
             changed[collection] = set()
             continue
-        keys = set(old_rows.keys() - rows.keys())
-        for key, new in dict.items(rows):
+        touched = _touched_keys(rows, old_rows)
+        keys = old_rows.keys() - rows.keys() if touched is None else set()
+        candidates = dict.items(rows) if touched is None else ((k, dict.__getitem__(rows, k)) for k in touched)
+        for key, new in candidates:
             old = old_rows.get(key, _MISSING)
             if old is new or (isinstance(new, (_CowDict, _CowList))
                               and not new._dirty and new._origin is old):
@@ -394,6 +396,10 @@ def _validate_episodes(before: dict, after: dict, operation: str, source_lookup=
 def _validate_credit(
     before: dict, after: dict, operation: str, keys=None
 ) -> dict[str, list[dict]]:
+    from .utility import applied_target, randomized_counts, randomized_exposures, randomized_pool
+
+    pool = randomized_pool(after)
+    previous = None
     new_credit = {}
     for credit_id, row in _rows(after["credit"], keys):
         episode = after["episodes"].get(row.get("episode_id"))
@@ -402,13 +408,17 @@ def _validate_credit(
             "X1",
             "credit needs a resolved outcome",
         )
+        if episode is not previous:
+            receipts = [after["receipts"][key] for key in episode.get("receipt_ids", [])]
+            served = {(item.get("kind"), item.get("item_id"), item.get("revision"))
+                      for receipt in receipts for item in receipt.get("items", [])}
+            opportunities = randomized_exposures(receipts)
+            previous = episode
+        target = row.get("target_kind"), row.get("target_id"), row.get("revision")
         if row.get("evidence_version", 0) >= 3:
-            from .utility import applied_target, randomized_opportunity
-            require(applied_target(episode, row.get("target_kind"), row.get("target_id")),
+            require(applied_target(episode, target[0], target[1]),
                     "X7", "utility credit requires actual application and a target-specific outcome")
-            opportunity = randomized_opportunity(
-                episode, [after["receipts"][key] for key in episode.get("receipt_ids", [])],
-                row["target_kind"], row["target_id"], row["revision"])
+            opportunity = opportunities.get(target)
             require(opportunity is not None and opportunity["served"]
                     and row.get("propensity") == opportunity["propensity"],
                     "X3", "utility credit requires recorded randomized exposure")
@@ -420,15 +430,13 @@ def _validate_credit(
             "credit requires a supported matched contingency with at least eight observations per arm",
         )
         if row.get("evidence_version", 0) >= 4:
-            from .stats import contingency_lower_bound
+            from .stats import trial_bound
             direction = row.get("contingency_direction")
             require(direction in {"beneficial", "harmful"}, "X3", "invalid contingency direction")
             for arm in ("served", "control"):
                 require(_finite(row.get(arm + "_successes"), 0, row[arm + "_n"]),
                         "X3", "invalid matched outcome counts")
-            arms = ("control", "served") if direction == "harmful" else ("served", "control")
-            supported = contingency_lower_bound(row[arms[0] + "_successes"], row[arms[0] + "_n"],
-                                                row[arms[1] + "_successes"], row[arms[1] + "_n"])
+            supported = trial_bound(row, direction)
             require(supported is not None and math.isclose(supported, row["contingency_lb"], abs_tol=1e-12),
                     "X3", "contingency does not match recorded outcomes")
             if direction == "harmful":
@@ -440,14 +448,10 @@ def _validate_credit(
                 require(row.get("contingency_scope") in {"class", "pooled"}, "X3", "invalid contingency scope")
             if credit_id not in before["credit"]:
                 if row.get("contingency_scope") == "pooled":
-                    from .utility import pooled_randomized_counts
-                    pooled = pooled_randomized_counts(after, row["target_kind"], row["target_id"],
-                                                      row["revision"], row.get("propensity"))
-                    stats = {"randomized_" + field: value for field, value in pooled.items()}
+                    counts = pool(row["target_kind"], row["target_id"], row["revision"], row.get("propensity"))
                 else:
-                    stats = after["stats"].get(_target_key(row), {})
-                require(all(row[arm + field] == stats.get("randomized_" + arm + field, 0)
-                            for arm in ("served", "control") for field in ("_n", "_successes")),
+                    counts = randomized_counts(after["stats"].get(_target_key(row), {}))
+                require(all(row[field] == value for field, value in counts.items()),
                         "X3", "credit counts do not match the randomized outcome ledger")
         require(
             row.get("delta") == episode.get("target_outcomes", {}).get(row.get("target_id"), {}).get("rpe", episode.get("rpe")),
@@ -463,21 +467,7 @@ def _validate_credit(
             "X19",
             "invalid eligibility or credit share",
         )
-        served = [
-            item
-            for receipt_id in episode.get("receipt_ids", [])
-            for item in after["receipts"][receipt_id].get("items", [])
-        ]
-        require(
-            any(
-                item.get("kind") == row.get("target_kind")
-                and item.get("item_id") == row.get("target_id")
-                and item.get("revision") == row.get("revision")
-                for item in served
-            ),
-            "X3",
-            "credit target was not served to this episode",
-        )
+        require(target in served, "X3", "credit target was not served to this episode")
         if credit_id not in before["credit"]:
             new_credit.setdefault(_target_key(row), []).append(row)
         elif operation not in {"erasure", "rollback"}:
@@ -490,6 +480,18 @@ def _validate_credit(
 def _validate_stats(
     before: dict, after: dict, operation: str, new_credit: dict, changed=None, index=None
 ) -> None:
+    if operation == "resolve":
+        # Check even an unchanged or missing stats row. A lost first update can
+        # otherwise leave valid evidence in the ledger and a neutral score.
+        for key, entries in new_credit.items():
+            if not any("step" in row or row.get("evidence_version", 0) >= 5 for row in entries):
+                continue  # Legacy evidence recorded direction only.
+            old = before["stats"].get(key, {}).get("utility", 1)
+            new = after["stats"].get(key, {}).get("utility")
+            steps = [entry.get("step") for entry in entries]
+            require(_finite(new, 0.8, 1.2) and all(_finite(step, -0.4, 0.4) for step in steps)
+                    and math.isclose(new - old, sum(steps), abs_tol=1e-12, rel_tol=0),
+                    "X3", "utility change does not match the recorded credit step")
     bounds = _carried_bounds(before, index) if changed is not None else None
     if changed is not None and any(
         (before["episodes"].get(key) or {}).get("status") == "resolved" for key in changed["episodes"]
@@ -989,7 +991,7 @@ def _validate_replay(before: dict, after: dict) -> None:
 
 
 def _validate_hypotheses(before, after, operation, source_lookup):
-    from .hypotheses import KINDS, STATES, fingerprint_source
+    from .hypotheses import KINDS, STATES, fingerprint_source, review_source_matches
     old_rows = before["policy"].get("hypotheses", {})
     for key, row in after["policy"].get("hypotheses", {}).items():
         contract = row.get("review_contract")
@@ -1014,7 +1016,7 @@ def _validate_hypotheses(before, after, operation, source_lookup):
         for item in row["support"]:
             cid = item.get("source_cid")
             source = source_lookup(cid) if source_lookup and cid else None
-            require(source is not None and cid in row.get("source_cids", [])
+            require(review_source_matches(source, row.get("user_id")) and cid in row.get("source_cids", [])
                     and bool(item.get("quote")) and item["quote"] in source.content
                     and row.get("source_versions", {}).get(cid) == fingerprint_source(source),
                     "X7", "review support must quote the exact current source version")

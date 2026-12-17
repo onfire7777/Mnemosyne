@@ -10,7 +10,6 @@ from mnemosyne.gate import Candidate, PromotionGate, RegressionCase
 from mnemosyne.graph import LocalRelationGraphAdapter, benchmark_graph_adapter
 from mnemosyne.lifecycle import FidelityTier, LifecycleState, demotion_decision, sole_support_requires_abstention
 from mnemosyne.mcp_tools import MemoryTools
-from mnemosyne.models import Assertion
 from mnemosyne.security import INSTRUCTION_SINKS, SecurityPolicy, sanitize_retrieved_text
 from mnemosyne.self_optimization import (
     CounterfactualVerdict,
@@ -322,19 +321,10 @@ def test_promotion_gate_promotes_clean_candidate_to_main() -> None:
     gate = PromotionGate(engine, [case])
 
     def apply_candidate(target: LocalMemoryEngine, branch: str) -> None:
-        target.upsert_assertion(
-            Assertion(
-                tenant_id=TENANT,
-                subject="preferred database",
-                predicate="is",
-                object="Postgres",
-                confidence=0.95,
-                source_evidence_cids=[cid, cid_b],
-                status="active",
-                trust_tier=0,
-                access_policy={"tenant": TENANT},
-            ),
-            branch=branch,
+        seed_assertion(
+            target, TENANT, "preferred database", "is", "Postgres",
+            confidence=0.95, source_evidence_cids=[cid, cid_b], status="active", trust_tier=0,
+            access_policy={"tenant": TENANT}, store_branch=branch,
         )
 
     result = gate.evaluate(TENANT, candidate, apply_candidate)
@@ -364,18 +354,10 @@ def test_promotion_gate_rolls_back_on_protected_regression() -> None:
     gate = PromotionGate(engine, [case])
 
     def apply_candidate(target: LocalMemoryEngine, branch: str) -> None:
-        target.upsert_assertion(
-            Assertion(
-                tenant_id=TENANT,
-                subject="unrelated",
-                predicate="is",
-                object="irrelevant",
-                confidence=0.9,
-                status="active",
-                trust_tier=0,
-                access_policy={"tenant": TENANT},
-            ),
-            branch=branch,
+        seed_assertion(
+            target, TENANT, "unrelated", "is", "irrelevant",
+            confidence=0.9, status="active", trust_tier=0, access_policy={"tenant": TENANT},
+            store_branch=branch,
         )
 
     result = gate.evaluate(TENANT, candidate, apply_candidate)

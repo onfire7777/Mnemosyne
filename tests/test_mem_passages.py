@@ -7,7 +7,7 @@ import pytest
 from mnemosyne import passages as passages_module
 from mnemosyne.models import Hit
 from mnemosyne.passages import rank_passages
-from tests.records import sample_hit
+from tests.records import sample_hit, seed_evidence
 
 
 def _passage(hit_id: str, text: str, created_at: str) -> Hit:
@@ -58,11 +58,85 @@ def test_earliest_tied_passage_survives_the_search_cutoff() -> None:
     assert [h.id for h in hits] == ["z"]
 
 
+def test_dense_passage_cutoff_preserves_trust_dates_turns_and_citations():
+    from mnemosyne.engine import LocalMemoryEngine, _ScanRows
+
+    def note(i, stamp, verb="took"):
+        return sample_hit(
+            f"t{i:04}", f"User: I {verb} the train.\nAssistant: Noted.", 0.0,
+            trust_tier=i % 3, metadata={"created_at": stamp},
+        )
+
+    owner = LocalMemoryEngine()
+    rows = _ScanRows(note(i, "2025-08-01") for i in reversed(range(320)))
+    rows.extend([note(501, "unknown"), note(502, "2024-06-01")])
+    rows.extend([note(504, "2025-08-01", "rode"), note(505, "2025-08-01", "held")])
+    rows.append(sample_hit("reply", "User: Hello\nAssistant: train train train", 1.0))
+    rows.evidence_count = len(rows)
+    for query, first in (("train", "t0504"), ("first train", "t0502"), ("latest train", "t0504")):
+        expected = rank_passages(object(), query, list(rows), len(rows), granularity="turn")
+        assert expected[0].id == first and all(h.id != "reply" for h in expected)
+        assert rank_passages(owner, query, rows, 3, granularity="turn") == expected[:3]
+
+    # A later append changes the decay origin without changing a reader's old snapshot.
+    extended = rows.with_evidence([note(999, "2026-02-01")], reuse_hashes=False)
+    for snapshot, first, verb in ((extended, "t0999", "took"), (rows, "t0504", "rode")):
+        (winner,) = rank_passages(owner, "train", snapshot, 1, granularity="turn")
+        assert winner.id == first
+        assert winner.metadata["multi_granularity"]["best_turn_text"] == f"User: I {verb} the train."
+
+
 def test_same_coverage_update_still_surfaces_newest_first() -> None:
     older = _passage("old", "I swim laps every Tuesday and Thursday at the community pool.", "2023-01-10T10:00:00+00:00")
     newer = _passage("new", "I swim laps at the community pool only on the first Sunday of each month.", "2023-06-15T10:00:00+00:00")
     ranked = rank_passages(object(), "How often do I swim laps at the community pool?", [older, newer], k=2)
     assert [hit.id for hit in ranked] == ["new", "old"]
+
+
+@pytest.mark.parametrize("current", [False, True], ids=["ordinary", "current"])
+def test_topic_boost_uses_only_earlier_original_scores_and_source_text(current):
+    from datetime import UTC, datetime, timedelta
+
+    texts = ["oak river mango", "oak river", "oak river", "oak river mango", "oak", "oak river", "oak river mango"]
+    # The index adds an anchor to the one-word source. It cannot create a second shared topic.
+    index = passages_module.PassageIndex([t if t != "oak" else "oak river" for t in texts])
+    rows = [_passage(str(i), t, "2025-01-01") for i, t in enumerate(texts)]
+    dates = {i: datetime(2025, 1, 1, tzinfo=UTC) + timedelta(days=n) for i, n in enumerate([0, 0, 1, 1, 1, 2, 2])}
+    scores = dict(enumerate([1.0, 0.8, 0.79, 0.9, 0.91, 0.75, 0.4]))
+    passages_module._boost_topic_updates(index, {"oak", "river", "mango"}, rows, scores, dates, current)
+    # Only a current-state query can transfer the three-term match to a two-term update.
+    # The second update cannot inherit the first update's boost a second time.
+    gain = 1.05 if current else 1.001
+    pair = (1.0 if current else 0.8) * gain
+    assert list(scores.values()) == [1.0, 0.8, pair, gain, 0.91, pair, 0.4]
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_passage_spelling_recovers_one_edit_without_overriding_exact_sources(monkeypatch, native):
+    if not native:
+        monkeypatch.setattr(passages_module.text_kernels, "NATIVE", None)
+    elif passages_module.text_kernels.NATIVE is None:
+        pytest.skip("native kernel not built")
+    index = passages_module.PassageIndex(["Светлана", "καταγραφή", "Sørensen", "Łukaszewski", "smørrebrød"])
+    assert (index._native is not None) == native
+    for pos, misspelled in enumerate(("Свтелана", "καατγραφή", "Sorensen", "Łuakszewski", "smørebrød")):
+        receipt = index.multi_granularity_scores_nonzero(misspelled)
+        assert list(receipt) == [pos]
+        assert receipt[pos]["best_round_text"] == index.texts[pos]
+    # A different initial, two edits and short words cannot expand the search.
+    index.add_text("Hånsen")
+    for query in ("Нветлана", "καεσγραφή", "Håsen"):
+        assert not index.scores(query)
+    index.add_text("Sorensen")
+    assert list(index.scores("Sorensen")) == [6]
+    index.add_text("Møllerup")
+    assert list(index.scores("Mølerup")) == [7]
+    if native:
+        restored = type(index._native).from_bytes(index._native.to_bytes())
+        index = passages_module.PassageIndex(index.texts, _native_override=restored)
+        assert list(index.scores("Mølerup")) == [7]
+    index.texts = ["Monday"]
+    assert not index.scores("Mølerup")
 
 
 @pytest.mark.parametrize("native", [True, False])
@@ -93,7 +167,6 @@ def test_passage_graph_cache_survives_noop_index_and_other_scopes(tmp_path) -> N
     from tests.test_passage_graph import TENANT, BagEmbedder, _setup
 
     from mnemosyne.mcp_tools import MemoryTools
-    from mnemosyne.models import Evidence
 
     engine, graph, _chat, _cids = _setup(tmp_path)
     tools = MemoryTools(engine)
@@ -109,11 +182,9 @@ def test_passage_graph_cache_survives_noop_index_and_other_scopes(tmp_path) -> N
     graph._graph("other-scope", hits, embedder)
     assert graph._graph(TENANT, hits, embedder) is first
     # Indexing a new passage makes the scope's graphs stale; the passage is then indexed.
-    engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT, user_id="u", actor="user", source_type="document",
-            content="Late note\nThe archive of Lotharingia reopened.", access_policy={"tenant": TENANT},
-        )
+    seed_evidence(
+        engine, TENANT, "u", "Late note\nThe archive of Lotharingia reopened.",
+        source_type="document", access_policy={"tenant": TENANT},
     )
     tools.index_passages(TENANT)
     assert graph._graph(TENANT, hits, embedder) is not first
@@ -235,14 +306,11 @@ def test_one_long_hit_is_trimmed_to_its_best_window_under_a_policy_budget() -> N
 
 def test_explicit_token_budget_search_returns_the_window_and_keeps_the_parent_cid() -> None:
     from mnemosyne.engine import LocalMemoryEngine
-    from mnemosyne.models import Evidence
 
     engine = LocalMemoryEngine()
     try:
         content = _long_item()
-        cid = engine.append_evidence(
-            Evidence(tenant_id="t", user_id="u", actor="user", source_type="document", content=content)
-        )
+        cid = seed_evidence(engine, "t", "u", content, source_type="document")
         query = "Where is the backup restore key for the photo server?"
         budgeted = engine.retrieve(query, tenant_id="t", filt={"token_budget": 4096}, record_access=False)
         hit = next(h for h in budgeted.hits if h.id == cid)

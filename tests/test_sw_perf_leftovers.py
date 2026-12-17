@@ -172,7 +172,12 @@ def test_local_lexical_search_owns_its_bm25_stats_and_forget_purges_them(monkeyp
         for index in range(5)]
     filt = {"tenant_id": "t", "branch": "main"}
     first = [(hit.id, hit.score) for hit in engine.lexical_search("tomatoes garden", 5, filt)]
-    assert engine._bm25_stats_cache
+    def cached_texts():
+        stats = engine._bm25_stats_cache
+        return stats.counts.keys() | stats.ids.keys()
+
+    erased = "The garden plot 0 grows tomatoes."
+    assert erased in cached_texts() and {key for key, _ in first} == set(cids)
     text._bm25_doc_stats.cache_clear()
     calls = []
     real = text.tokenize
@@ -182,7 +187,9 @@ def test_local_lexical_search_owns_its_bm25_stats_and_forget_purges_them(monkeyp
     assert calls == ["tomatoes garden"]
     monkeypatch.undo()
     engine.forget("t", cids[0])
-    assert not any("plot 0" in key for key in engine._bm25_stats_cache.counts)
+    assert erased not in cached_texts()
+    assert {hit.id for hit in engine.lexical_search("tomatoes garden", 5, filt)} == set(cids[1:])
+    assert erased not in cached_texts()
 
 
 @pytest.mark.parametrize("backend", ["local", "sqlite"])

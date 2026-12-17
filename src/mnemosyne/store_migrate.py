@@ -58,11 +58,10 @@ from typing import Any
 from mnemosyne.backup import _files, _is_sqlite, data_paths, sqlite_online_backup
 from mnemosyne.branch_index import branch_rows, merge_payload, merge_receipts, restore_branch_scopes
 
-# Local store collections in its document; the five below are written without shared-value encoding.
+# Local store collections.
 LIST_KEYS = ("branches", "evidence", "assertions", "relations", "preferences", "justifications", "contradictions",
              "calibrations", "isotonic_calibrators", "entities", "intentions", "working_memory", "mental_models",
              "documents", "observations", "knowledge_pages", "audit_log", "deletion_log", "merge_log")
-_PLAIN_KEYS = ("mental_models", "documents", "observations", "knowledge_pages", "isotonic_calibrators")
 # Rows that live on a branch (SQLite: a foreign key to the tenant's branch row).
 _BRANCHED = ("evidence", "assertions", "relations", "mental_models", "documents", "observations", "knowledge_pages")
 _RECORD_TABLES = ("preferences", "justifications", "contradictions", "calibrations", "entities", "mental_models",
@@ -93,15 +92,9 @@ def _tenant(value: Any) -> str | None:
 # --- Local JSON store ---------------------------------------------------------------------------
 
 def _read_local(path: Path) -> dict[str, Any]:
-    from mnemosyne.engine import _SHARED_VALUES_KEY, STORE_FORMAT_VERSION, _decode_shared_values
+    from mnemosyne.engine import _decode_local_store
 
-    raw = json.loads(path.read_text(encoding="utf-8"))  # written by atomic replace: one consistent snapshot
-    found = raw.pop("format_version", 0)
-    if type(found) is not int or found > STORE_FORMAT_VERSION:
-        raise ValueError(f"{path} was written by a newer Mnemosyne (format {found!r}); upgrade first")
-    shared = raw.pop(_SHARED_VALUES_KEY, None)
-    plain = {key: raw.pop(key) for key in _PLAIN_KEYS if key in raw}
-    doc = {**_decode_shared_values(raw, shared if isinstance(shared, dict) else {}), **plain}
+    doc = _decode_local_store(path.read_text(encoding="utf-8"), path, ValueError)
     for key in LIST_KEYS:
         doc.setdefault(key, [])
     branches = doc["branches"]
@@ -117,12 +110,11 @@ def _read_local(path: Path) -> dict[str, Any]:
 
 
 def _write_local(path: Path, doc: dict[str, Any]) -> None:
-    from mnemosyne.engine import STORE_FORMAT_VERSION, LocalMemoryEngine
+    from mnemosyne.engine import LocalMemoryEngine, _encode_local_store
     from mnemosyne.storage import _atomic_write_bytes
 
     data = {key: doc[key] for key in (*LIST_KEYS, "policy", "learning_state") if key in doc}
-    data["format_version"] = STORE_FORMAT_VERSION
-    _atomic_write_bytes(path, json.dumps(data, indent=2, sort_keys=True).encode("utf-8"))
+    _atomic_write_bytes(path, json.dumps(_encode_local_store(data), indent=2, sort_keys=True).encode("utf-8"))
     path.chmod(0o600)
     LocalMemoryEngine(store_path=path, read_only=True)  # the written store must load
 
@@ -131,6 +123,8 @@ def _write_local(path: Path, doc: dict[str, Any]) -> None:
 
 def _read_sqlite(root: Path) -> dict[str, Any]:
     from mnemosyne.experience.store import TABLES as LEARNING
+    from mnemosyne.experience.store import read_audit_maps
+    from mnemosyne.sqlite_schema import check_schema_version
     from mnemosyne.sqlite_engine import (
         _assertion_from_row, _evidence_from_row, _knowledge_page_from_row, _observation_from_row,
         _relation_from_row, _working_from_row,
@@ -146,6 +140,7 @@ def _read_sqlite(root: Path) -> dict[str, Any]:
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("BEGIN")  # one snapshot of this tenant's file
+            check_schema_version(conn)
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
             owners = [row[0] for row in conn.execute("SELECT DISTINCT tenant_id FROM branches")]
             if len(owners) != 1:
@@ -182,6 +177,7 @@ def _read_sqlite(root: Path) -> dict[str, Any]:
                 doc["profile_owners"][tenant] = owner[0]
             learning = {key: {r["record_key"]: json.loads(r["payload"]) for r in rows(table)}
                         for key, table in LEARNING.items() if table in tables}
+            read_audit_maps(conn, tenant, learning.get("policy", {}), tables)
             if any(learning.values()):
                 doc["learning_state"][tenant] = {key: learning.get(key, {}) for key in LEARNING}
         finally:
@@ -237,6 +233,7 @@ def _merge_audits(doc: dict[str, Any]):
 
 def _write_sqlite(root: Path, doc: dict[str, Any]) -> None:
     from mnemosyne.calibration import IsotonicCalibrator
+    from mnemosyne.sqlite_schema import AUDIT_TABLES, save_audit_map
     from mnemosyne.experience.store import TABLES as LEARNING
     from mnemosyne.knowledge_pages import KnowledgePage
     from mnemosyne.models import Assertion, Evidence, Relation, dt_to_json, parse_dt
@@ -340,10 +337,15 @@ def _write_sqlite(root: Path, doc: dict[str, Any]) -> None:
                     (tenant, row["branch"], row["kind"], row["id"], row["origin_id"])
                     for row in doc.get("branch_copies", []) if row.get("tenant_id") == tenant])
                 for key, table in LEARNING.items():
+                    records = ((doc.get("learning_state") or {}).get(tenant) or {}).get(key, {})
+                    if key == "policy":
+                        records = dict(records)
+                        for name in AUDIT_TABLES.keys() & records.keys():
+                            save_audit_map(conn, tenant, name, records[name])
+                            records[name] = None
                     conn.executemany(
                         f"INSERT INTO {table}(tenant_id, record_key, payload) VALUES (?, ?, ?)",
-                        [(tenant, record_key, json.dumps(payload, sort_keys=True, allow_nan=False))
-                         for record_key, payload in ((doc.get("learning_state") or {}).get(tenant) or {}).get(key, {}).items()])
+                        ((tenant, k, json.dumps(v, sort_keys=True, allow_nan=False)) for k, v in records.items()))
     finally:
         engine.close()
     from mnemosyne.shared_profile import bind_sqlite_owner

@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import os
 import shlex
+from functools import cache
 
 from mnemosyne._ranking_metrics import ndcg_at_k
 
-from .receipts import digest
+from .receipts import digest, task_keys
 
 _EXCLUDED_CITATION_SOURCES = frozenset({"assistant", "self_generated", "provider_self_grade"})
 _MEMORY_READ_TOOL_SUFFIXES = frozenset({
@@ -186,57 +187,91 @@ def pool_task_class(user_id) -> str:
     return POOL_PREFIX + str(user_id)
 
 
-def pooled_randomized_counts(state, kind, target, revision, propensity):
-    """Randomized arm counts for one target, summed over resolved task classes.
+_COUNTS = ("served_n", "served_successes", "control_n", "control_successes")
 
-    Only class rows randomized at this one propensity are pooled: raw arm
-    counts from different withholding rates are not comparable.
-    """
-    totals = dict.fromkeys(("served_n", "served_successes", "control_n", "control_successes"), 0)
+
+def randomized_counts(row):
+    return {field: row.get("randomized_" + field, 0) for field in _COUNTS}
+
+
+def resolved_task_keys(state, exclude=None):
+    """Include folded results once. Keep the established summation order for each use."""
     from .retention import resolved_classes
 
-    classes = {row["task_class"] for row in state["episodes"].values() if row.get("status") == "resolved"}
-    classes |= resolved_classes(state)  # classes whose outcomes retention folded still pool
-    for task in sorted(classes):  # Fixed order keeps the guard's float recount exact.
-        row = state["stats"].get(digest([kind, target, revision, task]))
-        if row and row.get("randomized_propensity") == propensity:
-            for field in totals:
-                totals[field] += row.get("randomized_" + field, 0)
-    return totals
+    classes = {ep["task_class"] for ep in dict.values(state["episodes"])
+               if ep.get("status") == "resolved" and ep["task_class"] != exclude}
+    folded = resolved_classes(state)
+    return task_keys(sorted(classes | folded) if exclude is None else classes | (folded - {exclude}))
+
+
+def randomized_pool(state):
+    """Recount comparable trials once per target for one write or independent review."""
+    keys = None
+
+    @cache
+    def counts(kind, target, revision, propensity):
+        nonlocal keys
+        if keys is None:
+            keys = resolved_task_keys(state)
+        totals = dict.fromkeys(_COUNTS, 0)
+        stats = state["stats"]
+        for key in keys(kind, target, revision):
+            row = dict.get(stats, key)
+            if row and row.get("randomized_propensity") == propensity:
+                for field in totals:
+                    totals[field] += row.get("randomized_" + field, 0)
+        return totals
+
+    return counts
+
+
+def pooled_randomized_counts(state, kind, target, revision, propensity):
+    return randomized_pool(state)(kind, target, revision, propensity)
+
+
+def selection_scorer(state, task, user_id):
+    """Score eligible targets against one read of this request's credit ledger."""
+    pool = pool_task_class(user_id) if user_id is not None else None
+    credit = state.get("credit", {})
+    episodes = state.get("episodes", {})
+    index = None
+
+    def score(kind, target, revision):
+        nonlocal index
+        if not credit:
+            return 1.0
+        if index is None:
+            index = {}
+            # Credit is immutable. Skip copy-on-write wrappers and other tasks.
+            for row in dict.values(credit):
+                scope = row.get("task_class")
+                if scope == task or (pool and scope == pool and row.get("target_kind") == "item"):
+                    key = row.get("target_kind"), row.get("target_id"), row.get("revision"), scope
+                    index.setdefault(key, []).append(row)
+        for scope in (task, pool) if pool and kind == "item" else (task,):
+            steps = []
+            for row in index.get((kind, target, revision, scope), ()):
+                episode = episodes.get(row.get("episode_id"), {})
+                if user_id is not None and episode.get("user_id") != user_id:
+                    continue
+                if row.get("evidence_version", 0) >= 3 and applied_target(episode, kind, target):
+                    steps.append(row.get("step", 0))
+            if steps:
+                # Exact credit, even if rolled back to neutral, takes precedence
+                # over the user's cross-task pool. Never exceed the stored bound.
+                key = digest([kind, target, revision, scope])
+                stored = state.get("stats", {}).get(key, {}).get("utility", 1.0)
+                supported = max(.8, min(1.2, 1.0 + sum(steps)))
+                if (supported - 1) * (stored - 1) <= 0:
+                    return 1.0
+                return 1.0 + (1 if supported > 1 else -1) * min(abs(supported - 1), abs(stored - 1))
+        return 1.0
+
+    return score
 
 
 def selection_utility(state, kind, target, revision, task, *, user_id=None):
-    """Ignore legacy ungrounded credit while retaining immutable history.
-
-    The persisted utility still controls the magnitude and rollback behavior;
-    only a ledger with actually applied, independently evaluated targets can
-    influence selection. Old exposure-only weights therefore stop leaking in.
-    """
-    # Task classes are exact request hashes, so an item falls back to its
-    # per-user pooled credit when this wording has none of its own.
-    scopes = [task] + ([pool_task_class(user_id)] if kind == "item" and user_id is not None else [])
-    for scope in scopes:
-        key = digest([kind, target, revision, scope])
-        valid = []
-        for row in state.get("credit", {}).values():
-            if (row.get("target_kind"), row.get("target_id"), row.get("revision"), row.get("task_class")) != (kind, target, revision, scope):
-                continue
-            episode = state.get("episodes", {}).get(row.get("episode_id"), {})
-            if user_id is not None and episode.get("user_id") != user_id:
-                continue
-            if row.get("evidence_version", 0) >= 3 and applied_target(episode, kind, target):
-                valid.append(row)
-        if valid:
-            break
-    else:
-        return 1.0
-    # Include only demonstrably grounded increments. The stats bound also
-    # respects homeostasis and explicit rollback's reduction toward neutrality.
-    supported = max(0.8, min(1.2, 1.0 + sum(row.get("step", 0) for row in valid)))
-    stored = state.get("stats", {}).get(key, {}).get("utility", 1.0)
-    if (supported - 1) * (stored - 1) <= 0:
-        return 1.0
-    return 1.0 + (1 if supported > 1 else -1) * min(abs(supported - 1), abs(stored - 1))
+    return selection_scorer(state, task, user_id)(kind, target, revision)
 
 
 def exposure_record(eligible, served_ids, *, probabilities=None):
@@ -280,22 +315,28 @@ def artifact_exposure_record(eligible, served_ids, *, probation_trial=None, revi
     return rows
 
 
+def randomized_exposures(receipts):
+    """One frozen assignment per target. Disagreeing receipts cannot be pooled."""
+    arms = {}
+    for receipt in receipts:
+        for row in receipt.get("selection_exposures", []):
+            key = row.get("kind"), row.get("item_id"), row.get("revision")
+            arm = row.get("served"), row.get("propensity")
+            if arms.setdefault(key, arm) != arm:
+                arms[key] = None
+    result = {}
+    for key, arm in arms.items():
+        if arm is None:
+            continue
+        served, p = arm
+        if type(p) in (float, int) and 0 < p < 1:
+            result[key] = {"served": bool(served), "propensity": p,
+                           "inverse_propensity": 1 / (p if served else 1 - p)}
+    return result
+
+
 def randomized_opportunity(episode, receipts, kind, target, revision):
-    """Return a frozen serve/control propensity only for comparable trials."""
-    exposures = [row for receipt in receipts for row in receipt.get("selection_exposures", [])
-                 if (row.get("kind"), row.get("item_id"), row.get("revision")) == (kind, target, revision)]
-    if not exposures:
-        return None
-    # Multiple retrievals are one opportunity; if allocation changes within an
-    # episode there is no unambiguous control group for that episode.
-    identities = {(row.get("served"), row.get("propensity")) for row in exposures}
-    if len(identities) != 1:
-        return None
-    served, probability = next(iter(identities))
-    if type(probability) not in {float, int} or not 0 < probability < 1:
-        return None
-    return {"served": bool(served), "propensity": probability,
-            "inverse_propensity": 1 / (probability if served else 1 - probability)}
+    return randomized_exposures(receipts).get((kind, target, revision))
 
 
 def shadow_replay(state):

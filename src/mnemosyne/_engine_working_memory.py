@@ -13,6 +13,7 @@ from mnemosyne._measurements import measurement
 from mnemosyne.access_policy import (
     apply_record_redactions, apply_text_redactions, may_read_item, merge_access_policies, validate_access_policy,
 )
+from mnemosyne.cid_lists import JSON_LISTS, JSON_MAPS
 from mnemosyne.ids import content_cid, stable_uuid
 from mnemosyne.security import TrustTier
 
@@ -35,27 +36,31 @@ PINNED_WORKING_KINDS: frozenset[str] = frozenset(
     {"active_goal", "active_constraint", "current_plan"}
 )
 
-def normalize_working_json(value: Any, *, path: str) -> Any:
-    """Return a plain JSON value without invoking caller-defined copy hooks."""
+_JSON_ATOMS = frozenset({str, bool, int, type(None)})
 
-    if value is None or type(value) in {bool, int, str}:
+
+def normalize_working_json(value: Any, *, path: str) -> Any:
+    """Detach validated JSON without invoking a caller's copy protocol."""
+    kind = type(value)
+    if kind in _JSON_ATOMS:
         return value
-    if type(value) is float:
+    if kind is float:
         if not math.isfinite(value):
             raise ValueError(f"{path} must contain finite JSON numbers")
         return value
-    if type(value) is list:
-        return [
-            normalize_working_json(item, path=f"{path}[{index}]")
-            for index, item in enumerate(value)
-        ]
-    if type(value) is dict:
-        normalized: dict[str, Any] = {}
-        for key, item in value.items():
+    if kind in JSON_MAPS:
+        row = value.copy()
+        for key, item in row.items():
             if type(key) is not str:
                 raise ValueError(f"{path} keys must be strings")
-            normalized[key] = normalize_working_json(item, path=f"{path}.{key}")
-        return normalized
+            if type(item) not in _JSON_ATOMS:
+                row[key] = normalize_working_json(item, path=f"{path}.{key}")
+        return row
+    if kind in JSON_LISTS:
+        return [
+            item if type(item) in _JSON_ATOMS else normalize_working_json(item, path=f"{path}[{i}]")
+            for i, item in enumerate(value)
+        ]
     raise ValueError(f"{path} must contain JSON data only")
 
 
@@ -173,7 +178,7 @@ class WorkingMemoryItem:
             raise ValueError("trust_tier is out of range")
         for name in ("access_policy", "metadata"):
             value = getattr(self, name)
-            if type(value) is not dict:
+            if type(value) not in JSON_MAPS:
                 raise ValueError(f"{name} must be a JSON object")
             setattr(self, name, normalize_working_json(value, path=name))
         self.access_policy = validate_access_policy(
@@ -253,19 +258,23 @@ class WorkingMemoryItem:
     def from_dict(cls, row: dict[str, Any]) -> WorkingMemoryItem:
         if type(row) is not dict:
             raise ValueError("stored working-memory item must be a JSON object")
-        parsed = row.copy()
-        for name in ("created_at", "expires_at", "expired_at", "last_accessed_at"):
-            value = parsed.get(name)
-            if value is not None:
-                if type(value) is not str:
-                    raise ValueError(f"stored working-memory {name} must be ISO-8601")
-                try:
-                    parsed[name] = datetime.fromisoformat(value)
-                except ValueError as exc:
-                    raise ValueError(
-                        f"stored working-memory {name} must be ISO-8601"
-                    ) from exc
-        return cls(**parsed)
+        return cls(**parse_working_times(row.copy()))
+
+
+def parse_working_times(parsed: dict[str, Any]) -> dict[str, Any]:
+    """Decode timestamps on an owned row, before the working item validates them."""
+    for name in ("created_at", "expires_at", "expired_at", "last_accessed_at"):
+        value = parsed.get(name)
+        if value is not None:
+            if type(value) is not str:
+                raise ValueError(f"stored working-memory {name} must be ISO-8601")
+            try:
+                parsed[name] = datetime.fromisoformat(value)
+            except ValueError as exc:
+                raise ValueError(
+                    f"stored working-memory {name} must be ISO-8601"
+                ) from exc
+    return parsed
 
 
 def working_datetime(value: Any, field_name: str) -> datetime:
@@ -302,19 +311,19 @@ WORKING_SOURCE_FIELDS = (
 
 
 def working_provenance(
-    values: dict[str, Any], sources: Mapping[str, dict[str, Any]], max_trust_tier: int,
+    item: WorkingMemoryItem, sources: Mapping[str, dict[str, Any]], max_trust_tier: int,
     *, normalize_tags: bool = True, owner: tuple[str, str] | None = None, stored: bool = False,
 ) -> tuple[int, list[str], int, dict[str, Any]]:
     """Derive one item's restrictions from its exact sources. Never share decisions."""
-    tenant = values["tenant_id"]
-    user, session = owner or (values["user_id"], values["session_id"])
-    tier = values["trust_tier"]
+    tenant = item.tenant_id
+    user, session = owner or (item.user_id, item.session_id)
+    tier = item.trust_tier
     if tier > max_trust_tier:
         raise PermissionError("working item exceeds the working write trust ceiling")
-    sensitivity = values["sensitivity"]
-    tags = set(values["capability_tags"])
-    policies = [values["access_policy"]]
-    for cid in values["evidence_ids"]:
+    sensitivity = item.sensitivity
+    tags = set(item.capability_tags)
+    policies = [item.access_policy]
+    for cid in item.evidence_ids:
         row = sources.get(cid)
         if row is None:
             raise ValueError(f"evidence {cid!r} is missing or outside the working tenant")
@@ -323,10 +332,10 @@ def working_provenance(
         if not stored and row["retired_at"] is not None:
             raise ValueError(f"evidence {cid!r} is retired")
         if (row["user_id"] is None or str(row["user_id"]) != user
-                or row.get("external_user_id") not in (None, values["user_id"])):
+                or row.get("external_user_id") not in (None, item.user_id)):
             raise ValueError("working item user must match originating evidence")
         if (row["session_id"] is None or str(row["session_id"]) != session
-                or row.get("external_session_id") not in (None, values["session_id"])):
+                or row.get("external_session_id") not in (None, item.session_id)):
             raise ValueError("working item session must match originating evidence")
         source_tier = row["trust_tier"]
         if type(source_tier) is not int:
@@ -336,7 +345,7 @@ def working_provenance(
         if source_tier > max_trust_tier:
             raise PermissionError("originating evidence exceeds the working write trust ceiling")
         source_tags = row["capability_tags"]
-        if type(source_tags) is not list or any(
+        if type(source_tags) not in JSON_LISTS or any(
             type(tag) is not str or not tag.strip() for tag in source_tags
         ):
             raise ValueError("originating evidence capability tags are invalid")
@@ -358,7 +367,6 @@ def working_provenance(
     if normalize_tags:
         tags = {tag.strip().lower() for tag in tags}
     capabilities = sorted(tags)
-    values.update(trust_tier=tier, capability_tags=capabilities, sensitivity=sensitivity, access_policy=policy)
     return tier, capabilities, sensitivity, policy
 
 
@@ -415,7 +423,7 @@ class WorkingSources:
         if self.backend == "postgres":
             owner = stable_uuid("user", item.user_id), stable_uuid("session", item.session_id)
         item.trust_tier, item.capability_tags, item.sensitivity, item.access_policy = working_provenance(
-            working_values(item), self.rows, self.ceiling, normalize_tags=self.backend != "sqlite",
+            item, self.rows, self.ceiling, normalize_tags=self.backend != "sqlite",
             owner=owner, stored=stored,
         )
         # A retired source hides the projection. Still validate all sources and
@@ -449,46 +457,40 @@ class WorkingSources:
 def working_touch(
     item: WorkingMemoryItem, clock: datetime, salience: float | None,
     salience_delta: float | None, extend_ttl_seconds: float | None,
-) -> dict[str, Any] | None:
-    """Only rehearse inside the lifetime, including any explicit keep-alive."""
+) -> bool:
+    """Update a detached item only while live. A delayed sweep must not extend its lifetime."""
     age = clock - item.created_at
-    if age < timedelta(0) or age > timedelta(days=1):
-        return None
+    if age < timedelta(0) or age >= timedelta(days=1) or clock > item.expires_at:
+        return False
     expires = item.expires_at
     extension = measurement(extend_ttl_seconds, float) if extend_ttl_seconds is not None else 0.0
     if extension > 0:
         remaining = min(timedelta(days=1) - age, datetime.max.replace(tzinfo=UTC) - clock)
         expires = max(expires, clock + timedelta(seconds=min(extension, remaining.total_seconds())))
-    if clock > expires:
-        return None
+    if clock >= expires:
+        return False
     if salience is None:
         salience = item.salience + (measurement(salience_delta, float) if salience_delta is not None else 0.0)
     else:
         salience = measurement(salience, float)
-    return {
-        "access_count": item.access_count + 1,
-        "last_accessed_at": max(item.last_accessed_at, clock) if item.last_accessed_at else clock,
-        "salience": min(1.0, max(0.0, salience)),
-        "expires_at": expires,
-    }
+    item.access_count += 1
+    item.last_accessed_at = max(item.last_accessed_at, clock) if item.last_accessed_at else clock
+    item.salience = min(1.0, max(0.0, salience))
+    item.expires_at = expires
+    return True
 
 
-def working_touch_audit(
-    item: WorkingMemoryItem, updates: dict[str, Any], *, include_clock: bool = False,
-) -> tuple[dict[str, Any], str]:
-    """Preserve the existing audit IDs, which include the clock on PostgreSQL."""
-    key = {
-        "tenant_id": item.tenant_id, "session_id": item.session_id,
-        "item_id": item.item_id, "access_count": updates["access_count"],
-    }
-    clock = updates["last_accessed_at"].isoformat()
-    diff = {
-        **key, "last_accessed_at": clock, "salience": updates["salience"],
-        "expires_at": updates["expires_at"].isoformat(), "status": "active",
-    }
+def working_touch_receipt(item: WorkingMemoryItem, clock: datetime, *, include_clock: bool = False) -> dict[str, Any]:
+    """Preserve existing audit IDs. Only PostgreSQL includes the last access time in the ID."""
+    assert item.last_accessed_at is not None
+    last = item.last_accessed_at.isoformat()
+    key = dict(tenant_id=item.tenant_id, session_id=item.session_id, item_id=item.item_id, access_count=item.access_count)
+    diff = dict(key, last_accessed_at=last, salience=item.salience, expires_at=item.expires_at.isoformat(), status="active")
     if include_clock:
-        key["clock"] = clock
-    return diff, content_cid("working_memory_audit", {**key, "op": "touch_working"})
+        key["clock"] = last
+    return dict(actor=item.agent_id, op="touch_working", target_id=item.item_id, diff=diff, source="working_memory",
+                trust_tier=item.trust_tier, capability_tags=item.capability_tags, occurred_at=clock,
+                event_id=content_cid("working_memory_audit", {**key, "op": "touch_working"}))
 
 
 def working_snapshot(item_or_values: WorkingMemoryItem | Mapping[str, Any]) -> dict[str, Any]:
@@ -595,11 +597,3 @@ def working_receipt(
     return dict(actor=actor, op=op, target_id=item.item_id, diff=diff, source="working_memory",
                 trust_tier=item.trust_tier, capability_tags=item.capability_tags, event_id=event_id,
                 occurred_at=sweep or item.created_at)
-
-
-def working_from_payload(payload: dict[str, Any]) -> WorkingMemoryItem:
-    return WorkingMemoryItem.from_dict(payload)
-
-
-def working_from_values(values: dict[str, Any]) -> WorkingMemoryItem:
-    return WorkingMemoryItem(**values)

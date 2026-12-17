@@ -33,7 +33,7 @@ from mnemosyne.jobs import (
     RuntimeJobHandlers,
 )
 from mnemosyne.media import MEDIA_EXTRACT_JOB
-from mnemosyne.models import Assertion, Contradiction, Evidence, Hit, Justification, Preference, Relation
+from mnemosyne.models import Assertion, Contradiction, Evidence, Hit, Justification, Preference
 from mnemosyne.mcp_tools import MemoryTools
 from mnemosyne.observability import MetricsRegistry
 from mnemosyne.parametric import ParametricArtifactStore, ParametricTier
@@ -45,7 +45,7 @@ from mnemosyne.runtime_state import RuntimeState
 from mnemosyne.sqlite_engine import SqliteEngine
 from mnemosyne.storage import LocalObjectStore
 from mnemosyne.text import hashing_embedding
-from tests.records import sql_reads, sample_hit, seed_assertion, seed_evidence, seed_relation, trace_sql
+from tests.records import sample_hit, seed_assertion, seed_evidence, seed_relation, sql_reads, trace_sql
 
 
 def _live_dsn() -> str | None:
@@ -380,8 +380,10 @@ def test_shared_reminders_apply_indirect_redaction_and_recheck_the_reader(engine
     assert "Submit the report" in read("operator").text
 
 
-def test_shared_reminder_delivery_batches_sources_and_preserves_deadlines(engine_bundle):
-    from mnemosyne.retrieval import prospective_memory_hits
+def test_shared_reminder_delivery_batches_sources_and_preserves_deadlines(engine_bundle, monkeypatch):
+    from functools import wraps
+
+    from mnemosyne.retrieval import TimeWindow, prospective_memory_hits
 
     engine, tenant, user = engine_bundle
     now = _PROSPECTIVE_EVALUATED_AT + timedelta(microseconds=1)
@@ -392,15 +394,116 @@ def test_shared_reminder_delivery_batches_sources_and_preserves_deadlines(engine
             intention_id=f"reminder-{i}", tenant=tenant, user=user, agent="reader", evidence_id=sources[i % 4],
             trigger_type="exact_time", trigger_expression={"at": due.isoformat()}, due_at=due,
         ))
+    later = now + timedelta(days=2)
+    engine.schedule_intention(_prospective_intention(
+        intention_id="future", tenant=tenant, user=user, agent="reader", evidence_id=sources[0],
+        trigger_type="exact_time", trigger_expression={"at": later.isoformat()}, due_at=later,
+    ))
     owner = {"user_id": user, "agent_id": "reader"}
     scope = {"tenant_id": tenant, "role": "agent", "prospective_owner": owner, **owner}
+    read = engine.list_intentions
+    fetched = []
+
+    @wraps(read)
+    def observe(*args, **kwargs):
+        rows = read(*args, **kwargs)
+        fetched.extend(row.intention_id for row in rows)
+        return rows
+
+    monkeypatch.setattr(engine, "list_intentions", observe)
     with trace_sql(engine, tenant) as queries:
         hits = prospective_memory_hits(engine, "report", 20, scope, as_of=now)
     assert [h.id for h in hits] == [f"reminder-{i}" for i in range(11)]
     assert [h.provenance for h in hits] == [[sources[i % 4]] for i in range(11)]
+    assert "future" not in fetched
+    assert len(read(tenant)) == 15
     if not isinstance(engine, LocalMemoryEngine):
         reads = sql_reads(queries, "evidence")
         assert 1 <= len(reads) <= 2
+    # Exclude the earlier high-ranked reminders before limiting. Include the
+    # first instant and exclude the last even at microsecond resolution.
+    window = TimeWindow(now - timedelta(microseconds=1), now, "interval", "report", axis="event")
+    assert [hit.id for hit in prospective_memory_hits(engine, "report", 2, scope, as_of=now, window=window)] == [
+        "reminder-9"
+    ]
+
+
+def test_shared_reminder_evaluation_reads_only_relevant_actions_and_keeps_clock_guard(engine_bundle, monkeypatch):
+    engine, tenant, user = engine_bundle
+    now = _PROSPECTIVE_EVALUATED_AT
+    future = now + timedelta(days=1)
+    cid = _append_evidence(engine, tenant, user, "Send the approved report.")
+    fields = dict(tenant=tenant, user=user, agent="reader", evidence_id=cid)
+    for key, due in [("parent", future), ("unrelated", future), ("regular", now)]:
+        engine.schedule_intention(_prospective_intention(
+            **fields, intention_id=key, trigger_type="exact_time", due_at=due,
+            trigger_expression={"at": due.isoformat()},
+            recurrence_policy={"type": "interval", "interval_seconds": 60} if key == "regular" else None,
+        ))
+
+    decoded = []
+    decode = Intention.from_dict
+
+    def observe(row):
+        decoded.append(row["intention_id"])
+        return decode(row)
+
+    monkeypatch.setattr(Intention, "from_dict", staticmethod(observe))
+    engine.schedule_intention(_prospective_intention(
+        **fields, intention_id="dependent", trigger_type="dependency_completion", due_at=now,
+        trigger_expression={"require": "all"}, dependencies=["parent"],
+    ))
+
+    def evaluate(at):
+        return [i.intention_id for i in engine.evaluate_due_intentions(
+            tenant, evaluated_at=at, trigger_context=_prospective_context(tenant, "exact_time", positive=True),
+            operating_point=_PROSPECTIVE_OPERATING_POINT,
+        )]
+
+    assert evaluate(now) == ["regular"]
+    assert "unrelated" not in decoded
+    with pytest.raises(ValueError, match="cannot move backwards"):
+        evaluate(now - timedelta(microseconds=1))
+    # A dependent cannot fire in the same batch as its prerequisite.
+    assert evaluate(future) == ["regular", "parent", "unrelated"]
+    assert evaluate(future) == ["dependent"]
+    assert evaluate(future) == []
+
+
+def test_shared_reminder_dates_separate_when_requested_from_when_due(engine_bundle):
+    engine, tenant, user = engine_bundle
+    now = _PROSPECTIVE_EVALUATED_AT
+    yesterday = now - timedelta(days=1)
+    earlier = yesterday - timedelta(days=1)
+    for name, recorded, mentioned, due in (
+        ("recent", yesterday, None, now),
+        ("imported", now, yesterday, now),
+        ("older", earlier, None, yesterday),
+    ):
+        source = seed_evidence(
+            engine, tenant, user, f"Submit the {name} report.", created_at=recorded,
+            metadata={"mentioned_at": mentioned.isoformat()} if mentioned else {},
+        )
+        engine.schedule_intention(_prospective_intention(
+            intention_id=name, tenant=tenant, user=user, agent="reader", evidence_id=source,
+            trigger_type="exact_time", trigger_expression={"at": due.isoformat()}, due_at=due,
+        ))
+    owner = {"user_id": user, "agent_id": "reader"}
+    scope = {"evaluated_at": now, "query_timezone": "UTC", "role": "agent", "prospective_owner": owner, **owner}
+
+    def reminders(question):
+        result = engine.retrieve(question, tenant, filt=scope, record_access=False)
+        return {hit.id: hit.metadata.get("temporal_match") for hit in result.hits if hit.kind == "intention"}
+
+    moment = yesterday.isoformat()
+    assert reminders("What was due yesterday for the report?") == {
+        "older": {"axis": "event", "start": moment, "end": moment},
+    }
+    assert reminders("What did I say about the report yesterday?") == {
+        name: {"axis": "source", "start": moment, "end": moment} for name in ("recent", "imported")
+    }
+    assert not reminders("What did I say about the report last week?")
+    assert reminders("Show my reminders") == dict.fromkeys(("older", "recent", "imported"))
 
 
 def test_shared_prospective_update_replay_and_recurrence(
@@ -812,6 +915,21 @@ def test_shared_prospective_trigger_matrix(
             due_at=due_at,
         )
         engine.schedule_intention(intention)
+        if trigger_type in {"event", "condition"}:
+            # Nested signal data may have changed since context construction.
+            ctx = _prospective_context(tenant, trigger_type, positive=True)
+            row = ctx.events[0] if ctx.events else ctx.conditions["report-ready"]
+            for key, invalid in [("tenant_id", "other"), ("confidence", float("nan"))]:
+                original = row[key]
+                row[key] = invalid
+                with pytest.raises(ValueError, match=key):
+                    engine.evaluate_due_intentions(
+                        tenant, evaluated_at=_PROSPECTIVE_EVALUATED_AT, trigger_context=ctx,
+                        operating_point=_PROSPECTIVE_OPERATING_POINT,
+                    )
+                row[key] = original
+            assert engine.list_intentions(tenant)[0].status == "scheduled"
+            assert not any(r["op"] == "fire_intention" for r in _prospective_audit_log(engine, tenant))
         no_fire_at = (
             due_at - timedelta(minutes=1)
             if trigger_type in {"exact_time", "time_window"}
@@ -1108,6 +1226,121 @@ def test_shared_prospective_evaluation_requires_explicit_operating_point(
 
     assert engine.list_intentions(tenant)[0].status == "scheduled"
     assert len(_prospective_audit_log(engine, tenant)) == audit_count
+
+
+@pytest.mark.parametrize("query, other, fact", [
+    ("Where did I leave the maple guitar?", "My son left the maple guitar at home.",
+     "I left the maple guitar in the back hall locker."),
+    ("Where did I find the gift?", "My son found the gift. I was at the airport.", "I found the gift under my desk."),
+    ("When did I leave the lab?", "I never left the lab on Tuesday.", "On Friday, I left the lab."),
+    ("Where did I find my keys?", "I found a book at the station but Pat took my keys.",
+     "My keys? I found them in the car."),
+    ("Where did I leave the wallet?", "I planned to leave the wallet. It was at the station.",
+     "I left the wallet. It was under the desk."),
+])
+def test_retrieve_the_users_own_past_action(engine_bundle, query, other, fact):
+    engine, tenant, user = engine_bundle
+    seed_evidence(engine, tenant, user, other)
+    assert engine.retrieve(query, tenant, filt={"user_id": user}).abstained
+    cid = seed_evidence(engine, tenant, user, fact)
+    result = engine.retrieve(query, tenant, filt={"user_id": user})
+    assert not result.abstained and result.hits[0].id == cid
+    assert result.explain["confidence"]["query_support"]["missing_terms"] == []
+    engine.policy.top_k = 1
+    only = engine.retrieve(query, tenant, filt={"user_id": user})
+    assert not only.abstained and [h.id for h in only.hits] == [cid]
+
+
+@pytest.mark.parametrize("denial", [
+    "I never left the lab on Tuesday.", "I didn't leave the lab Tuesday.",
+    "User: I didn't leave the lab on Tuesday.", "On Tuesday, I never left the lab.",
+    "I never left the lab.", "The lab? I never left it on Tuesday.",
+])
+def test_a_later_denial_of_the_same_event_removes_its_support(engine_bundle, denial):
+    engine, tenant, user = engine_bundle
+    query = "When did I leave the lab?"
+    original = seed_evidence(engine, tenant, user, "On Tuesday, I left the lab.")
+    corrected = seed_evidence(engine, tenant, user, denial)
+    withdrawn = engine.retrieve(query, tenant, filt={"user_id": user})
+    assert withdrawn.abstained and withdrawn.hits[0].id == corrected
+    assert withdrawn.explain["confidence"]["query_echo_excluded"] == 0
+    assert next(h for h in withdrawn.hits if h.id == original).metadata["earlier_statement_of"] == [corrected]
+    engine.policy.top_k = 1
+    one = engine.retrieve(query, tenant, filt={"user_id": user})
+    assert one.abstained and [h.id for h in one.hits] == [corrected]
+    updated = seed_evidence(engine, tenant, user, "On Friday, I left the lab.")
+    one = engine.retrieve(query, tenant, filt={"user_id": user})
+    assert not one.abstained and [h.id for h in one.hits] == [updated]
+
+
+def test_a_topic_reply_cannot_withdraw_a_different_day_or_answer_for_a_different_person(engine_bundle):
+    engine, tenant, user = engine_bundle
+    original = seed_evidence(engine, tenant, user, "I left the lab on Tuesday.")
+    seed_evidence(engine, tenant, user, "The lab? I never left it on Friday.")
+    seed_evidence(engine, tenant, user, "The lab? I never left it on Tuesday.", actor="assistant")
+    engine.policy.top_k = 1
+    result = engine.retrieve("When did I leave the lab?", tenant, filt={"user_id": user})
+    assert not result.abstained and [h.id for h in result.hits] == [original]
+    assert not result.hits[0].metadata.get("earlier_statement_of")
+
+
+@pytest.mark.parametrize("text, fields", [
+    ("Assistant: I left the lab on Friday.", {}),
+    ("I left the lab on Friday.", {"actor": "assistant"}),
+    ("“I left the lab on Friday.”", {}),
+    ("On Friday I didn't leave the lab.", {}),
+    ("I left the lab on Friday.", {"user": "another-owner"}),
+])
+def test_an_unconfirmed_turn_cannot_supply_a_time(engine_bundle, text, fields):
+    engine, tenant, user = engine_bundle
+    query = "When did I leave the lab?"
+    seed_evidence(engine, tenant, fields.get("user", user), text, actor=fields.get("actor", "user"))
+    assert engine.retrieve(query, tenant, filt={"user_id": user}).abstained
+    cid = seed_evidence(engine, tenant, user, "I left the lab on Thursday.")
+    engine.policy.top_k = 1
+    result = engine.retrieve(query, tenant, filt={"user_id": user})
+    assert not result.abstained and [h.id for h in result.hits] == [cid]
+
+
+@pytest.mark.parametrize("fields", [
+    {"actor": "assistant"}, {"actor": "system"}, {"trust_tier": 2}, {"metadata": {"imported": True}},
+])
+def test_only_a_trusted_firsthand_correction_can_remove_an_answer(engine_bundle, fields):
+    engine, tenant, user = engine_bundle
+    query = "When did I leave the lab?"
+    original = seed_evidence(engine, tenant, user, "On Friday, I left the lab.")
+    seed_evidence(engine, tenant, user, "I never left the lab on Friday.", **fields)
+    engine.policy.top_k = 1
+    hit = engine.retrieve(query, tenant, filt={"user_id": user})
+    assert not hit.abstained and [h.id for h in hit.hits] == [original]
+    assert not hit.hits[0].metadata.get("earlier_statement_of")
+
+
+def test_a_plan_with_a_date_cannot_replace_the_actual_event(engine_bundle):
+    engine, tenant, user = engine_bundle
+    query = "When did I get my passport?"
+    seed_evidence(engine, tenant, user, "I was going to get my passport on Friday.")
+    filt = {"user_id": user}
+    assert engine.retrieve(query, tenant, filt=filt).abstained
+    actual = seed_evidence(engine, tenant, user, "I got my passport last weekend.")
+    engine.policy.top_k = 1
+    report = engine.retrieve(query, tenant, filt=filt)
+    assert not report.abstained and [h.id for h in report.hits] == [actual]
+
+
+def test_recall_requires_the_right_name_even_when_the_rest_of_the_question_matches(engine_bundle):
+    engine, tenant, user = engine_bundle
+    alice = seed_evidence(engine, tenant, user, "Alice works at the red bicycle shop in Madrid.")
+    filt = {"user_id": user}
+    unrelated = engine.retrieve("Where does Al work?", tenant, filt=filt)
+    assert unrelated.abstained
+    assert all(hit.id != alice for hit in unrelated.hits) or "Al" in (
+        unrelated.explain["confidence"]["query_support"]["anchor_grounding"]["missing_proper"]
+    )
+
+    oneill = seed_evidence(engine, tenant, user, "O’Neill works at the blue bakery in London.")
+    match = engine.retrieve("Where does O'Neill work?", tenant, filt=filt)
+    assert not match.abstained and match.hits[0].id == oneill
 
 
 def test_shared_engine_contract_retrieves_and_exports_evidence(engine_bundle: tuple[Any, str, str]) -> None:
@@ -2229,23 +2462,24 @@ def test_shared_engine_contract_deep_search_abstains_on_summary_derived_graph_su
     )
     summary = next(item for item in summary_run.pass_results if item["name"] == "summarizer")["details"]
 
-    # Withholding a source must also withhold its generated prose and graph
-    # projections; an abstention flag alone does not prevent text disclosure.
-    engine.update_evidence_metadata(
-        tenant, raw_cid, {"quarantine_reason": "source-withheld-for-gist-contract"}
+    query = "deep retrieval graph abstention original source inspection generated summaries"
+    allowed = engine.deep_search(query, tenant, filt={"min_trust_tier": 2})
+    assert summary["summary_cid"] in {hit.id for hit in allowed.hits}
+
+    relation = seed_relation(
+        engine, tenant, "deep retrieval", "requires", "original source inspection",
+        source_evidence_cids=[summary["summary_cid"]], access_policy={"tenant": tenant},
     )
 
-    # Summary text no longer carries its source CIDs, so search by the topic instead.
-    result = engine.deep_search(
-        "deep retrieval graph abstention original source inspection generated summaries",
-        tenant,
-        filt={"min_trust_tier": 2},
-    )
-    relation_hits = [hit for hit in result.hits if hit.kind == "relation"]
+    def edges():
+        return {hit.id for hit in engine.graph_ppr(["retrieval"], 5, tenant_id=tenant, branch="main")}
 
+    assert relation in edges()
+    # Withholding the source must also hide the generated prose and graph.
+    engine.update_evidence_metadata(tenant, raw_cid, {"quarantine_reason": "source-withheld-for-gist-contract"})
+    assert relation not in edges()
+    result = engine.deep_search(query, tenant, filt={"min_trust_tier": 2})
     assert not result.hits
-    assert not any(hit.id == summary["summary_cid"] for hit in result.hits)
-    assert relation_hits == []
     assert result.abstained is True
     assert result.explain["gist_support"]["applied"] is False
     assert result.explain["gist_support"]["gist_hit_ids"] == []
@@ -2283,6 +2517,19 @@ def test_shared_engine_contract_abstains_on_trace_or_confabulation_risk_support(
     assert risk_result.abstained is True
     assert risk_result.explain["gist_support"]["applied"] is True
     assert risk_result.explain["gist_support"]["gist_hit_ids"] == [risk_cid]
+
+
+def test_passage_answer_uses_the_live_standing_of_its_source(engine_bundle):
+    engine, tenant, user = engine_bundle
+    cid = seed_evidence(engine, tenant, user, "The maple guitar is in the back hall locker.")
+    result = engine.retrieve("Where is the maple guitar?", tenant, filt={"user_id": user, "query_mode": "passages"})
+    assert result.hits[0].id == cid and not result.abstained
+    floor = result.explain["answer_grounding_floor"]
+    assert floor["grounded_support_count"] == 1
+    row, = floor["rows"]
+    live, = result.explain["standing"]["hits"]
+    assert row["hit_id"] == cid and row["standing_authority"] is True
+    assert row["groundedness"] == live["groundedness"] > 0.5
 
 
 def test_shared_engine_contract_external_reality_alias_is_not_grounded(
@@ -3188,17 +3435,9 @@ def test_shared_engine_contract_registers_entity_registry(engine_bundle: tuple[A
 def test_shared_engine_contract_branches_and_discards(engine_bundle: tuple[Any, str, str]) -> None:
     engine, tenant, user = engine_bundle
     _branch(engine, "candidate", tenant)
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="chat",
-            content="Candidate branch shared contract fact.",
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        ),
-        branch="candidate",
+    cid = seed_evidence(
+        engine, tenant, user, "Candidate branch shared contract fact.",
+        trust_tier=0, access_policy={"tenant": tenant}, store_branch="candidate",
     )
 
     assert engine.get_evidence(tenant, cid, branch="candidate") is not None
@@ -3224,17 +3463,10 @@ def test_shared_engine_contract_memory_tools_branch_facades(engine_bundle: tuple
     )
 
     created = tools.branch(merge_branch, role="operator", source_trust_tier=0, tenant_id=tenant)
-    merge_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="shared-facade-merge",
-            content="Shared engine facade branch evidence moves to main.",
-            trust_tier=1,
-            access_policy={"tenant": tenant},
-        ),
-        branch=merge_branch,
+    merge_cid = seed_evidence(
+        engine, tenant, user, "Shared engine facade branch evidence moves to main.",
+        source_type="shared-facade-merge", trust_tier=1, access_policy={"tenant": tenant},
+        store_branch=merge_branch,
     )
 
     with pytest.raises(PermissionError, match="branch promotion requires operator/consolidator authority"):
@@ -3245,17 +3477,10 @@ def test_shared_engine_contract_memory_tools_branch_facades(engine_bundle: tuple
     merged = tools.merge(merge_branch, role="operator", source_trust_tier=0, tenant_id=tenant)
 
     discard_created = tools.branch(discard_branch, role="operator", source_trust_tier=0, tenant_id=tenant)
-    discard_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="shared-facade-discard",
-            content="Shared engine facade discard evidence stays off main.",
-            trust_tier=1,
-            access_policy={"tenant": tenant},
-        ),
-        branch=discard_branch,
+    discard_cid = seed_evidence(
+        engine, tenant, user, "Shared engine facade discard evidence stays off main.",
+        source_type="shared-facade-discard", trust_tier=1, access_policy={"tenant": tenant},
+        store_branch=discard_branch,
     )
 
     with pytest.raises(PermissionError, match="branch promotion requires operator/consolidator authority"):
@@ -3845,32 +4070,15 @@ def test_shared_engine_contract_branch_inherits_explicit_source_branch(engine_bu
         branch=source_branch,
     )
     assertion_subject = f"source branch assertion {uuid4()}"
-    engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            user_id=user,
-            branch=source_branch,
-            subject=assertion_subject,
-            predicate="stays_on",
-            object="explicit source branch",
-            source_evidence_cids=[source_only_cid],
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-            status="active",
-        ),
-        branch=source_branch,
+    seed_assertion(
+        engine, tenant, assertion_subject, "stays_on", "explicit source branch",
+        user_id=user, branch=source_branch, source_evidence_cids=[source_only_cid], trust_tier=0,
+        access_policy={"tenant": tenant}, status="active", store_branch=source_branch,
     )
-    engine.add_relation(
-        Relation(
-            tenant_id=tenant,
-            branch=source_branch,
-            source="explicit source branch seed",
-            predicate="inherits_to",
-            target="explicit source branch child",
-            source_evidence_cids=[source_only_cid],
-            access_policy={"tenant": tenant},
-        ),
-        branch=source_branch,
+    seed_relation(
+        engine, tenant, "explicit source branch seed", "inherits_to", "explicit source branch child",
+        branch=source_branch, source_evidence_cids=[source_only_cid], access_policy={"tenant": tenant},
+        store_branch=source_branch,
     )
 
     _branch(engine, child_branch, tenant, frm=source_branch)
@@ -3912,120 +4120,42 @@ def test_shared_engine_contract_branch_inherits_explicit_source_branch(engine_bu
     )
 
 
-def test_shared_engine_contract_discard_prunes_branch_tms_rows(engine_bundle: tuple[Any, str, str]) -> None:
+@pytest.mark.parametrize("keep_parent", [False, True], ids=["discard-both", "keep-main"])
+def test_shared_engine_contract_discard_prunes_branch_tms_rows(engine_bundle, keep_parent):
+    """Discard relationships touching a removed assertion, even if the parent survives."""
     engine, tenant, user = engine_bundle
-    branch = f"shared-discard-tms-{uuid4()}"
-    _branch(engine, branch, tenant)
-    cid = _append_evidence(
-        engine,
-        tenant,
-        user,
-        "Branch discard should prune abandoned TMS rows.",
-        branch=branch,
-    )
-    first_assertion = engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            user_id=user,
-            branch=branch,
-            subject=f"discarded branch first {uuid4()}",
-            predicate="is",
-            object="temporary",
-            source_evidence_cids=[cid],
-            status="active",
-        ),
-        branch=branch,
-    )
-    second_assertion = engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            user_id=user,
-            branch=branch,
-            subject=f"discarded branch second {uuid4()}",
-            predicate="is",
-            object="temporary",
-            source_evidence_cids=[cid],
-            status="active",
-        ),
-        branch=branch,
-    )
-    justification_id = engine.add_justification(
-        Justification(
-            tenant_id=tenant,
-            assertion_id=first_assertion,
-            evidence_cids=[cid],
-            dependency_ids=[second_assertion],
-            rule="shared discard branch tms",
-        )
-    )
-    contradiction_id = engine.add_contradiction(
-        Contradiction(tenant_id=tenant, a=first_assertion, b=second_assertion)
-    )
+    branch = f"discard-{uuid4()}"
 
+    def create(label, where, cid):
+        row = Assertion(tenant, f"{label} {uuid4()}", "is", "temporary", user_id=user,
+                        branch=where, source_evidence_cids=[cid], status="active")
+        return engine.upsert_assertion(row, branch=where)
+
+    if keep_parent:
+        parent_cid = _append_evidence(engine, tenant, user, "Main assertion survives.")
+        parent = create("parent", "main", parent_cid)
+    _branch(engine, branch, tenant)
+    cid = _append_evidence(engine, tenant, user, "Temporary dependency.", branch=branch)
+    if not keep_parent:
+        parent_cid = cid
+        parent = create("parent", branch, cid)
+    dependency = create("dependency", branch, cid)
+    proof = engine.add_justification(Justification(
+        tenant_id=tenant, assertion_id=parent, evidence_cids=[parent_cid],
+        dependency_ids=[dependency], rule="branch dependency",
+    ))
+    conflict = engine.add_contradiction(Contradiction(tenant_id=tenant, a=parent, b=dependency))
     before = engine.export_tenant(tenant)
-    assert any(item["id"] == justification_id for item in before["justifications"])
-    assert any(item["id"] == contradiction_id for item in before["contradictions"])
+    assert {row["id"] for row in before["assertions"]} >= {parent, dependency}
+    assert [row["id"] for row in before["justifications"]] == [proof]
+    assert [row["id"] for row in before["contradictions"]] == [conflict]
 
     _discard(engine, branch, tenant)
-    exported = engine.export_tenant(tenant)
-
+    after = engine.export_tenant(tenant)
     assert engine.get_evidence(tenant, cid, branch=branch) is None
-    assert all(item["id"] not in {first_assertion, second_assertion} for item in exported["assertions"])
-    assert all(item["id"] != justification_id for item in exported["justifications"])
-    assert all(item["id"] != contradiction_id for item in exported["contradictions"])
-
-
-def test_shared_engine_contract_discard_prunes_orphaned_tms_dependencies(
-    engine_bundle: tuple[Any, str, str],
-) -> None:
-    engine, tenant, user = engine_bundle
-    main_cid = _append_evidence(engine, tenant, user, "Main assertion survives discarded dependency branch.")
-    main_assertion = seed_assertion(
-        engine, tenant, f"surviving main assertion {uuid4()}", "is", "durable",
-        user_id=user, source_evidence_cids=[main_cid], status="active",
-    )
-    branch = f"shared-discard-dependency-{uuid4()}"
-    _branch(engine, branch, tenant)
-    branch_cid = _append_evidence(
-        engine,
-        tenant,
-        user,
-        "Branch dependency should be pruned from surviving TMS rows.",
-        branch=branch,
-    )
-    dependency_assertion = engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            user_id=user,
-            branch=branch,
-            subject=f"discarded dependency assertion {uuid4()}",
-            predicate="is",
-            object="temporary",
-            source_evidence_cids=[branch_cid],
-            status="active",
-        ),
-        branch=branch,
-    )
-    justification_id = engine.add_justification(
-        Justification(
-            tenant_id=tenant,
-            assertion_id=main_assertion,
-            evidence_cids=[main_cid],
-            dependency_ids=[dependency_assertion],
-            rule="shared discard orphan dependency",
-        )
-    )
-    contradiction_id = engine.add_contradiction(
-        Contradiction(tenant_id=tenant, a=main_assertion, b=dependency_assertion)
-    )
-
-    _discard(engine, branch, tenant)
-    exported = engine.export_tenant(tenant)
-
-    assert any(item["id"] == main_assertion and item["branch"] == "main" for item in exported["assertions"])
-    assert all(item["id"] != dependency_assertion for item in exported["assertions"])
-    assert all(item["id"] != justification_id for item in exported["justifications"])
-    assert all(item["id"] != contradiction_id for item in exported["contradictions"])
+    expected = [(parent, "main")] if keep_parent else []
+    assert [(row["id"], row["branch"]) for row in after["assertions"]] == expected
+    assert after["justifications"] == after["contradictions"] == []
 
 
 def test_shared_engine_contract_bitemporal_assertion_as_of(engine_bundle: tuple[Any, str, str]) -> None:
@@ -4059,6 +4189,18 @@ def test_shared_engine_contract_bitemporal_assertion_as_of(engine_bundle: tuple[
 
     assert [item.object for item in past] == ["alpha"]
     assert [item.object for item in current] == ["beta"]
+
+
+def test_preference_replay_respects_distinct_imported_principals(engine_bundle):
+    engine, tenant, user = engine_bundle
+
+    def store(identity):
+        return engine.add_preference(Preference(tenant, user, "format", "Weekly",
+                                                access_policy={"allow_principals": [identity]}))
+
+    first, second = store(1), store(1.0)
+    assert first != second
+    assert (store(1), store(1.0)) == (first, second)
 
 
 def test_preference_replay_and_revision_keep_the_owner_and_the_correct_start(engine_bundle):
@@ -4289,13 +4431,13 @@ def test_shared_engine_contract_forget_propagates_projection_erasure(engine_bund
     assert relation_id in result["propagated"]["expired_relations"]
     assert entity["source_evidence_cids"] == [surviving_cid]
     assert entity_canonical in result["propagated"]["trimmed_entities"]
-    assert all(item["cid"] != erased_cid for item in exported["evidence"])
+    assert [row["cid"] for row in exported["evidence"]] == [surviving_cid]
 
     removal = engine.forget(tenant, surviving_cid, requested_by=user, erasure_mode=ErasureMode.TOMBSTONE_RECOMPUTE)
     exported_after_removal = engine.export_tenant(tenant)
 
     assert entity_canonical in removal["propagated"]["removed_entities"]
-    assert all(item["canonical"] != entity_canonical for item in exported_after_removal["entities"])
+    assert exported_after_removal["entities"] == exported_after_removal["evidence"] == []
 
 
 def test_shared_engine_contract_tombstoned_evidence_cannot_be_replayed(
@@ -4321,7 +4463,7 @@ def test_shared_engine_contract_tombstoned_evidence_cannot_be_replayed(
     assert result["erased"] is True
     assert replay_cid == cid
     assert engine.get_evidence(tenant, cid) is None
-    assert all(item["cid"] != cid for item in exported["evidence"])
+    assert exported["evidence"] == []
 
 
 def test_shared_engine_contract_retrieval_filters_trust_sensitivity_and_quarantine(engine_bundle: tuple[Any, str, str]) -> None:
@@ -4411,44 +4553,19 @@ def test_shared_engine_contract_merges_branch_evidence_assertions_and_relations(
     engine, tenant, user = engine_bundle
     branch = f"shared-merge-{uuid4()}"
     _branch(engine, branch, tenant)
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="shared-contract",
-            content="Shared merge contract moves branch-only evidence.",
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        ),
-        branch=branch,
+    cid = seed_evidence(
+        engine, tenant, user, "Shared merge contract moves branch-only evidence.",
+        source_type="shared-contract", trust_tier=0, access_policy={"tenant": tenant},
+        store_branch=branch,
     )
-    assertion_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            user_id=user,
-            subject=f"shared merge subject {uuid4()}",
-            predicate="moves",
-            object="branch projection",
-            confidence=0.9,
-            source_evidence_cids=[cid],
-            status="active",
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        ),
-        branch=branch,
+    assertion_id = seed_assertion(
+        engine, tenant, f"shared merge subject {uuid4()}", "moves", "branch projection",
+        user_id=user, confidence=0.9, source_evidence_cids=[cid], status="active", trust_tier=0,
+        access_policy={"tenant": tenant}, store_branch=branch,
     )
-    relation_id = engine.add_relation(
-        Relation(
-            tenant_id=tenant,
-            source="shared merge source",
-            predicate="moves_to",
-            target="shared merge target",
-            branch=branch,
-            source_evidence_cids=[cid],
-            access_policy={"tenant": tenant},
-        ),
-        branch=branch,
+    relation_id = seed_relation(
+        engine, tenant, "shared merge source", "moves_to", "shared merge target",
+        branch=branch, source_evidence_cids=[cid], access_policy={"tenant": tenant}, store_branch=branch,
     )
 
     before = engine.retrieve("Shared merge contract branch-only evidence", tenant)
@@ -4515,20 +4632,10 @@ def test_shared_engine_contract_assertion_merge_reinforces_and_preserves_source(
         access_policy={"tenant": tenant},
     )
     _branch(engine, branch, tenant)
-    engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            user_id=user,
-            subject=subject,
-            predicate="reinforces",
-            object="shared assertion target",
-            confidence=0.9,
-            source_evidence_cids=[second_cid],
-            status="active",
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        ),
-        branch=branch,
+    seed_assertion(
+        engine, tenant, subject, "reinforces", "shared assertion target",
+        user_id=user, confidence=0.9, source_evidence_cids=[second_cid], status="active", trust_tier=0,
+        access_policy={"tenant": tenant}, store_branch=branch,
     )
 
     report = _merge(engine, branch, tenant)
@@ -4773,18 +4880,10 @@ def test_shared_engine_contract_relation_merge_reinforces_overlapping_fact(
         access_policy={"tenant": tenant, "allow_roles": ["reader", "agent"]},
     )
     _branch(engine, branch, tenant)
-    engine.add_relation(
-        Relation(
-            tenant_id=tenant,
-            source=source,
-            predicate=predicate,
-            target=target,
-            confidence=0.9,
-            valid_from=datetime(2026, 2, 1, tzinfo=UTC),
-            source_evidence_cids=[second_cid],
-            access_policy={"tenant": tenant, "allow_roles": ["reader"]},
-        ),
-        branch=branch,
+    seed_relation(
+        engine, tenant, source, predicate, target,
+        confidence=0.9, valid_from=datetime(2026, 2, 1, tzinfo=UTC), source_evidence_cids=[second_cid],
+        access_policy={"tenant": tenant, "allow_roles": ["reader"]}, store_branch=branch,
     )
 
     _merge(engine, branch, tenant)
@@ -4832,17 +4931,10 @@ def test_shared_engine_contract_relation_merge_preserves_disjoint_validity(
         source_evidence_cids=[expired_cid], access_policy={"tenant": tenant},
     )
     _branch(engine, branch, tenant)
-    engine.add_relation(
-        Relation(
-            tenant_id=tenant,
-            source=source,
-            predicate=predicate,
-            target=target,
-            valid_from=fresh_from,
-            source_evidence_cids=[fresh_cid],
-            access_policy={"tenant": tenant},
-        ),
-        branch=branch,
+    seed_relation(
+        engine, tenant, source, predicate, target,
+        valid_from=fresh_from, source_evidence_cids=[fresh_cid], access_policy={"tenant": tenant},
+        store_branch=branch,
     )
 
     _merge(engine, branch, tenant)
@@ -4913,22 +5005,15 @@ def test_shared_engine_contract_relation_merge_collapses_bridged_overlap_compone
         source_evidence_cids=[transitive_cid],
         access_policy={"tenant": tenant, "allow_roles": ["reader"]},
     )
-    engine.add_relation(
-        Relation(
-            tenant_id=tenant,
-            source=source,
-            predicate=predicate,
-            target=target,
-            confidence=0.9,
-            valid_from=datetime(2026, 2, 1, tzinfo=UTC),
-            valid_to=datetime(2026, 5, 1, tzinfo=UTC),
-            source_evidence_cids=[bridge_cid],
-            access_policy={
-                "tenant": tenant,
-                "allow_roles": ["reader", "agent", "auditor"],
-            },
-        ),
-        branch=branch,
+    seed_relation(
+        engine, tenant, source, predicate, target,
+        confidence=0.9, valid_from=datetime(2026, 2, 1, tzinfo=UTC),
+        valid_to=datetime(2026, 5, 1, tzinfo=UTC), source_evidence_cids=[bridge_cid],
+        access_policy={
+            "tenant": tenant,
+            "allow_roles": ["reader", "agent", "auditor"],
+        },
+        store_branch=branch,
     )
 
     _merge(engine, branch, tenant)
@@ -4961,17 +5046,10 @@ def test_shared_engine_contract_deep_graph_respects_tenant_and_branch(engine_bun
     main_cid = _append_evidence(engine, tenant, user, "Shared graph isolation main evidence.")
     other_cid = _append_evidence(engine, other_tenant, user, "Shared graph isolation other tenant evidence.")
     _branch(engine, branch, tenant)
-    branch_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="shared-contract",
-            content="Shared graph isolation branch evidence.",
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        ),
-        branch=branch,
+    branch_cid = seed_evidence(
+        engine, tenant, user, "Shared graph isolation branch evidence.",
+        source_type="shared-contract", trust_tier=0, access_policy={"tenant": tenant},
+        store_branch=branch,
     )
     main_relation_id = seed_relation(
         engine, tenant, "shared graph seed", "links", "main-only target",
@@ -4981,17 +5059,10 @@ def test_shared_engine_contract_deep_graph_respects_tenant_and_branch(engine_bun
         engine, other_tenant, "shared graph seed", "links", "other-tenant target",
         source_evidence_cids=[other_cid], access_policy={"tenant": other_tenant},
     )
-    branch_relation_id = engine.add_relation(
-        Relation(
-            tenant_id=tenant,
-            source="shared graph seed",
-            predicate="links",
-            target="branch-only target",
-            branch=branch,
-            source_evidence_cids=[branch_cid],
-            access_policy={"tenant": tenant},
-        ),
-        branch=branch,
+    branch_relation_id = seed_relation(
+        engine, tenant, "shared graph seed", "links", "branch-only target",
+        branch=branch, source_evidence_cids=[branch_cid], access_policy={"tenant": tenant},
+        store_branch=branch,
     )
 
     main = engine.deep_search("shared graph seed", tenant)
@@ -5225,19 +5296,10 @@ def _append_evidence(
     metadata: dict[str, Any] | None = None,
     branch: str = "main",
 ) -> str:
-    return engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="shared-contract",
-            content=content,
-            metadata=metadata or {},
-            trust_tier=trust_tier,
-            sensitivity=sensitivity,
-            access_policy={"tenant": tenant},
-        ),
-        branch=branch,
+    return seed_evidence(
+        engine, tenant, user, content,
+        source_type="shared-contract", metadata=metadata or {}, trust_tier=trust_tier,
+        sensitivity=sensitivity, access_policy={"tenant": tenant}, store_branch=branch,
     )
 
 
@@ -5329,29 +5391,15 @@ def test_memory_engine_protocol_conformance(
     # and save_document_record must accept default expected_revision=None.
     created_at = datetime(2024, 1, 1, tzinfo=UTC)
     with engine.source_transaction(tenant, "main"):
-        active_cid = engine.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id=user,
-                actor="user",
-                source_type="document",
-                content="active document segment",
-                document_segment_id="doc/active",
-                created_at=created_at,
-            ),
-            branch="main",
+        active_cid = seed_evidence(
+            engine, tenant, user, "active document segment",
+            source_type="document", document_segment_id="doc/active", created_at=created_at,
+            store_branch="main",
         )
-        retired_cid = engine.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id=user,
-                actor="user",
-                source_type="document",
-                content="retired document segment",
-                document_segment_id="doc/retired",
-                created_at=created_at,
-            ),
-            branch="main",
+        retired_cid = seed_evidence(
+            engine, tenant, user, "retired document segment",
+            source_type="document", document_segment_id="doc/retired", created_at=created_at,
+            store_branch="main",
         )
         doc_v1 = {
             "schema_version": 1,

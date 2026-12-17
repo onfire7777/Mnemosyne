@@ -83,116 +83,16 @@ _REPORTED_STATE_CHANGE = re.compile(
 _STOP_QUERY_STEMS: frozenset[str] = frozenset(
     _stem_passage_token(w)
     for w in (
-        "what",
-        "when",
-        "where",
-        "which",
-        "who",
-        "whom",
-        "whose",
-        "why",
-        "how",
-        "many",
-        "much",
-        "long",
-        "often",
-        "did",
-        "does",
-        "do",
-        "was",
-        "were",
-        "is",
-        "are",
-        "am",
-        "been",
-        "have",
-        "has",
-        "had",
-        "will",
-        "would",
-        "could",
-        "should",
-        "can",
-        "the",
-        "and",
-        "for",
-        "with",
-        "from",
-        "that",
-        "this",
-        "these",
-        "those",
-        "into",
-        "about",
-        "between",
-        "before",
-        "after",
-        "during",
-        "since",
-        "until",
-        "ago",
-        "last",
-        "next",
-        "past",
-        "few",
-        "recent",
-        "recently",
-        "currently",
-        "now",
-        "still",
-        "latest",
-        "first",
-        "most",
-        "more",
-        "less",
-        "than",
-        "instead",
-        "total",
-        "all",
-        "mention",
-        "mentioned",
-        "tell",
-        "told",
-        "say",
-        "said",
-        "ask",
-        "asked",
-        "give",
-        "gave",
-        "get",
-        "got",
-        "take",
-        "took",
-        "make",
-        "made",
-        "use",
-        "used",
-        "new",
-        "old",
-        "good",
-        "best",
-        "great",
-        "same",
-        "other",
-        "help",
-        "need",
-        "want",
-        "think",
-        "know",
-        "start",
-        "started",
-        "just",
-        "way",
-        "time",
-        "times",
-        "day",
-        "days",
-        "week",
-        "weeks",
-        "month",
-        "months",
-        "year",
-        "years",
+        "what", "when", "where", "which", "who", "whom", "whose", "why", "how", "many", "much", "long",
+        "often", "did", "does", "do", "was", "were", "is", "are", "am", "been", "have", "has", "had",
+        "will", "would", "could", "should", "can", "the", "and", "for", "with", "from", "that", "this",
+        "these", "those", "into", "about", "between", "before", "after", "during", "since", "until",
+        "ago", "last", "next", "past", "few", "recent", "recently", "currently", "now", "still",
+        "latest", "first", "most", "more", "less", "than", "instead", "total", "all", "mention",
+        "mentioned", "tell", "told", "say", "said", "ask", "asked", "give", "gave", "get", "got",
+        "take", "took", "make", "made", "use", "used", "new", "old", "good", "best", "great", "same",
+        "other", "help", "need", "want", "think", "know", "start", "started", "just", "way", "time",
+        "times", "day", "days", "week", "weeks", "month", "months", "year", "years",
     )
 )
 
@@ -1141,50 +1041,62 @@ def _bracket_safe_truncate(
     return cand
 
 
-def _fit_snippet(text: str, query_words: set[str], max_chars: int) -> str:
-    """Whole text when it fits, else whole sentences that share query words, in source order.
+_SEGMENT_BREAK = re.compile(r"[\[\]]|[.!?](?= )| ")
 
-    Segments close only at bracket depth 0, so ``[ref:...]`` handles are never split; gaps are
-    marked with an ellipsis. Falls back to the head cut when no single segment fits.
-    """
+
+def _fit_snippet(text: str, query_words: set[str], max_chars: int) -> str:
+    """Keep the opening, matching sentences and nearby qualifiers, in source order."""
     if len(text) <= max_chars:
         return text
     from mnemosyne.context_composer import _words
 
     segments: list[str] = []
     start = depth = 0
-    for idx, ch in enumerate(text):
-        depth += (ch == "[") - (ch == "]" and depth > 0)
-        boundary = idx + 1 == len(text) or text[idx + 1] == " "
-        # Unpunctuated runs (code, lists) are hard-split at whitespace.
-        if depth == 0 and boundary and (ch in ".!?" or idx + 1 - start >= 200):
-            segments.append(text[start:idx + 1].strip())
-            start = idx + 1
-    if start < len(text) and text[start:].strip():
-        segments.append(text[start:].strip())
+    for match in _SEGMENT_BREAK.finditer(text):
+        char = match[0]
+        if char == "[":
+            depth += 1
+        elif char == "]":
+            depth = max(0, depth - 1)
+        elif not depth:
+            # Hard-split unpunctuated runs only at spaces outside citation handles.
+            end = match.start() if char == " " else match.end()
+            if char != " " or end - start >= 200:
+                segments.append(text[start:end].strip())
+                start = end
+    if tail := text[start:].strip():
+        segments.append(tail)
+    if not segments:
+        return ""
     last = len(segments) - 1
-
-    def render(chosen: set[int]) -> str:
-        out = ""
-        for i in sorted(chosen):
-            out += (" " if out and i - 1 in chosen else " … " if out else "") + segments[i]
-        return out + (" …" if last not in chosen else "")
-
-    scores = {i: len(_words(seg) & query_words) for i, seg in enumerate(segments)}
-    matched = sorted((i for i in scores if scores[i]), key=lambda i: (-scores[i], i))
-    order = [0, *matched] if matched else [0, last]
     chosen: set[int] = set()
-    for i in order:
-        if i not in chosen and len(render(chosen | {i})) <= max_chars:
+    remaining = max_chars - 2  # reserve the trailing " …" until we admit the final segment
+
+    def admit(i: int) -> None:
+        nonlocal remaining
+        if not (0 <= i <= last) or i in chosen:
+            return
+        # Each gap costs " … ". Joining either neighbor reduces that gap to a single space.
+        saved = 2 * ((i - 1 in chosen) + (i + 1 in chosen) + (i == last))
+        cost = len(segments[i]) + (3 if chosen else 0) - saved
+        if cost <= remaining:
             chosen.add(i)
-    # Qualifiers often sit in the sentence next to the one that matched.
+            remaining -= cost
+
+    scores = [len(_words(seg) & query_words) for seg in segments] if query_words else [0] * len(segments)
+    admit(0)
+    for i in sorted((i for i, score in enumerate(scores) if score), key=scores.__getitem__, reverse=True) or [last]:
+        admit(i)
     for i in sorted(chosen, key=lambda i: (-scores[i], i)):
-        for j in (i + 1, i - 1):
-            if 0 <= j <= last and j not in chosen and len(render(chosen | {j})) <= max_chars:
-                chosen.add(j)
+        admit(i + 1)
+        admit(i - 1)
     if not chosen:
         return _bracket_safe_truncate(text, max_chars=max_chars)
-    return render(chosen)
+    ordered = sorted(chosen)
+    out = segments[ordered[0]]
+    for i in ordered[1:]:
+        out += (" " if i - 1 in chosen else " … ") + segments[i]
+    return out if last in chosen else out + " …"
 
 
 def _epistemic_tag_for(row: Mapping[str, Any], meta: Mapping[str, Any], kind: str) -> str:
@@ -1229,8 +1141,8 @@ def _epistemic_tag_for(row: Mapping[str, Any], meta: Mapping[str, Any], kind: st
     if kind == "intention":
         return "COMMITMENT"
     actor = str(meta.get("actor") or row.get("actor") or "").strip().lower()
-    if actor == "user":
-        return "USER"
+    if actor in {"user", "human"}:
+        return "OTHER USER" if meta.get("shared_turn") is True else "USER"
     if str(meta.get("source_type") or row.get("source_type") or "") == "ratified-proposal":
         return "ASSISTANT PROPOSAL, USER ACCEPTED"
     if actor == "assistant":
@@ -1431,6 +1343,8 @@ def annotate_hit_temporal_epistemic(
         annotation["other_project"] = str(meta["other_project"])
     if meta.get("missing_workspace_paths"):
         annotation["missing_workspace_paths"] = [str(path) for path in meta["missing_workspace_paths"]]
+    if row.get("related_only"):
+        annotation["related_only"] = True
     annotation["header_tag"] = format_compiled_hit_prefix(annotation)
     return annotation
 
@@ -1440,6 +1354,8 @@ def format_compiled_hit_prefix(annotation: Mapping[str, Any]) -> str:
     parts: list[str] = [str(annotation.get("epistemic_tag") or "EVIDENCE")]
     if annotation.get("written_by"):
         parts[0] += f" via {annotation['written_by']}"
+    if annotation.get("related_only"):
+        parts.append("RELATED ONLY")
     created_date = annotation.get("created_date")
     delta_days = annotation.get("calendar_delta_days")
     if created_date:
@@ -1478,11 +1394,20 @@ def _register_citation(
 
 
 
+_CONTEXT_VERSION_FIELDS = (
+    "text", "epistemic_tag", "created_at", "mentioned_at", "source_cids", "supersession_note",
+    "contested_note", "superseded_by", "supersedes", "conflicting_assertion_ids",
+)
+
+
 def context_key(annotation: Mapping[str, Any]) -> str:
     """Version key of one digest entry: a corrected or re-annotated item gets a new key."""
     import hashlib
 
-    version = json.dumps([annotation["text"], annotation.get("supersession_note"), annotation.get("contested_note")])
+    # Keep full source IDs. A shortened handle or a relative time label cannot identify a version.
+    version = json.dumps([annotation.get(field) for field in _CONTEXT_VERSION_FIELDS])
+    if annotation.get("related_only"):
+        version += ":related"
     return f"{annotation['kind']}:{annotation['id']}:{hashlib.sha256(version.encode()).hexdigest()[:16]}"
 
 
@@ -1492,18 +1417,24 @@ _DIGEST_SECTION_HINTS = {"mental_models": "mental_model", "observations": "obser
                          "skills": "skill", "hits": None}
 
 
+def _required_row(row: Mapping[str, Any]) -> bool:
+    meta = row.get("metadata")
+    return bool(row.get("required") or (isinstance(meta, Mapping) and meta.get("required")))
+
+
 def held_in_context(context: Mapping[str, Any], in_context) -> dict[str, str]:
     """This packet's rows whose current version the host already holds: {context key: item id}.
 
     Required rows are never held back; superseded, corrected or erased items get a new key or no row."""
+    if not in_context:
+        return {}
     held = {}
     for section, hint in _DIGEST_SECTION_HINTS.items():
         for row in context.get(section) or ():
             row = _item_as_mapping(row)
-            meta = row.get("metadata") if isinstance(row.get("metadata"), Mapping) else {}
-            if row.get("required") or meta.get("required"):
+            if _required_row(row):
                 continue
-            annotation = annotate_hit_temporal_epistemic(row, kind_hint=hint)
+            annotation = annotate_hit_temporal_epistemic(row, kind_hint=hint, resolve_inline_dates=False)
             key = context_key(annotation)
             if annotation["id"] and key in in_context:
                 held[key] = annotation["id"]
@@ -1641,6 +1572,7 @@ def compile_retrieved_context(
 
     entries: list[dict[str, Any]] = []
     held: list[dict[str, Any]] = []
+    held_keys = set(in_context) if in_context is not None else None
     seen: set[tuple[str, str]] = set()
     ordered_inputs: list[tuple[str | None, Sequence[Any]]] = [
         ("mental_model", mental_models),
@@ -1667,9 +1599,9 @@ def compile_retrieved_context(
             if key in seen or not ann["text"]:
                 continue
             seen.add(key)
-            if in_context is not None:
+            if held_keys is not None:
                 ann["context_key"] = context_key(ann)
-                if ann["id"] and ann["context_key"] in in_context:
+                if ann["id"] and ann["context_key"] in held_keys and not _required_row(_item_as_mapping(item)):
                     held.append(ann)
                     continue
             entries.append(ann)
@@ -1686,28 +1618,32 @@ def compile_retrieved_context(
     cid_to_handle: dict[str, str] = {}
     handle_to_cid: dict[str, str] = {}
 
+    def register(cids):
+        return list(dict.fromkeys(_register_citation(cid_to_handle, handle_to_cid, cid) for cid in cids if cid))
+
+    def discard_after(count):
+        # Handles are appended in pairs. Remove just those reserved by a rejected row.
+        while len(handle_to_cid) > count:
+            _, cid = handle_to_cid.popitem()
+            del cid_to_handle[cid]
+
+    def span_reference(match):
+        cid, start, end = match.groups()
+        _register_citation(cid_to_handle, handle_to_cid, cid)
+        return f"[ref:{cid[:8]}:{start}-{end}]"
 
     header = f"### Compiled Memory Context (Reference Date: {_format_date_with_wd(query_d)})"
-    lines: list[str] = [header]
+    lines = [header]
     admitted_entries: list[dict[str, Any]] = []
     inline_anchors: list[dict[str, Any]] = []
-
-    header_bytes = len(header.encode("utf-8"))
+    used = len(header.encode())
     from mnemosyne.context_composer import _words
 
     query_words = _words(query or "")
-    if byte_budget is None or header_bytes <= byte_budget:
+    if byte_budget is None or used <= byte_budget:
         for position, entry in enumerate(entries):
-            cand_c2h = dict(cid_to_handle)
-            cand_h2c = dict(handle_to_cid)
-            handles = list(
-                dict.fromkeys(
-                    _register_citation(cand_c2h, cand_h2c, cid)
-                    for cid in entry["source_cids"]
-                    if cid
-                )
-            )
-
+            mark = len(handle_to_cid)
+            handles = register(entry["source_cids"])
             text = entry["text"]
             if entry["kind"] == "knowledge_page":
                 # Cut a page at a claim-line boundary instead of mid-claim at 480 characters.
@@ -1724,16 +1660,9 @@ def compile_retrieved_context(
                 while len(kept) > 1 and (not kept[-1].strip() or kept[-1].lstrip().startswith("#")):
                     kept.pop()
                 text = "\n".join(kept)
-            raw_snippet = " ".join(text.split())
-
-            def _replace_span_ref(match: re.Match[str]) -> str:
-                cid_hex, start, end = match.group(1), match.group(2), match.group(3)
-                _register_citation(cand_c2h, cand_h2c, cid_hex)
-                return f"[ref:{cid_hex[:8]}:{start}-{end}]"
-
-            sanitized = _SOURCE_SPAN_REF_RE.sub(_replace_span_ref, raw_snippet)
+            sanitized = _SOURCE_SPAN_REF_RE.sub(span_reference, " ".join(text.split()))
             sanitized = _HEX64_RE.sub(
-                lambda m: _register_citation(cand_c2h, cand_h2c, m.group(0)), sanitized
+                lambda m: _register_citation(cid_to_handle, handle_to_cid, m.group()), sanitized
             )
             cid_suffix = (
                 f" (sources: {', '.join(handles)})" if handles else ""
@@ -1749,58 +1678,47 @@ def compile_retrieved_context(
                 ]
                 inline_suffix = " [dates: " + "; ".join(resolved_bits) + "]"
 
-            # Unbudgeted digests keep 480 characters per entry. A budgeted digest shares what is
-            # left of the budget among the remaining entries (480 floor), so unused share rolls on.
+            # Unused bytes roll over. Only the first entry may be shortened to fit the packet.
+            prefix = f"- {entry['header_tag']} "
+            suffix = inline_suffix + cid_suffix
             cap = 480
-            if byte_budget is not None:
-                overhead = len(f"\n- {entry['header_tag']} {inline_suffix}{cid_suffix}".encode("utf-8"))
-                used = len("\n".join(lines).encode("utf-8"))
-                cap = max(480, (byte_budget - used) // (len(entries) - position) - overhead)
-            snippet = _fit_snippet(sanitized, query_words, cap)
-            # A cut entry is not held next turn: another query may need the part left out.
-            complete = text == entry["text"] and snippet == sanitized
-            line = f"- {entry['header_tag']} {snippet}{inline_suffix}{cid_suffix}"
-            if byte_budget is not None:
-                candidate_bytes = len(("\n".join([*lines, line])).encode("utf-8"))
-                if candidate_bytes > byte_budget:
-                    if not admitted_entries:
-                        prefix_str = f"- {entry['header_tag']} "
-                        suffix_str = f"{inline_suffix}{cid_suffix}"
-                        overhead = (
-                            header_bytes
-                            + 1
-                            + len(prefix_str.encode("utf-8"))
-                            + len(suffix_str.encode("utf-8"))
-                        )
-                        avail = byte_budget - overhead
-                        if avail >= 12:
-                            short_snip = _bracket_safe_truncate(
-                                _fit_snippet(sanitized, query_words, min(cap, avail)), max_bytes=avail
-                            )
-                            if short_snip:
-                                line = f"{prefix_str}{short_snip}{suffix_str}"
-                                complete = complete and short_snip == snippet
-                                candidate_bytes = len(
-                                    ("\n".join([*lines, line])).encode("utf-8")
-                                )
-                        if candidate_bytes > byte_budget:
-                            continue
-                    else:
+            if byte_budget is None:
+                snippet = _fit_snippet(sanitized, query_words, cap)
+            else:
+                overhead = 1 + len(prefix.encode()) + len(suffix.encode())  # newline
+                left = byte_budget - used
+                cap = max(cap, left // (len(entries) - position) - overhead)
+                available = left - overhead
+                snippet = _fit_snippet(sanitized, query_words, cap)
+                size = len(snippet.encode())
+                if size > available:
+                    if admitted_entries:
+                        discard_after(mark)
                         break
-
-            cid_to_handle = cand_c2h
-            handle_to_cid = cand_h2c
-            if not complete:
+                    if available < 12:
+                        discard_after(mark)
+                        continue
+                    snippet = _bracket_safe_truncate(
+                        _fit_snippet(sanitized, query_words, min(cap, available)), max_bytes=available
+                    )
+                    if not snippet:
+                        discard_after(mark)
+                        continue
+                    size = len(snippet.encode())
+                used += overhead + size
+            # A cut entry may need its omitted part on a later query.
+            if text != entry["text"] or snippet != sanitized:
                 entry.pop("context_key", None)
             entry["citation_handles"] = handles
             entry["citation_handle"] = handles[0] if handles else None
             admitted_entries.append(entry)
             for d in entry["inline_dates"]:
                 inline_anchors.append({"item_id": entry["id"], **d})
-            lines.append(line)
+            lines.append(prefix + snippet + suffix)
 
     # Held items get a short quoted label (packet [S]/[M] handles restart every turn) and keep
     # their reporting reference, so the agent can still report using them.
+    label_prefix = "Still current, already in your context from earlier this session: "
     labels: list[str] = []
     for entry in held:
         text = _HEX64_RE.sub(lambda m: m.group()[:8], _SOURCE_SPAN_REF_RE.sub("", " ".join(entry["text"].split())))
@@ -1808,12 +1726,14 @@ def compile_retrieved_context(
         if reporting_references and entry["id"] in reporting_references:
             field, reference = reporting_references[entry["id"]]
             label += f" ({field}: {reference})"
-        line = "Still current, already in your context from earlier this session: " + "; ".join([*labels, label])
-        if byte_budget is not None and len("\n".join([*lines, line]).encode("utf-8")) > byte_budget:
-            break
+        if byte_budget is not None:
+            size = (2 if labels else 1 + len(label_prefix.encode())) + len(label.encode())
+            if used + size > byte_budget:
+                break
+            used += size
         labels.append(label)
     if labels:
-        lines.append("Still current, already in your context from earlier this session: " + "; ".join(labels))
+        lines.append(label_prefix + "; ".join(labels))
 
     # Enumeration questions: further matching records after the prose, oldest first, each cited,
     # inside the same byte budget. The agent counts; nothing here asserts a total.
@@ -1837,14 +1757,16 @@ def compile_retrieved_context(
 
     if enum_rows and admitted_entries:
         for day, row in enum_rows:
-            cand_c2h, cand_h2c = dict(cid_to_handle), dict(handle_to_cid)
-            handles = list(dict.fromkeys(_register_citation(cand_c2h, cand_h2c, cid) for cid in row["source_cids"] if cid))
-            line = f"{len(enum_lines) + 1}. [{day or 'undated'}] {row['snippet']}" + (
+            mark = len(handle_to_cid)
+            handles = register(row["source_cids"])
+            count = len(enum_lines) + 1
+            line = f"{count}. [{day or 'undated'}] {row['snippet']}" + (
                 f" (sources: {', '.join(handles)})" if handles else "")
-            trial = [*lines, enum_title(len(enum_lines) + 1), *enum_lines, line]
-            if byte_budget is not None and len("\n".join(trial).encode("utf-8")) > byte_budget:
-                break
-            cid_to_handle, handle_to_cid = cand_c2h, cand_h2c
+            if byte_budget is not None:
+                used += 1 + len(line.encode())
+                if used + 1 + len(enum_title(count).encode()) > byte_budget:
+                    discard_after(mark)
+                    break
             enum_lines.append(line)
         if enum_lines:
             lines.extend([enum_title(len(enum_lines)), *enum_lines])

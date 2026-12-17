@@ -26,10 +26,10 @@ import sqlite3
 import struct
 import threading
 import time
-import unicodedata
 import zlib
 from array import array
 from collections import Counter, OrderedDict, defaultdict
+from bisect import bisect_left, insort
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from functools import lru_cache
@@ -43,7 +43,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from mnemosyne import text as text_kernels
-from mnemosyne._temporal_anchors import lexical_index_text_for_hit
+from mnemosyne._temporal_anchors import _past_forms, lexical_index_text_for_hit
 from mnemosyne.models import Hit, is_passage, parse_dt, visible_tie_break
 from mnemosyne.text import TAXONOMIC_EXPANSIONS, damerau_levenshtein_at_most_one, tokenize
 
@@ -139,15 +139,21 @@ def _prose_units(text: str) -> tuple[str | None, list[tuple[str, int, int]]]:
     Blank-line paragraphs, else 3-sentence windows (stride 2), else line blocks, else the
     whole text. Mirrored by Rust ``passage_bm25::extract_rounds_and_turns``.
     """
-    paragraphs = _stripped_spans(text, _PARAGRAPH_BREAK_RE)
-    if len(paragraphs) > 1:
-        return "paragraph_index", [(text[s:e], s, e) for s, e in paragraphs]
+    multiline = "\n" in text
+    if multiline:
+        paragraphs = _stripped_spans(text, _PARAGRAPH_BREAK_RE)
+        if len(paragraphs) > 1:
+            return "paragraph_index", [(text[s:e], s, e) for s, e in paragraphs]
+    elif text.count(".") + text.count("!") + text.count("?") < 3:
+        return None, [(text, 0, len(text))]
     sentences = _stripped_spans(text, _SENTENCE_BREAK_RE)
     if len(sentences) > 3:
         windows = [sentences[i : i + 3] for i in range(0, len(sentences), 2)]
         return "window_index", [
             (" ".join(text[s:e] for s, e in w), w[0][0], w[-1][1]) for w in windows
         ]
+    if not multiline:
+        return None, [(text, 0, len(text))]
     lines = _stripped_spans(text, _LINE_BREAK_RE)
     # Size blocks on the text the native index segments (casefold/accent folding can change
     # char counts), so both pick the same boundaries and native round indexes map back here.
@@ -166,17 +172,60 @@ def _prose_units(text: str) -> tuple[str | None, list[tuple[str, int, int]]]:
     return None, [(text, 0, len(text))]
 
 
-def segment_text(text: str) -> list[tuple[str, int, int]]:
-    """Round-level units of ``text`` as ``(unit text, char_start, char_end)``.
+def _turns(text: str):
+    """Canonical speaker text paired with its original character range."""
+    if ":" not in text and "-" not in text and "]" not in text and "*" not in text:
+        return
+    speaker = ""
+    lines = []
+    offset = start = end = 0
+    for raw in text.splitlines(keepends=True):
+        line = raw.rstrip("\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029")
+        if match := _SPEAKER_PREFIX_RE.match(line):
+            if speaker:
+                yield speaker, "\n".join(lines).rstrip(), start, end
+            tag = (match[1] or match[2]).lower()
+            speaker = "user" if tag in ("user", "human") else "assistant"
+            lines = [f"{speaker.title()}: {match[3]}".rstrip()]
+            start = offset + len(line) - len(line.lstrip())
+            end = offset + len(line.rstrip())
+        elif speaker:
+            lines.append(line)
+            if line.strip():
+                end = offset + len(line.rstrip())
+        offset += len(raw)
+    if speaker:
+        yield speaker, "\n".join(lines).rstrip(), start, end
 
-    The one segmentation rule passage BM25 indexes (speaker rounds, paragraphs, sentence
-    windows, line blocks); ``text[char_start:char_end]`` is the source span of each unit.
-    """
-    return [
-        (sp.text, sp.metadata["char_start"], sp.metadata["char_end"])
-        for sp in extract_session_subpassages("", text)
-        if sp.granularity == "round"
-    ]
+
+def _parts(text: str):
+    """Emit the round and turn text, transcript index, source span and optional metadata key."""
+    turns = _turns(text)
+    current = next(turns, None)
+    if current is None:
+        key, units = _prose_units(text)
+        for i, (part, start, end) in enumerate(units):
+            yield "round", i, "user", part, start, end, key
+            yield "turn", i, "user", part, start, end, key
+        return
+
+    i = 0
+    while current:
+        speaker, part, start, end = current
+        current = next(turns, None)
+        if speaker == "user":
+            yield "turn", i, speaker, part, start, end, "round_index"
+            if current and current[0] == "assistant":
+                part += "\n" + current[1]
+                end = current[3]
+                current = next(turns, None)
+        yield "round", i, speaker, part, start, end, None
+        i += 1
+
+
+def segment_text(text: str) -> list[tuple[str, int, int]]:
+    """Round text and original character spans, using the same segmentation as passage BM25."""
+    return [(part, start, end) for grain, _, _, part, start, end, _ in _parts(text) if grain == "round"]
 
 
 def extract_session_subpassages(
@@ -185,196 +234,21 @@ def extract_session_subpassages(
     *,
     metadata: Mapping[str, Any] | None = None,
 ) -> list[SubPassage]:
-    """Extract conversational rounds (user + immediate assistant reply) and standalone user statements.
+    """Return the parent, conversational rounds and user turns with original text offsets.
 
-    Falls back to paragraph, sentence-window or line-block chunking for untagged text.
-    Round and turn metadata carry ``char_start``/``char_end``, the unit's span in ``text``.
-    Preserves parent session reference and emits fine-grained subpassages.
+    A user turn and its immediate reply form one round. Standalone assistant rounds
+    keep their transcript position but never generate a user turn. For untagged
+    text each paragraph, sentence window or line block supplies both granularities.
     """
-    subpassages: list[SubPassage] = []
-    base_meta = dict(metadata) if metadata else {}
-
-    # Macro session-level subpassage
-    subpassages.append(
-        SubPassage(
-            parent_id=session_id,
-            sub_id=session_id,
-            granularity="session",
-            text=text,
-            round_index=0,
-            turn_index=0,
-            speaker="user",
-            metadata=dict(base_meta),
-        )
-    )
-
-    lines = text.splitlines()
-    has_speaker_tags = any(_SPEAKER_PREFIX_RE.match(line) is not None for line in lines)
-
-    if has_speaker_tags:
-        turns: list[dict[str, Any]] = []
-        current_speaker: str | None = None
-        current_lines: list[str] = []
-        current_start = current_end = 0
-        line_start = 0
-
-        for line, raw_line in zip(lines, text.splitlines(keepends=True)):
-            m = _SPEAKER_PREFIX_RE.match(line)
-            if m:
-                speaker_raw = None
-                for g in m.groups()[:-1]:
-                    if g is not None:
-                        speaker_raw = g.lower()
-                        break
-                speaker = "user" if speaker_raw in ("user", "human") else "assistant"
-                content = m.group(len(m.groups()))
-                if current_speaker is not None:
-                    t_text = "\n".join(current_lines).strip()
-                    if t_text:
-                        turns.append({"speaker": current_speaker, "text": t_text, "start": current_start, "end": current_end})
-                current_speaker = speaker
-                prefix_label = "User" if speaker == "user" else "Assistant"
-                current_lines = (
-                    [f"{prefix_label}: {content}".strip()]
-                    if content
-                    else [f"{prefix_label}:"]
-                )
-                current_start = line_start + len(line) - len(line.lstrip())
-                current_end = line_start + len(line.rstrip())
-            else:
-                if current_speaker is not None:
-                    current_lines.append(line)
-                    if line.strip():
-                        current_end = line_start + len(line.rstrip())
-                elif line.strip():
-                    current_lines.append(line)
-            line_start += len(raw_line)
-
-        if current_speaker is not None:
-            t_text = "\n".join(current_lines).strip()
-            if t_text:
-                turns.append({"speaker": current_speaker, "text": t_text, "start": current_start, "end": current_end})
-
-        round_idx = 0
-        turn_idx = 0
-        t_i = 0
-        while t_i < len(turns):
-            curr_turn = turns[t_i]
-            if curr_turn["speaker"] == "user":
-                turn_sub_id = f"{session_id}:turn:{turn_idx}"
-                subpassages.append(
-                    SubPassage(
-                        parent_id=session_id,
-                        sub_id=turn_sub_id,
-                        granularity="turn",
-                        text=curr_turn["text"],
-                        round_index=round_idx,
-                        turn_index=turn_idx,
-                        speaker="user",
-                        metadata={
-                            **base_meta,
-                            "turn_index": turn_idx,
-                            "round_index": round_idx,
-                            "char_start": curr_turn["start"],
-                            "char_end": curr_turn["end"],
-                        },
-                    )
-                )
-                if t_i + 1 < len(turns) and turns[t_i + 1]["speaker"] == "assistant":
-                    asst_turn = turns[t_i + 1]
-                    round_text = f"{curr_turn['text']}\n{asst_turn['text']}"
-                    round_span = {"char_start": curr_turn["start"], "char_end": asst_turn["end"]}
-                    round_sub_id = f"{session_id}:round:{round_idx}"
-                    subpassages.append(
-                        SubPassage(
-                            parent_id=session_id,
-                            sub_id=round_sub_id,
-                            granularity="round",
-                            text=round_text,
-                            round_index=round_idx,
-                            turn_index=turn_idx,
-                            speaker="user",
-                            metadata={**base_meta, "round_index": round_idx, **round_span},
-                        )
-                    )
-                    turn_idx += 1
-                    t_i += 2
-                else:
-                    round_sub_id = f"{session_id}:round:{round_idx}"
-                    subpassages.append(
-                        SubPassage(
-                            parent_id=session_id,
-                            sub_id=round_sub_id,
-                            granularity="round",
-                            text=curr_turn["text"],
-                            round_index=round_idx,
-                            turn_index=turn_idx,
-                            speaker="user",
-                            metadata={
-                                **base_meta,
-                                "round_index": round_idx,
-                                "char_start": curr_turn["start"],
-                                "char_end": curr_turn["end"],
-                            },
-                        )
-                    )
-                    turn_idx += 1
-                    t_i += 1
-                round_idx += 1
-            else:
-                round_sub_id = f"{session_id}:round:{round_idx}"
-                subpassages.append(
-                    SubPassage(
-                        parent_id=session_id,
-                        sub_id=round_sub_id,
-                        granularity="round",
-                        text=curr_turn["text"],
-                        round_index=round_idx,
-                        turn_index=turn_idx,
-                        speaker="assistant",
-                        metadata={
-                            **base_meta,
-                            "round_index": round_idx,
-                            "char_start": curr_turn["start"],
-                            "char_end": curr_turn["end"],
-                        },
-                    )
-                )
-                round_idx += 1
-                turn_idx += 1
-                t_i += 1
-    else:
-        # Non-dialogue prose/document: paragraph, sentence-window or line-block chunking
-        unit_key, units = _prose_units(text)
-        for u_idx, (u_text, u_start, u_end) in enumerate(units):
-            extra = {unit_key: u_idx} if unit_key else {}
-            span = {"char_start": u_start, "char_end": u_end}
-            subpassages.append(
-                SubPassage(
-                    parent_id=session_id,
-                    sub_id=f"{session_id}:round:{u_idx}",
-                    granularity="round",
-                    text=u_text,
-                    round_index=u_idx,
-                    turn_index=u_idx,
-                    speaker="user",
-                    metadata={**base_meta, "round_index": u_idx, **extra, **span},
-                )
-            )
-            subpassages.append(
-                SubPassage(
-                    parent_id=session_id,
-                    sub_id=f"{session_id}:turn:{u_idx}",
-                    granularity="turn",
-                    text=u_text,
-                    round_index=u_idx,
-                    turn_index=u_idx,
-                    speaker="user",
-                    metadata={**base_meta, "turn_index": u_idx, **extra, **span},
-                )
-            )
-
-    return subpassages
+    base = dict(metadata) if metadata else {}
+    result = [SubPassage(session_id, session_id, "session", text, metadata=base)]
+    for grain, i, speaker, part, start, end, key in _parts(text):
+        meta = {**base, f"{grain}_index": i}
+        if key:
+            meta[key] = i
+        meta["char_start"], meta["char_end"] = start, end
+        result.append(SubPassage(session_id, f"{session_id}:{grain}:{i}", grain, part, i, i, speaker, meta))
+    return result
 
 
 # Child vectors for long rows: a row below SEGMENT_MIN_CHARS keeps its one vector; longer rows
@@ -675,32 +549,11 @@ class PassageGraph:
         return False
 
 
-_IRREGULAR_VERB_MAP = {
-    "bought": "buy",
-    "went": "go",
-    "took": "take",
-    "taken": "take",
-    "spent": "spend",
-    "made": "make",
-    "gave": "give",
-    "given": "give",
-    "ate": "eat",
-    "eaten": "eat",
-    "saw": "see",
-    "seen": "see",
-    "got": "get",
-    "gotten": "get",
-    "sold": "sell",
-    "ran": "run",
-    "drove": "drive",
-    "driven": "drive",
-    "flew": "fly",
-    "flown": "fly",
-    "met": "meet",
-    "paid": "pay",
-    "wore": "wear",
-    "worn": "wear",
-}
+_IRREGULAR_VERB_MAP = _past_forms(
+    "bought went took taken spent made gave given ate eaten saw seen got gotten sold ran drove "
+    "driven flew flown met paid wore worn",
+    went="go", saw="see", seen="see", got="get", gotten="get",
+)
 
 
 @lru_cache(maxsize=65536)
@@ -708,8 +561,7 @@ def _stem_passage_token(tok: str) -> str:
     from mnemosyne.retrieval import normalise_query_term
 
     t = normalise_query_term(tok)
-    if t in _IRREGULAR_VERB_MAP:
-        t = _IRREGULAR_VERB_MAP[t]
+    t = _IRREGULAR_VERB_MAP.get(t, t)
     if (
         len(t) == 4
         and t.endswith("s")
@@ -745,28 +597,25 @@ def _extract_user_lines(text: str) -> str:
 
 def _normalize_for_passage_index(text: str) -> str:
     """Fold case + Latin accents only for non-ASCII text to match ``_tokenize_pure``."""
-    if text.isascii():
-        return text
-    return unicodedata.normalize(
-        "NFC",
-        text_kernels._ACCENT_RE.sub("", unicodedata.normalize("NFD", text.casefold())),
-    )
+    return text if text.isascii() else text_kernels._fold(text)
 
 
 _PASSAGE_SIDECAR_ENVELOPE_MAGIC = b"MNPH"
 _PASSAGE_HEADER = struct.Struct("<4sBqI")
 # Bound restart catch-up to at most 63 rows without rewriting the entire cache on every append.
 _PASSAGE_CHECKPOINT = 64
-# Bump on any change to _stem_passage_token or retrieval.normalise_query_term:
-# persisted native sidecars hold stems from the Python stemmer.
-_PASSAGE_STEMMER_VERSION = 2
+# Persisted postings depend on both Python stemming and how the native
+# index separates speakers. Version 2 could merge replies across line breaks.
+_PASSAGE_INDEX_VERSION = 3
 
 
 def _owner_sidecar_info(
     owner: object, passages: Sequence[Hit]
 ) -> tuple[Path, int] | None:
     """Resolve ``(sidecar_path, source_rev)`` for persistent Rust passage sidecars."""
-    if os.environ.get("MNEMOSYNE_PASSAGE_SIDECAR", "1") == "0":
+    # A private fact trial disappears on rollback or merge. Its index
+    # would outlive the branch and cannot accelerate the next trial.
+    if getattr(owner, "_fact_branch", None) is not None or os.environ.get("MNEMOSYNE_PASSAGE_SIDECAR", "1") == "0":
         return None
     if not passages:
         return None
@@ -807,11 +656,11 @@ def _owner_sidecar_info(
 def _stem_fn_native_cls(native_cls: Any) -> Any:
     """The native index class only when it takes the Python stemmer and segments like Python.
 
-    A stale native build (installed before ``stem_fn`` or line blocks) would rank with its
-    own stems or units and reject the extra argument, so such hosts use the pure index.
+    Older builds can merge a speaker's words into a different turn.
     """
     signature = getattr(native_cls, "__text_signature__", None) or ""
-    current = getattr(native_cls, "LINE_BLOCK_MAX_CHARS", None) == _LINE_BLOCK_MAX_CHARS
+    current = (getattr(native_cls, "LINE_BLOCK_MAX_CHARS", None) == _LINE_BLOCK_MAX_CHARS
+               and getattr(native_cls, "SEGMENTATION_VERSION", None) == 2)
     return native_cls if "stem_fn" in signature and current else None
 
 
@@ -851,7 +700,7 @@ def purge_passage_sidecars(owner: object) -> int:
 
 
 def _append_native_passage(index: Any, text: str, session_id: str) -> None:
-    normalized = text if text.isascii() else _normalize_for_passage_index(text)
+    normalized = _normalize_for_passage_index(text)
     index.add_text(text, normalized, session_id, _stem_passage_token)
 
 
@@ -872,7 +721,7 @@ def _load_passage_sidecar(
     try:
         with sidecar_path.open("rb", buffering=0) as stream:
             magic, version, rev, checksum = _PASSAGE_HEADER.unpack(stream.read(_PASSAGE_HEADER.size))
-            if magic != _PASSAGE_SIDECAR_ENVELOPE_MAGIC or version != _PASSAGE_STEMMER_VERSION:
+            if magic != _PASSAGE_SIDECAR_ENVELOPE_MAGIC or version != _PASSAGE_INDEX_VERSION:
                 return None
             payload = stream.read()
         # The native document hashes verify the inputs. Also check the derived postings themselves.
@@ -903,7 +752,7 @@ def _save_passage_sidecar(
     try:
         payload = native_idx.to_bytes()
         header = _PASSAGE_HEADER.pack(
-            _PASSAGE_SIDECAR_ENVELOPE_MAGIC, _PASSAGE_STEMMER_VERSION, source_rev, zlib.crc32(payload)
+            _PASSAGE_SIDECAR_ENVELOPE_MAGIC, _PASSAGE_INDEX_VERSION, source_rev, zlib.crc32(payload)
         )
         # Remove copies left by killed writers; fresh ones may belong to a concurrent unlocked save.
         for stale in sidecar_path.parent.glob(sidecar_path.name + ".*.tmp"):
@@ -916,6 +765,26 @@ def _save_passage_sidecar(
 
 _QueryWeights = tuple[dict[str, float], dict[str, float]]
 _ScoreRow = tuple[int, float, float, float, int, float, int]
+
+
+_SECONDARY_MODIFIERS = {
+    "order", "earliest", "latest", "chronological", "related", "average", "older", "younger",
+    "five", "six", "seven", "eight", "nine", "ten", "worked", "work", "bought", "buy", "spent",
+    "spend", "use", "used", "participate", "participated", "participating", "visit", "visited",
+    "mention", "mentioned", "event", "events", "activity", "activities", "money", "expense",
+    "expenses",
+}
+
+
+def _stem_weights(terms: dict[str, float]) -> dict[str, float]:
+    weights = {}
+    for term, strength in terms.items():
+        stem = _stem_passage_token(term)
+        weights[stem] = max(weights.get(stem, 0.0), strength)
+    return weights
+
+
+type _ReceiptParts = tuple[tuple[str, ...], tuple[tuple[int, str], ...] | None]
 
 
 class PassageIndex:
@@ -947,7 +816,8 @@ class PassageIndex:
             else [str(i) for i in range(len(self._texts))]
         )
         self._graph: PassageGraph | None = None
-        self._doc_subs_cache: dict[int, list[SubPassage]] = {}
+        self._doc_subs_cache: dict[int, _ReceiptParts] = {}
+        self._spellings: dict[str, list[str]] = defaultdict(list)
 
         native_mod = text_kernels.NATIVE
         native_cls = _stem_fn_native_cls(
@@ -958,10 +828,7 @@ class PassageIndex:
         if _native_override is not None:
             self._native: Any = _native_override
         elif native_cls is not None:
-            norm_texts = [
-                t if t.isascii() else _normalize_for_passage_index(t)
-                for t in self._texts
-            ]
+            norm_texts = list(map(_normalize_for_passage_index, self._texts))
             self._native = native_cls(
                 self._texts, norm_texts, self._session_ids, _stem_passage_token
             )
@@ -994,12 +861,7 @@ class PassageIndex:
         self.total_turns: int = 0
 
         for index, text in enumerate(self._texts):
-            sess_id = (
-                self._session_ids[index]
-                if index < len(self._session_ids)
-                else str(index)
-            )
-            self._index_single_text(index, text, session_id=sess_id)
+            self._index_single_text(index, text, session_id=self._session_id(index))
 
         self.total_length = sum(self._py_lengths)
         self.total_user_length = sum(self._py_user_lengths)
@@ -1040,19 +902,23 @@ class PassageIndex:
         self._py_round_lengths = None
         self._py_turn_lengths = None
 
-    def _session_subpassages_for(self, doc_idx: int) -> list[SubPassage]:
-        if self._py_session_subpassages is not None and doc_idx < len(self._py_session_subpassages):
-            return self._py_session_subpassages[doc_idx]
-        cached = self._doc_subs_cache.get(doc_idx)
-        if cached is None:
-            sess_id = (
-                self._session_ids[doc_idx]
-                if doc_idx < len(self._session_ids)
-                else str(doc_idx)
-            )
-            cached = extract_session_subpassages(sess_id, self._texts[doc_idx])
-            self._doc_subs_cache[doc_idx] = cached
-        return cached
+    def _session_id(self, i: int) -> str:
+        return self._session_ids[i] if i < len(self._session_ids) else str(i)
+
+    def _receipt_parts(self, i: int) -> _ReceiptParts:
+        """Cache citation text only. A single verbatim prose unit uses the existing row."""
+        text = self._texts[i]
+        rounds, turns = [], []
+        for grain, pos, _, part, _, _, key in _parts(text):
+            if grain == "round":
+                if part is text:
+                    return (), None
+                rounds.append(part)
+            elif key == "round_index":
+                turns.append((pos, part))  # assistant-only rounds leave gaps in turn IDs
+            else:
+                turns = None  # prose reuses the same text and positions at both levels
+        return tuple(rounds), None if turns is None else tuple(turns)
 
     @property
     def lengths(self) -> list[int]:
@@ -1124,17 +990,15 @@ class PassageIndex:
     def session_subpassages(self) -> list[list[SubPassage]]:
         if self._py_session_subpassages is None:
             self._py_session_subpassages = [
-                self._session_subpassages_for(i) for i in range(len(self._texts))
+                extract_session_subpassages(self._session_id(i), text) for i, text in enumerate(self._texts)
             ]
+            self._doc_subs_cache.clear()
         return self._py_session_subpassages
 
     @property
     def subpassages(self) -> list[SubPassage]:
         if self._py_subpassages is None:
-            flat: list[SubPassage] = []
-            for subs in self.session_subpassages:
-                flat.extend(subs)
-            self._py_subpassages = flat
+            self._py_subpassages = list(chain.from_iterable(self.session_subpassages))
         return self._py_subpassages
 
     def _index_single_text(
@@ -1168,7 +1032,10 @@ class PassageIndex:
         counts, stem_counts, t_len = _count_and_stem(text)
         self._py_lengths.append(t_len)
         for term, count in counts.items():
-            self._py_postings[term].append((index, count))
+            entries = self._py_postings[term]
+            if not entries and len(term) >= 6 and term.isalpha():
+                self._spellings[term[0]].append(term)
+            entries.append((index, count))
         for st, count in stem_counts.items():
             self._py_stem_postings[st].append((index, count))
 
@@ -1287,6 +1154,19 @@ class PassageIndex:
         n = len(self._texts)
         return 0 < n < len(texts) == len(session_ids) and self.matches_passages(session_ids[:n], texts[:n])
 
+    def _typos(self, term: str, stem: str) -> Iterable[str]:
+        """Recover a single edit only when the original token and its stem are absent."""
+        if len(term) < 6 or not term.isalpha():
+            return ()
+        native = self._native
+        if native is not None:
+            return () if native.has_term(term) or native.has_stem(stem) else native.typo_candidates(term)
+        if term in self.postings or stem in self.stem_postings:
+            return ()
+        # Preserve insertion order when multiple spellings have the same weight.
+        return (word for word in self._spellings.get(term[0], ())
+                if abs(len(word) - len(term)) <= 1 and damerau_levenshtein_at_most_one(term, word))
+
     def _prepare_query_weights(self, query: str) -> _QueryWeights:
         from mnemosyne.retrieval import QUERY_SUPPORT_STOPWORDS
 
@@ -1298,134 +1178,43 @@ class PassageIndex:
             and w[0].isupper()
             and (idx_w > 0 or w.lower() not in QUERY_SUPPORT_STOPWORDS)
         }
-        secondary_modifiers = {
-            "order",
-            "earliest",
-            "latest",
-            "chronological",
-            "related",
-            "average",
-            "older",
-            "younger",
-            "five",
-            "six",
-            "seven",
-            "eight",
-            "nine",
-            "ten",
-            "worked",
-            "work",
-            "bought",
-            "buy",
-            "spent",
-            "spend",
-            "use",
-            "used",
-            "participate",
-            "participated",
-            "participating",
-            "visit",
-            "visited",
-            "mention",
-            "mentioned",
-            "event",
-            "events",
-            "activity",
-            "activities",
-            "money",
-            "expense",
-            "expenses",
-        }
-        raw_content = {
-            t: (float(c) * 1.45 if t in proper_tokens else float(c))
+        content = {
+            t: c * 1.45 if t in proper_tokens else float(c)
             for t, c in raw_query_counts.items()
             if t not in QUERY_SUPPORT_STOPWORDS and len(t) > 2 and "-" not in t
         }
-        has_primary_topic = any(t not in secondary_modifiers for t in raw_content)
-        content_counts = {
-            t: (
-                w * 0.20
-                if (
-                    has_primary_topic
-                    and t in secondary_modifiers
-                    and t not in proper_tokens
-                )
-                else w
-            )
-            for t, w in raw_content.items()
-        }
-        if content_counts:
-            query_counts = {
-                t: (content_counts[t] if t in content_counts else float(c) * 0.05)
-                for t, c in raw_query_counts.items()
-            }
-        else:
-            query_counts = {t: float(c) for t, c in raw_query_counts.items()}
-
-        expanded_counts = dict(query_counts)
+        if any(t not in _SECONDARY_MODIFIERS for t in content):
+            for term in content:
+                if term in _SECONDARY_MODIFIERS and term not in proper_tokens:
+                    content[term] *= 0.20
+        fallback = 0.05 if content else 1.0
+        expanded = {t: content.get(t, c * fallback) for t, c in raw_query_counts.items()}
         named_kinship = re.search(
             r"\b(?:my|our|your|his|her|their)\s+(relatives\b|relative(?=\s+(?:who|that|was|is|had|has)\b|\s*[?.!,;:]|$))",
             query, re.I,
         )
         if named_kinship:
-            weight = query_counts.get(named_kinship[1].lower(), 1.0) * 0.80
+            weight = expanded.get(named_kinship[1].lower(), 1.0) * 0.80
             for member in ("cousin", "sibling", "sister", "brother", "aunt", "uncle", "niece", "nephew",
                            "grandmother", "grandfather", "parent", "mother", "father", "daughter", "son"):
-                expanded_counts.setdefault(member, weight)
-        for term, query_count in list(content_counts.items()):
-            for lookup_term in (term, _stem_passage_token(term)):
-                syns = TAXONOMIC_EXPANSIONS.get(lookup_term)
-                if syns:
-                    for syn in syns:
-                        for syn_tok in tokenize(syn):
-                            if (
-                                syn_tok not in expanded_counts
-                                and syn_tok not in QUERY_SUPPORT_STOPWORDS
-                            ):
-                                expanded_counts[syn_tok] = query_count * 0.80
-            # Conservative spelling/transposition typo recovery for unseen alphabetic terms
-            st_raw = _stem_passage_token(term)
-            if self._native is not None:
-                if (
-                    len(term) >= 6
-                    and term.isalpha()
-                    and not self._native.has_term(term)
-                    and not self._native.has_stem(st_raw)
-                ):
-                    for vocab_term in self._native.typo_candidates(term):
-                        if vocab_term not in expanded_counts:
-                            expanded_counts[vocab_term] = query_count * 0.85
-            elif (
-                len(term) >= 6
-                and term.isalpha()
-                and term not in self.postings
-                and st_raw not in self.stem_postings
-            ):
-                first_ch = term[0]
-                tlen = len(term)
-                for vocab_term in self.postings:
-                    if (
-                        len(vocab_term) >= 6
-                        and vocab_term[0] == first_ch
-                        and abs(len(vocab_term) - tlen) <= 1
-                        and vocab_term.isalpha()
-                        and damerau_levenshtein_at_most_one(term, vocab_term)
-                    ):
-                        if vocab_term not in expanded_counts:
-                            expanded_counts[vocab_term] = query_count * 0.85
-
-        stem_expanded: dict[str, float] = defaultdict(float)
-        for term, qc in expanded_counts.items():
-            st = _stem_passage_token(term)
-            stem_expanded[st] = max(stem_expanded[st], qc)
-
-        return expanded_counts, dict(stem_expanded)
+                expanded.setdefault(member, weight)
+        for term, strength in content.items():
+            stem = _stem_passage_token(term)
+            for lookup in (term, stem) if stem != term else (term,):
+                for synonym in TAXONOMIC_EXPANSIONS.get(lookup, ()):
+                    for token in tokenize(synonym):
+                        if token not in QUERY_SUPPORT_STOPWORDS:
+                            expanded.setdefault(token, strength * 0.80)
+            for word in self._typos(term, stem):
+                expanded.setdefault(word, strength * 0.85)
+        return expanded, _stem_weights(expanded)
 
     def content_match_indices(self, query: str) -> set[int] | None:
         """Passages matching at least one content term. None disables filtering."""
-        return self._content_matches(query, self._prepare_query_weights(query)[0])
+        return self._content_matches(self._content_terms(query, self._prepare_query_weights(query)[0]))
 
-    def _content_matches(self, query: str, expanded: dict[str, float]) -> set[int] | None:
+    @staticmethod
+    def _content_terms(query: str, expanded: dict[str, float]) -> _QueryWeights | None:
         from mnemosyne.retrieval import QUERY_SUPPORT_STOPWORDS
         from mnemosyne.text import _BM25_STOPWORDS
 
@@ -1438,10 +1227,12 @@ class PassageIndex:
         content = {t: w for t, w in expanded.items() if t not in _BM25_STOPWORDS}
         if not content or len(content) == len(expanded):
             return None
-        stems: dict[str, float] = defaultdict(float)
-        for term, weight in content.items():
-            st = _stem_passage_token(term)
-            stems[st] = max(stems[st], weight)
+        return content, _stem_weights(content)
+
+    def _content_matches(self, filters: _QueryWeights | None) -> set[int] | None:
+        if not filters:
+            return None
+        content, stems = filters
         if self._native is not None:
             return set(self._native.score_docs(list(content.items()), list(stems.items())))
         matched: set[int] = set()
@@ -1488,58 +1279,83 @@ class PassageIndex:
 
     def _python_rows(self, terms, stems, alpha, beta) -> Iterable[_ScoreRow]:
         sessions = self._session_scores(terms, stems)
-        rounds, turns = defaultdict(dict), defaultdict(dict)
         n = len(self._texts)
 
-        def add(parts, factor, lengths, average, results):
-            for i, pos, count in parts:
-                norm = 1.2 * (0.25 + 0.75 * lengths[i][pos] / average)
-                scores = results[i]
-                scores[pos] = scores.get(pos, 0.0) + factor * count * 2.2 / (count + norm)
+        def best_parts(exact, stemmed, lengths, average):
+            # A single part is common. Its score needs no nested dictionary.
+            best, positions, rest = {}, {}, {}
+            for weight, query, docs, postings in (
+                (0.35, terms, self.postings, exact), (0.65, stems, self.stem_postings, stemmed),
+            ):
+                for term, strength in query.items():
+                    df = len(docs.get(term, ()))
+                    factor = weight * strength * log(1.0 + (n - df + 0.5) / (df + 0.5))
+                    for i, pos, count in postings.get(term, ()):
+                        norm = 1.2 * (0.25 + 0.75 * lengths[i][pos] / average)
+                        value = factor * count * 2.2 / (count + norm)
+                        if pos:
+                            key = i, pos
+                            rest[key] = rest.get(key, 0.0) + value
+                        else:
+                            best[i] = best.get(i, 0.0) + value
+            for (i, pos), value in rest.items():
+                prior = best.get(i, 0.0)
+                if value > prior or (value == prior and pos < positions.get(i, 0)):
+                    best[i] = value
+                    positions[i] = pos
+            return best, positions
 
-        # Document frequency is measured across sessions for both kinds of subpassages.
-        for weight, query, docs, r_parts, t_parts in (
-            (0.35, terms, self.postings, self.round_postings, self.turn_postings),
-            (0.65, stems, self.stem_postings, self.round_stem_postings, self.turn_stem_postings),
-        ):
-            for term, count in query.items():
-                df = len(docs.get(term, ()))
-                factor = weight * count * log(1.0 + (n - df + 0.5) / (df + 0.5))
-                add(r_parts.get(term, ()), factor, self.round_lengths, self.average_round_length, rounds)
-                add(t_parts.get(term, ()), factor, self.turn_lengths, self.average_turn_length, turns)
-
-        def best(scores):
-            top, pos = 0.0, 0
-            for j, score in scores.items():
-                if score > top or (score == top and j < pos):
-                    top, pos = score, j
-            return top, pos
-
+        rounds, ri = best_parts(self.round_postings, self.round_stem_postings, self.round_lengths, self.average_round_length)
+        turns, ti = best_parts(self.turn_postings, self.turn_stem_postings, self.turn_lengths, self.average_turn_length)
         for i in sorted(sessions.keys() | rounds.keys() | turns.keys()):
-            session = sessions.get(i, 0.0)
-            r, ri = best(rounds.pop(i, {}))
-            t, ti = best(turns.pop(i, {}))
-            yield i, session + alpha * r + beta * t, session, r, ri, t, ti
+            s, r, t = sessions.get(i, 0.0), rounds.get(i, 0.0), turns.get(i, 0.0)
+            yield i, s + alpha * r + beta * t, s, r, ri.get(i, 0), t, ti.get(i, 0)
 
     def _receipt(
         self, i: int, fused: float = 0.0, session: float = 0.0,
         r: float = 0.0, ri: int = 0, t: float = 0.0, ti: int = 0,
     ) -> dict[str, Any]:
-        # Offsets index the filtered lists. The actual source IDs can skip assistant-only turns.
-        subs = self._session_subpassages_for(i) if r or t else ()
-        rounds = [sp for sp in subs if sp.granularity == "round"] if r else ()
-        turns = [sp for sp in subs if sp.granularity == "turn"] if t else ()
+        rid = rtext = tid = ttext = ""
+        if (r or t) and self._py_session_subpassages is not None:
+            # Use the already materialized subpassages, stopping at the last requested match.
+            rpos, tpos = ri if r else -1, ti if t else -1
+            for sub in self._py_session_subpassages[i]:
+                if sub.granularity == "round":
+                    if rpos == 0:
+                        rid, rtext = sub.sub_id, sub.text
+                    rpos -= 1
+                elif sub.granularity == "turn":
+                    if tpos == 0:
+                        tid, ttext = sub.sub_id, sub.text
+                    tpos -= 1
+                if rpos < 0 and tpos < 0:
+                    break
+        elif r or t:
+            cached = self._doc_subs_cache.get(i)
+            if cached is None:
+                cached = self._doc_subs_cache[i] = self._receipt_parts(i)
+            rounds, turns = cached
+            sid = self._session_ids[i]
+            if r and ri < (len(rounds) or 1):
+                rid = f"{sid}:round:{ri}"
+                rtext = rounds[ri] if rounds else self._texts[i]
+            if t and turns is None and ti < (len(rounds) or 1):
+                tid = f"{sid}:turn:{ti}"
+                ttext = rounds[ti] if rounds else self._texts[i]
+            elif t and turns and ti < len(turns):
+                pos, ttext = turns[ti]
+                tid = f"{sid}:turn:{pos}"
         return {
             "fused_score": fused,
             "session_score": session,
             "max_round_score": r,
             "max_turn_score": t,
             "best_round_index": ri,
-            "best_round_id": rounds[ri].sub_id if ri < len(rounds) else "",
-            "best_round_text": rounds[ri].text if ri < len(rounds) else "",
+            "best_round_id": rid,
+            "best_round_text": rtext,
             "best_turn_index": ti,
-            "best_turn_id": turns[ti].sub_id if ti < len(turns) else "",
-            "best_turn_text": turns[ti].text if ti < len(turns) else "",
+            "best_turn_id": tid,
+            "best_turn_text": ttext,
         }
 
     def multi_granularity_scores_nonzero(
@@ -1575,6 +1391,10 @@ class _PassageInputs:
     dates: dict[int, datetime]
     newest: datetime | None
     span: float
+    # Dense queries can reuse keys on this immutable projection. An append
+    # returns new inputs, including a fresh clock and tie order.
+    orders: dict[bool, bytes] = field(default_factory=dict, repr=False, compare=False)
+    factors: dict[bool, bytes] = field(default_factory=dict, repr=False, compare=False)
 
 
 def _passage_inputs(
@@ -1610,35 +1430,80 @@ def _passage_inputs(
 
 
 def _boost_topic_updates(
-    query: str, passages: Sequence[Hit], scores: dict[int, float], dates: dict[int, datetime], currency: bool,
+    index: PassageIndex, terms: set[str], passages: Sequence[Hit], scores: dict[int, float], dates: dict[int, datetime], currency: bool,
 ) -> None:
     """Each newer passage can inherit one boost from an older match on at least two terms."""
-    from mnemosyne.retrieval import QUERY_SUPPORT_STOPWORDS
-
-    terms = {_stem_passage_token(t) for t in tokenize(query.lower())
-             if t not in QUERY_SUPPORT_STOPWORDS and len(t) > 2}
-    if len(terms) < 2:
-        return
     floor = max(scores.values()) * (0.42 if currency else 0.72)
     eligible = [i for i, score in scores.items() if score >= floor and i in dates]
     if len(eligible) < 2:
         return
-    # A group of older passages covering identical terms can only contribute its best
-    # unboosted score. Publish a timestamp together so equal dates never boost each other.
-    older: dict[frozenset[str], float] = {}
-    for _, group in groupby(sorted(eligible, key=dates.__getitem__), key=dates.__getitem__):
-        current = {}
+    # Only exact ASCII bodies have the same tokens under both paths. Added
+    # date anchors and Unicode folding must never invent a shared topic.
+    masks = None
+    if len(terms) <= 64 and len(eligible) * 32 > len(passages):
+        if index._native is None:
+            masks = [0] * len(passages)
+            for bit, term in enumerate(terms):
+                for i, _ in index.stem_postings.get(term, ()):
+                    masks[i] |= 1 << bit
+        elif hasattr(index._native, "topic_masks"):
+            masks = index._native.topic_masks(list(terms))
+
+    def coverage(i):
+        text = passages[i].text
+        if masks is not None and text.isascii() and text == index._texts[i]:
+            return masks[i]
+        shared = terms.intersection(map(_stem_passage_token, tokenize(text.lower())))
+        if masks is None:
+            return frozenset(shared)
+        return sum(1 << bit for bit, term in enumerate(terms) if term in shared)
+
+    eligible.sort(key=dates.__getitem__)
+    native = getattr(index._native, "topic_updates", None)
+    if masks is not None and native:
+        previous = None
+        rows = []
+        for i in eligible:
+            stamp = dates[i]
+            rows.append((coverage(i), scores[i], previous != stamp))
+            previous = stamp
+        scores.update(zip(eligible, native(rows, currency), strict=True))
+        return
+
+    # Only the best original score per topic set can contribute. Keep those
+    # scores in descending order so the first eligible one is the strongest.
+    size = len if masks is None else int.bit_count
+    gain = 1.05 if currency else 1.001
+    leaders, best = [], {}
+    for _, group in groupby(eligible, key=dates.__getitem__):
+        pending = {}
         for i in group:
-            coverage = terms.intersection(map(_stem_passage_token, tokenize(passages[i].text.lower())))
-            if len(coverage) < 2:
+            key = coverage(i)
+            width = size(key)
+            if width < 2:
                 continue
-            key = frozenset(coverage)
-            current[key] = max(current.get(key, 0.0), scores[i])
-            best = max((score for other, score in older.items()
-                        if (currency or len(key) >= len(other)) and len(key & other) >= 2), default=0.0)
-            scores[i] = max(scores[i], best * (1.05 if currency else 1.001))
-        for key, score in current.items():
-            older[key] = max(older.get(key, 0.0), score)
+            raw = scores[i]
+            if key not in pending or raw > pending[key][0]:
+                pending[key] = raw, i
+            # A two-term match needs the same pair unless the query prioritizes currency.
+            if width == 2 and not currency:
+                if key in best:
+                    scores[i] = max(raw, -best[key][0])
+                continue
+            for negative, _, other in leaders:
+                if -negative <= raw:
+                    break
+                if (currency or size(other) <= width) and size(key & other) >= 2:
+                    scores[i] = -negative
+                    break
+        for key, (raw, i) in pending.items():
+            old = best.get(key)
+            if old is not None:
+                if -old[0] >= raw * gain:
+                    continue
+                leaders.pop(bisect_left(leaders, old))
+            best[key] = item = (-raw * gain, i, key)
+            insort(leaders, item)
 
 
 @contextmanager
@@ -1712,85 +1577,118 @@ def rank_passages(
     for _ in range(2 if callable(candidates) else 1):
         epoch = getattr(owner, "_passage_epoch", None)
         rows = candidates() if callable(candidates) else candidates
-        data = getattr(rows, "_passage_inputs", None) or _passage_inputs(rows)
+        cached = getattr(rows, "_passage_inputs", None)
+        data = cached or _passage_inputs(rows)
         if not data.texts:
             return []
         passages = rows if data.positions is None else [rows[i] for i in data.positions]
         with _acquire_passages(owner, passages, data, epoch) as index:
             if index is None:
                 continue
-            hits = _score_passages(index, query, passages, data, k, alpha, beta, granularity)
+            hits = _score_passages(index, query, passages, data, k, alpha, beta, granularity, cached is not None)
         if epoch == getattr(owner, "_passage_epoch", None):
             return hits
     return []
 
 
+_UPDATED = re.compile(
+    r"\b(switch|switched|switching|change|changed|changing|update|updated|updating|replace|replaced|replacing|swap|swapped|swapping|transition|transitioned|relocat(e|ed|ion)|became|become|no longer|no more|ended up|turned into|since)\b", re.I,
+)
+_CURRENT = re.compile(
+    r"\b(now|currently|current|present|presently|today|latest|recent|recently|most recent|so far|to date|as of now|right now)\b", re.I,
+)
+_EARLIEST = re.compile(
+    r"\b(earliest|first|originally|initial|initially|begin|began|at the start|in the beginning)\b", re.I,
+)
+_CHRONOLOGICAL = re.compile(
+    r"\b(between\b.+\band|how many (?:days|weeks|months|years|hours)|order of|chronological)\b", re.I,
+)
+
+_UNKNOWN_DATE = datetime.max.replace(tzinfo=timezone.utc)
+
+
 def _score_passages(
     index: PassageIndex, query: str, passages: Sequence[Hit], data: _PassageInputs, k: int, alpha: float, beta: float,
-    granularity: str,
+    granularity: str, reusable: bool,
 ) -> list[Hit]:
     weights = index._prepare_query_weights(query)
-    allowed = index._content_matches(query, weights[0])
-    # Exclude unmatched subpassages before the cutoff so a reply cannot displace a user turn.
-    field = 5 if granularity == "turn" else 3 if granularity == "round" else 1
-    rows = {
-        row[0]: row for row in index._score_rows(weights, alpha, beta)
-        if row[1] > 0 and row[field] > 0 and (allowed is None or row[0] in allowed)
-    }
-    scores = {i: row[1] for i, row in rows.items()}
+    filters = index._content_terms(query, weights[0])
+    field_index = 5 if granularity == "turn" else 3 if granularity == "round" else 1
+    dates = data.dates
+    current = bool(dates and _CURRENT.search(query))
+    earliest = bool(dates and (_CHRONOLOGICAL.search(query) or (not current and _EARLIEST.search(query))))
+    newest = None if earliest else data.newest
+    currency = current or bool(newest and (_CURRENCY_RE.search(query) or _UPDATED.search(query)))
+    weight, half_life = (0.45, 30.0) if currency else (0.20, 90.0)
+    topics = set()
+    if newest and data.span > 3600.0:
+        from mnemosyne.retrieval import QUERY_SUPPORT_STOPWORDS
+
+        topics = {_stem_passage_token(t) for t in tokenize(query.lower())
+                  if t not in QUERY_SUPPORT_STOPWORDS and len(t) > 2}
+
+    def factor(i):
+        days = max(0.0, (newest - dates[i]).total_seconds() / 86400.0)
+        return 1.0 + weight * (1.0 / (1.0 + days / half_life))
+
+    def tie(i):
+        visible = visible_tie_break(passages[i])
+        return (dates.get(i, _UNKNOWN_DATE), visible) if earliest else visible
+
+    def multipliers():
+        if currency not in data.factors:
+            values = array("d", [1.0]) * len(passages)
+            for i in dates:
+                values[i] = factor(i)
+            data.factors[currency] = values.tobytes()
+        return data.factors[currency]
+
+    def ranking():
+        # Stable sorts from lowest to highest priority give the same order
+        # as tie(), without allocating a tuple for every passage.
+        if earliest not in data.orders:
+            order = sorted(range(len(passages)), key=lambda i: passages[i].id)
+            order.sort(key=lambda i: passages[i].text)
+            order.sort(key=lambda i: passages[i].trust_tier)
+            if earliest:
+                order.sort(key=lambda i: dates.get(i, _UNKNOWN_DATE))
+            ranks = array("I", [0]) * len(passages)
+            for rank, i in enumerate(order):
+                ranks[i] = rank
+            data.orders[earliest] = ranks.tobytes()
+        return data.orders[earliest], multipliers() if newest else b""
+
+    native = getattr(index._native, "score_candidates", None)
+    if native:
+        # A later topic boost may lift a low-scoring update above the cutoff.
+        select = ranking if reusable and len(topics) < 2 else None
+        candidates = native(
+            (list(weights[0].items()), list(weights[1].items())), (alpha, beta),
+            (list(filters[0]), list(filters[1])) if filters else None,
+            (min(k, len(passages)), field_index), select,
+        )
+    else:
+        allowed = index._content_matches(filters)
+        candidates = (row for row in index._score_rows(weights, alpha, beta)
+                      if row[1] > 0 and row[field_index] > 0 and (allowed is None or row[0] in allowed))
+
+    rows = {row[0]: row for row in candidates}
+    if newest and reusable and (currency in data.factors or len(rows) * 3 > len(passages) > 256):
+        factors = memoryview(multipliers()).cast("d")
+        scores = {i: row[1] * factors[i] for i, row in rows.items()}
+    elif newest:
+        scores = {i: row[1] * factor(i) if i in dates else row[1] for i, row in rows.items()}
+    else:
+        scores = {i: row[1] for i, row in rows.items()}
     if not scores:
         return []
-    dts, max_dt = data.dates, data.newest
-    is_currency_kw = bool(_CURRENCY_RE.search(query))
-    is_update_intent = bool(
-        re.search(
-            r"\b(switch|switched|switching|change|changed|changing|update|updated|updating|replace|replaced|replacing|swap|swapped|swapping|transition|transitioned|relocat(e|ed|ion)|became|become|no longer|no more|ended up|turned into|since)\b",
-            query,
-            re.IGNORECASE,
-        )
-    )
-    is_current_intent = bool(
-        re.search(
-            r"\b(now|currently|current|present|presently|today|latest|recent|recently|most recent|so far|to date|as of now|right now)\b",
-            query,
-            re.IGNORECASE,
-        )
-    )
-    is_earliest_intent = (
-        bool(
-            re.search(
-                r"\b(earliest|first|originally|initial|initially|begin|began|at the start|in the beginning)\b",
-                query,
-                re.IGNORECASE,
-            )
-        )
-        and not is_current_intent
-    )
-    is_multi_event_comparison = bool(
-        re.search(
-            r"\b(between\b.+\band|how many (?:days|weeks|months|years|hours)|order of|chronological)\b",
-            query,
-            re.IGNORECASE,
-        )
-    )
+    if len(topics) >= 2:
+        _boost_topic_updates(index, topics, passages, scores, dates, currency)
 
-    if max_dt and not is_earliest_intent and not is_multi_event_comparison:
-        currency = is_currency_kw or is_update_intent or is_current_intent
-        weight, half_life = (0.45, 30.0) if currency else (0.20, 90.0)
-        for i, score in scores.items():
-            if i in dts:
-                days_ago = max(0.0, (max_dt - dts[i]).total_seconds() / 86400.0)
-                decay = 1.0 / (1.0 + days_ago / half_life)
-                scores[i] = score * (1.0 + weight * decay)
-        if data.span > 3600.0:
-            _boost_topic_updates(query, passages, scores, dts, currency)
+    ordinals = memoryview(data.orders[earliest]).cast("I") if earliest in data.orders else None
 
-    # For chronological questions settle equal scores before the top-k cutoff.
-    earliest = is_earliest_intent or is_multi_event_comparison
-    unknown = datetime.max.replace(tzinfo=timezone.utc)
-
-    def rank_key(i: int) -> tuple:
-        return -scores[i], dts.get(i, unknown) if earliest else None, visible_tie_break(passages[i])
+    def rank_key(i):
+        return -scores[i], ordinals[i] if ordinals is not None else tie(i), i
 
     ranked = nsmallest(k, scores, key=rank_key) if k * 8 < len(scores) else sorted(scores, key=rank_key)[:k]
     from mnemosyne.engine import _clone_candidate_hit

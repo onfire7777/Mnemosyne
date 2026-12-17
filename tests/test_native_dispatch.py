@@ -333,6 +333,37 @@ def test_native_bm25_build_stems_distinct_words_once_and_keeps_repeated_rows():
         native.NativeBM25Index.from_ascii(["東京"], stem)
 
 
+def test_mixed_documents_preserve_duplicate_positions_and_word_boundaries(monkeypatch):
+    from mnemosyne import text
+    from mnemosyne.engine import _LexicalStats
+
+    if not hasattr(native, "NativeBM25Index"):
+        pytest.skip("requires native lexical index")
+    repeated = "alpha—beta “running” 🐈 Z-1 " * 32
+    docs = [repeated, repeated.replace("—", " "), "東京 café", "Cafe\u0301", "Café", repeated,
+            repeated + "straße", repeated + "漢字", "💡" * 600, "", repeated + "I\u0307"]
+    stats = _LexicalStats()
+    normalize = text._fold
+    folds = Counter()
+
+    def count(value):
+        folds[value] += 1
+        return normalize(value)
+
+    monkeypatch.setattr(text, "_fold", count)
+    for rows in [docs, docs[::-1] + ["alpha—東京", "running", "alpha—東京"], docs[::2]]:
+        folds.clear()
+        index, view = stats.project(rows, native.NativeBM25Index)
+        if rows is docs and hasattr(native.NativeBM25Index, "from_projected"):
+            assert folds["東京 café"] == folds[repeated + "漢字"] == 1
+        counts = {s: Counter(map(text._bm25_stem, text._tokenize_pure(s))) for s in rows}
+        pure = {s: (c, sum(c.values())) for s, c in counts.items()}
+        for q in ["alpha", "run", "alpha-beta", "東京", "cafe", "strasse", "漢字", "i"]:
+            scores = text.bm25_lexical_scan(q, rows, stats_cache=pure)
+            expected = sorted(((i, s) for i, s in enumerate(scores) if s), key=lambda p: -p[1])
+            assert index.top_k(view, text.bm25_query_terms(q), len(rows)) == expected
+
+
 def test_lexical_index_matches_exact_scores_across_scopes_and_updates(monkeypatch):
     from mnemosyne import text
     from mnemosyne.engine import LocalMemoryEngine

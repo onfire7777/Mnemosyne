@@ -100,6 +100,41 @@ def test_added_evidence_marks_get_and_list_stale_then_refreshes(engine):
     assert provider.calls == 2
 
 
+def test_unrelated_writes_skip_tokenization_but_keep_corrections_visible(engine, monkeypatch):
+    import mnemosyne.mental_models as module
+
+    service, provider, mid, _ = ready(engine)
+    noise = "garden inventory of roses " * 700
+    source(engine, noise)
+    source(engine, "Breezephyr is a sailboat.")  # substring alone is insufficient
+    extract = module._extract_tokens_from_text
+
+    def counted(text):
+        if text == noise:
+            pytest.fail("tokenized an unrelated source")
+        return extract(text)
+
+    monkeypatch.setattr(module, "_extract_tokens_from_text", counted)
+    assert service.get(CTX, mid)["answer"] == "Friday"
+    source(engine, "ZEPHYRS moved to Tuesday.")  # same stem, not an exact token
+    for view in (service.get(CTX, mid), service.list(CTX)[0]):
+        assert view["status"] == "stale" and not view["answer"]
+    assert provider.calls == 1
+
+
+@pytest.mark.parametrize("correction", ["Blue Horizon moved to Tuesday.", "Zéphyr moved to Tuesday."])
+def test_saved_phrases_match_within_one_write_and_still_allow_unicode_corrections(engine, correction):
+    service, _, mid, _ = ready(engine)
+    record = engine.get_mental_model_record("t", mid)
+    record["dependent_entities"] = ["blue horizon"]
+    engine.save_mental_model_record("t", mid, record, expected_version=record["version"])
+    source(engine, "The ocean looks blue")
+    source(engine, "horizon at dusk.")
+    assert service.list(CTX)[0]["answer"] == "Friday"
+    source(engine, correction)
+    assert service.list(CTX)[0]["status"] == "stale"
+
+
 def test_read_telemetry_and_other_tenants_do_not_invalidate(engine):
     service, _, mid, _ = ready(engine)
     engine.retrieve("Project Zephyr", "t")
@@ -254,6 +289,27 @@ def test_cached_claim_tampering_is_withheld(engine):
     engine.save_mental_model_record("t", mid, row, expected_version=row["version"])
     assert service.get(CTX, mid)["status"] == "stale"
     assert service.get(CTX, mid)["answer"] == ""
+
+
+def test_saved_claim_replay_reads_only_declared_dependencies(engine):
+    service, _, mid, cid = ready(engine)
+    record = engine.get_mental_model_record("t", mid)
+
+    class Unrelated(dict):
+        def __getitem__(self, field):
+            pytest.fail(f"Read {field} from an unrelated source")
+
+    evidence = {**service._read_snapshot(CTX).evidence, "other": Unrelated()}
+    assert service._answer_valid(record, evidence)
+    # An extra dependency still has to be accessible, even if a claim did not quote it.
+    record["source_evidence_cids"] = [cid, "withdrawn"]
+    assert not service._answer_valid(record, evidence)
+    record["source_evidence_cids"] = [cid, cid]
+    assert not service._answer_valid(record, evidence)
+    # A readable source outside the declared set cannot support a saved quote.
+    evidence["copy"] = dict(evidence[cid], cid="copy")
+    record["source_evidence_cids"] = ["copy"]
+    assert not service._answer_valid(record, evidence)
 
 
 @pytest.mark.parametrize("sources", [[], ["private-or-nonexistent-source"]])

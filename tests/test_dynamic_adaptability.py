@@ -11,22 +11,19 @@ from tests.records import sample_hit
 
 
 def test_dynamic_corpus_idf_weighting():
-    """Verify that rare terms in the active candidate set receive higher dynamic weights than common terms."""
-    # Hit texts where 'common' appears in all 4 docs, but 'platypus' appears in 0 docs
-    hits = [
-        sample_hit(
-            f"h{i}", f"This is a common daily entry number {i} discussing ordinary routine work.", 1.0,
-            channel="c",
-        )
-        for i in range(4)
-    ]
+    """A missing content term matters more as independent evidence accumulates."""
+    hits = [sample_hit(f"h{i}", f"Daily routine work item {i}.", 1.0, channel="c") for i in range(4)]
+    partial = [query_support("routine habitat", hits[:n])["score"] for n in (1, 2, 3, 4)]
+    assert partial[0] == partial[1] > partial[2] > partial[3] > query_support("platypus habitat", hits)["score"]
+    assert query_support("routine work", hits)["score"] == 1
 
-    # Query with common term vs rare/missing term
-    rep_common = query_support("routine work", hits)
-    rep_rare = query_support("platypus habitat", hits)
+    # A short name contributes to frequency but cannot prove the file extension.
+    def file_support(text):
+        return query_support("routine ui.css", [*hits[:2], sample_hit("f", text, 1.0, channel="c")])
 
-    assert rep_common["score"] >= 0.8
-    assert rep_rare["score"] < 0.35, "Missing rare terms with high dynamic IDF must cap support"
+    short = file_support("ui")
+    assert short["missing_terms"] == ["ui.css"]
+    assert file_support("other")["score"] < short["score"] < file_support("ui.css")["score"]
 
 
 def test_dynamic_window_trimming_adapted_to_budget():

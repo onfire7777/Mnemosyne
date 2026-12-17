@@ -96,7 +96,7 @@ def is_write_tainted(capability_tags: Sequence[str] | None) -> bool:
 
     if not capability_tags:
         return False
-    return bool({str(tag) for tag in capability_tags} & NO_WRITE_TAINT_TAGS)
+    return not NO_WRITE_TAINT_TAGS.isdisjoint(map(str, capability_tags))
 
 
 WriteRole = Literal["reader", "agent", "consolidator", "operator"]

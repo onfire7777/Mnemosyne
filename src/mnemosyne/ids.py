@@ -106,6 +106,12 @@ def evidence_unscoped_cid(
     return content_cid(content, _evidence_fields(tenant_id, source_type, content_pointer, modality))
 
 
+# SQL only narrows replay candidates. Keep the full session/actor digest and
+# include the legacy empty key. Scope and restatement suffixes are checked here.
+REPLAY_PREFIX = len("learning:") + 64
+_TURN_SCOPE = re.compile(r"^(learning:[0-9a-f]{64}):scope:[0-9a-f]{64}(?=:|$)")
+
+
 def erased_replay_cid(
     rows: Iterable[tuple[str, str | None, int, str | None]], *, content: str, tenant_id: str,
     source_type: str, content_pointer: str | None, modality: str, user_id: str | None,
@@ -120,6 +126,7 @@ def erased_replay_cid(
     texts = {content, content.replace("\ufffd", "\x00")}
     unscoped: set[str] | None = None
     probes: dict[tuple[str, int, str | None], set[str]] = {}
+    prefix = (document_segment_id or "")[:REPLAY_PREFIX]
     for cid, owner, sensitivity, segment in rows:
         if segment is None:
             if document_segment_id is not None and owner and owner != user_id:
@@ -131,8 +138,14 @@ def erased_replay_cid(
                 ) for text in texts}
             if cid in unscoped:
                 return cid
-        elif segment != document_segment_id or owner != user_id:
+        elif owner != user_id:
             continue
+        elif segment != document_segment_id:
+            # The workspace and parent distinguish live turns, but switching
+            # either must never bypass a forget, including pre-scope tombstones.
+            if (source_type != "learning_turn" or not document_segment_id or not segment.startswith(prefix)
+                    or _TURN_SCOPE.sub(r"\1", segment) != _TURN_SCOPE.sub(r"\1", document_segment_id)):
+                continue
         if not isinstance(owner, str):
             continue
         scope = owner, sensitivity, segment
@@ -152,7 +165,8 @@ def bytes_cid(data: bytes) -> str:
 
 
 def uuid_or_none(value: str | None) -> str | None:
-    if not value:
+    # Even an unhyphenated UUID needs 32 digits. Most user and tenant labels are shorter.
+    if not value or (type(value) is str and len(value) < 32):
         return None
     try:
         return str(uuid.UUID(value))

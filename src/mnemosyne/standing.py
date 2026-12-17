@@ -8,9 +8,11 @@ memories surface. Salience is deliberately excluded from authority.
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Iterable, Mapping, Sequence
+
+from mnemosyne._measurements import bounded_unit as _bounded_unit
 
 if TYPE_CHECKING:
     from mnemosyne.models import Evidence
@@ -23,8 +25,6 @@ GROUNDED_FLOOR = 0.51
 EVIDENCE_DOMINANCE_GAP = round(GROUNDED_FLOOR - SELF_GENERATED_CEILING, 6)
 SELF_GENERATION_BUDGET_VERSION = "self-generation-budget.v1"
 
-_GROUNDED_CLASSES = {"grounded", "evidence_grounded", "evidence-grounded"}
-_UNGROUNDED_CLASSES = {"self_generated", "self-generated", "simulated", "externally_suggested", "unknown"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,37 +76,25 @@ def standing(unit_signals: Mapping[str, Any] | None) -> Standing:
 
     signals = dict(unit_signals or {})
     reality_class = _normalise_reality_class(signals.get("reality_class"))
-    trust_tier = _bounded_int(signals.get("trust_tier"), default=5, lower=0, upper=5)
-    calibrated_confidence = _bounded_unit(signals.get("calibrated_confidence"), default=0.0)
-    raw_corroboration_count = _bounded_int(signals.get("corroboration_count"), default=0, lower=0, upper=10_000)
-    independent_corroboration_count = _bounded_int(
-        signals.get("independent_corroboration_count", raw_corroboration_count),
-        default=0,
-        lower=0,
-        upper=10_000,
-    )
+    trust_tier = _bounded_int(signals.get("trust_tier"), default=5, upper=5)
+    calibrated_confidence = _bounded_unit(signals.get("calibrated_confidence"))
+    raw_corroboration_count = _bounded_int(signals.get("corroboration_count"))
+    independent_corroboration_count = _bounded_int(signals.get("independent_corroboration_count", raw_corroboration_count))
     independent_corroboration_weight = _bounded_unit(
         signals.get("independent_corroboration_weight"),
         default=min(independent_corroboration_count, 5) / 5.0,
     )
-    self_generated_corroboration_count = _bounded_int(
-        signals.get("self_generated_corroboration_count"),
-        default=0,
-        lower=0,
-        upper=10_000,
-    )
+    self_generated_corroboration_count = _bounded_int(signals.get("self_generated_corroboration_count"))
     rejected_corroboration_count = _bounded_int(
         signals.get("rejected_corroboration_count"),
         default=max(0, raw_corroboration_count - independent_corroboration_count),
-        lower=0,
-        upper=10_000,
     )
-    contradiction_pressure = _bounded_unit(signals.get("contradiction_pressure"), default=0.0)
-    groundedness_decay = _bounded_unit(signals.get("groundedness_decay"), default=0.0)
-    activation = _bounded_unit(signals.get("activation"), default=0.0)
-    lifecycle_salience = _bounded_unit(signals.get("lifecycle_salience"), default=0.0)
-    explicit_salience = _bounded_unit(signals.get("salience"), default=0.0)
-    birth_groundedness = _optional_bounded_unit(signals.get("birth_groundedness"))
+    contradiction_pressure = _bounded_unit(signals.get("contradiction_pressure"))
+    groundedness_decay = _bounded_unit(signals.get("groundedness_decay"))
+    activation = _bounded_unit(signals.get("activation"))
+    lifecycle_salience = _bounded_unit(signals.get("lifecycle_salience"))
+    explicit_salience = _bounded_unit(signals.get("salience"))
+    birth_groundedness = _bounded_unit(signals.get("birth_groundedness"), default=None)
 
     external_grounded = reality_class == "grounded"
     trust_component = (5 - trust_tier) / 5.0
@@ -222,8 +210,8 @@ def standing_abstention_report(rows: list[dict[str, Any]]) -> dict[str, Any]:
     """Summarize hit-level Standing rows and mirror the existing abstention gate."""
 
     hit_count = len(rows)
-    authoritative = [row for row in rows if row.get("authority") is True]
-    active = hit_count > 0 and not authoritative
+    low = [row["hit_id"] for row in rows if row.get("authority") is not True]
+    active = hit_count > 0 and len(low) == hit_count
     return {
         "standing_fn_version": STANDING_FN_VERSION,
         "mode": "continuous_two_axis",
@@ -231,8 +219,8 @@ def standing_abstention_report(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "authority_threshold": AUTHORITY_THRESHOLD,
         "evidence_dominance_gap": EVIDENCE_DOMINANCE_GAP,
         "hit_count": hit_count,
-        "authoritative_hit_count": len(authoritative),
-        "low_standing_hit_ids": [row["hit_id"] for row in rows if row.get("authority") is not True],
+        "authoritative_hit_count": hit_count - len(low),
+        "low_standing_hit_ids": low,
         "abstention_gate": {
             "trigger": "standing_low_authority_only",
             "active": active,
@@ -358,13 +346,48 @@ def standing_erasure_cascade_report(
     }
 
 
+_REALITY_ALIASES = {
+    label: canonical for canonical, labels in (
+        ("grounded", ("grounded", "evidence_grounded", "external_grounded", "observed", "user_grounded")),
+        ("self_generated", ("self_generated", "self", "generated", "assistant_generated")),
+        ("simulated", ("simulated", "simulation")),
+        ("externally_suggested", ("external", "externally_suggested", "suggested", "untrusted_suggestion")),
+    ) for label in labels
+}
+
+
+def normalise_reality_class(value: object, *, preserve_unknown: bool = False) -> str | None:
+    if value is None:
+        return None
+    if type(value) is str and value in _REALITY_ALIASES:
+        return _REALITY_ALIASES[value]
+    key = str(value).strip().lower().replace("-", "_")
+    return key if preserve_unknown and key == "unknown" else _REALITY_ALIASES.get(key)
+
+
+# Monitoring accepts fewer labels than source ingestion. Keep simulated
+# observations below the authority threshold even when the source is external.
+_MONITOR_ALIASES = {
+    "grounded": "grounded", "evidence_grounded": "grounded",
+    "self_generated": "self_generated", "simulated": "self_generated",
+    "external": "externally_suggested", "externally_suggested": "externally_suggested",
+    "unknown": "unknown",
+}
+
+
+def monitor_reality_class(value: object) -> str | None:
+    if type(value) is str and value in _MONITOR_ALIASES:
+        return _MONITOR_ALIASES[value]
+    return _MONITOR_ALIASES.get(value.strip().lower().replace("-", "_")) if isinstance(value, str) else None
+
+
 def _normalise_reality_class(value: Any) -> str:
+    if type(value) is str and value in {"grounded", "self_generated", "simulated", "externally_suggested"}:
+        return value
     raw = str(value or "").strip().lower().replace("-", "_")
-    if raw in {item.replace("-", "_") for item in _GROUNDED_CLASSES}:
+    if raw in {"grounded", "evidence_grounded"}:
         return "grounded"
-    if raw in {item.replace("-", "_") for item in _UNGROUNDED_CLASSES}:
-        return raw
-    return "unknown"
+    return raw if raw in {"self_generated", "simulated", "externally_suggested"} else "unknown"
 
 
 def _metadata_source_cids(metadata: Mapping[str, Any]) -> list[str]:
@@ -400,41 +423,24 @@ def _metadata_is_self_derivation(metadata: Mapping[str, Any]) -> bool:
 
 
 def _sorted_texts(values: Iterable[Any]) -> list[str]:
-    return sorted({str(item) for item in values if str(item)})
+    if isinstance(values, (list, tuple)) and len(values) == 1:
+        return [cid] if (cid := str(values[0])) else []
+    return sorted({text for item in values if (text := str(item))})
 
 
-def _bounded_unit(value: Any, *, default: float) -> float:
-    try:
-        numeric = float(value)
-    except (TypeError, ValueError):
-        return default
-    if not math.isfinite(numeric):
-        return default
-    return max(0.0, min(1.0, numeric))
-
-
-def _optional_bounded_unit(value: Any) -> float | None:
+def _bounded_int(value: Any, *, default: int = 0, upper: int = 10_000) -> int:
     if value is None:
-        return None
-    try:
-        numeric = float(value)
-    except (TypeError, ValueError):
-        return None
-    if not math.isfinite(numeric):
-        return None
-    return max(0.0, min(1.0, numeric))
-
-
-def _bounded_int(value: Any, *, default: int, lower: int, upper: int) -> int:
+        return default
     try:
         numeric = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
-    return max(lower, min(upper, numeric))
+    return 0 if numeric < 0 else upper if numeric > upper else numeric
 
 
+@lru_cache(maxsize=512)
 def _fixed(value: float) -> float:
-    return round(float(value), 6)
+    return round(value, 6)
 
 
 def source_backed_summary(
@@ -446,11 +452,13 @@ def source_backed_summary(
     remains self-generated for authority, corroboration, and answer grounding.
     Missing, erased, cross-scope, or derived sources never grant the exemption.
     """
+    from mnemosyne._engine_common import corroboration_rejection
+
     def grounded(cid):
         source = lookup(cid)
         return (
-            source is not None and not source.erased and source.tenant_id == evidence.tenant_id
-            and source.branch == (branch or evidence.branch) and classify(source) == "grounded"
+            source is not None and source.tenant_id == evidence.tenant_id and source.branch == (branch or evidence.branch)
+            and not corroboration_rejection(source, classify(source))
         )
 
     sources = summary_sources(evidence.source_type, evidence.metadata)

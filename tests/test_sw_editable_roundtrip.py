@@ -18,6 +18,7 @@ from mnemosyne.mcp_tools import MemoryTools
 from mnemosyne.models import Assertion, Evidence, parse_dt
 from mnemosyne.source_truth import EXPORT_MANIFEST
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.records import seed_evidence
 
 TENANT, USER = "tenant-rt", "owner"
 
@@ -61,10 +62,7 @@ def _commit(repo: Path, message: str) -> None:
 
 def _fact(tools: MemoryTools, predicate: str, obj: str, *, tier: int, sensitivity: int = 0, user: str = USER) -> str:
     engine = tools.engine
-    cid = engine.append_evidence(Evidence(
-        tenant_id=TENANT, user_id=user, actor="user", source_type="chat", content=f"{predicate} {obj}",
-        trust_tier=tier, sensitivity=sensitivity,
-    ))
+    cid = seed_evidence(engine, TENANT, user, f"{predicate} {obj}", trust_tier=tier, sensitivity=sensitivity)
     return engine.upsert_assertion(Assertion(
         tenant_id=TENANT, user_id=user, subject="user", predicate=predicate, object=obj,
         source_evidence_cids=[cid], trust_tier=tier, sensitivity=sensitivity, access_policy={"tenant": TENANT},

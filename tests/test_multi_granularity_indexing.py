@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+import pytest
+
 from mnemosyne import text
 from mnemosyne.passages import (
     PassageIndex,
@@ -46,220 +48,112 @@ def test_turn_id_follows_transcript_after_an_assistant_introduction():
     assert turn.id == turn.metadata["multi_granularity"]["best_turn_id"] == "intro:turn:1"
 
 
-def test_extract_session_subpassages_standard_dialogue():
-    """Verify subpassage extraction from standard conversational transcripts."""
-    session_id = "session_diag_1"
-    dialogue = (
-        "User: Hi, can you give me some recommendations for dinner?\n"
-        "Assistant: Certainly! Are you looking for Italian, Mexican, or Asian cuisines?\n"
-        "User: I adopted a border collie named Juniper last week and want a pet-friendly patio.\n"
-        "Assistant: A patio that welcomes dogs is a great idea. Bistro Bella has an outdoor pet-friendly terrace.\n"
-        "User: Sounds wonderful, thank you!\n"
-        "Assistant: You are very welcome! Have a great dinner with Juniper."
-    )
-
-    subs = extract_session_subpassages(
-        session_id, dialogue, metadata={"tenant_id": "test_t"}
-    )
-
-    # Must contain macro session, user turns, and rounds
-    granularities = [sp.granularity for sp in subs]
-    assert "session" in granularities
-    assert "round" in granularities
-    assert "turn" in granularities
-
-    # Check macro session
-    session_sub = next(sp for sp in subs if sp.granularity == "session")
-    assert isinstance(session_sub, SubPassage)
-    assert session_sub.parent_id == session_id
-    assert session_sub.sub_id == session_id
-    assert session_sub.text == dialogue
-
-    # Check turns
-    turns = [sp for sp in subs if sp.granularity == "turn"]
-    assert len(turns) == 3
-    assert turns[0].speaker == "user"
-    assert "dinner" in turns[0].text
-    assert turns[1].speaker == "user"
-    assert "Juniper" in turns[1].text
-    assert turns[1].round_index == 1
-
-    # Check rounds
-    rounds = [sp for sp in subs if sp.granularity == "round"]
-    assert len(rounds) == 3
-    assert "dinner" in rounds[0].text and "Italian" in rounds[0].text
-    assert "Juniper" in rounds[1].text and "Bistro Bella" in rounds[1].text
-    assert rounds[1].sub_id == f"{session_id}:round:1"
+def test_matching_text_survives_canonical_labels_materialization_and_replacement():
+    index = PassageIndex(["[Human] orchard"], ["source"])
+    for operation in ("cold", "warm", "inspect", "append", "replace"):
+        if operation == "inspect":
+            assert [s.granularity for s in index.subpassages] == ["session", "turn", "round"]
+        elif operation == "append":
+            index.add_text("Assistant: hello\nUser: garden", "second")
+        elif operation == "replace":
+            index.texts = ["**User:** new orchard"]
+        expected = "User: new orchard" if operation == "replace" else "User: orchard"
+        receipt = index.multi_granularity_scores("orchard")[0]
+        for grain in ("round", "turn"):
+            assert receipt[f"best_{grain}_text"] == expected, operation
+            assert receipt[f"best_{grain}_id"] == f"source:{grain}:0"
 
 
-def test_extract_session_subpassages_varied_speaker_tags():
-    """Verify markdown and bracketed speaker tag parsing."""
-    session_id = "session_tags_2"
-    text = (
-        "[User]: Hello world\n"
-        "[Assistant]: Hello, how can I assist you today?\n"
-        "**User:** What is the capital of France?\n"
-        "**Assistant:** The capital of France is Paris."
-    )
-    subs = extract_session_subpassages(session_id, text)
-    turns = [sp for sp in subs if sp.granularity == "turn"]
-    rounds = [sp for sp in subs if sp.granularity == "round"]
-    assert len(turns) == 2
-    assert len(rounds) == 2
-    assert "Hello world" in turns[0].text
-    assert "capital of France" in turns[1].text
-    assert "Paris" in rounds[1].text
+@pytest.mark.parametrize(("user", "assistant", "sep"), [
+    ("User:", "Assistant:", "\n"), ("[User]:", "[Assistant]:", "\r\n"),
+    ("**User:**", "**Assistant:**", "\u2028"), ("human-", "ai:", "\r"),
+])
+def test_dialogue_preserves_speaker_boundaries_and_source_offsets(user, assistant, sep):
+    pairs = [("Dinner?", "Italian."), ("Juniper 🐕 needs a patio.", "Bistro Bella."), ("Thanks!", "Welcome.")]
+    raw = [f"{user} {q}{sep}{assistant} {a}" for q, a in pairs]
+    source = "  " + (sep + "  ").join(raw)
+    parent, *parts = extract_session_subpassages("id", source, metadata={"tenant": "team"})
+    assert parent == SubPassage("id", "id", "session", source, metadata={"tenant": "team"})
+    assert len(parts) == 2 * len(pairs)
+    for i, (question, reply) in enumerate(pairs):
+        turn, group = parts[2*i:2*i+2]
+        assert turn.text == f"User: {question}"
+        assert group.text == f"{turn.text}\nAssistant: {reply}"
+        for row, grain, original in [(turn, "turn", f"{user} {question}"), (group, "round", raw[i])]:
+            assert (row.parent_id, row.sub_id, row.granularity) == ("id", f"id:{grain}:{i}", grain)
+            assert (row.speaker, row.round_index, row.turn_index) == ("user", i, i)
+            assert row.metadata["tenant"] == "team"
+            assert source[row.metadata["char_start"]:row.metadata["char_end"]] == original
 
 
-def test_extract_session_subpassages_untagged_prose():
-    """Verify fallback to paragraph chunking for untagged text/documents."""
-    session_id = "doc_prose_3"
-    prose = (
-        "The Apollo program was the third United States human spaceflight program carried out by NASA.\n"
-        "It succeeded in landing the first humans on the Moon in 1969.\n\n"
-        "Project Apollo took its name from Apollo, the Greek god of light, music, and the sun.\n"
-        "President John F. Kennedy set the national goal of landing a man on the Moon by the end of the 1960s.\n\n"
-        "The mission utilized the Saturn V rocket, which was developed under the direction of Wernher von Braun."
-    )
-    subs = extract_session_subpassages(session_id, prose)
-    rounds = [sp for sp in subs if sp.granularity == "round"]
-    turns = [sp for sp in subs if sp.granularity == "turn"]
-
-    # 3 distinct paragraphs
-    assert len(rounds) == 3
-    assert len(turns) == 3
-    assert "Apollo program" in rounds[0].text
-    assert "Saturn V" in rounds[2].text
+def test_prose_paragraphs_preserve_source_spans_at_both_granularities():
+    paragraphs = ["The Apollo program\nreached the Moon.", "A second\nparagraph.", "The Saturn V rocket."]
+    source = " \n\n ".join(paragraphs)
+    parent, *parts = extract_session_subpassages("doc", source)
+    assert parent.text == source
+    for grain in ("round", "turn"):
+        units = [p for p in parts if p.granularity == grain]
+        assert [p.text for p in units] == paragraphs
+        for i, p in enumerate(units):
+            assert p.metadata["paragraph_index"] == p.metadata[f"{grain}_index"] == i
+            assert source[p.metadata["char_start"]:p.metadata["char_end"]] == paragraphs[i]
 
 
 def test_passage_index_multi_granularity_scoring():
-    """Verify PassageIndex constructs subpassage postings and computes fused multi-granularity scores."""
-    sess1 = (
-        "User: I am learning to play the acoustic guitar.\n"
-        "Assistant: That is a wonderful instrument to learn! Practice chords daily."
+    turn = "User: I am learning to play the acoustic guitar."
+    dialogue = turn + "\nAssistant: Practice chords daily."
+    index = PassageIndex([dialogue, "User: I paint landscapes."], ["guitar", "painting"])
+    assert len(index.subpassages) == 6
+    assert "chords" in index.round_postings and "chords" not in index.turn_postings
+    assert "guitar" in index.turn_postings
+    scores = index.multi_granularity_scores("acoustic guitar chords", alpha=0.4, beta=0.7)
+    assert set(scores) == {0, 1} and scores[1]["fused_score"] == 0
+    match = scores[0]
+    assert match["max_round_score"] > 0 and match["max_turn_score"] > 0
+    assert match["best_round_text"] == dialogue and match["best_turn_text"] == turn
+    assert match["fused_score"] == pytest.approx(
+        match["session_score"] + 0.4 * match["max_round_score"] + 0.7 * match["max_turn_score"]
     )
-    sess2 = (
-        "User: My favorite hobby is oil painting landscapes.\n"
-        "Assistant: Landscape painting with oils offers rich texture and color depth."
-    )
-    index = PassageIndex([sess1, sess2], session_ids=["sess_guitar", "sess_painting"])
-
-    assert len(index.subpassages) > 0
-    assert len(index.round_postings) > 0
-    assert len(index.turn_postings) > 0
-
-    scores = index.multi_granularity_scores(
-        "acoustic guitar chords", alpha=0.5, beta=0.5
-    )
-    assert 0 in scores
-    assert 1 in scores
-
-    # Session 0 matches guitar and chords
-    assert scores[0]["fused_score"] > scores[1]["fused_score"]
-    assert scores[0]["max_round_score"] > 0.0
-    assert scores[0]["max_turn_score"] > 0.0
-    assert "guitar" in scores[0]["best_round_text"].lower()
-    assert "guitar" in scores[0]["best_turn_text"].lower()
 
 
 def test_needle_boosting_long_session_outranks_short_distractor():
-    """Prove that hierarchical score fusion boosts a needle inside a 3,000-word transcript
-
-    so it outranks a short distractor session that mentions a keyword.
-    """
-    # Build 3,000-word filler conversation
-    filler_turns = []
-    for i in range(25):
-        filler_turns.append(
-            f"User: Turn {i}: Let us discuss general software engineering principles and unit testing strategies."
-        )
-        filler_turns.append(
-            f"Assistant: Turn {i}: Writing thorough test cases helps maintain high code quality and prevents regressions."
-        )
-
-    # Insert needle turn in round 12
-    needle_user = "User: By the way, I adopted a rare border collie puppy named Juniper last Saturday!"
-    needle_asst = "Assistant: Congratulations on adopting Juniper! A border collie will bring so much joy."
-    filler_turns.insert(24, needle_user)
-    filler_turns.insert(25, needle_asst)
-
-    long_session_text = "\n".join(filler_turns)
-    assert len(long_session_text.split()) > 700  # Substantial conversational text
-
-    # Short distractor session mentioning only generic puppy/dog
-    short_distractor_text = (
-        "User: Can I bring a puppy to the office?\n"
-        "Assistant: Pets are not allowed in the main building."
-    )
-
-    long_hit = sample_hit(
-        "session_needle_long", long_session_text, 1.0, tenant_id="tenant_1", channel="evidence",
-        metadata={"created_at": datetime(2023, 6, 1, 10, 0, tzinfo=UTC)},
-    )
-    short_hit = sample_hit(
-        "session_distractor_short", short_distractor_text, 1.0, tenant_id="tenant_1", channel="evidence",
-        metadata={"created_at": datetime(2023, 6, 1, 10, 0, tzinfo=UTC)},
-    )
-
-    query = "What is the name of my adopted border collie puppy Juniper?"
-
-    # Rank with score fusion enabled
-    owner = object()
-    ranked = rank_passages(
-        owner, query, [long_hit, short_hit], k=2, alpha=0.6, beta=0.6
-    )
-
-    assert len(ranked) == 2
-    # The long session containing the exact needle MUST outrank the short distractor!
-    assert ranked[0].id == "session_needle_long", (
-        f"Expected needle session to rank first, but got {ranked[0].id} with score {ranked[0].score} "
-        f"vs {ranked[1].id} with score {ranked[1].score}"
-    )
-
-    # Verify parent Hit.id is preserved
-    assert ranked[0].id == "session_needle_long"
-    assert "multi_granularity" in ranked[0].metadata
-    mg = ranked[0].metadata["multi_granularity"]
-    assert "Juniper" in mg["best_round_text"]
-    assert mg["max_round_score"] > 0.0
-    assert mg["max_turn_score"] > 0.0
+    """The question omits the answer and the short distractor wins on session score alone."""
+    rounds = [
+        f"User: Turn {i}: Let us discuss general software engineering principles and unit testing strategies.\n"
+        f"Assistant: Turn {i}: Writing thorough test cases helps maintain high code quality and prevents regressions."
+        for i in range(110)
+    ]
+    answer = "User: By the way, I adopted a rare border collie puppy named Juniper last Saturday!"
+    rounds.insert(55, answer + "\nAssistant: Congratulations on adopting Juniper! A border collie will bring so much joy.")
+    distractor = "User: Can I bring my border collie puppy to the office?\nAssistant: Your collie puppy should stay at home."
+    hits = [
+        sample_hit(cid, body, 1.0, tenant_id="tenant_1", channel="evidence",
+                   metadata={"created_at": datetime(2023, 6, 1, 10, tzinfo=UTC)})
+        for cid, body in [("short", distractor), ("long", "\n".join(rounds))]
+    ]
+    question = "What is the name of my adopted border collie puppy?"
+    best, other = rank_passages(object(), question, hits, k=2, alpha=0.6, beta=0.6)
+    assert (best.id, other.id) == ("long", "short")
+    receipt = best.metadata["multi_granularity"]
+    assert receipt["session_score"] < other.metadata["multi_granularity"]["session_score"]
+    assert receipt["max_round_score"] > 0 and receipt["max_turn_score"] > 0
+    assert receipt["best_round_text"] == rounds[55]
+    assert receipt["best_turn_text"] == answer
+    assert receipt["best_turn_id"] == "long:turn:55"
 
 
 def test_retrieve_passages_granularity_and_receipts():
-    """Verify retrieve_passages entry point supports session, round, and turn granularities."""
-    text1 = (
-        "User: Where did I put my car keys?\n"
-        "Assistant: You left your car keys on the kitchen counter next to the microwave.\n"
-        "User: Thanks, found them!\n"
-        "Assistant: Glad to hear that."
-    )
-    hit1 = sample_hit(
-        "session_keys_1", text1, 1.0, channel="evidence",
-        metadata={"created_at": datetime(2023, 5, 10, 8, 30, tzinfo=UTC)},
-    )
-
-    ops = object()
-    query = "where did I leave my car keys"
-
-    # 1. Session granularity (default): hit.id is parent Evidence CID
-    session_hits = retrieve_passages(ops, query, [hit1], k=1, granularity="session")
-    assert len(session_hits) == 1
-    assert session_hits[0].id == "session_keys_1"
-    assert "kitchen counter" in session_hits[0].text
-    assert "multi_granularity" in session_hits[0].metadata
-
-    # 2. Round granularity: hit.id is the round sub_id
-    round_hits = retrieve_passages(ops, query, [hit1], k=1, granularity="round")
-    assert len(round_hits) == 1
-    assert "round" in round_hits[0].id
-    assert round_hits[0].metadata["parent_session_id"] == "session_keys_1"
-    assert round_hits[0].metadata["granularity"] == "round"
-    assert "microwave" in round_hits[0].text
-
-    # 3. Turn granularity: hit.id is the user turn sub_id
-    turn_hits = retrieve_passages(ops, query, [hit1], k=1, granularity="turn")
-    assert len(turn_hits) == 1
-    assert "turn" in turn_hits[0].id
-    assert turn_hits[0].metadata["parent_session_id"] == "session_keys_1"
-    assert turn_hits[0].metadata["granularity"] == "turn"
-    assert "car keys" in turn_hits[0].text
+    turn = "User: Where did I put my car keys?"
+    group = turn + "\nAssistant: You left your car keys on the kitchen counter next to the microwave."
+    source = group + "\nUser: Thanks, found them!\nAssistant: Glad to hear that."
+    hit = sample_hit("keys", source, 1.0, channel="evidence",
+                     metadata={"created_at": datetime(2023, 5, 10, 8, 30, tzinfo=UTC)})
+    for grain, expected in [("session", source), ("round", group), ("turn", turn)]:
+        (row,) = retrieve_passages(object(), "where did I leave my car keys", [hit], k=1, granularity=grain)
+        assert row.text == expected
+        assert "multi_granularity" in row.metadata
+        if grain == "session":
+            assert row.id == "keys"
+        else:
+            assert row.id == f"keys:{grain}:0"
+            assert row.metadata["parent_session_id"] == "keys" and row.metadata["granularity"] == grain

@@ -14,6 +14,7 @@ from mnemosyne.models import Evidence
 from mnemosyne.retrieval import HashingEmbeddingProvider
 from mnemosyne.retrieval_maintenance import maintain_retrieval_index
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.records import sample_hit
 
 
 def test_prompt_wrappers_do_not_make_another_project_relevant():
@@ -115,7 +116,9 @@ def test_wiki_and_retrieval_share_only_the_request_owned_query_vector():
     provider = SimpleNamespace(query_prefix="query: ", embed=lambda text: pytest.fail("shared cache"),
                                embed_sensitive=lambda text: calls.append(text) or [1., 0.])
     scoped = ScopedQueryEmbeddingProvider(provider)
-    assert scoped.embed_query_sensitive("current project") == scoped.embed_query("current project")
+    answer = scoped.embed_query_sensitive("current project")
+    answer.clear()
+    assert scoped.embed_query("query: current project") == scoped.embed_query("current project") == [1., 0.]
     assert calls == ["query: current project"]
     scoped.embed_sensitive("Private page contents")
     scoped.embed_sensitive("Private page contents")
@@ -205,18 +208,11 @@ def test_neural_rejection_not_overridden_by_dense_score_and_type_guards():
     from types import MappingProxyType
 
     from mnemosyne.context_composer import _relevance
-    from mnemosyne.models import Hit
     from mnemosyne.retrieval import RetrievalAdapters, _has_semantically_verified_hit
 
     # 1. _has_semantically_verified_hit never falls through to dense_score/hit.score when neural rejected
-    rejected_logit_hit = Hit(
-        id="h-rej-logit",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text="Background coffee note",
-        score=0.95,
-        channel="rerank",
+    rejected_logit_hit = sample_hit(
+        "h-rej-logit", "Background coffee note", 0.95, channel="rerank",
         metadata={
             "reranker": "local-cross-encoder:test",
             "rerank_is_neural": True,
@@ -230,14 +226,8 @@ def test_neural_rejection_not_overridden_by_dense_score_and_type_guards():
     )
     assert _has_semantically_verified_hit([rejected_logit_hit]) is False
 
-    rejected_sim_hit = Hit(
-        id="h-rej-sim",
-        kind="evidence",
-        tenant_id="t",
-        branch="main",
-        text="Background coffee note",
-        score=0.95,
-        channel="rerank",
+    rejected_sim_hit = sample_hit(
+        "h-rej-sim", "Background coffee note", 0.95, channel="rerank",
         metadata={
             "reranker": "onnx-reranker",
             "rerank_is_neural": True,
@@ -253,14 +243,8 @@ def test_neural_rejection_not_overridden_by_dense_score_and_type_guards():
     for bad_str in ("0.9", "2.5"):
         assert _has_semantically_verified_hit(
             [
-                Hit(
-                    id="h-str",
-                    kind="evidence",
-                    tenant_id="t",
-                    branch="main",
-                    text="x",
-                    score=0.9,
-                    channel="rerank",
+                sample_hit(
+                    "h-str", "x", 0.9, channel="rerank",
                     metadata={
                         "rerank_is_neural": True,
                         "rerank_score_kind": "similarity",

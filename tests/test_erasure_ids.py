@@ -82,13 +82,10 @@ def test_placeholder_is_salt_stable_but_not_recomputable() -> None:
     cid = hashlib.sha256(_CONTENT.encode()).hexdigest()
     salt_a = b"\x11" * 32
     salt_b = b"\x22" * 32
-    assert erasure_cid_placeholder(cid, _TENANT, salt=salt_a) == erasure_cid_placeholder(
-        cid, _TENANT, salt=salt_a
-    )
-    assert erasure_cid_placeholder(cid, _TENANT, salt=salt_a) != erasure_cid_placeholder(
-        cid, _TENANT, salt=salt_b
-    )
     token = erasure_cid_placeholder(cid, _TENANT, salt=salt_a)
+    assert token == erasure_cid_placeholder(cid, _TENANT, salt=salt_a)
+    assert token != erasure_cid_placeholder(cid, _TENANT, salt=salt_b)
+    assert token != erasure_cid_placeholder(cid, "another-tenant", salt=salt_a)
     assert len(token) == 64
     assert token not in {
         cid,

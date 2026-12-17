@@ -12,7 +12,8 @@ from itertools import batched, islice
 import json
 import re
 
-from mnemosyne.retrieval import _native_evidence_reader
+from mnemosyne.access_policy import valid_citations
+from mnemosyne.retrieval import _citation_reader, _native_evidence_reader, _raw_evidence_rows
 
 from .receipts import digest
 
@@ -44,16 +45,22 @@ def fingerprint_source(source):
                    source.access_policy, source.actor, source.source_type, source.trust_tier])
 
 
+def review_source_matches(source, owner):
+    """A shared first-person statement still belongs to the person who made it."""
+    return source is not None and (source.actor != "user" or source.user_id == owner)
+
+
+def review_sources(runtime, tenant, item):
+    """Require every distinct source and keep the exact versions just authorized."""
+    cids = item.get("source_cids")
+    if not cids or not valid_citations(cids):
+        return {}
+    sources = {s.cid: s for _, s in _live_references(runtime, tenant, [item])}
+    return sources if len(sources) == len(set(cids)) else {}
+
+
 def source_versions(runtime, tenant, hypothesis):
-    versions = {}
-    for cid in hypothesis.get("source_cids", []):
-        if not runtime._sources_live(tenant, [cid], hypothesis.get("user_id")):
-            return None
-        source = runtime.engine.get_evidence(tenant, cid)
-        if source is None:
-            return None
-        versions[cid] = fingerprint_source(source)
-    return versions or None
+    return {cid: fingerprint_source(s) for cid, s in review_sources(runtime, tenant, hypothesis).items()} or None
 
 
 def typed_hypothesis(runtime, tenant, item, *, kind=None, claim=None):
@@ -75,29 +82,42 @@ def _claim(row):
 
 
 def _live_references(runtime, tenant, episodes, *, fixtures=False):
-    """Check each source under its referencing user before deduplication."""
+    """Authorize the exact rows being used, before deduplication across owners."""
     seen = set()
     refs = ((row, cid) for row in episodes for cid in row.get("source_cids", ()) if cid not in seen)
-    for batch in batched(refs, 256):
+    for batch in batched(refs, 256 if fixtures else 32):
         if fixtures and _native_evidence_reader(runtime.engine):
             # A JSON string spelling python_expression must contain the literal
             # or an escaped ASCII code point. This is only a cheap rejection test.
             possible = runtime.engine._evidence_column(tenant, [cid for _, cid in batch], "main", "experiment")
             batch = [(row, cid) for row, cid in batch if cid in possible]
+        ids = dict.fromkeys(cid for _, cid in batch)
+        sources = dict(_raw_evidence_rows(runtime.engine, tenant, "main", ids))
+        page = _citation_reader(runtime.engine, tenant, "main", sources)
         for row, cid in batch:
-            if cid not in seen and runtime._sources_live(tenant, [cid], row.get("user_id")):
+            source, owner = sources.get(cid), row.get("user_id")
+            if cid in seen or not review_source_matches(source, owner) or source.cid != cid:
+                continue
+            if runtime._source_check(tenant, owner, (), page=page)([cid]):
                 seen.add(cid)
-                yield row, cid
+                yield row, source
+
+
+def _review_assertions(runtime, tenant, cid):
+    from mnemosyne.memory_formation import _preview_projection
+
+    return _preview_projection(runtime.engine, tenant, cid, "main", review=True, **_projection_options(runtime))["assertions"]
 
 
 def factual_proposals(runtime, tenant, episodes, *, limit=8):
     """Queue concrete source repairs, including evidence missed by old extractors."""
-    from mnemosyne.memory_formation import preview_direct_user_memory
     rows = []
     ordered = sorted(episodes, key=lambda row: (row["created_at"], row["id"]), reverse=True)
-    for episode, cid in _live_references(runtime, tenant, ordered):
-        preview = preview_direct_user_memory(runtime.engine, tenant, cid, **_projection_options(runtime))
-        for assertion in preview.get("assertions", []):
+    for episode, source in _live_references(runtime, tenant, ordered):
+        if source.actor != "user":
+            continue
+        cid = source.cid
+        for assertion in _review_assertions(runtime, tenant, cid):
             claim = _claim(assertion)
             row = {"id": "review:" + digest([tenant, episode["user_id"], cid, claim]),
                    "content": assertion.get("calibration", {}).get("source_quote", ""),
@@ -122,10 +142,10 @@ def experiment_proposals(runtime, tenant, episodes, *, limit=4):
     if len(proposals) >= limit:
         return proposals
     decoder = json.JSONDecoder()
-    for episode, cid in _live_references(runtime, tenant, episodes, fixtures=True):
-        source = runtime.engine.get_evidence(tenant, cid)
-        if source is None or source.actor == "assistant":
+    for episode, source in _live_references(runtime, tenant, episodes, fixtures=True):
+        if source.actor == "assistant":
             continue
+        cid = source.cid
         content = source.content[:65536]
         for match in islice(re.finditer("{", content), 64):
             start = match.start()
@@ -152,7 +172,6 @@ def experiment_proposals(runtime, tenant, episodes, *, limit=4):
 
 def _review(runtime, tenant, row, state):
     """Use the semantic writer's own extraction contract, never a self-grade."""
-    from mnemosyne.memory_formation import preview_direct_user_memory
     contract = row["review_contract"]
     kind = contract["kind"]
     if kind == "procedural":
@@ -228,10 +247,7 @@ def _review(runtime, tenant, row, state):
                     "verifier": "source-review:v1", "support": []}
         return {"status": "inconclusive", "reason": "awaiting_real_procedure_outcome",
                 "verifier": "source-review:v1", "support": []}
-    proposals = []
-    for cid in row["source_cids"]:
-        preview = preview_direct_user_memory(runtime.engine, tenant, cid, **_projection_options(runtime))
-        proposals.extend((cid, assertion) for assertion in preview.get("assertions", []))
+    proposals = [(cid, fact) for cid in row["source_cids"] for fact in _review_assertions(runtime, tenant, cid)]
     expected = contract.get("claim")
     if expected is None:
         # Ordinary content-only factual requests use the same exact source

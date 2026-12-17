@@ -21,6 +21,7 @@ def _learning_configuration(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
     facade = SimpleNamespace(engine=SimpleNamespace(), tools=SimpleNamespace(parametric=SimpleNamespace()),
                              runtime_state=SimpleNamespace(load_gate_cases=None))
     monkeypatch.setattr(runtime, "MnemosyneMcpServer", lambda **_kwargs: facade)
+    monkeypatch.setattr(runtime, "HaikuGroundedProvider", lambda: SimpleNamespace(propose_environment_experiment=dict))
     monkeypatch.setattr(runtime, "secret", lambda: "s" * 32)
     monkeypatch.setattr(runtime, "configure_reader_environment", lambda: None)
     monkeypatch.setattr(runtime, "configure_retrieval", lambda _facade: None)
@@ -47,4 +48,5 @@ def test_environment_experiment_proposer_is_off_by_default(value, monkeypatch, t
 @pytest.mark.parametrize("value", ["1", "true", "YES", " on "])
 def test_environment_experiment_proposer_is_wired_when_opted_in(value, monkeypatch, tmp_path):
     monkeypatch.setenv("MNEMOSYNE_ENVIRONMENT_EXPERIMENTS", value)
-    assert callable(_learning_configuration(monkeypatch, tmp_path)["environment_experiment_proposer"])
+    propose = _learning_configuration(monkeypatch, tmp_path)["environment_experiment_proposer"]
+    assert propose(task="example", files={"a.py": "pass"}) == {"task": "example", "files": {"a.py": "pass"}}

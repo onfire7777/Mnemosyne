@@ -232,7 +232,23 @@ def _dense_engine(root: Path) -> SqliteEngine:
     return engine
 
 
-def test_sparse_reads_match_cold_scans_after_insert_and_backfill(tmp_path, monkeypatch):
+def test_switch_to_provider_with_same_space_keeps_its_own_width_rules(tmp_path):
+    from dataclasses import replace
+
+    class CompatibleProvider(HashingEmbeddingProvider):
+        def embed(self, text):
+            return [1.0, 0.0]
+
+    with _dense_engine(tmp_path) as engine:
+        cid = engine.append_evidence(_evidence("orbit", embedding=[1.0, 0.0]))
+        assert not engine.vector_search("orbit", 1, FILT)
+        engine.adapters = replace(engine.adapters, embedding=CompatibleProvider(dims=64))
+        hit, = engine.vector_search("orbit", 1, FILT)
+        assert hit.id == cid and hit.score == 1.0 and hit.metadata["stored_embedding_used"]
+
+
+@pytest.mark.parametrize("legacy", [None, "other-space", "other-width"])
+def test_sparse_reads_match_cold_scans_after_insert_and_backfill(tmp_path, monkeypatch, legacy):
     from mnemosyne import text
 
     if not hasattr(text.NATIVE, "NativeHashingIndex"):
@@ -249,8 +265,17 @@ def test_sparse_reads_match_cold_scans_after_insert_and_backfill(tmp_path, monke
 
     try:
         cids = _seed(engine, 140)
-        compare()
-        assert not engine._scan_oracle(FILT)._packed_dense_cache
+        if legacy:
+            vector = engine.adapters.embedding.embed("unrelated material")
+            meta = {"embedding_space": "former-embedder"} if legacy == "other-space" else {}
+            obsolete = engine.append_evidence(_evidence(
+                "checklist café 北京", metadata=meta, embedding=vector if meta else vector[:-1],
+            ))
+        before = compare()
+        if legacy:
+            assert any(h.id == obsolete and not h.metadata["stored_embedding_used"] for h in before)
+        oracle, blobs = engine._scan_oracle(FILT, with_blobs=True)
+        assert not blobs and not oracle._packed_dense_cache
         with monkeypatch.context() as check:
             project = text.hashing_index_rows
 
@@ -265,6 +290,8 @@ def test_sparse_reads_match_cold_scans_after_insert_and_backfill(tmp_path, monke
         assert engine.set_evidence_embedding(TENANT, cids[0], vec)
         backfilled = compare()[0]
         assert backfilled.id == cids[0] and backfilled.metadata["stored_embedding_used"]
+        _, blobs = engine._scan_oracle(FILT, with_blobs=True)
+        assert len(blobs) == 1 and next(iter(blobs.values()))
     finally:
         engine.close()
 
@@ -283,8 +310,8 @@ def test_filter_variants_share_one_packed_dense_buffer(
     got = [_sig(engine.vector_search("helios checklist topic2", 10, f)) for f in variants]
     assert all(len(hits) == 10 for hits in got)
     oracle = engine._scan_oracle(dict(FILT))
-    buffers = {id(v[3]) for v in oracle._packed_dense_cache.values() if v[0] == "packed"}
-    assert all(len(v[3]) == 30 * 64 * 8 for v in oracle._packed_dense_cache.values())
+    buffers = {id(v.data) for v in oracle._packed_dense_cache.values()}
+    assert all(len(v.data) == 30 * 64 * 8 for v in oracle._packed_dense_cache.values())
     assert len(oracle._packed_dense_cache) == len(variants) and len(buffers) == 1
     engine.close()
     monkeypatch.setenv("MNEMOSYNE_CANDIDATE_MEMO", "0")
@@ -542,6 +569,7 @@ def test_access_marks_preserve_old_readers_without_rereading_content_or_vectors(
     engine = SqliteEngine(tmp_path)
     try:
         cids = _seed(engine, 40, embedded=True)
+        aid = engine.upsert_assertion(_assertion(cids[:1], obj="preflight"))
         hits = engine.lexical_search("helios", 10, FILT)
         assert len(hits) == 10
         old = engine._scan_oracle(FILT)
@@ -552,9 +580,17 @@ def test_access_marks_preserve_old_readers_without_rereading_content_or_vectors(
         touched = {h.id for h in hits}
         assert not any(h.metadata.get("lifecycle") for h in old._candidate_hits(FILT))
         assert {h.id: h.metadata.get("lifecycle", {}).get("access_count", 0)
-                for h in new._candidate_hits(FILT)} == {cid: 2 * (cid in touched) for cid in cids}
+                for h in new._candidate_hits(FILT) if h.kind == "evidence"} == {cid: 2 * (cid in touched) for cid in cids}
         reads = sql_reads(trace, "evidence")
         assert len(reads) == 2 and all(q.startswith("select cid, metadata from ") for q in reads)
+        # Appending a note shifts the assertion to the right. Update both independently.
+        fresh = engine.append_evidence(_evidence("New launch plans."))
+        shifted = engine._scan_oracle(FILT)._candidate_templates(FILT)
+        assert [h.id for h in shifted[-2:]] == [fresh, aid]
+        engine._record_retrieval_access(shifted[-2:])
+        note, assertion = engine._scan_oracle(FILT)._candidate_templates(FILT)[-2:]
+        assert note.metadata["lifecycle"]["access_count"] == assertion.metadata["access_count"] == 1
+        assert not shifted[-2].metadata.get("lifecycle") and not shifted[-1].metadata["access_count"]
     finally:
         engine.close()
 
@@ -622,8 +658,8 @@ def _caches(engine) -> list:
     oracle = engine._scan_oracle(dict(FILT))
     templates = oracle._candidate_templates(dict(FILT))
     packed = [
-        (v[1], v[2], v[3]) for k, v in oracle._packed_dense_cache.items()
-        if k[0] == templates.index_token and v[0] == "packed"
+        (v.indices, v.stored, v.data) for k, v in oracle._packed_dense_cache.items()
+        if k[0] == templates.index_token and v is not None
     ]
     return [[(t.id, t.kind, t.text, t.metadata) for t in templates], packed]
 

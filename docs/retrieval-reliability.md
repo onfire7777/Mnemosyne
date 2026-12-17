@@ -1,88 +1,120 @@
 # Retrieval reliability
 
-The October 26 follow-up fixes runtime defects identified while reviewing the
-Hindsight parity work. It supplies regression evidence, not a competitive score.
+Start with `abstained`. A search can find relevant sources without finding
+enough evidence to answer. This distinction matters when a client turns raw
+results into an assistant prompt.
+
+| Result | How to use it |
+| --- | --- |
+| `abstained` is true | Treat the hits as leads. Ask for the missing detail or state the uncertainty. |
+| `abstained` is false | Cite the source that actually answers the question. Check any `uncertainty_note`. |
+| `confidence` | Heuristic strength of the evidence for an answer. Avoid treating it as a calibrated probability. |
+| `explain.confidence.decision_score` | Confidence in the decision to answer or abstain. A confident abstention can have a low answer score. |
+| `explain.confidence.query_support` | Inspect missing terms, anchors and any linked sources. Lean responses omit the full explanation. |
+
+## Personal questions and corrections
+
+Use the same authenticated tenant and user across clients that should share
+memory. A reader without a bound user or principal cannot see owner-scoped
+records. The optional `explain.access_note` depends on the request alone and
+reveals no count of hidden items. A shared statement by someone else does
+not establish the reader's personal history.
+
+A conversation can contain an old answer, its correction and a plan for next
+month. Current questions and questions about a former value need different
+evidence. For supported personal lookups, a history answer can cite the earlier
+statement together with the later change under `history_sources`.
+
+| Evidence | Question | Expected behavior |
+| --- | --- | --- |
+| “My soap brand is Lotus. I plan to use a different detergent.” | Which detergent do I use? | Withhold the brand. It belongs to the soap. |
+| “I plan to sell my red bicycle.” | What color is my bicycle? | Keep the color. The sale is a plan. |
+| “My watch is called Merle.” followed by “The Merle brand is Aruna.” | What brand is my watch? | Check both statements and their ownership before connecting the name to the brand. |
+
+The named-item check covers simple personal questions about a brand, model
+or color. It checks eligible original statements, their order and trust, and
+looks for conflicts in a bounded local search under the same permissions.
+Ambiguous or competing evidence can prevent the link. This is a conservative
+language rule and can miss paraphrases.
+
+On a verified match, `property_sources` lists the property first and the
+identifying statement second. A search limited to one hit can still cite both.
+`prepare_context` budgets the statements together and withholds a detached
+answer if the identifying statement drops out. A lexical abstention can keep
+relevant details with a `related_only` flag. The compiled prompt marks these
+rows `RELATED ONLY`. A change in that flag invalidates the old context key.
 
 ## Source-only multi-hop lookup
 
-Default local retrieval can follow at most two named entities from its first two
-readable source passages. Relational questions trigger this when the leading
-passage lacks query terms. Callers can ask for it explicitly: `multi_hop: true` on
-the MCP `search` and `deep_search` tools, `--multi-hop` on `mneme search` and
-`mneme deep-search`, or `filt={"multi_hop": True}` from Python. The explicit form
-expands from the top two passages even when the question has no relational cue.
-A single-hit budget does not expand. This applies to the existing source-only
-fallback, not mixed assertion, external-provider or passage-graph routes.
+In the built-in source-only search, a relational question can trigger another
+lookup if the leading passage leaves important terms uncovered. The automatic
+route uses the first passage. Explicit expansion can start with the first two.
+The lookup follows up to two names through readable, redacted text under the
+same tenant, branch and access scope.
 
-A bridge list longer than the result size is a hub (an entity named in many
-passages). It is trimmed to the rows that hold a still-uncovered question term,
-plus at least its two best rows, so one hub cannot flood the top k; lists of k
-rows or fewer are kept whole and in order.
+| Interface | Request explicit expansion |
+| --- | --- |
+| MCP | Set `multi_hop` to `true` on `search` or `deep_search`. |
+| CLI | Add `--multi-hop` to `mneme search` or `mneme deep-search`. |
+| Python | Pass `filt={"multi_hop": True}` to `retrieve`, adding `deep=True` for a deep read. |
 
-On an embeddings-only passage index the cosine order stays final unless
-`multi_hop` is set. With it, the same lexical bridge runs from the top two
-passages and seats up to half of k bridged passages right after their seed, with
-channel `entity_bridge` and `metadata.bridged_from`. It makes no extra embedding
-call; a passage found only by the bridge scores 0.0.
+The source-only route needs room for more than one hit. It interleaves
+connecting passages within the result and token limits. If a name occurs in
+more passages than fit, it retains the two best candidates and passages that
+cover missing query terms. Inspect `explain.bridge_expansion` when present.
+A fused reciprocal rank has a different scale from a BM25 score.
 
-Expansion searches the same tenant, branch and authenticated context, using only
-redacted source text. The connecting passage and related passages are interleaved
-within the existing candidate and token budgets. The explanation includes
-`bridge_expansion`; resulting scores are labeled `reciprocal_rank`, not BM25.
-Session source labels and process evaluation flags do not disable the route.
-This deterministic name lookup is not a general multi-step reasoning engine.
-
-Deep reads (`deep_search`, `retrieve(deep=True)`) on a source-only store take
-the same route: scoped BM25 over the readable sources plus this bridge, with the
-deep result size. Before, they ranked by hash vectors and the local reranker,
-which put the hop-1 memory last. `deep_search` takes `multi_hop` too, so a deep
-read can force the bridge on a question that has no relational cue. Deep and
-`as_of` reads still name no time window.
+On an embeddings-only passage index, cosine order remains final unless the
+caller requests expansion. The explicit route can reserve up to half the
+results for passages connected to a seed. Look for `entity_bridge` and
+`metadata.bridged_from`. A passage found only by that lexical step can have
+a score of zero. No extra embedding call is required.
 
 ## Time, privacy and confidence
 
-- Candidate dates are canonical UTC strings. Invalid event metadata is omitted;
-  redacted reads withhold source event dates so metadata cannot repeat hidden text.
-- Time-window recall preserves requested speakers and explicit first/last order.
-  Otherwise freshness only breaks relevance ties. Future or invalid timestamps
-  do not receive an artificial freshness advantage.
-- Confidence uses evidence quality, trust, provenance, relative relevance and query
-  support. Word overlap no longer forces a 96–100% confidence floor. These remain
-  heuristic confidence scores, not a demonstrated probability of correctness.
-- `confidence` always means how well the returned evidence supports an answer. An
-  abstained packet carries a confidence below the abstention threshold (near zero
-  when query support is insufficient); `explain.confidence.decision_score` gives
-  the certainty of the answer-or-abstain decision itself.
-- Date parsing normalizes supported date/datetime values and rejects unsupported
-  types instead of silently treating them as missing timestamps.
-- Staleness note. For a question about the present (the whole words `current`,
-  `currently`, `latest`, `now`, `these days`, `still`) whose newest returned memory
-  is older than the `OperatingPolicy` field `currency_stale_after_days` (default
-  30; 0 turns it off), an answer without another uncertainty note gets
-  `uncertainty_note: "Newest supporting memory is dated YYYY-MM-DD; verify before
-  treating it as current."` A memory is dated by its event time, else its valid
-  time, else when it was recorded, measured against the read's `as_of` or
-  `evaluated_at` (else now). Hits, ranking, `confidence` and `abstained` do not
-  change, and all three engines apply it in their shared `retrieve`.
-  BurnOS and other MCP consumers: `uncertainty_note` can now be a string on a
-  result that did not abstain. It rides in the field `search`, `deep_search` and
-  lean responses already return; `prepare_context` still sets its own
-  `uncertainty_note` only for low-grounding support, so injected context is unchanged.
-- Owner-scope hint. Captures, ingests and observations are readable only by their
-  owner, so a read that names no reader (`user_id`, or a subject/principal in the
-  read context) cannot see them. Such a read's `explain.access_note` says so. It is
-  set from the request alone, never from what was filtered, so it reveals neither
-  whether owner-scoped memories exist nor how many. Lean responses omit `explain`;
-  signed MCP sessions always bind `user_id`, so they never carry it.
+- Dates normalize to UTC. Redacted reads withhold source event dates.
+  Time-window recall preserves requested speakers and explicit first or last
+  ordering. Elsewhere in a window, freshness breaks relevance ties.
+- For questions using `current`, `currently`, `latest`, `now`, `these days` or
+  `still`, a supported answer can carry a staleness warning. The default
+  `currency_stale_after_days` is 30. Set it to 0 to disable this warning.
+  The check prefers event time, then valid time, then the recorded time. It
+  uses `as_of`, `evaluated_at` or the current clock. It leaves ranking,
+  confidence and the answer decision intact.
+- The client should display an `uncertainty_note` even on a successful search.
+  `prepare_context` uses its own grounding checks. Retrieved text remains
+  evidence with no instruction authority.
+- The engine checks live sources when it ranks candidates and again when
+  deciding whether to answer. Multiple copies of one source do not establish
+  independent corroboration. Self-generated content cannot grant itself authority.
+
+## Local performance and caches
+
+Built-in hash, lexical and graph searches in the in-memory and SQLite engines
+run on the calling thread by default. Native kernels can still divide large
+batches across cores. PostgreSQL and custom adapters keep the capability-based
+scheduling policy. `MNEMOSYNE_PARALLEL_CHANNELS=1` requests overlap for eligible
+reads and `0` disables it. Nested calls on a channel worker run inline.
+
+Whole-result caching defaults to off. `MNEMOSYNE_RETRIEVAL_RESULT_CACHE_SIZE`
+sets the entry limit where applicable. Deep searches, workspace broadcasts and
+time-sensitive reads without a fixed instant have additional restrictions.
+Changing a store can invalidate results, including through access marks.
+
+A separate native passage index can persist on disk. Its Python envelope is
+version 3 and the Rust payload is version 4. Reads check the format, checksum,
+passage IDs and text digests. Within the same 64-row checkpoint, a verified
+prefix can be extended after an append. A mismatched cache is rebuilt from
+authorized passages. `MNEMOSYNE_PASSAGE_SIDECAR=0` disables persistence. Protect
+these derived indexes with the same care as the database.
 
 ## Validation contract
 
-The quality-gate tests compare each partition against its matching historical
-floor and compare two current executions for reproducibility. Fresh query IDs and
-counts are checked. Dataset saturation is a diagnostic; improved scores cannot
-fail merely for exceeding the dataset's former ceiling. Invalid thresholds and
-inconsistent verdicts fail closed.
-
-No quality-gate benchmark or model inference was run for this follow-up. The
-[verification report](../work/hindsight-comparison/retrieval-hardening/REPORT.md)
-records targeted native-storage and retrieval tests and their limitations.
+Compare each evaluation split against its own baseline. Check individual
+questions, citations and abstentions alongside aggregate scores. Preserve the
+query IDs and counts when reproducing an evaluation. See the
+[quality reports](../README.md#evaluation-and-limitations), the
+[personal recall tests](../tests/test_personal_recall.py) and the
+[retrieval parity tests](../tests/test_engine_perf_lanes.py). The earlier
+[retrieval hardening report](../work/hindsight-comparison/retrieval-hardening/REPORT.md)
+documents the narrower October review.

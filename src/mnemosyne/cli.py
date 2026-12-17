@@ -29,7 +29,7 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 from uuid import UUID
 
 from mnemosyne._compaction import compact_embedding_cache, compact_local_store, _is_sqlite_file
-from mnemosyne._measurements import as_float, as_int, measurement
+from mnemosyne._measurements import as_float, as_int, is_finite_number, measurement
 from mnemosyne.command_line import split_command
 
 if TYPE_CHECKING:
@@ -56,38 +56,6 @@ if TYPE_CHECKING:
     from mnemosyne.security import OidcAuthorizationPolicy, OidcJwtVerifier, SessionTokenVerifier
     from mnemosyne.storage import CommandKeyManager, JsonKeyManager, LocalObjectStore
 
-DEPLOYMENT_SOAK_COMMANDS = {
-    "belief-revision-check",
-    "auth-ops-check",
-    "calibration-tune",
-    "forgetting-policy-check",
-    "hosted-llm-check",
-    "policy-ops-check",
-    "privacy-ops-check",
-    "provenance-ops-check",
-    "provenance-trust-check",
-    "provider-check",
-    "retrieval-ops-check",
-    "postgres-role-check",
-    "idp-jwks-live-check",
-    "idp-authz-policy-rollout-check",
-    "tls-cert-check",
-    "tls-lifecycle-ops-check",
-    "tls-rotation-plan-check",
-    "mcp-http-soak",
-    "mcp-ops-check",
-    "mcp-streamable-http-soak",
-    "mcp-sse-soak",
-    "consolidation-ops-check",
-    "multimodal-ops-check",
-    "ops-dashboard-check",
-    "parametric-trainer-check",
-    "worker-ops-check",
-    "worker-run",
-    "projection-recompute-once",
-    "gate-suite-check",
-    "ops-report",
-}
 DEPLOYMENT_SOAK_GLOBAL_OPTIONS = {
     "--backend",
     "--queue-backend",
@@ -95,37 +63,6 @@ DEPLOYMENT_SOAK_GLOBAL_OPTIONS = {
     "--object-store",
     "--parametric-artifact-store",
 }
-PRODUCTION_RELEASE_REQUIRED_COMMANDS = (
-    "belief-revision-check",
-    "auth-ops-check",
-    "calibration-tune",
-    "forgetting-policy-check",
-    "hosted-llm-check",
-    "policy-ops-check",
-    "privacy-ops-check",
-    "provenance-ops-check",
-    "provenance-trust-check",
-    "provider-check",
-    "retrieval-ops-check",
-    "postgres-role-check",
-    "idp-jwks-live-check",
-    "idp-authz-policy-rollout-check",
-    "tls-cert-check",
-    "tls-lifecycle-ops-check",
-    "tls-rotation-plan-check",
-    "mcp-http-soak",
-    "mcp-ops-check",
-    "mcp-streamable-http-soak",
-    "consolidation-ops-check",
-    "multimodal-ops-check",
-    "gate-suite-check",
-    "projection-recompute-once",
-    "worker-run",
-    "ops-dashboard-check",
-    "parametric-trainer-check",
-    "worker-ops-check",
-    "ops-report",
-)
 PRODUCTION_RELEASE_REQUIRED_PROVIDER_CHECKS = (
     "embedding",
     "reranker",
@@ -188,6 +125,10 @@ RELEASE_AUDIT_REQUIRED_OUTPUT_KEYS: dict[str, tuple[str, ...]] = {
     "worker-ops-check": ("bundle", "requirements", "checks", "findings", "redaction"),
     "ops-report": ("counts", "tripwires", "audit"),
 }
+# A required command has an explicit output contract. Legacy SSE remains
+# available for an optional soak check outside the production profile.
+PRODUCTION_RELEASE_REQUIRED_COMMANDS = tuple(RELEASE_AUDIT_REQUIRED_OUTPUT_KEYS)
+DEPLOYMENT_SOAK_COMMANDS = {*PRODUCTION_RELEASE_REQUIRED_COMMANDS, "mcp-sse-soak"}
 RELEASE_AUDIT_BUNDLE_OPS_COMMANDS = frozenset(
     command
     for command, keys in RELEASE_AUDIT_REQUIRED_OUTPUT_KEYS.items()
@@ -3069,6 +3010,12 @@ class _OpsChecks:
         self.fail(code, f"{self.name} bundle requires {key} section")
         return {}
 
+    def rows(self, raw: Any, field: str, code: str) -> list[Mapping[str, Any]]:
+        if isinstance(raw, list) and all(isinstance(row, Mapping) for row in raw):
+            return raw
+        self.fail(code, f"{field} must be an array of objects")
+        return []
+
     def providers(
         self, required: list[str], is_local: Callable[[Any], bool], *, report_skips: bool = False,
     ) -> list[dict[str, Any]]:
@@ -4202,6 +4149,11 @@ def cmd_parametric_trainer_check(args: argparse.Namespace) -> None:
     )
 
 
+_RETRIEVAL_CHANNELS = {"lexical": "lexical-hit", "vector": "vector-hit", "graph": "graph-hit", "reranked": "reranked"}
+_ADAPTER_PROOF = ("command_fingerprint", "query_hash", "tenant_hash", "result_fingerprint", "source_snapshot_fingerprint")
+_RETRIEVAL_ADAPTERS = ("graph", "lexical", "reranker", "vector")
+
+
 def _retrieval_provider_local(provider: Any) -> bool:
     provider_kind = str(provider or "").strip().lower()
     return provider_kind in {"", "local", "mock", "test", "filesystem", "deterministic", "hashing"}
@@ -4257,6 +4209,8 @@ def cmd_retrieval_ops_check(args: argparse.Namespace) -> None:
     ops = _OpsChecks(bundle, "retrieval ops")
 
     provider_check = ops.section("provider_check", "missing_provider_check")
+    if provider_check.get("ok", True) is not True:
+        ops.fail("provider_check_not_ok", "provider_check evidence must be ok")
     provider_manifest = provider_check.get("manifest") if isinstance(provider_check.get("manifest"), Mapping) else {}
     provider_checks = provider_check.get("checks") if isinstance(provider_check.get("checks"), Mapping) else {}
     required_provider_checks = sorted(set(args.require_provider_check or ("embedding", "reranker", "retrieval_backends")))
@@ -4276,85 +4230,43 @@ def cmd_retrieval_ops_check(args: argparse.Namespace) -> None:
             ops.fail("provider_check_failed", f"provider_check {check_name} did not pass")
         if local_provider:
             ops.fail("provider_check_local_provider", f"provider_check {check_name} uses a local provider")
-        provider_rows.append(
-            {
-                "check": check_name,
-                "present": present,
-                "ok": ok,
-                "provider": provider,
-                "local_provider": local_provider,
-            }
-        )
+        provider_rows.append({
+            "check": check_name, "present": present, "ok": ok,
+            "provider": provider, "local_provider": local_provider,
+        })
     if provider_manifest.get("forbid_local") is not True:
         ops.fail("provider_manifest_forbid_local_missing", "provider_check manifest must set forbid_local=true")
-    retrieval_backends = provider_checks.get("retrieval_backends")
-    lexical_backend = ""
-    graph_backend = ""
-    lexical_provider = ""
-    graph_provider = ""
-    lexical_local = True
-    graph_local = True
-    lexical_probe_required = False
-    graph_probe_required = False
-    lexical_probe_present = False
-    graph_probe_present = False
-    retrieval_backend_ok = False
-    if isinstance(retrieval_backends, Mapping):
-        lexical_provider = str(retrieval_backends.get("lexical_provider") or "").strip().lower()
-        graph_provider = str(retrieval_backends.get("graph_provider") or "").strip().lower()
-        lexical_backend = str(retrieval_backends.get("lexical_backend") or "").strip()
-        graph_backend = str(retrieval_backends.get("graph_backend") or "").strip()
-        lexical_local = bool(retrieval_backends.get("lexical_local")) or _is_local_retrieval_backend(lexical_backend)
-        graph_local = bool(retrieval_backends.get("graph_local")) or _is_local_retrieval_backend(graph_backend)
-        lexical_probe_required = lexical_provider == "command" or (bool(lexical_backend) and not lexical_local)
-        graph_probe_required = graph_provider == "command" or (bool(graph_backend) and not graph_local)
-        lexical_probe_present = _retrieval_probe_ok(retrieval_backends.get("lexical_probe"))
-        graph_probe_present = _retrieval_probe_ok(retrieval_backends.get("graph_probe"))
-        retrieval_backend_ok = (
-            retrieval_backends.get("ok") is True
-            and bool(lexical_backend)
-            and bool(graph_backend)
-            and not lexical_local
-            and not graph_local
-            and (not lexical_probe_required or lexical_probe_present)
-            and (not graph_probe_required or graph_probe_present)
-        )
-    else:
+    source = provider_checks.get("retrieval_backends")
+    missing = not isinstance(source, Mapping)
+    if missing:
         ops.fail("retrieval_backends_missing", "provider_check missing retrieval_backends")
-    if not lexical_backend:
-        ops.fail("lexical_backend_missing", "production lexical retrieval backend name is required")
-    if not graph_backend:
-        ops.fail("graph_backend_missing", "production graph retrieval backend name is required")
-    if lexical_local or graph_local:
+        source = {}
+    backends = {}
+    for kind in ("lexical", "graph"):
+        provider = str(source.get(f"{kind}_provider") or "").strip().lower()
+        backend = str(source.get(f"{kind}_backend") or "").strip()
+        local = missing or bool(source.get(f"{kind}_local")) or _is_local_retrieval_backend(backend)
+        backends[f"{kind}_provider"] = provider
+        backends[f"{kind}_backend"] = backend
+        backends[f"{kind}_local"] = local
+        backends[f"{kind}_probe_required"] = provider == "command" or (bool(backend) and not local)
+        backends[f"{kind}_probe_present"] = _retrieval_probe_ok(source.get(f"{kind}_probe"))
+        if not backend:
+            ops.fail(f"{kind}_backend_missing", f"production {kind} retrieval backend name is required")
+    if backends["lexical_local"] or backends["graph_local"]:
         ops.fail("local_retrieval_backend", "retrieval evidence must not use local lexical or graph backends")
-    if lexical_probe_required and not lexical_probe_present:
-        ops.fail("lexical_probe_missing", "non-local lexical backend requires provider-check lexical_probe evidence")
-    if graph_probe_required and not graph_probe_present:
-        ops.fail("graph_probe_missing", "non-local graph backend requires provider-check graph_probe evidence")
+    for kind in ("lexical", "graph"):
+        if backends[f"{kind}_probe_required"] and not backends[f"{kind}_probe_present"]:
+            ops.fail(f"{kind}_probe_missing", f"non-local {kind} backend requires provider-check {kind}_probe evidence")
     ops.record(
-        "provider_check", provider_manifest.get("forbid_local") is True and all(row["ok"] and not row["local_provider"] for row in provider_rows) and retrieval_backend_ok,
+        "provider_check", not ops.findings and source.get("ok") is True,
         required_provider_checks=required_provider_checks,
         forbid_local=provider_manifest.get("forbid_local") is True,
-        provider_rows=provider_rows,
-        retrieval_backends={
-            "lexical_provider": lexical_provider,
-            "lexical_backend": lexical_backend,
-            "lexical_probe_required": lexical_probe_required,
-            "lexical_probe_present": lexical_probe_present,
-            "graph_provider": graph_provider,
-            "graph_backend": graph_backend,
-            "graph_probe_required": graph_probe_required,
-            "graph_probe_present": graph_probe_present,
-            "lexical_local": lexical_local,
-            "graph_local": graph_local,
-        },
+        provider_rows=provider_rows, retrieval_backends=backends,
     )
 
     retrieval = ops.section("retrieval", "missing_retrieval_section")
-    cases_raw = retrieval.get("cases")
-    cases = [item for item in cases_raw if isinstance(item, Mapping)] if isinstance(cases_raw, list) else []
-    if not isinstance(cases_raw, list):
-        ops.fail("retrieval_cases_invalid", "retrieval cases must be an array")
+    cases = ops.rows(retrieval.get("cases"), "retrieval cases", "retrieval_cases_invalid")
     backend = retrieval.get("backend")
     scope_ok = ops.verify(
         (retrieval.get("production_validated") is True, "retrieval_production_validation_missing",
@@ -4363,19 +4275,13 @@ def cmd_retrieval_ops_check(args: argparse.Namespace) -> None:
          "retrieval_backend_not_postgres", "retrieval evidence must target the Postgres backend"),
         (len(cases) >= args.min_cases, "insufficient_retrieval_cases", "retrieval evidence has too few cases"),
     )
-    channels = {
-        "lexical": (args.min_lexical_cases, "lexical-hit"),
-        "vector": (args.min_vector_cases, "vector-hit"),
-        "graph": (args.min_graph_cases, "graph-hit"),
-        "reranked": (args.min_reranked_cases, "reranked"),
-    }
-    counts = dict.fromkeys(channels, 0)
+    counts = dict.fromkeys(_RETRIEVAL_CHANNELS, 0)
     calibrated_cases = 0
     case_rows: list[dict[str, Any]] = []
     for index, case in enumerate(cases):
         case_id = str(case.get("id") or f"case-{index + 1}")
         row: dict[str, Any] = {"id": case_id}
-        for channel in channels:
+        for channel in counts:
             key = f"{channel}_hit_count"
             hits = ops.count(case.get(key), f"retrieval case {case_id} {key}", "retrieval_case_count_invalid")
             row[key] = hits
@@ -4391,9 +4297,9 @@ def cmd_retrieval_ops_check(args: argparse.Namespace) -> None:
         case_rows.append(row)
 
     coverage_ok = ops.verify(
-        *((counts[channel] >= minimum, f"insufficient_{channel}_cases",
+        *((counts[channel] >= getattr(args, f"min_{channel}_cases"), f"insufficient_{channel}_cases",
            f"retrieval evidence has too few {label} cases")
-          for channel, (minimum, label) in channels.items()),
+          for channel, label in _RETRIEVAL_CHANNELS.items()),
         (calibrated_cases == len(cases), "retrieval_case_uncalibrated", "all retrieval evidence cases must be calibrated"),
     )
     ops.record(
@@ -4402,24 +4308,18 @@ def cmd_retrieval_ops_check(args: argparse.Namespace) -> None:
         calibrated_cases=calibrated_cases, cases=case_rows,
     )
 
-    required_adapter_probes = sorted(set(args.require_adapter_probe or ("graph", "lexical", "reranker", "vector")))
-    adapter_probes_raw = bundle.get("adapter_probes")
-    adapter_probes = [item for item in adapter_probes_raw if isinstance(item, Mapping)] if isinstance(adapter_probes_raw, list) else []
-    if not isinstance(adapter_probes_raw, list):
-        ops.fail("adapter_probes_invalid", "adapter_probes must be an array")
-    probes_by_adapter: dict[str, list[Mapping[str, Any]]] = {}
+    required_adapter_probes = sorted(set(args.require_adapter_probe or _RETRIEVAL_ADAPTERS))
+    adapter_probes = ops.rows(bundle.get("adapter_probes"), "adapter_probes", "adapter_probes_invalid")
+    seen_adapters: set[str] = set()
     adapter_rows: list[dict[str, Any]] = []
     for index, probe in enumerate(adapter_probes):
         adapter = str(probe.get("adapter") or probe.get("kind") or "").strip().lower()
         backend = str(probe.get("backend") or "").strip()
         provider = str(probe.get("provider") or "").strip().lower()
         probe_id = str(probe.get("id") or f"adapter-probe-{index + 1}")
-        command_fingerprint_present = _retrieval_ops_sha256_present(probe.get("command_fingerprint"))
-        query_hash_present = _retrieval_ops_sha256_present(probe.get("query_hash"))
-        tenant_hash_present = _retrieval_ops_sha256_present(probe.get("tenant_hash"))
-        result_fingerprint_present = _retrieval_ops_sha256_present(probe.get("result_fingerprint"))
+        proof = {name: _retrieval_ops_sha256_present(probe.get(name)) for name in _ADAPTER_PROOF}
         top_id_hash_present = _retrieval_ops_sha256_present(probe.get("top_id_hash"))
-        source_snapshot_fingerprint_present = _retrieval_ops_sha256_present(probe.get("source_snapshot_fingerprint"))
+        start = len(ops.findings)
         hit_count = ops.count(
             probe.get('hit_count'), f'adapter probe {probe_id} hit_count', "adapter_probe_hit_count_invalid",
         )
@@ -4433,7 +4333,7 @@ def cmd_retrieval_ops_check(args: argparse.Namespace) -> None:
         if not adapter:
             ops.fail("adapter_probe_adapter_missing", f"adapter probe {probe_id} requires an adapter name")
         else:
-            probes_by_adapter.setdefault(adapter, []).append(probe)
+            seen_adapters.add(adapter)
         if not backend:
             ops.fail("adapter_probe_backend_missing", f"adapter probe {probe_id} requires a backend name")
         if backend_local:
@@ -4442,17 +4342,7 @@ def cmd_retrieval_ops_check(args: argparse.Namespace) -> None:
             ops.fail("adapter_probe_local_provider", f"adapter probe {probe_id} uses a local provider")
         if not production_validated:
             ops.fail("adapter_probe_production_validation_missing", f"adapter probe {probe_id} must be production_validated")
-        missing_hashes = [
-            name
-            for name, present in (
-                ("command_fingerprint", command_fingerprint_present),
-                ("query_hash", query_hash_present),
-                ("tenant_hash", tenant_hash_present),
-                ("result_fingerprint", result_fingerprint_present),
-                ("source_snapshot_fingerprint", source_snapshot_fingerprint_present),
-            )
-            if not present
-        ]
+        missing_hashes = [name for name, present in proof.items() if not present]
         if missing_hashes:
             joined = ", ".join(missing_hashes)
             ops.fail("adapter_probe_hash_missing", f"adapter probe {probe_id} missing SHA-256 {joined}")
@@ -4460,49 +4350,20 @@ def cmd_retrieval_ops_check(args: argparse.Namespace) -> None:
             ops.fail("adapter_probe_top_id_hash_missing", f"adapter probe {probe_id} requires a SHA-256 top_id_hash")
         if hit_count <= 0:
             ops.fail("adapter_probe_hit_count_nonpositive", f"adapter probe {probe_id} must report at least one hit")
-        if latency_ms < 0 or latency_ms > args.max_adapter_latency_ms:
+        if not 0 <= latency_ms <= args.max_adapter_latency_ms:
             ops.fail("adapter_probe_latency_too_high", f"adapter probe {probe_id} exceeds latency requirements")
-        row_ok = (
-            bool(adapter)
-            and bool(backend)
-            and not backend_local
-            and not provider_local
-            and production_validated
-            and command_fingerprint_present
-            and query_hash_present
-            and tenant_hash_present
-            and result_fingerprint_present
-            and source_snapshot_fingerprint_present
-            and top_id_hash_present
-            and hit_count > 0
-            and 0 <= latency_ms <= args.max_adapter_latency_ms
-        )
-        adapter_rows.append(
-            {
-                "id": probe_id,
-                "adapter": adapter,
-                "backend": backend,
-                "provider": provider,
-                "ok": row_ok,
-                "production_validated": production_validated,
-                "backend_local": backend_local,
-                "provider_local": provider_local,
-                "command_fingerprint_present": command_fingerprint_present,
-                "query_hash_present": query_hash_present,
-                "tenant_hash_present": tenant_hash_present,
-                "result_fingerprint_present": result_fingerprint_present,
-                "source_snapshot_fingerprint_present": source_snapshot_fingerprint_present,
-                "top_id_hash_present": top_id_hash_present,
-                "hit_count": hit_count,
-                "latency_ms": latency_ms,
-            }
-        )
-    missing_adapter_probes = [adapter for adapter in required_adapter_probes if not probes_by_adapter.get(adapter)]
+        adapter_rows.append({
+            "id": probe_id, "adapter": adapter, "backend": backend, "provider": provider,
+            "ok": len(ops.findings) == start, "production_validated": production_validated,
+            "backend_local": backend_local, "provider_local": provider_local,
+            **{f"{name}_present": present for name, present in proof.items()},
+            "top_id_hash_present": top_id_hash_present, "hit_count": hit_count, "latency_ms": latency_ms,
+        })
+    missing_adapter_probes = [name for name in required_adapter_probes if name not in seen_adapters]
     for adapter in missing_adapter_probes:
         ops.fail("adapter_probe_missing", f"missing production adapter probe for {adapter}")
     adapter_probes_ok = (
-        isinstance(adapter_probes_raw, list)
-        and not missing_adapter_probes
+        not missing_adapter_probes
         and bool(adapter_rows)
         and all(row["ok"] for row in adapter_rows)
     )
@@ -4535,11 +4396,16 @@ def cmd_retrieval_ops_check(args: argparse.Namespace) -> None:
         default=1.0, fraction=True,
     )
     dataset_fingerprint = str(calibration.get("dataset_fingerprint") or "").strip()
+    threshold = as_float(calibration.get("threshold"))
     calibration_ok = ops.verify(
+        (calibration.get("threshold") is None or threshold is not None and 0 <= threshold <= 1,
+         "calibration_metric_invalid", "calibration threshold must be between 0 and 1"),
         (calibration.get("production_dataset") is True,
          "calibration_not_production_dataset", "calibration evidence must use a production dataset"),
         ("sha256:" in dataset_fingerprint.lower(),
          "calibration_fingerprint_missing", "calibration dataset_fingerprint must be SHA-256"),
+        (calibration_correct + calibration_incorrect <= calibration_examples,
+         "calibration_count_invalid", "calibration outcomes exceed the example count"),
         (calibration_examples >= args.min_calibration_examples,
          "insufficient_calibration_examples", "calibration dataset has too few examples"),
         (calibration_correct >= args.min_calibration_correct,
@@ -4575,8 +4441,8 @@ def cmd_retrieval_ops_check(args: argparse.Namespace) -> None:
         args.expected_fingerprint, "retrieval ops bundle", redaction,
         bundle={
             "name": bundle.get("name"),
-            "lexical_backend": lexical_backend,
-            "graph_backend": graph_backend,
+            "lexical_backend": backends["lexical_backend"],
+            "graph_backend": backends["graph_backend"],
             "retrieval_case_count": len(cases),
             "adapter_probe_count": len(adapter_rows),
             "calibration_dataset_fingerprint_present": "sha256:" in dataset_fingerprint.lower(),
@@ -4745,10 +4611,7 @@ def cmd_auth_ops_check(args: argparse.Namespace) -> None:
         tenant_isolation.get('tenant_count'), "tenant_isolation.tenant_count", "tenant_count_invalid",
         required=True,
     )
-    cases_raw = tenant_isolation.get("cases")
-    tenant_cases = [item for item in cases_raw if isinstance(item, Mapping)] if isinstance(cases_raw, list) else []
-    if not isinstance(cases_raw, list):
-        ops.fail("tenant_cases_invalid", "tenant isolation cases must be an array")
+    tenant_cases = ops.rows(tenant_isolation.get("cases"), "tenant isolation cases", "tenant_cases_invalid")
     denied_count = 0
     allowed_count = 0
     for index, case in enumerate(tenant_cases):
@@ -4915,9 +4778,15 @@ def _mcp_serve_argv(args: argparse.Namespace) -> list[str]:
     """
 
     argv: list[str] = ["--backend", str(args.backend), "--store", str(args.store)]
-    argv += ["--object-store", str(args.object_store)]
-    if args.backend == "postgres" and getattr(args, "postgres_dsn", None):
-        argv += ["--postgres-dsn", str(args.postgres_dsn)]
+    if args.object_store:
+        argv += ["--object-store", str(args.object_store)]
+    queue_flags = getattr(args, "_queue_flags", {})
+    for flag, value in queue_flags.items():
+        argv += [flag, value]
+    # Both entry points read the same environment. Keep inherited credentials out of --print-command.
+    dsn = getattr(args, "postgres_dsn", None)
+    if dsn and dsn != default_postgres_dsn() and "postgres" in (args.backend, queue_flags.get("--queue-backend")):
+        argv += ["--postgres-dsn", str(dsn)]
     transport = args.transport
     if transport == "sdk-stdio":
         argv.append("--sdk")
@@ -5681,8 +5550,7 @@ def cmd_consolidation_ops_check(args: argparse.Namespace) -> None:
 
     consolidation_run = ops.section("consolidation_run", "consolidation_run_missing")
     role_pipeline = consolidation_run.get("role_pipeline") if isinstance(consolidation_run.get("role_pipeline"), Mapping) else {}
-    pass_results_raw = consolidation_run.get("pass_results")
-    pass_results = [item for item in pass_results_raw if isinstance(item, Mapping)] if isinstance(pass_results_raw, list) else []
+    pass_results = ops.rows(consolidation_run.get("pass_results"), "consolidation pass results", "pass_results_invalid")
     passes_run = _consolidation_hash_list(consolidation_run.get("passes_run"))
     required_passes = sorted(set(args.require_consolidation_pass or ["extractor", "resolver", "summarizer"]))
     pass_statuses: dict[str, str] = {}
@@ -6444,8 +6312,7 @@ def cmd_provenance_ops_check(args: argparse.Namespace) -> None:
     )
 
     asset_bound = ops.section("asset_bound_cases", "asset_bound_cases_missing")
-    cases_raw = asset_bound.get("cases")
-    asset_cases = [item for item in cases_raw if isinstance(item, Mapping)] if isinstance(cases_raw, list) else []
+    asset_cases = ops.rows(asset_bound.get("cases"), "asset bound cases", "asset_cases_invalid")
     trusted_cases = 0
     quarantine_cases = 0
     case_rows: list[dict[str, Any]] = []
@@ -6707,8 +6574,7 @@ def cmd_multimodal_ops_check(args: argparse.Namespace) -> None:
     extraction_modalities = set(_nonblank_strings(extraction.get("modalities")))
     required_modalities = sorted(set(args.require_modality or ["audio", "image", "video"]))
     missing_modalities = [modality for modality in required_modalities if modality not in extraction_modalities]
-    extraction_cases_raw = extraction.get("cases")
-    extraction_cases = [item for item in extraction_cases_raw if isinstance(item, Mapping)] if isinstance(extraction_cases_raw, list) else []
+    extraction_cases = ops.rows(extraction.get("cases"), "extraction cases", "extraction_cases_invalid")
     derived_relation_cases = 0
     searchable_cases = 0
     for case in extraction_cases:
@@ -6789,8 +6655,7 @@ def cmd_multimodal_ops_check(args: argparse.Namespace) -> None:
 
     retrieval = ops.section("retrieval", "retrieval_missing")
     retrieval_backend = str(retrieval.get("backend") or "").strip().lower()
-    retrieval_cases_raw = retrieval.get("cases")
-    retrieval_cases = [item for item in retrieval_cases_raw if isinstance(item, Mapping)] if isinstance(retrieval_cases_raw, list) else []
+    retrieval_cases = ops.rows(retrieval.get("cases"), "retrieval cases", "retrieval_cases_invalid")
     vector_cases = 0
     derived_text_cases = 0
     for case in retrieval_cases:
@@ -7472,7 +7337,7 @@ def cmd_worker_run(args: argparse.Namespace) -> None:
         raise SystemExit("--max-cycles must be at least 1.")
     if args.idle_exit_after < 0:
         raise SystemExit("--idle-exit-after must be zero or greater.")
-    if args.poll_interval < 0:
+    if not math.isfinite(args.poll_interval) or args.poll_interval < 0:
         raise SystemExit("--poll-interval must be zero or greater.")
 
     with _local_store_lock(args):
@@ -7496,15 +7361,13 @@ def cmd_worker_run(args: argparse.Namespace) -> None:
                 job = worker.run_once(args.kind)
                 if job is None:
                     break
-                cycle_jobs.append(job)
-                processed_jobs.append(job.to_dict())
+                # A retry can mutate this same job again within the cycle.
+                cycle_jobs.append(job.to_dict())
             _persist_worker_state(args, runtime_state, queue, tools)
             stamps = _local_store_stamps(args)
 
-        if cycle_jobs:
-            idle_cycles = 0
-        else:
-            idle_cycles += 1
+        processed_jobs.extend(cycle_jobs)
+        idle_cycles = 0 if cycle_jobs else idle_cycles + 1
         cycles.append(
             {
                 "cycle": cycle_number,
@@ -7512,7 +7375,7 @@ def cmd_worker_run(args: argparse.Namespace) -> None:
                 "idle": not cycle_jobs,
                 "duration_ms": round((time.monotonic() - cycle_started) * 1000, 3),
                 "queue": queue.snapshot(),
-                "jobs": [job.to_dict() for job in cycle_jobs],
+                "jobs": cycle_jobs,
             }
         )
         if not cycle_jobs and args.idle_exit_after and idle_cycles >= args.idle_exit_after:
@@ -8687,6 +8550,18 @@ def _sse_probe(
         }
 
 
+def _soak_summary(latencies, iterations, requests, failures):
+    ordered = sorted(latencies)
+    return {
+        "iterations": iterations,
+        "requests": requests,
+        "failures": failures,
+        "avg_latency_ms": round(sum(latencies) / len(latencies), 3),
+        "p95_latency_ms": ordered[round(len(ordered) * 0.95) - 1],
+        "max_latency_ms": ordered[-1],
+    }
+
+
 def cmd_mcp_sse_soak(args: argparse.Namespace) -> None:
     sse_url = args.mcp_sse_url or _join_endpoint(args.mcp_sse_base_url, "/sse")
     if not sse_url:
@@ -8707,7 +8582,6 @@ def cmd_mcp_sse_soak(args: argparse.Namespace) -> None:
     if args.mcp_session_token:
         headers["X-Mnemosyne-Session-Token"] = args.mcp_session_token
 
-    ok = True
     failure_count = 0
     probes: list[dict[str, Any]] = []
     latencies: list[float] = []
@@ -8720,26 +8594,22 @@ def cmd_mcp_sse_soak(args: argparse.Namespace) -> None:
             max_events=max(args.min_events, 1),
             expected_event=expected_event,
         )
-        probe_ok = bool(probe.get("ok"))
         if probe.get("event_count", 0) < args.min_events:
-            probe_ok = False
+            probe["ok"] = False
             probe["min_events_mismatch"] = {
                 "expected": args.min_events,
                 "actual": probe.get("event_count", 0),
             }
         if args.require_endpoint_data and not probe.get("endpoint_data_present"):
-            probe_ok = False
+            probe["ok"] = False
             probe["endpoint_data_mismatch"] = {"expected": True, "actual": probe.get("endpoint_data_present")}
-        if not probe_ok:
-            ok = False
+        if not probe["ok"]:
             failure_count += 1
         latencies.append(float(probe.get("latency_ms") or 0))
-        probes.append({"iteration": index, "ok": probe_ok, **probe})
+        probes.append({"iteration": index, **probe})
 
-    sorted_latencies = sorted(latencies)
-    p95_index = min(len(sorted_latencies) - 1, int(max(0, round(len(sorted_latencies) * 0.95) - 1)))
     report = {
-        "ok": ok,
+        "ok": not failure_count,
         "target": {
             "sse_url": _display_url(sse_url),
             "auth_token_configured": bool(args.auth_token),
@@ -8754,209 +8624,10 @@ def cmd_mcp_sse_soak(args: argparse.Namespace) -> None:
             "require_endpoint_data": bool(args.require_endpoint_data),
         },
         "iterations": probes,
-        "summary": {
-            "iterations": args.iterations,
-            "requests": args.iterations,
-            "failures": failure_count,
-            "avg_latency_ms": round(sum(latencies) / len(latencies), 3),
-            "p95_latency_ms": sorted_latencies[p95_index],
-            "max_latency_ms": max(latencies),
-        },
+        "summary": _soak_summary(latencies, args.iterations, args.iterations, failure_count),
     }
     emit(report)
-    if not ok:
-        raise SystemExit(1)
-
-
-def cmd_mcp_http_soak(args: argparse.Namespace) -> None:
-    rpc_url = args.mcp_http_rpc_url or _join_endpoint(args.mcp_http_base_url, "/mcp")
-    health_url = args.mcp_http_health_url or _join_endpoint(args.mcp_http_base_url, "/healthz")
-    if not rpc_url or not health_url:
-        raise SystemExit("mcp-http-soak requires --base-url or both --rpc-url and --health-url.")
-    if args.iterations < 1:
-        raise SystemExit("--iterations must be at least 1.")
-    if args.timeout <= 0:
-        raise SystemExit("--timeout must be greater than 0.")
-    tool_arguments = parse_json_arg(args.tool_arguments, {})
-    if not isinstance(tool_arguments, dict):
-        raise SystemExit("--tool-arguments must be a JSON object.")
-
-    headers: dict[str, str] = {}
-    if args.auth_token:
-        headers["Authorization"] = f"Bearer {args.auth_token}"
-    if args.mcp_session_token:
-        headers["X-Mnemosyne-Session-Token"] = args.mcp_session_token
-
-    client_cert = getattr(args, "client_cert", None)
-    client_key = getattr(args, "client_key", None)
-    if bool(client_cert) != bool(client_key):
-        raise SystemExit("mcp-http-soak requires both --client-cert and --client-key for mTLS, or neither.")
-    ssl_context = _build_client_mtls_context(client_cert, client_key) if client_cert else None
-    client_cert_presented = ssl_context is not None
-
-    ok = True
-    health_probe = _http_json_probe(
-        url=health_url, method="GET", headers=headers, timeout_seconds=args.timeout, ssl_context=ssl_context
-    )
-    health_payload = health_probe.get("json") if isinstance(health_probe.get("json"), dict) else {}
-    # When the soak presents a client certificate and the mTLS handshake with
-    # the ingress completes (health probe ok), client-cert enforcement is
-    # proven end-to-end: Caddy's require_and_verify would have rejected the
-    # handshake otherwise. Fall back to the server's self-reported flag when no
-    # client cert is presented.
-    if client_cert_presented and bool(health_probe.get("ok")):
-        tls_client_cert_required: Any = True
-    else:
-        tls_client_cert_required = health_payload.get("tls_client_cert_required")
-    health = {
-        "ok": bool(health_probe.get("ok") and health_payload.get("ok") is True),
-        "status": health_probe.get("status"),
-        "latency_ms": health_probe.get("latency_ms"),
-        "transport": health_payload.get("transport"),
-        "protocolVersion": health_payload.get("protocolVersion"),
-        "backend": health_payload.get("backend"),
-        "stateless": health_payload.get("stateless"),
-        "auth_token_required": health_payload.get("auth_token_required"),
-        "session_required": health_payload.get("session_required"),
-        "tls_enabled": health_payload.get("tls_enabled"),
-        "tls_client_cert_required": tls_client_cert_required,
-        "client_cert_presented": client_cert_presented,
-    }
-    if health_probe.get("error"):
-        health["error"] = health_probe["error"]
-    if not health["ok"]:
-        ok = False
-        health.setdefault("error", "health check failed")
-    if args.expected_transport and health.get("transport") != args.expected_transport:
-        ok = False
-        health["transport_mismatch"] = {
-            "expected": args.expected_transport,
-            "actual": health.get("transport"),
-        }
-    if args.require_stateless and health.get("stateless") is not True:
-        ok = False
-        health["stateless_mismatch"] = {"expected": True, "actual": health.get("stateless")}
-
-    protocol_version = str(health.get("protocolVersion") or "2024-11-05")
-    iterations: list[dict[str, Any]] = []
-    request_latencies: list[float] = [float(health_probe.get("latency_ms") or 0)]
-    failure_count = 0 if ok else 1
-
-    for index in range(1, args.iterations + 1):
-        started = time.monotonic()
-        initialize = _json_rpc_probe(
-            rpc_url=rpc_url,
-            headers=headers,
-            timeout_seconds=args.timeout,
-            request_id=f"soak-{index}-initialize",
-            method="initialize",
-            params={
-                "protocolVersion": protocol_version,
-                "capabilities": {},
-                "clientInfo": {"name": "mnemosyne-http-soak", "version": "1"},
-            },
-            ssl_context=ssl_context,
-        )
-        tools_list = _json_rpc_probe(
-            rpc_url=rpc_url,
-            headers=headers,
-            timeout_seconds=args.timeout,
-            request_id=f"soak-{index}-tools",
-            method="tools/list",
-            ssl_context=ssl_context,
-        )
-        tool_call = _json_rpc_probe(
-            rpc_url=rpc_url,
-            headers=headers,
-            timeout_seconds=args.timeout,
-            request_id=f"soak-{index}-read-only",
-            method="tools/call",
-            params={"name": args.read_only_tool, "arguments": tool_arguments},
-            ssl_context=ssl_context,
-        )
-
-        tool_entries = []
-        if isinstance(tools_list.get("result"), dict) and isinstance(tools_list["result"].get("tools"), list):
-            tool_entries = tools_list["result"]["tools"]
-        tool_contract = _mcp_tool_contract(tool_entries, args.read_only_tool)
-        contains_read_only_tool = tool_contract["tool_present"]
-        if not tools_list.get("ok") or not tool_contract["ok"]:
-            tools_list["ok"] = False
-            tools_list.setdefault("error", tool_contract.get("error", f"tools/list did not include {args.read_only_tool}"))
-        tool_result = tool_call.get("result")
-        tool_call_contract = _mcp_tool_call_contract(tool_result)
-        if not tool_call_contract["ok"]:
-            tool_call["ok"] = False
-            tool_call.setdefault("error", tool_call_contract.get("error", "read-only tool call failed"))
-
-        operation_ok = bool(initialize.get("ok") and tools_list.get("ok") and tool_call.get("ok"))
-        if not operation_ok:
-            ok = False
-            failure_count += 1
-        for probe in (initialize, tools_list, tool_call):
-            request_latencies.append(float(probe.get("latency_ms") or 0))
-        iterations.append(
-            {
-                "iteration": index,
-                "ok": operation_ok,
-                "duration_ms": round((time.monotonic() - started) * 1000, 3),
-                "initialize": {
-                    "ok": initialize.get("ok"),
-                    "status": initialize.get("status"),
-                    "latency_ms": initialize.get("latency_ms"),
-                    **({"error": initialize["error"]} if initialize.get("error") else {}),
-                },
-                "tools_list": {
-                    "ok": tools_list.get("ok"),
-                    "status": tools_list.get("status"),
-                    "latency_ms": tools_list.get("latency_ms"),
-                    "tool_count": len(tool_entries),
-                    "contains_read_only_tool": contains_read_only_tool,
-                    "tool_contract": tool_contract,
-                    **({"error": tools_list["error"]} if tools_list.get("error") else {}),
-                },
-                "read_only_tool_call": {
-                    "ok": tool_call.get("ok"),
-                    "status": tool_call.get("status"),
-                    "latency_ms": tool_call.get("latency_ms"),
-                    "tool_call_contract": tool_call_contract,
-                    **({"error": tool_call["error"]} if tool_call.get("error") else {}),
-                },
-            }
-        )
-
-    sorted_latencies = sorted(request_latencies)
-    p95_index = min(len(sorted_latencies) - 1, int(max(0, round(len(sorted_latencies) * 0.95) - 1)))
-    report = {
-        "ok": ok,
-        "target": {
-            "health_url": _display_url(health_url),
-            "rpc_url": _display_url(rpc_url),
-            "auth_token_configured": bool(args.auth_token),
-            "session_token_configured": bool(args.mcp_session_token),
-            "client_certificate_presented": client_cert_presented,
-        },
-        "config": {
-            "iterations": args.iterations,
-            "timeout_seconds": args.timeout,
-            "read_only_tool": args.read_only_tool,
-            "tool_arguments_configured": bool(tool_arguments),
-            "expected_transport": args.expected_transport,
-            "require_stateless": bool(args.require_stateless),
-        },
-        "health": health,
-        "iterations": iterations,
-        "summary": {
-            "iterations": args.iterations,
-            "requests": 1 + args.iterations * 3,
-            "failures": failure_count,
-            "avg_latency_ms": round(sum(request_latencies) / len(request_latencies), 3),
-            "p95_latency_ms": sorted_latencies[p95_index],
-            "max_latency_ms": max(request_latencies),
-        },
-    }
-    emit(report)
-    if not ok:
+    if failure_count:
         raise SystemExit(1)
 
 
@@ -9037,137 +8708,157 @@ async def _streamable_http_iteration(
         }
 
 
-def cmd_mcp_streamable_http_soak(args: argparse.Namespace) -> None:
-    from mnemosyne.network_safety import validate_fetch_url
+def _rpc_soak_iteration(args, url, headers, context, index, protocol, arguments):
+    started = time.monotonic()
 
-    streamable_url = args.mcp_streamable_http_url or _join_endpoint(args.mcp_streamable_http_base_url, "/mcp")
-    health_url = args.mcp_streamable_http_health_url or _join_endpoint(args.mcp_streamable_http_base_url, "/healthz")
-    if not streamable_url or not health_url:
-        raise SystemExit("mcp-streamable-http-soak requires --base-url or both --streamable-url and --health-url.")
+    def probe(label, method, params=None):
+        return _json_rpc_probe(rpc_url=url, headers=headers, timeout_seconds=args.timeout, ssl_context=context,
+                               request_id=f"soak-{index}-{label}", method=method, params=params)
+
+    initialize = probe("initialize", "initialize", {
+        "protocolVersion": protocol,
+        "capabilities": {},
+        "clientInfo": {"name": "mnemosyne-http-soak", "version": "1"},
+    })
+    listing = probe("tools", "tools/list")
+    call = probe("read-only", "tools/call", {"name": args.read_only_tool, "arguments": arguments})
+
+    tools = listing.get("result")
+    entries = tools["tools"] if isinstance(tools, dict) and isinstance(tools.get("tools"), list) else []
+    schema = _mcp_tool_contract(entries, args.read_only_tool)
+    if not listing.get("ok") or not schema["ok"]:
+        listing["ok"] = False
+        listing.setdefault("error", schema.get("error", f"tools/list did not include {args.read_only_tool}"))
+    contract = _mcp_tool_call_contract(call.get("result"))
+    if not contract["ok"]:
+        call["ok"] = False
+        call.setdefault("error", contract.get("error", "read-only tool call failed"))
+
+    def summary(response, **details):
+        fields = {key: response.get(key) for key in ("ok", "status", "latency_ms")}
+        if response.get("error"):
+            fields["error"] = response["error"]
+        return fields | details
+
+    return {
+        "ok": all(row.get("ok") for row in (initialize, listing, call)),
+        "duration_ms": round((time.monotonic() - started) * 1000, 3),
+        "initialize": summary(initialize),
+        "tools_list": summary(listing, tool_count=len(entries), contains_read_only_tool=schema["tool_present"],
+                              tool_contract=schema),
+        "read_only_tool_call": summary(call, tool_call_contract=contract),
+    }
+
+
+def cmd_mcp_http_soak(args: argparse.Namespace) -> None:
+    _mcp_http_soak(args, args.mcp_http_base_url, args.mcp_http_rpc_url, args.mcp_http_health_url, streamable=False)
+
+
+def cmd_mcp_streamable_http_soak(args: argparse.Namespace) -> None:
+    _mcp_http_soak(args, args.mcp_streamable_http_base_url, args.mcp_streamable_http_url,
+                   args.mcp_streamable_http_health_url, streamable=True)
+
+
+def _mcp_http_soak(args, base_url, url, health_url, *, streamable):
+    command = "mcp-streamable-http-soak" if streamable else "mcp-http-soak"
+    endpoint = "streamable" if streamable else "rpc"
+    url = url or _join_endpoint(base_url, "/mcp")
+    health_url = health_url or _join_endpoint(base_url, "/healthz")
+    if not url or not health_url:
+        raise SystemExit(f"{command} requires --base-url or both --{endpoint}-url and --health-url.")
     if args.iterations < 1:
         raise SystemExit("--iterations must be at least 1.")
     if args.timeout <= 0:
         raise SystemExit("--timeout must be greater than 0.")
-    tool_arguments = parse_json_arg(args.tool_arguments, {})
-    if not isinstance(tool_arguments, dict):
+    arguments = parse_json_arg(args.tool_arguments, {})
+    if not isinstance(arguments, dict):
         raise SystemExit("--tool-arguments must be a JSON object.")
 
-    headers: dict[str, str] = {}
+    headers = {}
     if args.auth_token:
         headers["Authorization"] = f"Bearer {args.auth_token}"
     if args.mcp_session_token:
         headers["X-Mnemosyne-Session-Token"] = args.mcp_session_token
+    cert, key = getattr(args, "client_cert", None), getattr(args, "client_key", None)
+    if bool(cert) != bool(key):
+        raise SystemExit(f"{command} requires both --client-cert and --client-key for mTLS, or neither.")
+    context = _build_client_mtls_context(cert, key) if cert else None
 
-    client_cert = getattr(args, "client_cert", None)
-    client_key = getattr(args, "client_key", None)
-    if bool(client_cert) != bool(client_key):
-        raise SystemExit(
-            "mcp-streamable-http-soak requires both --client-cert and --client-key for mTLS, or neither."
-        )
-    client_cert_pair: tuple[str, str] | None = (client_cert, client_key) if client_cert else None
-    ssl_context = _build_client_mtls_context(client_cert, client_key) if client_cert else None
-    client_cert_presented = client_cert_pair is not None
+    invalid_url = None
+    if streamable:
+        from mnemosyne.network_safety import validate_fetch_url
 
-    ok = True
-    streamable_validation_error: str | None = None
-    try:
-        validate_fetch_url(
-            streamable_url,
-            allow_insecure_localhost=True,
-            allow_internal_hosts=_hosted_check_allowed_internal_hosts(),
-            purpose="hosted StreamableHTTP URL",
-        )
-    except ValueError as exc:
-        streamable_validation_error = str(exc)
-    health_probe = _http_json_probe(
-        url=health_url, method="GET", headers=headers, timeout_seconds=args.timeout, ssl_context=ssl_context
-    )
-    health_payload = health_probe.get("json") if isinstance(health_probe.get("json"), dict) else {}
-    if client_cert_presented and bool(health_probe.get("ok")):
-        tls_client_cert_required: Any = True
-    else:
-        tls_client_cert_required = health_payload.get("tls_client_cert_required")
+        try:
+            validate_fetch_url(url, allow_insecure_localhost=True, allow_internal_hosts=_hosted_check_allowed_internal_hosts(),
+                               purpose="hosted StreamableHTTP URL")
+        except ValueError as exc:
+            invalid_url = str(exc)
+
+    probe = _http_json_probe(url=health_url, method="GET", headers=headers, timeout_seconds=args.timeout,
+                             ssl_context=context)
+    payload = probe["json"] if isinstance(probe.get("json"), dict) else {}
+    # A configured client certificate says nothing about whether the server requires one.
+    fields = ("rpc_path",) if streamable else ("protocolVersion", "backend", "auth_token_required",
+                                               "session_required", "tls_enabled")
     health = {
-        "ok": bool(health_probe.get("ok") and health_payload.get("ok") is True),
-        "status": health_probe.get("status"),
-        "latency_ms": health_probe.get("latency_ms"),
-        "transport": health_payload.get("transport"),
-        "rpc_path": health_payload.get("rpc_path"),
-        "stateless": health_payload.get("stateless"),
-        "tls_client_cert_required": tls_client_cert_required,
-        "client_cert_presented": client_cert_presented,
+        "ok": bool(probe.get("ok") and payload.get("ok") is True),
+        "status": probe.get("status"),
+        "latency_ms": probe.get("latency_ms"),
+        "client_cert_presented": bool(cert),
+        **{k: payload.get(k) for k in ("transport", "stateless", "tls_client_cert_required", *fields)},
     }
-    if health_probe.get("error"):
-        health["error"] = health_probe["error"]
+    if probe.get("error"):
+        health["error"] = probe["error"]
     if not health["ok"]:
-        ok = False
         health.setdefault("error", "health check failed")
-    if args.expected_transport and health.get("transport") != args.expected_transport:
-        ok = False
-        health["transport_mismatch"] = {
-            "expected": args.expected_transport,
-            "actual": health.get("transport"),
-        }
+    if args.expected_transport and health["transport"] != args.expected_transport:
+        health["transport_mismatch"] = {"expected": args.expected_transport, "actual": health["transport"]}
+    if not streamable and args.require_stateless and health["stateless"] is not True:
+        health["stateless_mismatch"] = {"expected": True, "actual": health["stateless"]}
 
-    iterations: list[dict[str, Any]] = []
-    latencies: list[float] = [float(health_probe.get("latency_ms") or 0)]
-    failure_count = 0 if ok else 1
+    failures = int(not health["ok"] or "transport_mismatch" in health or "stateless_mismatch" in health)
+    iterations = []
+    latencies = [float(probe.get("latency_ms") or 0)]
     for index in range(1, args.iterations + 1):
-        if streamable_validation_error:
-            result = {
-                "ok": False,
-                "duration_ms": 0,
-                "error": streamable_validation_error,
-            }
+        if streamable:
+            if invalid_url:
+                result = {"ok": False, "duration_ms": 0, "error": invalid_url}
+            else:
+                result = asyncio.run(_streamable_http_iteration(
+                    streamable_url=url, headers=headers, timeout_seconds=args.timeout, read_only_tool=args.read_only_tool,
+                    tool_arguments=arguments, client_cert=(cert, key) if cert else None,
+                ))
+            latencies.append(float(result.get("duration_ms") or 0))
         else:
-            result = asyncio.run(
-                _streamable_http_iteration(
-                    streamable_url=streamable_url,
-                    headers=headers,
-                    timeout_seconds=args.timeout,
-                    read_only_tool=args.read_only_tool,
-                    tool_arguments=tool_arguments,
-                    client_cert=client_cert_pair,
-                )
-            )
+            protocol = str(health["protocolVersion"] or "2024-11-05")
+            result = _rpc_soak_iteration(args, url, headers, context, index, protocol, arguments)
+            latencies.extend(float(result[k]["latency_ms"] or 0) for k in ("initialize", "tools_list", "read_only_tool_call"))
         result["iteration"] = index
-        if not result.get("ok"):
-            ok = False
-            failure_count += 1
-        latencies.append(float(result.get("duration_ms") or 0))
+        failures += not result.get("ok")
         iterations.append(result)
 
-    sorted_latencies = sorted(latencies)
-    p95_index = min(len(sorted_latencies) - 1, int(max(0, round(len(sorted_latencies) * 0.95) - 1)))
-    report = {
-        "ok": ok,
+    emit({
+        "ok": not failures,
         "target": {
             "health_url": _display_url(health_url),
-            "streamable_url": _display_url(streamable_url),
+            f"{endpoint}_url": _display_url(url),
             "auth_token_configured": bool(args.auth_token),
             "session_token_configured": bool(args.mcp_session_token),
-            "client_certificate_presented": client_cert_presented,
+            "client_certificate_presented": bool(cert),
         },
         "config": {
             "iterations": args.iterations,
             "timeout_seconds": args.timeout,
             "read_only_tool": args.read_only_tool,
-            "tool_arguments_configured": bool(tool_arguments),
+            "tool_arguments_configured": bool(arguments),
             "expected_transport": args.expected_transport,
+            **({} if streamable else {"require_stateless": bool(args.require_stateless)}),
         },
         "health": health,
         "iterations": iterations,
-        "summary": {
-            "iterations": args.iterations,
-            "requests": 1 + args.iterations * 3,
-            "failures": failure_count,
-            "avg_latency_ms": round(sum(latencies) / len(latencies), 3),
-            "p95_latency_ms": sorted_latencies[p95_index],
-            "max_latency_ms": max(latencies),
-        },
-    }
-    emit(report)
-    if not ok:
+        "summary": _soak_summary(latencies, args.iterations, 1 + 3 * args.iterations, failures),
+    })
+    if failures:
         raise SystemExit(1)
 
 
@@ -9730,106 +9421,71 @@ def _release_command_summary(checks: list[Mapping[str, Any]], required_commands:
     return rows
 
 
-def _release_worker_run_evidence_findings(stdout_json: Mapping[str, Any]) -> list[dict[str, Any]]:
-    findings: list[dict[str, Any]] = []
+def _worker_cycles_match(worker, summary, cycles, jobs) -> bool:
+    """Reconcile retry attempts in order, including reports without nested job details."""
+    offset = idle = 0
+    threshold = as_int(worker.get("idle_exit_after"))
+    limit = as_int(worker["limit"]) if "limit" in worker else len(jobs)
+    last = len(cycles)
+    if limit is None or limit < 1 or not threshold or last > (as_int(worker.get("max_cycles")) or 0):
+        return False
+    for index, cycle in enumerate(cycles, 1):
+        if not isinstance(cycle, Mapping) or as_int(cycle.get("cycle", index)) != index:
+            return False
+        n = as_int(cycle.get("processed"))
+        if n is None or not 0 <= n <= limit or cycle.get("idle", n == 0) is not (n == 0):
+            return False
+        if "jobs" in cycle and not _same_json(cycle["jobs"], jobs[offset:offset + n]):
+            return False
+        offset += n
+        idle = 0 if n else idle + 1
+        if idle == threshold and index < last:
+            return False
+    reason = "idle_exit" if idle == threshold else "max_cycles"
+    return (
+        offset == len(jobs) and as_int(summary.get("idle_cycles", idle)) == idle
+        and summary.get("stopped_reason", reason) == reason
+        and ("stopped_reason" not in summary or reason == "idle_exit" or last == as_int(worker["max_cycles"]))
+    )
 
-    worker = stdout_json.get("worker")
-    summary = stdout_json.get("summary")
-    queue = stdout_json.get("queue")
-    cycles = stdout_json.get("cycles")
-    jobs = stdout_json.get("jobs")
-    metrics = stdout_json.get("metrics")
-    missing_sections = [
-        name
-        for name, value in (
-            ("worker", worker),
-            ("summary", summary),
-            ("queue", queue),
-            ("cycles", cycles),
-            ("jobs", jobs),
-            ("metrics", metrics),
-        )
-        if (isinstance(value, Mapping) and not value)
-        or (isinstance(value, list) and not value)
-        or value is None
-    ]
-    if missing_sections:
-        findings.append(
-            _release_finding(
-                "required_worker_runtime_evidence_incomplete",
-                "worker-run evidence has empty runtime sections: " + ", ".join(missing_sections),
-            )
-        )
-        return findings
-    summary_cycles = as_int(summary.get("cycles")) if isinstance(summary, Mapping) else None
-    summary_processed = as_int(summary.get("processed")) if isinstance(summary, Mapping) else None
-    if summary_cycles is None or summary_cycles < 1:
-        findings.append(
-            _release_finding(
-                "required_worker_runtime_evidence_incomplete",
-                "worker-run summary must prove at least one worker cycle",
-            )
-        )
-    if summary_processed is None or summary_processed < 1:
-        findings.append(
-            _release_finding(
-                "required_worker_runtime_evidence_incomplete",
-                "worker-run summary must prove at least one processed job",
-            )
-        )
-    worker_max_cycles = as_int(worker.get("max_cycles")) if isinstance(worker, Mapping) else None
-    worker_idle_exit_after = as_int(worker.get("idle_exit_after")) if isinstance(worker, Mapping) else None
-    worker_poll_interval = as_float(worker.get("poll_interval")) if isinstance(worker, Mapping) else None
-    if worker_max_cycles is None or worker_max_cycles < 2:
-        findings.append(
-            _release_finding(
-                "required_worker_runtime_evidence_incomplete",
-                "worker-run cadence must prove supervised multi-cycle operation",
-            )
-        )
-    if worker_idle_exit_after is None or worker_idle_exit_after < 1:
-        findings.append(
-            _release_finding(
-                "required_worker_runtime_evidence_incomplete",
-                "worker-run cadence must include an idle-exit threshold",
-            )
-        )
-    if worker_poll_interval is None or worker_poll_interval <= 0:
-        findings.append(
-            _release_finding(
-                "required_worker_runtime_evidence_incomplete",
-                "worker-run cadence must include a nonzero poll interval",
-            )
-        )
-    if not isinstance(worker, Mapping) or worker.get("fail_on_dead") is not True:
-        findings.append(
-            _release_finding(
-                "required_worker_runtime_evidence_incomplete",
-                "worker-run cadence must fail closed on dead jobs",
-            )
-        )
-    if not isinstance(cycles, list) or not any(
-        isinstance(cycle, Mapping)
-        and (processed := as_int(cycle.get("processed"))) is not None
-        and processed > 0
-        for cycle in cycles
-    ):
-        findings.append(
-            _release_finding(
-                "required_worker_runtime_evidence_incomplete",
-                "worker-run cycles must include a processed-job cycle",
-            )
-        )
-    if not isinstance(jobs, list) or not any(
-        isinstance(job, Mapping) and job.get("kind") and job.get("status") for job in jobs
-    ):
-        findings.append(
-            _release_finding(
-                "required_worker_runtime_evidence_incomplete",
-                "worker-run jobs must include kind and status evidence",
-            )
-        )
-    return findings
+
+def _release_worker_run_evidence_findings(stdout_json: Mapping[str, Any]) -> list[dict[str, Any]]:
+    code = "required_worker_runtime_evidence_incomplete"
+    keys = RELEASE_AUDIT_REQUIRED_OUTPUT_KEYS["worker-run"]
+    missing = [k for k in keys if not stdout_json.get(k)]
+    if missing:
+        return [_release_finding(code, "worker-run evidence has empty runtime sections: " + ", ".join(missing))]
+    invalid = [k for k in keys if not isinstance(stdout_json[k], list if k in {"cycles", "jobs"} else Mapping)]
+    if invalid:
+        return [_release_finding(code, "worker-run evidence has invalid runtime sections: " + ", ".join(invalid))]
+
+    worker, summary, queue = stdout_json["worker"], stdout_json["summary"], stdout_json["queue"]
+    cycles, jobs = stdout_json["cycles"], stdout_json["jobs"]
+    max_cycles = as_int(worker.get("max_cycles")) or 0
+    processed = as_int(summary.get("processed")) or 0
+    count = as_int(summary.get("cycles")) or 0
+    valid_jobs = all(
+        isinstance(job, Mapping) and isinstance(job.get("kind"), str) and job["kind"].strip()
+        and job.get("status") in ("complete", "retry") for job in jobs
+    )
+
+    checks = (
+        (count > 0, "summary must prove at least one worker cycle"),
+        (processed > 0, "summary must prove at least one processed job"),
+        (max_cycles >= 2, "cadence must prove supervised multi-cycle operation"),
+        ((as_int(worker.get("idle_exit_after")) or 0) >= 1, "cadence must include an idle-exit threshold"),
+        ((as_float(worker.get("poll_interval")) or 0) > 0, "cadence must include a nonzero poll interval"),
+        (worker.get("fail_on_dead") is True, "cadence must fail closed on dead jobs"),
+        (any(isinstance(c, Mapping) and (as_int(c.get("processed")) or 0) > 0 for c in cycles),
+          "cycles must include a processed-job cycle"),
+        (valid_jobs, "jobs must include kind and status evidence"),
+        (stdout_json.get("ok", True) is True and count == len(cycles) and processed == len(jobs)
+         and _worker_cycles_match(worker, summary, cycles, jobs),
+         "summary, cycles and job attempts must agree"),
+        (as_int(queue.get("dead", 0)) == 0 and all((v := as_int(x)) is not None and v >= 0 for x in queue.values()),
+         "queue must contain nonnegative counts and no dead jobs"),
+    )
+    return [_release_finding(code, "worker-run " + reason) for ok, reason in checks if not ok]
 
 
 def _release_check_rows(
@@ -10087,7 +9743,7 @@ def _release_retrieval_ops_evidence_findings(stdout_json: Mapping[str, Any]) -> 
     required_adapter_probes = requirements.get("required_adapter_probes")
     if not isinstance(required_adapter_probes, list):
         required_adapter_probes = []
-    required_adapters = {"graph", "lexical", "reranker", "vector"}
+    required_adapters = set(_RETRIEVAL_ADAPTERS)
     if requirements.get("provider_forbid_local") is not True:
         add("retrieval-ops-check must prove local providers are forbidden")
     if requirements.get("backend") != "postgres":
@@ -10096,8 +9752,10 @@ def _release_retrieval_ops_evidence_findings(stdout_json: Mapping[str, Any]) -> 
         requirements, "retrieval-ops-check", add,
         counts=("min_cases", "min_lexical_cases", "min_vector_cases", "min_graph_cases", "min_reranked_cases",
                 "min_calibration_examples", "min_calibration_correct", "min_calibration_incorrect"),
-        positive=("min_empirical_coverage", "max_false_accept_rate", "max_adapter_latency_ms"),
+        positive=("min_empirical_coverage", "max_adapter_latency_ms"), nonnegative=("max_false_accept_rate",),
     )
+    if limits["max_false_accept_rate"] > 1:
+        add("retrieval-ops-check false accept rate limit must not exceed one")
     if not required_adapters.issubset({str(item) for item in required_adapter_probes}):
         add("retrieval-ops-check must require graph, lexical, reranker, and vector adapter probes")
 
@@ -10123,12 +9781,14 @@ def _release_retrieval_ops_evidence_findings(stdout_json: Mapping[str, Any]) -> 
         if not isinstance(backends, Mapping):
             add("retrieval-ops-check backend evidence is missing")
         else:
-            for flag in ("lexical_local", "graph_local"):
-                if backends.get(flag) is not False:
-                    add(f"retrieval-ops-check backend flag {flag} must be false")
-            for flag in ("lexical_probe_present", "graph_probe_present"):
-                if backends.get(flag) is not True:
-                    add(f"retrieval-ops-check backend flag {flag} is not proven")
+            for kind in ("lexical", "graph"):
+                if backends.get(f"{kind}_backend") != bundle.get(f"{kind}_backend"):
+                    add(f"retrieval-ops-check {kind} backend differs from the bundle")
+                if backends.get(f"{kind}_local") is not False:
+                    add(f"retrieval-ops-check backend flag {kind}_local must be false")
+                for proof in ("required", "present"):
+                    if backends.get(f"{kind}_probe_{proof}") is not True:
+                        add(f"retrieval-ops-check backend flag {kind}_probe_{proof} is not proven")
 
     retrieval = checks_by_name.get("retrieval")
     if isinstance(retrieval, Mapping):
@@ -10136,36 +9796,43 @@ def _release_retrieval_ops_evidence_findings(stdout_json: Mapping[str, Any]) -> 
             add("retrieval-ops-check retrieval check must be ok")
         if retrieval.get("backend") != "postgres":
             add("retrieval-ops-check retrieval backend must be postgres")
-        case_count = as_int(retrieval.get("case_count")) or 0
-        calibrated_cases = as_int(retrieval.get("calibrated_cases")) or 0
-        for key, minimum in (
-            ("case_count", limits["min_cases"]),
-            ("lexical_cases", limits["min_lexical_cases"]),
-            ("vector_cases", limits["min_vector_cases"]),
-            ("graph_cases", limits["min_graph_cases"]),
-            ("reranked_cases", limits["min_reranked_cases"]),
-        ):
-            if (as_int(retrieval.get(key)) or 0) < minimum:
-                add(f"retrieval-ops-check retrieval {key} is below requirement")
-        if calibrated_cases != case_count:
-            add("retrieval-ops-check all retrieval cases must be calibrated")
         cases = retrieval.get("cases")
         if not isinstance(cases, list) or not cases:
             add("retrieval-ops-check retrieval cases are missing")
-        else:
-            for case in cases:
-                if not isinstance(case, Mapping):
-                    add("retrieval-ops-check retrieval cases must be structured")
-                    continue
-                case_id = str(case.get("id") or "unknown")
-                for flag in ("query_hash_present", "tenant_hash_present"):
-                    if case.get(flag) is not True:
-                        add(f"retrieval-ops-check retrieval case {case_id} missing {flag}")
+            cases = []
+        counts = dict.fromkeys(_RETRIEVAL_CHANNELS, 0)
+        for case in cases:
+            if not isinstance(case, Mapping):
+                add("retrieval-ops-check retrieval cases must be structured")
+                continue
+            case_id = str(case.get("id") or "unknown")
+            for flag in ("query_hash_present", "tenant_hash_present", "calibrated"):
+                if case.get(flag) is not True:
+                    add(f"retrieval-ops-check retrieval case {case_id} missing {flag}")
+            for channel in counts:
+                hits = as_int(case.get(f"{channel}_hit_count"))
+                if hits is None or hits < 0:
+                    add(f"retrieval-ops-check invalid {channel} hit count for case {case_id}")
+                elif hits:
+                    counts[channel] += 1
+        if as_int(bundle.get("retrieval_case_count")) != len(cases):
+            add("retrieval-ops-check bundle case count does not match cases")
+        if as_int(retrieval.get("calibrated_cases")) != len(cases):
+            add("retrieval-ops-check all retrieval cases must be calibrated")
+        totals = {"case_count": len(cases), **{f"{k}_cases": v for k, v in counts.items()}}
+        for key, actual in totals.items():
+            if as_int(retrieval.get(key)) != actual:
+                add(f"retrieval-ops-check retrieval {key} does not match cases")
+            if actual < limits["min_cases" if key == "case_count" else f"min_{key}"]:
+                add(f"retrieval-ops-check retrieval {key} is below requirement")
 
     adapter_probes = checks_by_name.get("adapter_probes")
     if isinstance(adapter_probes, Mapping):
         if adapter_probes.get("ok") is not True:
             add("retrieval-ops-check adapter_probes check must be ok")
+        declared = adapter_probes.get("required_adapters")
+        if not _string_list(declared) or set(declared) != set(map(str, required_adapter_probes)):
+            add("retrieval-ops-check required adapters differ from the bundle")
         missing_adapters = adapter_probes.get("missing_adapters")
         if missing_adapters not in ([], None):
             add("retrieval-ops-check adapter probes have missing adapters")
@@ -10175,14 +9842,24 @@ def _release_retrieval_ops_evidence_findings(stdout_json: Mapping[str, Any]) -> 
         if not isinstance(probes, list) or not probes:
             add("retrieval-ops-check adapter probe rows are missing")
         else:
+            if any(as_int(adapter_probes.get(key)) != len(probes) for key in ("ok_probe_count", "probe_count")) or (
+                as_int(bundle.get("adapter_probe_count")) != len(probes)
+            ):
+                add("retrieval-ops-check probe counts do not match retained probes")
+            seen = set()
             for probe in probes:
                 if not isinstance(probe, Mapping):
                     add("retrieval-ops-check adapter probe rows must be structured")
                     continue
                 probe_id = str(probe.get("id") or "unknown")
+                adapter = str(probe.get("adapter") or "").strip()
+                seen.add(adapter)
+                backend = str(probe.get("backend") or "").strip()
+                if not adapter or not backend or _is_local_retrieval_backend(backend) or _retrieval_provider_local(probe.get("provider")):
+                    add(f"retrieval-ops-check adapter probe {probe_id} requires a named non-local adapter")
                 if probe.get("ok") is not True:
                     add(f"retrieval-ops-check adapter probe {probe_id} must be ok")
-                for flag in ("production_validated", "command_fingerprint_present", "query_hash_present", "tenant_hash_present", "result_fingerprint_present", "source_snapshot_fingerprint_present", "top_id_hash_present"):
+                for flag in ("production_validated", "top_id_hash_present", *(f"{k}_present" for k in _ADAPTER_PROOF)):
                     if probe.get(flag) is not True:
                         add(f"retrieval-ops-check adapter probe {probe_id} missing {flag}")
                 for flag in ("backend_local", "provider_local"):
@@ -10193,6 +9870,9 @@ def _release_retrieval_ops_evidence_findings(stdout_json: Mapping[str, Any]) -> 
                 latency_ms = as_float(probe.get("latency_ms"))
                 if latency_ms is None or not 0 <= latency_ms <= limits["max_adapter_latency_ms"]:
                     add(f"retrieval-ops-check adapter probe {probe_id} latency exceeds threshold")
+
+            if not required_adapters.issubset(seen) or any(str(k) not in seen for k in required_adapter_probes):
+                add("retrieval-ops-check adapter probes have missing adapters")
 
     calibration = checks_by_name.get("calibration")
     if isinstance(calibration, Mapping):
@@ -10209,6 +9889,10 @@ def _release_retrieval_ops_evidence_findings(stdout_json: Mapping[str, Any]) -> 
         ):
             if (as_int(calibration.get(key)) or 0) < minimum:
                 add(f"retrieval-ops-check calibration {key} is below requirement")
+        if sum(as_int(calibration.get(k)) or 0 for k in ("correct_count", "incorrect_count")) > (
+            as_int(calibration.get("example_count")) or 0
+        ):
+            add("retrieval-ops-check calibration outcomes exceed the example count")
         empirical_coverage = as_float(calibration.get("empirical_coverage"))
         if empirical_coverage is None or not limits["min_empirical_coverage"] <= empirical_coverage <= 1:
             add("retrieval-ops-check calibration empirical coverage is too low")
@@ -10932,6 +10616,7 @@ def _release_idp_jwks_evidence_findings(stdout_json: Mapping[str, Any]) -> list[
 
 
 _RELEASE_OUTPUT_CHECKS = {
+    "ops-report": _release_ops_report_evidence_findings,
     "idp-jwks-live-check": _release_idp_jwks_evidence_findings,
     "mcp-ops-check": _release_mcp_ops_evidence_findings,
     "ops-dashboard-check": _release_ops_dashboard_evidence_findings,
@@ -10947,54 +10632,31 @@ _RELEASE_OUTPUT_CHECKS = {
 
 def _release_command_output_findings(check: Mapping[str, Any]) -> list[dict[str, Any]]:
     command = check.get("command")
-    if not isinstance(command, str) or command not in RELEASE_AUDIT_REQUIRED_OUTPUT_KEYS:
+    if not isinstance(command, str) or check.get("ok") is not True:
         return []
-    if check.get("ok") is not True:
+    required_keys = RELEASE_AUDIT_REQUIRED_OUTPUT_KEYS.get(command)
+    if required_keys is None:
         return []
-    stdout_json = check.get("stdout_json")
-    if not isinstance(stdout_json, Mapping):
-        return [
-            _release_finding(
-                "required_command_output_missing",
-                f"required deployment check {command} did not emit structured JSON evidence",
-            )
-        ]
-    if command == "ops-report":
-        report = stdout_json.get("report")
-        required_keys = RELEASE_AUDIT_REQUIRED_OUTPUT_KEYS[command]
-        if isinstance(report, Mapping):
-            findings = _release_required_output_evidence_findings(command, report, required_keys)
-            findings.extend(_release_ops_report_evidence_findings(report))
+    output = check.get("stdout_json")
+    prefix = f"required deployment check {command}"
+    if not isinstance(output, Mapping):
+        return [_release_finding("required_command_output_missing", f"{prefix} did not emit structured JSON evidence")]
+
+    # ops-report supports a wrapper as well as the original flat report.
+    nested = command == "ops-report" and isinstance(output.get("report"), Mapping)
+    if nested:
+        output = output["report"]
+    if not nested and (missing := [key for key in required_keys if key not in output]):
+        findings = [_release_finding("required_command_output_incomplete",
+                                     f"{prefix} is missing output sections: {', '.join(missing)}")]
+        if command == "ops-report":
             return findings
-        missing_ops_report = [key for key in required_keys if key not in stdout_json]
-        if not missing_ops_report:
-            findings = _release_required_output_evidence_findings(command, stdout_json, required_keys)
-            findings.extend(_release_ops_report_evidence_findings(stdout_json))
-            return findings
-        return [
-            _release_finding(
-                "required_command_output_incomplete",
-                f"required deployment check {command} is missing output sections: {', '.join(missing_ops_report)}",
-            )
-        ]
-    required_keys = RELEASE_AUDIT_REQUIRED_OUTPUT_KEYS[command]
-    missing = [key for key in required_keys if key not in stdout_json]
-    findings: list[dict[str, Any]] = []
-    if missing:
-        findings.append(
-            _release_finding(
-                "required_command_output_incomplete",
-                f"required deployment check {command} is missing output sections: {', '.join(missing)}",
-            )
-        )
-    if not missing:
-        findings.extend(
-            _release_required_output_evidence_findings(command, stdout_json, required_keys)
-        )
+    else:
+        findings = _release_required_output_evidence_findings(command, output, required_keys)
     if validator := _RELEASE_OUTPUT_CHECKS.get(command):
-        findings.extend(validator(stdout_json))
+        findings.extend(validator(output))
     elif command in RELEASE_AUDIT_BUNDLE_OPS_COMMANDS:
-        findings.extend(_release_bundle_ops_evidence_findings(command, stdout_json))
+        findings.extend(_release_bundle_ops_evidence_findings(command, output))
     return findings
 
 
@@ -11037,14 +10699,13 @@ def _release_required_output_evidence_findings(
     required_keys: tuple[str, ...],
 ) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
+    review = _EvidenceChecks(findings)
     placeholder_paths = _release_placeholder_paths(stdout_json)
     if placeholder_paths:
-        findings.append(
-            _release_finding(
-                "required_command_output_placeholder",
-                f"required deployment check {command} contains placeholder evidence at "
-                + ", ".join(placeholder_paths[:8]),
-            )
+        review.fail(
+            "required_command_output_placeholder",
+            f"required deployment check {command} contains placeholder evidence at "
+            + ", ".join(placeholder_paths[:8]),
         )
     hollow_keys = [
         key
@@ -11053,12 +10714,10 @@ def _release_required_output_evidence_findings(
         and not _release_has_substantive_evidence(stdout_json.get(key))
     ]
     if hollow_keys:
-        findings.append(
-            _release_finding(
-                "required_command_output_hollow",
-                f"required deployment check {command} has hollow output sections: "
-                + ", ".join(hollow_keys),
-            )
+        review.fail(
+            "required_command_output_hollow",
+            f"required deployment check {command} has hollow output sections: "
+            + ", ".join(hollow_keys),
         )
     return findings
 
@@ -11089,34 +10748,21 @@ def _release_provider_latency_findings(
 ) -> list[dict[str, Any]]:
     provider_checks = provider_report.get("checks") if isinstance(provider_report, Mapping) else None
     findings: list[dict[str, Any]] = []
+    code = "provider_check_latency_evidence_incomplete"
     for name in sorted(PRODUCTION_RELEASE_LATENCY_PROVIDER_CHECKS.intersection(required_provider_checks)):
         check = provider_checks.get(name) if isinstance(provider_checks, Mapping) else None
         latency = check.get("latency") if isinstance(check, Mapping) else None
+        prefix = f"provider-check subcheck {name}"
         if not isinstance(latency, Mapping):
-            findings.append(
-                _release_finding(
-                    "provider_check_latency_evidence_incomplete",
-                    f"provider-check subcheck {name} is missing latency evidence",
-                )
-            )
+            findings.append(_release_finding(code, f"{prefix} is missing latency evidence"))
             continue
         samples = latency.get("samples")
-        p95_latency_ms = latency.get("p95_latency_ms")
-        if not isinstance(samples, int) or isinstance(samples, bool) or samples < PRODUCTION_RELEASE_MIN_LATENCY_SAMPLES:
-            findings.append(
-                _release_finding(
-                    "provider_check_latency_evidence_incomplete",
-                    f"provider-check subcheck {name} must include at least "
-                    f"{PRODUCTION_RELEASE_MIN_LATENCY_SAMPLES} latency samples",
-                )
-            )
-        if not isinstance(p95_latency_ms, int | float) or isinstance(p95_latency_ms, bool):
-            findings.append(
-                _release_finding(
-                    "provider_check_latency_evidence_incomplete",
-                    f"provider-check subcheck {name} must include numeric p95_latency_ms",
-                )
-            )
+        minimum = PRODUCTION_RELEASE_MIN_LATENCY_SAMPLES
+        if type(samples) is not int or samples < minimum:
+            findings.append(_release_finding(code, f"{prefix} must include at least {minimum} latency samples"))
+        p95 = latency.get("p95_latency_ms")
+        if not is_finite_number(p95) or p95 < 0:
+            findings.append(_release_finding(code, f"{prefix} must include numeric p95_latency_ms (finite and nonnegative)"))
     return findings
 
 
@@ -11130,6 +10776,7 @@ def _build_release_audit_report(args: argparse.Namespace) -> dict[str, Any]:
     required_provider_checks = sorted(set(args.require_provider_check or PRODUCTION_RELEASE_REQUIRED_PROVIDER_CHECKS))
     fingerprint = _release_audit_fingerprint(report)
     findings: list[dict[str, Any]] = []
+    review = _EvidenceChecks(findings)
 
     signature_status: dict[str, Any] | None = None
     require_signed_evidence = bool(getattr(args, "require_signed_evidence", False))
@@ -11138,20 +10785,16 @@ def _build_release_audit_report(args: argparse.Namespace) -> dict[str, Any]:
         from mnemosyne.evidence_signing import EvidenceSignatureError, verify_evidence_manifest_signature
 
         if not collector_public_key_file:
-            findings.append(
-                _release_finding(
-                    "evidence_signature_key_missing",
-                    "signed evidence verification requires --collector-public-key-file "
-                    "or MNEMOSYNE_COLLECTOR_PUBLIC_KEY_FILE",
-                )
+            review.fail(
+                "evidence_signature_key_missing",
+                "signed evidence verification requires --collector-public-key-file "
+                "or MNEMOSYNE_COLLECTOR_PUBLIC_KEY_FILE",
             )
         elif source.get("kind") != "evidence_manifest":
-            findings.append(
-                _release_finding(
-                    "evidence_signature_manifest_required",
-                    "signed evidence verification requires --evidence-manifest so the "
-                    "collector signature binds the digest manifest",
-                )
+            review.fail(
+                "evidence_signature_manifest_required",
+                "signed evidence verification requires --evidence-manifest so the "
+                "collector signature binds the digest manifest",
             )
         else:
             signature_file = getattr(args, "evidence_signature_file", None)
@@ -11162,67 +10805,50 @@ def _build_release_audit_report(args: argparse.Namespace) -> dict[str, Any]:
                     signature_path=Path(signature_file).expanduser() if signature_file else None,
                 )
             except EvidenceSignatureError as exc:
-                findings.append(_release_finding("evidence_signature_invalid", str(exc)))
+                review.fail("evidence_signature_invalid", str(exc))
 
     if report.get("ok") is not True:
-        findings.append(_release_finding("soak_report_not_ok", "deployment-soak report is not ok"))
+        review.fail("soak_report_not_ok", "deployment-soak report is not ok")
     summary = report.get("summary")
     if isinstance(summary, Mapping) and int(summary.get("required_failures") or 0) > 0:
-        findings.append(
-            _release_finding(
-                "required_soak_failures",
-                f"deployment-soak reported {summary.get('required_failures')} required failures",
-            )
+        review.fail(
+            "required_soak_failures",
+            f"deployment-soak reported {summary.get('required_failures')} required failures",
         )
     if args.expected_fingerprint and args.expected_fingerprint.strip().lower() != fingerprint:
-        findings.append(_release_finding("fingerprint_mismatch", "release-audit fingerprint mismatch"))
+        review.fail("fingerprint_mismatch", "release-audit fingerprint mismatch")
     if args.require_production_validated:
         if source.get("kind") != "evidence_manifest":
-            findings.append(
-                _release_finding(
-                    "production_evidence_manifest_required",
-                    "production release-audit requires --evidence-manifest so report/check files are digest-bound",
-                )
+            review.fail(
+                "production_evidence_manifest_required",
+                "production release-audit requires --evidence-manifest so report/check files are digest-bound",
             )
         validation_scope = report.get("validation_scope")
         if not isinstance(validation_scope, Mapping):
-            findings.append(
-                _release_finding(
-                    "production_validation_missing",
-                    "deployment-soak report was not marked as production validated",
-                )
+            review.fail(
+                "production_validation_missing",
+                "deployment-soak report was not marked as production validated",
             )
         else:
             if validation_scope.get("production_validated") is not True:
-                findings.append(
-                    _release_finding(
-                        "production_validation_missing",
-                        "deployment-soak report was not marked as production validated",
-                    )
+                review.fail(
+                    "production_validation_missing",
+                    "deployment-soak report was not marked as production validated",
                 )
             if validation_scope.get("target_environment") != "production":
-                findings.append(
-                    _release_finding(
-                        "production_target_missing",
-                        "deployment-soak report did not target production",
-                    )
-                )
+                review.fail("production_target_missing", "deployment-soak report did not target production")
             if validation_scope.get("operator_asserted") is not True:
-                findings.append(
-                    _release_finding(
-                        "operator_attestation_missing",
-                        "deployment-soak report is missing operator production attestation",
-                    )
+                review.fail(
+                    "operator_attestation_missing",
+                    "deployment-soak report is missing operator production attestation",
                 )
     if not _release_redaction_ok(report):
-        findings.append(_release_finding("report_redaction_missing", "deployment-soak report redaction flags are incomplete"))
+        review.fail("report_redaction_missing", "deployment-soak report redaction flags are incomplete")
     for check in checks:
         if not _release_check_redaction_ok(check):
-            findings.append(
-                _release_finding(
-                    "check_redaction_missing",
-                    f"check {check.get('name') or check.get('index')} redaction flags are incomplete",
-                )
+            review.fail(
+                "check_redaction_missing",
+                f"check {check.get('name') or check.get('index')} redaction flags are incomplete",
             )
 
     command_summary = _release_command_summary(checks, required_commands)
@@ -11235,80 +10861,58 @@ def _build_release_audit_report(args: argparse.Namespace) -> dict[str, Any]:
         }
     )
     if args.require_production_validated and unexpected_commands:
-        findings.append(
-            _release_finding(
-                "unexpected_production_command",
-                "production deployment evidence contains unknown checks: " + ", ".join(unexpected_commands),
-            )
+        review.fail(
+            "unexpected_production_command",
+            "production deployment evidence contains unknown checks: " + ", ".join(unexpected_commands),
         )
     for check in checks:
         if check.get("command") in required_command_set:
             findings.extend(_release_command_output_findings(check))
     for row in command_summary:
         if not row["present"]:
-            findings.append(
-                _release_finding("missing_required_command", f"required deployment check {row['command']} is missing")
-            )
+            review.fail("missing_required_command", f"required deployment check {row['command']} is missing")
         elif args.require_production_validated and row["count"] != 1:
-            findings.append(
-                _release_finding(
-                    "duplicate_required_command",
-                    (
-                        f"required deployment check {row['command']} appears {row['count']} times; "
-                        "production profile requires exactly one"
-                    ),
-                )
+            review.fail(
+                "duplicate_required_command",
+                f"required deployment check {row['command']} appears {row['count']} times; "
+                "production profile requires exactly one",
             )
         elif not row["ok"]:
-            findings.append(
-                _release_finding("required_command_failed", f"required deployment check {row['command']} did not pass")
-            )
+            review.fail("required_command_failed", f"required deployment check {row['command']} did not pass")
 
     provider_report = _release_provider_stdout(checks)
     provider_manifest = provider_report.get("manifest") if isinstance(provider_report, Mapping) else None
     provider_checks = provider_report.get("checks") if isinstance(provider_report, Mapping) else None
     if provider_report is None:
-        findings.append(_release_finding("provider_check_missing", "provider-check did not pass in deployment evidence"))
+        review.fail("provider_check_missing", "provider-check did not pass in deployment evidence")
     else:
         if args.require_provider_forbid_local:
             if not isinstance(provider_manifest, Mapping) or provider_manifest.get("forbid_local") is not True:
-                findings.append(
-                    _release_finding(
-                        "provider_manifest_forbid_local_missing",
-                        "provider-check manifest must set forbid_local=true",
-                    )
+                review.fail(
+                    "provider_manifest_forbid_local_missing",
+                    "provider-check manifest must set forbid_local=true",
                 )
         retrieval = provider_checks.get("retrieval_backends") if isinstance(provider_checks, Mapping) else None
         if isinstance(retrieval, Mapping):
             if retrieval.get("lexical_local") or retrieval.get("graph_local"):
-                findings.append(
-                    _release_finding(
-                        "provider_check_local_retrieval_backend",
-                        "provider-check reported a local lexical or graph retrieval backend",
-                    )
+                review.fail(
+                    "provider_check_local_retrieval_backend",
+                    "provider-check reported a local lexical or graph retrieval backend",
                 )
         elif "retrieval_backends" in required_provider_checks:
-            findings.append(
-                _release_finding(
-                    "provider_check_missing_retrieval_backends",
-                    "provider-check did not report retrieval_backends",
-                )
+            review.fail(
+                "provider_check_missing_retrieval_backends",
+                "provider-check did not report retrieval_backends",
             )
     provider_check_summary = _release_provider_check_summary(provider_report, required_provider_checks)
     findings.extend(_release_provider_latency_findings(provider_report, required_provider_checks))
     for row in provider_check_summary:
         if not row["present"]:
-            findings.append(
-                _release_finding("missing_required_provider_check", f"provider-check subcheck {row['check']} is missing")
-            )
+            review.fail("missing_required_provider_check", f"provider-check subcheck {row['check']} is missing")
         elif row["skipped"]:
-            findings.append(
-                _release_finding("required_provider_check_skipped", f"provider-check subcheck {row['check']} was skipped")
-            )
+            review.fail("required_provider_check_skipped", f"provider-check subcheck {row['check']} was skipped")
         elif not row["ok"]:
-            findings.append(
-                _release_finding("required_provider_check_failed", f"provider-check subcheck {row['check']} did not pass")
-            )
+            review.fail("required_provider_check_failed", f"provider-check subcheck {row['check']} did not pass")
 
     report_out = {
         "ok": not findings,
@@ -14002,10 +13606,39 @@ def _manifest_bool(value: Any, *, field: str) -> bool:
     raise SystemExit(f"provider manifest field {field} must be a boolean")
 
 
-def _apply_manifest_fields(args: argparse.Namespace, fields: dict[str, Any], mapping: dict[str, str]) -> None:
-    for source, target in mapping.items():
-        if source in fields and fields[source] is not None:
-            setattr(args, target, _manifest_value(fields[source]))
+_CONSOLIDATION_ROLES = ("entity_resolver", "candidate_extractor", "summarizer", "lesson_distiller", "skill_inducer")
+
+
+def _provider_fields(prefix: str, *keys: str, timeout: str | None = None) -> tuple[tuple[str, str], ...]:
+    return tuple(
+        (key, (timeout or prefix + "timeout") if key == "timeout_seconds" else prefix + key)
+        for key in keys
+    )
+
+
+# Only these fields can override CLI settings. The order is significant.
+# Nested retrieval fields override legacy flat keys. The last explicit timeout wins.
+_PROVIDER_FIELDS = (
+    ("retrieval", "embedding", _provider_fields("embedding_", "provider", "url", "model", "api_key", "dims",
+                                             "timeout_seconds", timeout="retrieval_timeout")),
+    ("retrieval", "reranker", _provider_fields("reranker_", "provider", "url", "model", "api_key",
+                                            "timeout_seconds", timeout="retrieval_timeout")),
+    ("retrieval", None, _provider_fields("", "lexical_provider", "lexical_command", "lexical_backend",
+                                        "graph_provider", "graph_command", "graph_backend")),
+    *(("retrieval", name, _provider_fields(name + "_", "provider", "command", "backend", "timeout_seconds",
+                                          timeout="retrieval_timeout")) for name in ("lexical", "graph")),
+    ("media", "extractor", _provider_fields("media_extractor_", "command", "timeout_seconds")),
+    ("media", "embedding", _provider_fields("media_embedding_", "provider", "command", "dims", "timeout_seconds")),
+    ("object_key", None, _provider_fields("object_key_", "provider", "command", "timeout_seconds", "store")),
+    ("parametric", None, _provider_fields("parametric_", "provider", "command", "adapter_kind", "timeout_seconds")),
+    *((role, None, _provider_fields(role + "_", "provider", "command", "timeout_seconds"))
+      for role in _CONSOLIDATION_ROLES),
+    ("session_secret", None, _provider_fields("session_secret_", "command", "timeout_seconds",
+                                             timeout="session_secret_command_timeout")),
+    ("oidc", None, _provider_fields("provider_oidc_", "jwks", "jwks_file", "jwks_url", "allow_insecure_jwks_url",
+                                   "issuer", "audience", "authz_policy", "authz_policy_file",
+                                   "timeout_seconds", "jwks_max_bytes")),
+)
 
 
 def apply_provider_manifest(args: argparse.Namespace) -> dict[str, Any]:
@@ -14015,192 +13648,19 @@ def apply_provider_manifest(args: argparse.Namespace) -> dict[str, Any]:
     providers = manifest.get("providers", {})
     if not isinstance(providers, dict):
         raise SystemExit("provider manifest field 'providers' must be an object")
-    retrieval = providers.get("retrieval", {})
-    if isinstance(retrieval, dict):
-        _apply_manifest_fields(
-            args,
-            retrieval.get("embedding", {}) if isinstance(retrieval.get("embedding", {}), dict) else {},
-            {
-                "provider": "embedding_provider",
-                "url": "embedding_url",
-                "model": "embedding_model",
-                "api_key": "embedding_api_key",
-                "dims": "embedding_dims",
-                "timeout_seconds": "retrieval_timeout",
-            },
-        )
-        _apply_manifest_fields(
-            args,
-            retrieval.get("reranker", {}) if isinstance(retrieval.get("reranker", {}), dict) else {},
-            {
-                "provider": "reranker_provider",
-                "url": "reranker_url",
-                "model": "reranker_model",
-                "api_key": "reranker_api_key",
-                "timeout_seconds": "retrieval_timeout",
-            },
-        )
-        _apply_manifest_fields(
-            args,
-            retrieval,
-            {
-                "lexical_provider": "lexical_provider",
-                "lexical_command": "lexical_command",
-                "lexical_backend": "lexical_backend",
-                "graph_provider": "graph_provider",
-                "graph_command": "graph_command",
-                "graph_backend": "graph_backend",
-            },
-        )
-        _apply_manifest_fields(
-            args,
-            retrieval.get("lexical", {}) if isinstance(retrieval.get("lexical", {}), dict) else {},
-            {
-                "provider": "lexical_provider",
-                "command": "lexical_command",
-                "backend": "lexical_backend",
-                "timeout_seconds": "retrieval_timeout",
-            },
-        )
-        _apply_manifest_fields(
-            args,
-            retrieval.get("graph", {}) if isinstance(retrieval.get("graph", {}), dict) else {},
-            {
-                "provider": "graph_provider",
-                "command": "graph_command",
-                "backend": "graph_backend",
-                "timeout_seconds": "retrieval_timeout",
-            },
-        )
-    media = providers.get("media", {})
-    if isinstance(media, dict):
-        _apply_manifest_fields(
-            args,
-            media.get("extractor", {}) if isinstance(media.get("extractor", {}), dict) else {},
-            {
-                "command": "media_extractor_command",
-                "timeout_seconds": "media_extractor_timeout",
-            },
-        )
-        _apply_manifest_fields(
-            args,
-            media.get("embedding", {}) if isinstance(media.get("embedding", {}), dict) else {},
-            {
-                "provider": "media_embedding_provider",
-                "command": "media_embedding_command",
-                "dims": "media_embedding_dims",
-                "timeout_seconds": "media_embedding_timeout",
-            },
-        )
-    object_key = providers.get("object_key", {})
-    if isinstance(object_key, dict):
-        _apply_manifest_fields(
-            args,
-            object_key,
-            {
-                "provider": "object_key_provider",
-                "command": "object_key_command",
-                "timeout_seconds": "object_key_timeout",
-                "store": "object_key_store",
-            },
-        )
-        if object_key.get("required") is True:
+
+    for section, subsection, bindings in _PROVIDER_FIELDS:
+        fields = providers.get(section)
+        if subsection and isinstance(fields, dict):
+            fields = fields.get(subsection)
+        if not isinstance(fields, dict):
+            continue
+        for key, target in bindings:
+            if (value := fields.get(key)) is not None:
+                setattr(args, target, _manifest_value(value))
+        if section == "object_key" and fields.get("required") is True:
             args.object_store_encryption = "aesgcm"
-    parametric = providers.get("parametric", {})
-    if isinstance(parametric, dict):
-        _apply_manifest_fields(
-            args,
-            parametric,
-            {
-                "provider": "parametric_provider",
-                "command": "parametric_command",
-                "adapter_kind": "parametric_adapter_kind",
-                "timeout_seconds": "parametric_timeout",
-            },
-        )
-    entity_resolver = providers.get("entity_resolver", {})
-    if isinstance(entity_resolver, dict):
-        _apply_manifest_fields(
-            args,
-            entity_resolver,
-            {
-                "provider": "entity_resolver_provider",
-                "command": "entity_resolver_command",
-                "timeout_seconds": "entity_resolver_timeout",
-            },
-        )
-    candidate_extractor = providers.get("candidate_extractor", {})
-    if isinstance(candidate_extractor, dict):
-        _apply_manifest_fields(
-            args,
-            candidate_extractor,
-            {
-                "provider": "candidate_extractor_provider",
-                "command": "candidate_extractor_command",
-                "timeout_seconds": "candidate_extractor_timeout",
-            },
-        )
-    summarizer = providers.get("summarizer", {})
-    if isinstance(summarizer, dict):
-        _apply_manifest_fields(
-            args,
-            summarizer,
-            {
-                "provider": "summarizer_provider",
-                "command": "summarizer_command",
-                "timeout_seconds": "summarizer_timeout",
-            },
-        )
-    lesson_distiller = providers.get("lesson_distiller", {})
-    if isinstance(lesson_distiller, dict):
-        _apply_manifest_fields(
-            args,
-            lesson_distiller,
-            {
-                "provider": "lesson_distiller_provider",
-                "command": "lesson_distiller_command",
-                "timeout_seconds": "lesson_distiller_timeout",
-            },
-        )
-    skill_inducer = providers.get("skill_inducer", {})
-    if isinstance(skill_inducer, dict):
-        _apply_manifest_fields(
-            args,
-            skill_inducer,
-            {
-                "provider": "skill_inducer_provider",
-                "command": "skill_inducer_command",
-                "timeout_seconds": "skill_inducer_timeout",
-            },
-        )
-    session_secret = providers.get("session_secret", {})
-    if isinstance(session_secret, dict):
-        _apply_manifest_fields(
-            args,
-            session_secret,
-            {
-                "command": "session_secret_command",
-                "timeout_seconds": "session_secret_command_timeout",
-            },
-        )
-    oidc = providers.get("oidc", {})
-    if isinstance(oidc, dict):
-        _apply_manifest_fields(
-            args,
-            oidc,
-            {
-                "jwks": "provider_oidc_jwks",
-                "jwks_file": "provider_oidc_jwks_file",
-                "jwks_url": "provider_oidc_jwks_url",
-                "allow_insecure_jwks_url": "provider_oidc_allow_insecure_jwks_url",
-                "issuer": "provider_oidc_issuer",
-                "audience": "provider_oidc_audience",
-                "authz_policy": "provider_oidc_authz_policy",
-                "authz_policy_file": "provider_oidc_authz_policy_file",
-                "timeout_seconds": "provider_oidc_timeout",
-                "jwks_max_bytes": "provider_oidc_jwks_max_bytes",
-            },
-        )
+
     residency_policy = providers.get("residency_policy", {})
     if isinstance(residency_policy, dict):
         if "allowed_residencies" in residency_policy and residency_policy["allowed_residencies"] is not None:
@@ -15112,131 +14572,94 @@ def cmd_provider_check(args: argparse.Namespace) -> None:
             "entity_key": "provider-health",
         }
     ]
-    if args.candidate_extractor_provider in {"command", "http"}:
-        check_provider = "hosted_http" if args.candidate_extractor_provider == "http" else "command"
-        try:
-            extractor = load_candidate_extractor(args)
-            if extractor is None:
-                raise ValueError(f"{check_provider} candidate extractor was not configured")
-            extracted = extractor.extract("provider-health", {}, sample_evidence)
-            candidates = extracted["candidates"]
-            if not candidates:
-                raise ValueError("candidate extractor did not return candidates")
-            checks["candidate_extractor"] = {
-                "ok": True,
-                "provider": check_provider,
-                "strategy": extracted["details"]["strategy"],
-                "candidate_count": len(candidates),
-                "signatures": [str(item["signature"]) for item in candidates],
-            }
-        except Exception as exc:  # noqa: BLE001 - health checks return structured failures.
-            ok = False
-            checks["candidate_extractor"] = {"ok": False, "provider": check_provider, "error": str(exc)}
-    elif "candidate_extractor" in manifest.get("required_checks", []):
-        checks["candidate_extractor"] = {"ok": True, "provider": "deterministic", "skipped": True}
 
-    if args.summarizer_provider in {"command", "http"}:
-        check_provider = "hosted_http" if args.summarizer_provider == "http" else "command"
-        try:
-            summarizer = load_consolidation_summarizer(args)
-            if summarizer is None:
-                raise ValueError(f"{check_provider} summarizer was not configured")
-            summary = summarizer.summarize("provider-health", sample_evidence)
-            if not summary or not str(summary.get("summary") or "").strip():
-                raise ValueError("summarizer did not return a summary")
-            checks["summarizer"] = {
-                "ok": True,
-                "provider": check_provider,
-                "strategy": summary["strategy"],
-                "summary_length": len(str(summary["summary"])),
-                "evidence_count": summary["evidence_count"],
-            }
-        except Exception as exc:  # noqa: BLE001 - health checks return structured failures.
-            ok = False
-            checks["summarizer"] = {"ok": False, "provider": check_provider, "error": str(exc)}
-    elif "summarizer" in manifest.get("required_checks", []):
-        checks["summarizer"] = {"ok": True, "provider": "deterministic", "skipped": True}
+    def check_extractor(extractor: Any) -> dict[str, Any]:
+        extracted = extractor.extract("provider-health", {}, sample_evidence)
+        candidates = extracted["candidates"]
+        if not candidates:
+            raise ValueError("candidate extractor did not return candidates")
+        return {
+            "strategy": extracted["details"]["strategy"],
+            "candidate_count": len(candidates),
+            "signatures": [str(item["signature"]) for item in candidates],
+        }
 
-    if args.entity_resolver_provider in {"command", "http"}:
-        check_provider = "hosted_http" if args.entity_resolver_provider == "http" else "command"
-        try:
-            resolver = load_entity_resolver(args)
-            if resolver is None:
-                raise ValueError(f"{check_provider} entity resolver was not configured")
-            resolved = resolver.resolve("provider-health", sample_candidates)
-            entity_keys = [str(item.get("entity_key") or "") for item in resolved["candidates"]]
-            if not entity_keys or not all(entity_keys):
-                raise ValueError("entity resolver did not return entity keys")
-            checks["entity_resolver"] = {
-                "ok": True,
-                "provider": check_provider,
-                "strategy": resolved["details"]["strategy"],
-                "entity_keys": entity_keys,
-                "resolved_entity_count": len(resolved["details"]["resolved_entities"]),
-            }
-        except Exception as exc:  # noqa: BLE001 - health checks return structured failures.
-            ok = False
-            checks["entity_resolver"] = {"ok": False, "provider": check_provider, "error": str(exc)}
-    else:
-        checks["entity_resolver"] = {"ok": True, "provider": "deterministic", "skipped": True}
+    def check_summarizer(summarizer: Any) -> dict[str, Any]:
+        summary = summarizer.summarize("provider-health", sample_evidence)
+        if not summary or not str(summary.get("summary") or "").strip():
+            raise ValueError("summarizer did not return a summary")
+        return {
+            "strategy": summary["strategy"],
+            "summary_length": len(str(summary["summary"])),
+            "evidence_count": summary["evidence_count"],
+        }
 
-    if args.lesson_distiller_provider in {"command", "http"}:
-        check_provider = "hosted_http" if args.lesson_distiller_provider == "http" else "command"
-        try:
-            distiller = load_lesson_distiller(args)
-            if distiller is None:
-                raise ValueError(f"{check_provider} lesson distiller was not configured")
-            distilled = distiller.distill("provider-health", sample_candidates)
-            lessons = distilled["lessons"]
-            if not lessons:
-                raise ValueError("lesson distiller did not return lessons")
-            for lesson in lessons:
-                if not str(lesson.get("content") or "").strip():
-                    raise ValueError("lesson distiller returned a lesson without content")
-                if not str(lesson.get("failure_signature") or "").strip():
-                    raise ValueError("lesson distiller returned a lesson without failure_signature")
-            checks["lesson_distiller"] = {
-                "ok": True,
-                "provider": check_provider,
-                "strategy": distilled["details"]["strategy"],
-                "lesson_count": len(lessons),
-                "failure_signatures": [str(item["failure_signature"]) for item in lessons[:5]],
-            }
-        except Exception as exc:  # noqa: BLE001 - health checks return structured failures.
-            ok = False
-            checks["lesson_distiller"] = {"ok": False, "provider": check_provider, "error": str(exc)}
-    elif "lesson_distiller" in manifest.get("required_checks", []):
-        checks["lesson_distiller"] = {"ok": True, "provider": "deterministic", "skipped": True}
+    def check_resolver(resolver: Any) -> dict[str, Any]:
+        resolved = resolver.resolve("provider-health", sample_candidates)
+        entity_keys = [str(item.get("entity_key") or "") for item in resolved["candidates"]]
+        if not entity_keys or not all(entity_keys):
+            raise ValueError("entity resolver did not return entity keys")
+        return {
+            "strategy": resolved["details"]["strategy"],
+            "entity_keys": entity_keys,
+            "resolved_entity_count": len(resolved["details"]["resolved_entities"]),
+        }
 
-    if args.skill_inducer_provider in {"command", "http"}:
-        check_provider = "hosted_http" if args.skill_inducer_provider == "http" else "command"
+    def check_distiller(distiller: Any) -> dict[str, Any]:
+        distilled = distiller.distill("provider-health", sample_candidates)
+        lessons = distilled["lessons"]
+        if not lessons:
+            raise ValueError("lesson distiller did not return lessons")
+        for lesson in lessons:
+            if not str(lesson.get("content") or "").strip():
+                raise ValueError("lesson distiller returned a lesson without content")
+            if not str(lesson.get("failure_signature") or "").strip():
+                raise ValueError("lesson distiller returned a lesson without failure_signature")
+        return {
+            "strategy": distilled["details"]["strategy"],
+            "lesson_count": len(lessons),
+            "failure_signatures": [str(item["failure_signature"]) for item in lessons[:5]],
+        }
+
+    def check_inducer(inducer: Any) -> dict[str, Any]:
+        induced = inducer.induce("provider-health", sample_candidates)
+        procedures = induced["procedures"]
+        if not procedures:
+            raise ValueError("skill inducer did not return procedures")
+        for procedure in procedures:
+            if not str(procedure.get("name") or "").strip():
+                raise ValueError("skill inducer returned a procedure without name")
+            if not str(procedure.get("body") or "").strip():
+                raise ValueError("skill inducer returned a procedure without body")
+            if not isinstance(procedure.get("signature"), dict):
+                raise ValueError("skill inducer returned a procedure without signature object")
+        return {
+            "strategy": induced["details"]["strategy"],
+            "procedure_count": len(procedures),
+            "procedure_names": [str(item["name"]) for item in procedures[:5]],
+        }
+
+    for role, load, probe in (
+        ("candidate_extractor", load_candidate_extractor, check_extractor),
+        ("summarizer", load_consolidation_summarizer, check_summarizer),
+        ("entity_resolver", load_entity_resolver, check_resolver),
+        ("lesson_distiller", load_lesson_distiller, check_distiller),
+        ("skill_inducer", load_procedure_inducer, check_inducer),
+    ):
+        mode = getattr(args, f"{role}_provider")
+        if mode not in {"command", "http"}:
+            if role == "entity_resolver" or role in manifest.get("required_checks", []):
+                checks[role] = {"ok": True, "provider": "deterministic", "skipped": True}
+            continue
+        kind = "hosted_http" if mode == "http" else "command"
         try:
-            inducer = load_procedure_inducer(args)
-            if inducer is None:
-                raise ValueError(f"{check_provider} skill inducer was not configured")
-            induced = inducer.induce("provider-health", sample_candidates)
-            procedures = induced["procedures"]
-            if not procedures:
-                raise ValueError("skill inducer did not return procedures")
-            for procedure in procedures:
-                if not str(procedure.get("name") or "").strip():
-                    raise ValueError("skill inducer returned a procedure without name")
-                if not str(procedure.get("body") or "").strip():
-                    raise ValueError("skill inducer returned a procedure without body")
-                if not isinstance(procedure.get("signature"), dict):
-                    raise ValueError("skill inducer returned a procedure without signature object")
-            checks["skill_inducer"] = {
-                "ok": True,
-                "provider": check_provider,
-                "strategy": induced["details"]["strategy"],
-                "procedure_count": len(procedures),
-                "procedure_names": [str(item["name"]) for item in procedures[:5]],
-            }
-        except Exception as exc:  # noqa: BLE001 - health checks return structured failures.
+            provider = load(args)
+            if provider is None:
+                raise ValueError(f"{kind} {role.replace('_', ' ')} was not configured")
+            checks[role] = {"ok": True, "provider": kind, **probe(provider)}
+        except Exception as exc:  # Keep testing the other configured roles.
             ok = False
-            checks["skill_inducer"] = {"ok": False, "provider": check_provider, "error": str(exc)}
-    elif "skill_inducer" in manifest.get("required_checks", []):
-        checks["skill_inducer"] = {"ok": True, "provider": "deterministic", "skipped": True}
+            checks[role] = {"ok": False, "provider": kind, "error": str(exc)}
 
     if args.object_store_encryption == "aesgcm":
         try:
@@ -15636,6 +15059,14 @@ def _add_learning_commands(sub, requested=None) -> None:
 type _Option = tuple[tuple[str, ...], dict[str, Any]]
 
 
+class _QueueOption(argparse.Action):
+    """Remember explicit flags so mcp-serve keeps the server defaults when omitted."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        vars(namespace).setdefault("_queue_flags", {})[option_string] = values
+
+
 class _SelectedParser(argparse.ArgumentParser):
     def error(self, message):
         # Only the complete parser has the right command list for diagnostics.
@@ -15659,19 +15090,28 @@ def build_parser(*, learning_commands: bool = True, _requested: set[str] | None 
     def option(*flags: str, **kwargs: Any) -> _Option:
         return flags, kwargs
 
-    def setting(flag: str, *, env: str | None = None, default: Any = None, **kwargs: Any) -> _Option:
-        """Bind a flag to its MNEMOSYNE_ setting, including overrides for legacy names."""
-        name = env or "MNEMOSYNE_" + flag.removeprefix("--").upper().replace("-", "_")
-        if kwargs.get("action") == "store_true":
-            value = env_flag(name, default=bool(default))
-        else:
-            value = os.environ.get(name, default)
-            if kwargs.get("type") in (int, float):
-                value = kwargs["type"](value)
-        return option(flag, default=value, **kwargs)
+    def setting(flag: str, *, env: str = "", **kwargs: Any) -> _Option:
+        """Resolve environment defaults only for commands that will be parsed."""
+        kwargs["env"] = env
+        return (flag,), kwargs
 
     def add_options(target: argparse.ArgumentParser, *options: _Option) -> None:
         for flags, attributes in options:
+            if "env" in attributes:
+                attributes = attributes.copy()
+                key = attributes.pop("env") or "MNEMOSYNE_" + flags[0][2:].upper().replace("-", "_")
+                value = attributes.get("default")
+                if attributes.get("action") == "store_true":
+                    value = env_flag(key, default=bool(value))
+                else:
+                    value = os.environ.get(key, value)
+                    if (convert := attributes.get("type")) in (int, float):
+                        try:
+                            value = convert(value)
+                        except ValueError:
+                            # argparse reports an invalid string default only when used.
+                            pass
+                attributes["default"] = value
             # argparse returns the original default when the flag is omitted.
             if isinstance(default := attributes.get("default"), list):
                 attributes = dict(attributes, default=default.copy())
@@ -15679,15 +15119,15 @@ def build_parser(*, learning_commands: bool = True, _requested: set[str] | None 
 
     add_options(parser,
         option("--backend", choices=["local", "postgres", "sqlite"], default=default_backend(), help="Storage backend"),
-        option("--store", default=str(default_store()), help="Path to local JSON store"),
+        option("--store", default=str(default_store()), help="Local JSON file or SQLite store directory"),
         option("--evaluation-read-only", action="store_true",
             help="Disable local-store persistence for deterministic search/explain evaluation"),
         option("--postgres-dsn", default=default_postgres_dsn(), help="PostgreSQL DSN for --backend postgres"),
         setting("--postgres-require-safe-role", action="store_true",
             help="Refuse Postgres connections whose current role is superuser or can bypass RLS"),
-        setting("--queue-backend", choices=["local", "postgres", "sqlite"], help="Runtime job queue backend",
+        setting("--queue-backend", action=_QueueOption, choices=["local", "postgres", "sqlite"], help="Runtime job queue backend",
             default="local"),
-        setting("--queue-tenant", help="Tenant used by standalone Postgres queue commands", default="system"),
+        setting("--queue-tenant", action=_QueueOption, help="Fallback tenant for durable queue jobs", default="system"),
         option("--object-store", default=default_object_store(),
             help="Path to local object storage for externalized payloads"),
         setting("--object-store-backend", choices=["local", "s3"],
@@ -15712,6 +15152,8 @@ def build_parser(*, learning_commands: bool = True, _requested: set[str] | None 
             help="Allowed cross-region transfer in source->target form; repeat or use MNEMOSYNE_ALLOWED_RESIDENCY_TRANSFERS"),
         setting("--require-runtime-residency", action="store_true",
             help="Fail ingestion unless a runtime processing residency is configured or supplied in metadata"),
+    )
+    add_options(parser,
         setting("--embedding-provider", choices=["local", "http", "auto"],
             help="local: offline hashing (default); auto: opt-in cached/loopback semantic discovery; http: explicit endpoint",
             default="local"),
@@ -15731,6 +15173,8 @@ def build_parser(*, learning_commands: bool = True, _requested: set[str] | None 
         setting("--reranker-url"),
         setting("--reranker-model"),
         setting("--reranker-api-key"),
+    )
+    add_options(parser,
         setting("--passage-index",
             help="SQLite file of the HippoRAG passage graph (OpenIE triples and vectors); when set, query_mode=passages ranks by it"),
         setting("--passage-chat-url",
@@ -15753,6 +15197,8 @@ def build_parser(*, learning_commands: bool = True, _requested: set[str] | None 
             help="ask the chat model for a follow-up search and fuse a second graph walk (one call per query)"),
         setting("--passage-recognition-filter", action="store_true",
             help="let the chat model drop linked facts that do not help the question (one call per query)"),
+    )
+    add_options(parser,
         setting("--retrieval-timeout", type=float, default=30.0),
         setting("--lexical-provider", choices=["postgres", "command"],
             help="Lexical retrieval provider for Postgres backend", default="postgres"),
@@ -15774,13 +15220,23 @@ def build_parser(*, learning_commands: bool = True, _requested: set[str] | None 
         setting("--max-ingest-bytes", type=int,
             help="Maximum bytes accepted by ingest/media extraction/media embedding paths",
             default=str(DEFAULT_MAX_INGEST_BYTES)),
-        setting("--entity-resolver-provider", choices=["deterministic", "command", "http"],
-            help="Consolidation entity resolver provider", default="deterministic"),
-        setting("--entity-resolver-command"),
-        setting("--entity-resolver-url", help="HTTPS endpoint for the hosted entity resolver role provider"),
-        setting("--entity-resolver-api-key-env",
-            help="Env var holding an optional bearer token for the hosted entity resolver"),
-        setting("--entity-resolver-timeout", type=float, default=30.0),
+    )
+
+    def add_role(role: str) -> None:
+        flag = "--" + role.replace("_", "-")
+        label = role.replace("_", " ")
+        description = "skill/procedure inducer" if role == "skill_inducer" else label
+        add_options(parser,
+            setting(flag + "-provider", choices=["deterministic", "command", "http"], default="deterministic",
+                    help=f"Consolidation {description} provider"),
+            setting(flag + "-command"),
+            setting(flag + "-url", help=f"HTTPS endpoint for the hosted {description} role provider"),
+            setting(flag + "-api-key-env", help=f"Env var holding an optional bearer token for the hosted {label}"),
+            setting(flag + "-timeout", type=float, default=30.0),
+        )
+
+    add_role(_CONSOLIDATION_ROLES[0])
+    add_options(parser,
         setting("--proposal-provider-class", choices=["local", "frontier"],
             help="Disclosure class for model-backed proposal role providers", default="local"),
         setting("--proposal-provider-retention", choices=["zero_retention", "retentive"],
@@ -15789,33 +15245,10 @@ def build_parser(*, learning_commands: bool = True, _requested: set[str] | None 
         setting("--proposal-evidence-window-chars", type=int,
             help="Opt-in: show a local candidate extractor whole turns in windows of this many characters (0 keeps the bounded gist; ignored unless --proposal-provider-class local)",
             default=0),
-        setting("--candidate-extractor-provider", choices=["deterministic", "command", "http"],
-            help="Consolidation candidate extractor provider", default="deterministic"),
-        setting("--candidate-extractor-command"),
-        setting("--candidate-extractor-url", help="HTTPS endpoint for the hosted candidate extractor role provider"),
-        setting("--candidate-extractor-api-key-env",
-            help="Env var holding an optional bearer token for the hosted candidate extractor"),
-        setting("--candidate-extractor-timeout", type=float, default=30.0),
-        setting("--summarizer-provider", choices=["deterministic", "command", "http"],
-            help="Consolidation summarizer provider", default="deterministic"),
-        setting("--summarizer-command"),
-        setting("--summarizer-url", help="HTTPS endpoint for the hosted summarizer role provider"),
-        setting("--summarizer-api-key-env", help="Env var holding an optional bearer token for the hosted summarizer"),
-        setting("--summarizer-timeout", type=float, default=30.0),
-        setting("--lesson-distiller-provider", choices=["deterministic", "command", "http"],
-            help="Consolidation lesson distiller provider", default="deterministic"),
-        setting("--lesson-distiller-command"),
-        setting("--lesson-distiller-url", help="HTTPS endpoint for the hosted lesson distiller role provider"),
-        setting("--lesson-distiller-api-key-env",
-            help="Env var holding an optional bearer token for the hosted lesson distiller"),
-        setting("--lesson-distiller-timeout", type=float, default=30.0),
-        setting("--skill-inducer-provider", choices=["deterministic", "command", "http"],
-            help="Consolidation skill/procedure inducer provider", default="deterministic"),
-        setting("--skill-inducer-command"),
-        setting("--skill-inducer-url", help="HTTPS endpoint for the hosted skill/procedure inducer role provider"),
-        setting("--skill-inducer-api-key-env",
-            help="Env var holding an optional bearer token for the hosted skill inducer"),
-        setting("--skill-inducer-timeout", type=float, default=30.0),
+    )
+    for role in _CONSOLIDATION_ROLES[1:]:
+        add_role(role)
+    add_options(parser,
         setting("--media-embedding-provider", choices=["none", "command"],
             help="Multimodal image/audio/video embedding provider", default="none"),
         setting("--media-embedding-command",
@@ -15905,50 +15338,32 @@ def build_parser(*, learning_commands: bool = True, _requested: set[str] | None 
         help="Summarise local recall telemetry (full/degraded/empty, wait p50/p95); never opens the store",
     )
 
-    register("session-exchange", cmd_session_exchange,
-        setting("--idp-token"), setting("--idp-jwks"), setting("--idp-jwks-file"),
-        setting("--idp-jwks-url"),
-        setting("--idp-allow-insecure-jwks-url", action="store_true"),
-        setting("--idp-authz-policy"), setting("--idp-authz-policy-file"),
-        setting("--idp-issuer", required=not bool(os.environ.get('MNEMOSYNE_IDP_ISSUER'))),
-        setting("--idp-audience", required=not bool(os.environ.get('MNEMOSYNE_IDP_AUDIENCE'))),
-        setting("--idp-tenant-claim", default="tenant_id"), setting("--idp-user-claim", default="sub"),
-        setting("--idp-role-claim", default="mnemosyne_role"),
-        setting("--idp-trust-claim", default="mnemosyne_source_trust_tier"),
-        setting("--idp-session-id-claim", default="jti"),
-        option("--idp-algorithm", action="append", default=None),
-        setting("--idp-leeway-seconds", type=int, default=60),
-        setting("--idp-timeout", type=float, default=10.0),
-        setting("--idp-jwks-max-bytes", type=int, default=str(1024 * 1024)),
-        setting("--idp-jwks-cache-ttl-seconds", type=int, default=300),
-        setting("--idp-disable-refresh-on-unknown-kid", action="store_true"),
-        option("--idp-expected-kid-sha256", action="append",
-            default=os.environ.get('MNEMOSYNE_IDP_EXPECTED_KID_SHA256', '').split(',')),
-        setting("--idp-allowed-internal-hosts", default=""),
-        setting("--session-max-ttl-seconds", type=int, default=3600),
-    )
-
-    register("idp-jwks-live-check", cmd_idp_jwks_live_check,
-        setting("--idp-token"), setting("--idp-jwks"), setting("--idp-jwks-file"),
-        setting("--idp-jwks-url"),
-        setting("--idp-allow-insecure-jwks-url", action="store_true"),
-        setting("--idp-authz-policy"), setting("--idp-authz-policy-file"),
-        setting("--idp-issuer", required=not bool(os.environ.get('MNEMOSYNE_IDP_ISSUER'))),
-        setting("--idp-audience", required=not bool(os.environ.get('MNEMOSYNE_IDP_AUDIENCE'))),
-        setting("--idp-tenant-claim", default="tenant_id"), setting("--idp-user-claim", default="sub"),
-        setting("--idp-role-claim", default="mnemosyne_role"),
-        setting("--idp-trust-claim", default="mnemosyne_source_trust_tier"),
-        setting("--idp-session-id-claim", default="jti"),
-        option("--idp-algorithm", action="append", default=None),
-        setting("--idp-leeway-seconds", type=int, default=60),
-        setting("--idp-timeout", type=float, default=10.0),
-        setting("--idp-jwks-max-bytes", type=int, default=str(1024 * 1024)),
-        setting("--idp-jwks-cache-ttl-seconds", type=int, default=300),
-        setting("--idp-disable-refresh-on-unknown-kid", action="store_true"),
-        option("--idp-expected-kid-sha256", action="append",
-            default=os.environ.get('MNEMOSYNE_IDP_EXPECTED_KID_SHA256', '').split(',')),
-        setting("--idp-allowed-internal-hosts", default=""),
-    )
+    if _requested is None or not _requested.isdisjoint(("session-exchange", "idp-jwks-live-check")):
+        identity_options = (
+            setting("--idp-token"), setting("--idp-jwks"), setting("--idp-jwks-file"),
+            setting("--idp-jwks-url"),
+            setting("--idp-allow-insecure-jwks-url", action="store_true"),
+            setting("--idp-authz-policy"), setting("--idp-authz-policy-file"),
+            setting("--idp-issuer", required=not bool(os.environ.get('MNEMOSYNE_IDP_ISSUER'))),
+            setting("--idp-audience", required=not bool(os.environ.get('MNEMOSYNE_IDP_AUDIENCE'))),
+            setting("--idp-tenant-claim", default="tenant_id"), setting("--idp-user-claim", default="sub"),
+            setting("--idp-role-claim", default="mnemosyne_role"),
+            setting("--idp-trust-claim", default="mnemosyne_source_trust_tier"),
+            setting("--idp-session-id-claim", default="jti"),
+            option("--idp-algorithm", action="append", default=None),
+            setting("--idp-leeway-seconds", type=int, default=60),
+            setting("--idp-timeout", type=float, default=10.0),
+            setting("--idp-jwks-max-bytes", type=int, default=str(1024 * 1024)),
+            setting("--idp-jwks-cache-ttl-seconds", type=int, default=300),
+            setting("--idp-disable-refresh-on-unknown-kid", action="store_true"),
+            option("--idp-expected-kid-sha256", action="append",
+                default=os.environ.get('MNEMOSYNE_IDP_EXPECTED_KID_SHA256', '').split(',')),
+            setting("--idp-allowed-internal-hosts", default=""),
+        )
+        register("session-exchange", cmd_session_exchange, *identity_options,
+            setting("--session-max-ttl-seconds", type=int, default=3600),
+        )
+        register("idp-jwks-live-check", cmd_idp_jwks_live_check, *identity_options)
 
     register("postgres-role-check", cmd_postgres_role_check,
         # Dedicated app-role DSN env (symmetric with --consolidator-dsn /

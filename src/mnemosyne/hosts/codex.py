@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from mnemosyne._file_lock import atomic_writer, write_private_json
 from mnemosyne.evidence_redaction import redact_secret_tree, redact_secrets
 from mnemosyne.experience.integration import _after_outcomes, build_learning_runtime
 from mnemosyne.experience.receipts import digest
@@ -525,14 +526,19 @@ def _tool_event(name, response, *, tool_id=None, command=None, status=None,
         event["tool_use_id"] = str(tool_id)
         event["call_id"] = str(tool_id)
         event["source_call_id"] = str(tool_id)
+    command_text = _command_text(command) if command else None
     if command:
-        event["command"] = redact(_command_text(command))
+        event["command"] = redact(command_text)
     if (workspace := normalize_workspace(cwd)) is not None:
         event["cwd"] = redact(workspace)
     if isinstance(arguments, (dict, list)):
-        event["arguments"] = _redact_tree(arguments)
+        # Shell argv often repeats the entire script. Secret fields are still
+        # masked by the tree walker before it calls the text redactor.
+        event["arguments"] = redact_secret_tree(
+            arguments, text_redactor=lambda s: event["command"] if s == command_text else redact(s)
+        )
     if command:
-        event["check_id"] = "command:" + digest([_command_text(command), cwd])
+        event["check_id"] = "command:" + digest([command_text, cwd])
     elif isinstance(arguments, (dict, list)):
         event["check_id"] = "tool:" + digest([name, arguments])
     status = status or structured.get("status")
@@ -899,13 +905,7 @@ class CodexAdapter:
         )
 
     def _save(self, path, state):
-        temporary = path.with_suffix(".tmp")
-        with temporary.open("w") as stream:
-            temporary.chmod(0o600)
-            json.dump(state, stream, ensure_ascii=False)
-            stream.flush()
-            os.fsync(stream.fileno())
-        temporary.replace(path)
+        write_private_json(path, state, ensure_ascii=False)
         self._prune_spool(path, state)
 
     def _stage(self, stage, session, turn_id=None):
@@ -960,13 +960,8 @@ class CodexAdapter:
                     if identity not in consumed:
                         retained.append(line)
                 if retained:
-                    temporary = spool_path.with_suffix(".tmp")
-                    with temporary.open("wb") as stream:
-                        temporary.chmod(0o600)
+                    with atomic_writer(spool_path, binary=True) as stream:
                         stream.write(b"\n".join(retained) + b"\n")
-                        stream.flush()
-                        os.fsync(stream.fileno())
-                    temporary.replace(spool_path)
                 else:
                     spool_path.unlink()
                 state.pop("consumed_spool_ids", None)

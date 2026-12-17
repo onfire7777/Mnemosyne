@@ -23,6 +23,7 @@ from mnemosyne.episodic_facts import (
     ExtractedFacts,
     extract_episodic_facts,
     parse_explicit_date,
+    parse_relative_or_prose_date,
 )
 from mnemosyne.mcp_tools import MemoryTools
 from mnemosyne.models import Evidence
@@ -86,6 +87,72 @@ def test_parse_explicit_date_various_formats() -> None:
     assert parse_explicit_date("") is None
     assert parse_explicit_date("hello world") is None
     assert parse_explicit_date(None) is None
+
+
+@pytest.mark.parametrize("words", [
+    "29 February 2024", "the 29th of February, 2024", "Feb. 29, 2024", "2024-02-29",
+    "2024/02/29", "29/2/2024", "02/29/2024", "29.02.2024", "2024年2月29日",
+    "FEBRUARY 29,2024", "29 february 2024", "29 FEB. 2024",
+])
+def test_date_on_a_move_agrees_with_the_occurrence_window(words):
+    ref = datetime(2026, 6, 5, tzinfo=UTC)
+    expected = datetime(2024, 2, 29, tzinfo=UTC)
+    assert parse_explicit_date(words) == expected
+    move = extract_episodic_facts(f"I moved to Oslo on {words}.", created_at=ref)
+    [fact] = [a for a in move.assertions if a.predicate == "residence"]
+    assert fact.object == "Oslo"
+    assert fact.valid_from == fact.qualifiers["occurrence_start"] == expected
+    assert fact.qualifiers["occurrence_end"] == expected.replace(hour=23, minute=59, second=59)
+
+
+@pytest.mark.parametrize("words", [
+    "2025-02-29", "February 30, 2024", "31 April 2024", "2024-13-04",
+    "02/03/2024", "31/04/2024", "2024/02/30", "29.02.2025", "2024/13/01", "31 APRIL 2024",
+])
+def test_invalid_date_does_not_invent_a_first_of_month_or_year(words):
+    ref = datetime(2026, 6, 5, tzinfo=UTC)
+    assert parse_explicit_date(words) is None
+    assert parse_relative_or_prose_date(words, ref) == (None, None, "none")
+    assert parse_relative_or_prose_date("2 days after " + words, ref) == (None, None, "none")
+    move = extract_episodic_facts(f"I moved to Oslo on {words}.", created_at=ref)
+    [fact] = [a for a in move.assertions if a.predicate == "residence"]
+    assert fact.object == "Oslo"
+    assert fact.valid_from == ref and "occurrence_start" not in fact.qualifiers
+
+
+@pytest.mark.parametrize("words, start, end, precision", [
+    ("1 month after 2024-01-31", "2024-02-29", "2024-02-29", "month"),
+    ("2 months before 2024-04-10", "2024-02-10", "2024-02-29", "month"),
+    ("a month ago", "2024-02-01", "2024-02-29", "month"),
+    ("last year", "2023-01-01", "2023-12-31", "year"),
+    ("2024-Q1", "2024-01-01", "2024-03-31", "quarter"),
+    ("middle of 2024", "2024-05-01", "2024-08-31", "season"),
+    ("previous autumn", "2023-09-01", "2023-11-30", "season"),
+    ("winter 2023", "2023-12-01", "2023-12-31", "season"),
+])
+def test_calendar_intervals_preserve_precision_and_both_bounds(words, start, end, precision):
+    ref = datetime(2024, 3, 27, 15, 34, 12, tzinfo=UTC)
+    assert parse_relative_or_prose_date(words, ref) == (
+        datetime.fromisoformat(start + "T00:00:00Z"), datetime.fromisoformat(end + "T23:59:59Z"), precision,
+    )
+
+
+@pytest.mark.parametrize("words", ["100000 years ago", "99000 months before 2024-03-01", "9" * 5000 + " days ago"],
+                         ids=["year", "anchor", "long"])
+def test_unrepresentable_offset_does_not_replace_the_event_with_its_anchor(words):
+    assert parse_relative_or_prose_date(words) == (None, None, "none")
+
+
+def test_out_of_range_duration_does_not_lose_other_facts():
+    facts = extract_episodic_facts("I live in Paris for the next 100000 years. I own two bicycles.")
+    [where] = [a for a in facts.assertions if a.predicate == "residence"]
+    assert where.valid_to is None
+    assert any(a.predicate == "count" and "2 bicycles" in a.object for a in facts.assertions)
+
+
+def test_numeric_dates_only_resolve_one_unambiguous_event():
+    assert parse_relative_or_prose_date("on 01/15/2024 or 01/21/2024") == (None, None, "none")
+    assert parse_relative_or_prose_date("19/02/2024, confirmed on 02/19/2024")[0] == datetime(2024, 2, 19, tzinfo=UTC)
 
 
 # ==============================================================================
@@ -171,6 +238,36 @@ def test_extract_expenses_and_counts_family() -> None:
     f3 = extract_episodic_facts(t3, evidence_ids=[cid])
     assert any(a.predicate == "count" and "3 guitars" in a.object for a in f3.assertions)
     assert any(r.source == "user" and r.target == "guitars" for r in f3.relations)
+
+
+@pytest.mark.parametrize("phrase, count, item", [
+    ("I have 2 Sony cameras.", 2, "Sony cameras"),
+    ("I bought 12 hotdogs.", 12, "hotdogs"),
+    ("I have 1,500 postcards.", 1500, "postcards"),
+    ("I bought 2 bags of dog food.", 2, "bags of dog food"),
+    ("I have 4 catapults.", 4, "catapults"),
+    ("I have eleven stamps.", 11, "stamps"),
+    ("I bought 12 packets of dog food about 10 days ago.", 12, "packets of dog food"),
+    ("I have 2 lamps for my office.", 2, "lamps for my office"),
+    ("I have three personal computers.", 3, "personal computers"),
+])
+def test_owned_count_preserves_number_and_item(phrase, count, item):
+    facts = extract_episodic_facts(phrase, evidence_ids=["qty"])
+    [fact] = [a for a in facts.assertions if a.predicate == "count"]
+    assert fact.object == f"{count} {item}"
+    assert fact.scope == {"count": count, "item": item}
+    assert fact.source_evidence_cids == ["qty"]
+    assert [(r.source, r.target) for r in facts.relations if r.predicate == "owns"] == [("user", item)]
+
+
+@pytest.mark.parametrize("quantity", [
+    "2 dogs", "3 daughters", "3 cats named Coco and Bean", "2 brothers", "2 days until vacation",
+    "5 episodes left to watch", "1,23 stamps", "2,300,04 stamps", "9" * 5000 + " chairs",
+], ids=lambda value: value if len(value) < 48 else "oversized")
+def test_family_duration_or_malformed_count_is_not_ownership(quantity):
+    facts = extract_episodic_facts(f"I have {quantity}. I bought 3 guitars.")
+    assert [a.object for a in facts.assertions if a.predicate == "count"] == ["3 guitars"]
+    assert [r.target for r in facts.relations if r.predicate == "owns"] == ["guitars"]
 
 
 def test_extract_dated_milestones_family() -> None:
@@ -806,3 +903,67 @@ def test_working_consolidate_preserves_passive_used_to_be_participle_assertions(
         assert all(subj != "CLI" for subj, _, _ in triples)
     finally:
         engine.close()
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("I own two guitars, three drums and four flutes.", ["2 guitars", "3 drums", "4 flutes"]),
+    ("I bought 4 plates and two bowls for $20.", ["4 plates", "2 bowls"]),
+    ("I bought three lamps for $27.", ["3 lamps"]),
+    ("I bought 5,000 books for 200 dollars.", ["5000 books"]),
+    ("I bought 6 books for £40.", ["6 books"]),
+    ("I found a case that I got three weeks ago.", []),
+    ("I wonder if I own two mugs.", []),
+    ('Pat wrote, "I bought five lamps."', []),
+    ("If I bought three lamps, could I carry them?", []),
+    ("I have 2 books and she has 4 magazines.", ["2 books"]),
+    ("I have two books or three magazines.", []),
+])
+def test_indexed_counts_stop_at_prices_and_respect_the_speaker_and_certainty(text, expected):
+    facts = extract_episodic_facts(text, evidence_ids=["stock"])
+    counts = [a for a in facts.assertions if a.predicate == "count"]
+    assert [a.object for a in counts] == expected
+    assert [e.target for e in facts.relations if e.predicate == "owns"] == [
+        item.split(" ", 1)[1] for item in expected
+    ]
+    assert all(a.source_evidence_cids == ["stock"] for a in counts)
+
+
+@pytest.mark.parametrize("description", [
+    "I have two brothers, one in Australia and one in the States.",
+    "I have one more question regarding camera settings.",
+    "I bought seven more at a local flea market.", "I have two weeks ago in mind.",
+])
+def test_pronouns_locations_and_time_are_not_inventory(description):
+    facts = extract_episodic_facts(description)
+    assert not any(a.predicate == "count" for a in facts.assertions)
+    assert not any(r.predicate == "owns" for r in facts.relations)
+
+
+def test_replacing_qualifiers_does_not_edit_the_original_assertion():
+    from dataclasses import replace
+    from mnemosyne.models import Assertion
+
+    calibration = {"model": "local"}
+    qualifiers = {"is_hypothetical": True}
+    original = Assertion("t", "user", "live_in", "Denver", calibration=calibration, qualifiers=qualifiers)
+    revised = replace(original, qualifiers={"is_hypothetical": False})
+    assert original.qualifiers == qualifiers and revised.qualifiers == {"is_hypothetical": False}
+    assert calibration == {"model": "local"}
+    qualifiers.clear()
+    assert original.qualifiers["is_hypothetical"] is True
+    assert replace(original, calibration={}).to_dict()["calibration"] == {}
+    revised.qualifiers = {"speaker_role": "user"}
+    assert revised.to_dict()["calibration"] == {"model": "local", "qualifiers": {"speaker_role": "user"}}
+
+
+def test_assertion_extensions_inherit_record_fields_without_extra_initializer_inputs():
+    from dataclasses import dataclass
+    from mnemosyne import Assertion
+
+    @dataclass
+    class LabelledAssertion(Assertion):
+        label: str = "audit"
+
+    fact = LabelledAssertion("t", "user", "p", "o", calibration={"qualifiers": {"tense": "past"}})
+    assert fact.to_dict()["label"] == "audit"
+    assert fact.qualifiers == {"tense": "past"}

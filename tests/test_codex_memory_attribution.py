@@ -140,6 +140,35 @@ def test_current_capabilities_refresh_context_before_use_and_are_turn_bound(tmp_
     assert state["capabilities_status"] == "unknown" and state["available_tools"] == []
 
 
+def test_validated_capabilities_can_reuse_the_warm_server(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from tests.recall_host import load_script
+
+    host, context, _ = _memory_host(tmp_path)
+    hook = load_script("capabilities_hook", "hook.py")
+    runtime = SimpleNamespace(open_facade=host.adapter.open_facade,
+                              invoke=lambda *_: pytest.fail("cold provider invoked despite a warm response"))
+    monkeypatch.setattr(hook, "_runtime", lambda: runtime)
+    monkeypatch.delenv("MNEMOSYNE_LOCAL_RECALL", raising=False)
+    monkeypatch.delenv("MNEMOSYNE_DEDICATED_PROMPT", raising=False)
+    host.adapter.open_facade, host.adapter.invoke = hook.LazyFacade, hook.warm_invoke
+    calls = []
+
+    def serve(arguments, session):
+        calls.append(session)
+        return {"mode": "provider", "result": host.invoke(None, "prepare_context", arguments, session)}
+
+    monkeypatch.setattr(hook, "warm_prepare", serve)
+    tools = [f"mcp__provider__tool{i}" for i in range(3000)]
+    with pytest.raises(ValueError):
+        host.event("HostCapabilities", receipt_id=context["receipt_id"], turn_id="wrong", available_tools=tools)
+    assert not calls
+    refreshed = host.event("HostCapabilities", receipt_id=context["receipt_id"], turn_id="turn", available_tools=tools)
+    saved = host.runtime.writer.read("t")["receipts"][refreshed["receipt_id"]]
+    assert calls == ["session"] and saved["session_id"] == "session"
+    assert saved["available_tools"] == sorted(tools + [f"provider.tool{i}" for i in range(len(tools))])
+
+
 def test_malformed_manifests_do_not_become_current_capabilities():
     assert _tool_manifest({"tools": [{"name": ""}]}) is None
     assert _tool_manifest({"tools": ["exec", {}]}) is None

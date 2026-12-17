@@ -194,11 +194,13 @@ def test_recall_server_spends_only_the_clients_remaining_budget(monkeypatch):
     # An older client sends no budget: retrieval runs as before.
     assert server._execute_recall(warm, "search", {}, "s", "codex", 1.0)[1] == "provider"
     # Too little budget left for provider retrieval: answer by local recall.
+    warm.scoped_embedder = types.SimpleNamespace(embed_query=lambda _: calls.append("embedding"))
+    query = {"query": "last project"}
     expires_at = time.monotonic() + 1.0
-    assert server._execute_recall(warm, "search", {}, "s", "codex", 1.0, expires_at=expires_at)[1] == "local"
+    assert server._execute_recall(warm, "search", query, "s", "codex", 1.0, expires_at=expires_at)[1] == "local"
     # The client already gave up: no retrieval at all.
     with pytest.raises(server._ClientAbandoned):
-        server._execute_recall(warm, "search", {}, "s", "codex", 1.0, expires_at=time.monotonic() - 0.1)
+        server._execute_recall(warm, "search", query, "s", "codex", 1.0, expires_at=time.monotonic() - 0.1)
     assert calls == ["provider", "local"]
 
 

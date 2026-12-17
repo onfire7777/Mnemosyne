@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 from functools import cache
+from itertools import batched
 from heapq import nlargest
 import inspect
 import json
@@ -44,7 +45,6 @@ from mnemosyne.engine import (
     TriggerEvaluationContext,
     WorkingMemoryItem,
     canonicalize_intention,
-    intention_revision,
     validate_intention_idempotency_key,
     select_working_items,
 )
@@ -286,6 +286,22 @@ class MemoryTools:
     # set only by local stdio servers: lets ingest read a file by path
     local_file_ingest: bool = False
 
+    @property
+    def learning(self) -> LearningSystem:
+        # Old clients can edit their view. Build it once, from the current
+        # native state so a delayed read cannot restore an erased trajectory.
+        if self._pending_views is not None:
+            with self.engine._lock:
+                if self._pending_views is not None:
+                    self._learning.load_native(list(self._pending_views))
+                    self._pending_views = None
+        return self._learning
+
+    @learning.setter
+    def learning(self, value: LearningSystem) -> None:
+        self._pending_views = None
+        self._learning = value
+
     def __init__(
         self,
         engine: LocalMemoryEngine,
@@ -314,6 +330,10 @@ class MemoryTools:
                     if component is not None and getattr(component, "engine", engine) is not engine:
                         raise ValueError(f"{name} must use the restored learning engine")
         self.engine = engine
+        if (learning is None and hasattr(engine, "_tenant_db_path")
+                and (runtime_state is None or type(runtime_state) is RuntimeState)
+                and not self._learning._native_tenants):
+            self._pending_views = {}
         self.skill_store = skill_store if skill_store is not None else getattr(
             engine, "_learning_configuration", {}).get(
                 "skill_store", getattr(engine, "_learning_skill_store", None))
@@ -1451,6 +1471,8 @@ class MemoryTools:
                 raise PermissionError("intention session does not match authenticated session")
             cancel(authorized_tenant, intention_id, **options)
             cancelled = find_intention(self.engine, authorized_tenant, intention_id)
+            if cancelled is not None and cancelled.user_id != current.user_id:
+                raise PermissionError("returned intention does not match the original owner")
         if cancelled is None:
             raise KeyError(intention_id)
         return self._intention_results([cancelled], session_identity, idempotency_key is not None, changed=True)[0]
@@ -1505,25 +1527,32 @@ class MemoryTools:
         )
         if type(include_revision) is not bool:
             raise ValueError("include_revision must be a boolean")
-        intentions = [
-            intention
-            for intention in self.engine.list_intentions(authorization.tenant_id or tenant_id)
-            if intention.user_id == authorization.owner_id
-        ]
+        from mnemosyne.retrieval import owner_intentions
+
+        intentions = list(owner_intentions(self.engine, authorization.tenant_id or tenant_id, authorization.owner_id))
         return {"intentions": self._intention_results(intentions, session_identity, include_revision)}
 
     def _intention_results(self, items, identity, revision, *, changed=False):
         """An owner may stop delivery without permission to read the original action."""
         from mnemosyne.retrieval import readable_source_items
 
+        # Writes authenticate the owner against locked source rows. Older
+        # PostgreSQL rows may return that verified owner's internal UUID.
+        if changed and any(i.tenant_id != identity.tenant_id for i in items):
+            raise PermissionError("returned intention does not match the authenticated tenant")
         context = self._projection_context(identity.tenant_id, identity.user_id, identity)
         visible = readable_source_items(self.engine, items, tenant_id=identity.tenant_id,
                                         filt=context, policy=self.engine.policy)
         if changed and not visible:
             [item] = items
             return [{"intention_id": item.intention_id, "status": item.status}]
-        return [{**item.to_dict(), **({"revision": intention_revision(item)} if revision else {})}
-                for item in visible]
+        results = [item.to_dict() for item in visible]
+        if revision:
+            from mnemosyne._engine_prospective import intention_record_revision
+
+            for record in results:
+                record["revision"] = intention_record_revision(record)
+        return results
 
     def _authorize_prospective(
         self,
@@ -3991,74 +4020,34 @@ class MemoryTools:
         engine: Any, read_ctx: Any, query: str, *, limit: int = 6
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Collect custody-checked active Observations and ready MentalModels for prepare_context."""
-        from mnemosyne.answering import (
-            _finite_vector,
-            _hybrid_layer_scores,
-            _layer_dense_floor,
-            cached_active_observations,
-            _query_embedding_if_semantic,
-            _query_substantive_terms,
-        )
-        from mnemosyne.retrieval import projection_sources_readable
+        from mnemosyne.answering import _finite_vector, _layer_ranker, _query_substantive_terms, cached_active_observations
+        from mnemosyne._engine_custody import current_observation_citations
+        from mnemosyne.retrieval import _citation_page, projection_sources_readable
 
-        q_terms = _query_substantive_terms(query)
         filt = read_ctx.to_filter()
-        q_vec_cache: list[float] | None = None
-        q_vec_loaded = False
+        rank = _layer_ranker(engine, query, _query_substantive_terms(query), prompt=True)
 
-        def _q_vec() -> list[float] | None:
-            nonlocal q_vec_cache, q_vec_loaded
-            if not q_vec_loaded:
-                q_vec_cache = _query_embedding_if_semantic(engine, query)
-                q_vec_loaded = True
-            return q_vec_cache
+        def metadata(dense):
+            return {} if dense is None else {"dense_score": min(1.0, dense), "rerank_is_neural": False}
+
+        def readable(cids, reader=engine):
+            return cids and projection_sources_readable(
+                reader, cids, tenant_id=read_ctx.tenant_id, branch=read_ctx.branch, filt=filt, policy=engine.policy,
+            )
 
         observations_out: list[dict[str, Any]] = []
-        prepared = cached_active_observations(
-            engine, read_ctx.tenant_id, read_ctx.branch, read_ctx.user_id, filt
-        )
-        if prepared:
-            obs_vecs = [vec for _, _, vec in prepared]
-            q_vec = _q_vec() if any(v is not None for v in obs_vecs) else None
-            scores = _hybrid_layer_scores(
-                query,
-                [text for _, text, _ in prepared],
-                obs_vecs,
-                q_terms=q_terms,
-                mission_terms=set(),
-                query_vec=q_vec,
-            )
-            ranked_obs = []
-            obs_floor = _layer_dense_floor(obs_vecs, scores, q_vec)
-            for (obs_dict, _, _), (overlap, bm25, dense_cos, hybrid_sc) in zip(
-                prepared, scores, strict=True
-            ):
-                # Same rule as knowledge pages: one shared word of a multi-term query is not enough.
-                if q_terms and dense_cos < obs_floor and overlap < min(2, len(q_terms)):
-                    continue
-                standing = float(obs_dict.get("standing", 0.51) or 0.51)
-                ranked_obs.append((-hybrid_sc, -standing, obs_dict, dense_cos))
-            ranked_obs.sort(key=lambda item: (item[0], item[1]))
-            get_live = getattr(engine, "observation_get", None)
-            for _, _, obs_dict, dense_cos in ranked_obs:
+        prepared = cached_active_observations(engine, read_ctx.tenant_id, read_ctx.branch, read_ctx.user_id, filt,
+                                              with_terms=True)
+        for window in batched(rank("observation", prepared), max(1, limit)):
+            rows = [row for row, _, _ in window]
+            groups = current_observation_citations(engine, read_ctx.tenant_id, read_ctx.branch, filt, rows)
+            sources = _citation_page(engine, read_ctx.tenant_id, read_ctx.branch, groups)
+            for (obs_dict, _, dense), cids in zip(window, groups, strict=True):
                 if len(observations_out) >= limit:
                     break
-                obs_id = str(obs_dict.get("observation_id") or obs_dict.get("id") or "")
-                # Custody is checked per prompt, only on the rows that would be served.
-                if callable(get_live):
-                    live = get_live(read_ctx.tenant_id, obs_id, branch=read_ctx.branch)
-                    if live is None or live.status != "active":
-                        continue
-                cids = list(dict.fromkeys(obs_dict.get("source_evidence_cids") or []))
-                if not cids or not projection_sources_readable(
-                    engine,
-                    cids,
-                    tenant_id=read_ctx.tenant_id,
-                    branch=read_ctx.branch,
-                    filt=filt,
-                    policy=engine.policy,
-                ):
+                if not readable(cids, sources):
                     continue
+                obs_id = str(obs_dict.get("observation_id") or obs_dict.get("id") or "")
                 observations_out.append({
                     "id": obs_id,
                     "observation_id": obs_id,
@@ -4067,21 +4056,19 @@ class MemoryTools:
                     "topic": obs_dict.get("topic", ""),
                     "content": obs_dict.get("content", ""),
                     "text": obs_dict.get("content", ""),
-                    "standing": float(obs_dict.get("standing", 0.51) or 0.51),
-                    "salience": float(obs_dict.get("salience", 0.5) or 0.5),
+                    "standing": float(obs_dict.get("standing", 0.51)),
+                    "salience": float(obs_dict.get("salience", 0.5)),
                     "version": int(obs_dict.get("version", 1) or 1),
                     "status": "active",
                     "branch": read_ctx.branch,
                     "source_evidence_cids": list(obs_dict.get("source_evidence_cids") or []),
                     "source_cids": list(obs_dict.get("source_evidence_cids") or []),
-                    "independent_source_count": int(obs_dict.get("independent_source_count", 1) or 1),
+                    "independent_source_count": int(obs_dict.get("independent_source_count", 1)),
                     "created_at": obs_dict.get("created_at"),
-                    "metadata": (
-                        {"dense_score": min(1.0, dense_cos), "rerank_is_neural": False}
-                        if dense_cos >= obs_floor
-                        else {}
-                    ),
+                    "metadata": metadata(dense),
                 })
+            if len(observations_out) >= limit:
+                break
 
         models_out: list[dict[str, Any]] = []
         if read_ctx.user_id and not read_ctx.break_glass:
@@ -4092,75 +4079,30 @@ class MemoryTools:
             except Exception:
                 logging.getLogger(__name__).warning("mental model delivery failed", exc_info=True)
                 raw_models = []
-            cand_models: list[dict[str, Any]] = []
-            model_texts: list[str] = []
-            model_vecs: list[list[float] | None] = []
+            candidates = []
             for item in raw_models:
-                if not isinstance(item, dict):
+                if not isinstance(item, dict) or item.get("status") != "ready" or item.get("stale"):
                     continue
-                if item.get("status") != "ready" or bool(item.get("stale", False)):
-                    continue
-                cids = list(dict.fromkeys(item.get("source_evidence_cids") or []))
-                if not cids or not projection_sources_readable(
-                    engine,
-                    cids,
-                    tenant_id=read_ctx.tenant_id,
-                    branch=read_ctx.branch,
-                    filt=filt,
-                    policy=engine.policy,
-                ):
+                cids = list(dict.fromkeys(item.get("source_evidence_cids") or ()))
+                if not readable(cids):
                     continue
                 ans = item.get("answer")
-                ans_text = ans.get("answer", "") if isinstance(ans, dict) else str(ans or "")
-                if not ans_text.strip():
+                text = ans.get("answer", "") if isinstance(ans, dict) else str(ans or "")
+                if not text.strip():
                     continue
-                cand_models.append({**item, "_answer_text": ans_text.strip()})
-                model_texts.append(
-                    f"{item.get('name', '')} {item.get('question', '')} {ans_text}"
-                )
-                model_vecs.append(_finite_vector(item.get("embedding")))
-            if cand_models:
-                q_vec = _q_vec() if any(v is not None for v in model_vecs) else None
-                m_scores = _hybrid_layer_scores(
-                    query,
-                    model_texts,
-                    model_vecs,
-                    q_terms=q_terms,
-                    mission_terms=set(),
-                    query_vec=q_vec,
-                )
-                ranked_models = []
-                model_floor = _layer_dense_floor(model_vecs, m_scores, q_vec)
-                for m_dict, (overlap, bm25, dense_cos, hybrid_sc) in zip(
-                    cand_models, m_scores, strict=True
-                ):
-                    # Same rule as knowledge pages: one shared word of a multi-term query is not enough.
-                    if q_terms and dense_cos < model_floor and overlap < min(2, len(q_terms)):
-                        continue
-                    cids = list(dict.fromkeys(m_dict.get("source_evidence_cids") or []))
-                    row = {
-                        "id": str(m_dict.get("model_id") or m_dict.get("id") or ""),
-                        "model_id": str(m_dict.get("model_id") or m_dict.get("id") or ""),
-                        "kind": "mental_model",
-                        "name": str(m_dict.get("name") or ""),
-                        "question": str(m_dict.get("question") or ""),
-                        "answer": m_dict["_answer_text"],
-                        "text": m_dict["_answer_text"],
-                        "status": "ready",
-                        "version": int(m_dict.get("version", 1) or 1),
-                        "branch": read_ctx.branch,
-                        "source_evidence_cids": cids,
-                        "source_cids": cids,
-                        "updated_at": m_dict.get("updated_at"),
-                        "metadata": (
-                            {"dense_score": min(1.0, dense_cos), "rerank_is_neural": False}
-                            if dense_cos >= model_floor
-                            else {}
-                        ),
-                    }
-                    ranked_models.append((-hybrid_sc, row))
-                ranked_models.sort(key=lambda item: item[0])
-                models_out = [item[1] for item in ranked_models[:limit]]
+                model_id = str(item.get("model_id") or item.get("id") or "")
+                row = {
+                    "id": model_id, "model_id": model_id, "kind": "mental_model",
+                    "name": str(item.get("name") or ""), "question": str(item.get("question") or ""),
+                    "answer": text.strip(), "text": text.strip(), "status": "ready",
+                    "version": int(item.get("version", 1) or 1), "branch": read_ctx.branch,
+                    "source_evidence_cids": cids, "source_cids": cids, "updated_at": item.get("updated_at"),
+                }
+                layer = f"{item.get('name', '')} {item.get('question', '')} {text}"
+                candidates.append((row, layer, _finite_vector(item.get("embedding"))))
+            for row, _, dense in rank("mental_model", candidates)[:limit]:
+                row["metadata"] = metadata(dense)
+                models_out.append(row)
 
         return observations_out, models_out
 
@@ -4185,8 +4127,15 @@ class MemoryTools:
         if callable(prefetch_fn):
             prefetch_fn(clean_query)
         runtime = self._learning_runtime()
-        from mnemosyne.runtime_state import migrate_legacy_learning
-        migrate_legacy_learning(runtime, self.learning, tenant_id)
+        if self._pending_views is not None:
+            # Import legacy evidence now. Defer only the editable Python view.
+            runtime.writer.read(tenant_id)
+            with self.engine._lock:
+                if self._pending_views is not None:
+                    self._pending_views[tenant_id] = None
+        if self._pending_views is None:
+            from mnemosyne.runtime_state import migrate_legacy_learning
+            migrate_legacy_learning(runtime, self.learning, tenant_id)
         read_scope: dict[str, Any] = {"include_synthesized": True}
         if session_identity is not None:
             self._session_read_scope(read_scope, tenant_id=tenant_id, user_id=user_id,
@@ -5530,9 +5479,13 @@ class MemoryTools:
         _require_text(user_id, field="user_id")
         _require_text(observation_id, field="observation_id")
         stored = self.engine.observation_get(tenant_id, observation_id, branch=branch)
-        if not self._readable_projection(stored, tenant_id, user_id, branch, session_identity):
+        from mnemosyne._engine_custody import projection_readable, scoped_observation
+
+        context = self._projection_context(tenant_id, user_id, session_identity)
+        if not projection_readable(self.engine, stored, context, branch, management=True):
             return None
-        return stored.to_dict() if hasattr(stored, "to_dict") else stored
+        item = scoped_observation(self.engine, stored, context, branch)
+        return item.to_dict() if hasattr(item, "to_dict") else item
 
     def observation_list(
         self,
@@ -5582,7 +5535,7 @@ class MemoryTools:
         )
         reconciled, is_contradiction = self.engine.observation_reconcile(tenant_id, branch=branch, observation=obs)
         return {
-            "observation": reconciled.to_dict() if hasattr(reconciled, "to_dict") else reconciled,
+            "observation": self.observation_get(tenant_id, user_id, reconciled.observation_id, branch, session_identity),
             "is_contradiction": is_contradiction,
         }
 

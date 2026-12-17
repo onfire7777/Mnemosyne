@@ -165,6 +165,19 @@ def test_bound_profile_cleanup_failure_keeps_erasure_and_can_retry(pipeline, mon
         request.tenant_id, request.user_id, "Prefers observatory updates.",
         source_evidence_cids=[source.cid],
     )
+
+    def check_profile(expected):
+        owner = request.tenant_id, request.user_id
+        views = (
+            tools.profile_context(*owner),
+            tools.profile_get_relevant(*owner),
+            tools.user_model.context_packet(*owner, {}),
+            tools.prepare_context(*owner, "profile-read", "observatory", record=False)["user_model"],
+        )
+        for view in views:
+            assert {row["id"] for row in view["authoritative"]} == expected
+
+    check_profile({profile["id"]})
     from mnemosyne.answering import AnswerReadContext
     from mnemosyne.mental_models import MentalModelService
     service = MentalModelService(pipeline.engine)
@@ -183,15 +196,8 @@ def test_bound_profile_cleanup_failure_keeps_erasure_and_can_retry(pipeline, mon
     with pytest.raises(RuntimeError, match="profile store temporarily unavailable"):
         pipeline.engine.forget(request.tenant_id, source.cid)
     assert pipeline.engine.get_evidence(request.tenant_id, source.cid) is None
-    assert all(not state.raw and not state.evidence for state in cached)
-    context = tools.profile_context(request.tenant_id, request.user_id)
-    relevant = tools.profile_get_relevant(request.tenant_id, request.user_id)
-    assert all(row["id"] != profile["id"] for row in context["authoritative"])
-    assert all(row["id"] != profile["id"] for row in relevant["authoritative"])
-    packet = tools.user_model.context_packet(request.tenant_id, request.user_id, {})
-    assert all(row["id"] != profile["id"] for row in packet["authoritative"])
-    prepared = tools.prepare_context(request.tenant_id, request.user_id, "profile-read", "observatory")
-    assert all(row["id"] != profile["id"] for row in prepared["user_model"]["authoritative"])
+    assert cached and all(not state.raw and not state.evidence for state in cached)
+    check_profile(set())
     from mnemosyne.frameworks import AutoMemorySession
     with AutoMemorySession(pipeline.engine, request.tenant_id, request.user_id,
                            session_id="sdk-profile-read", auto_consolidate=False) as session:

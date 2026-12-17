@@ -4,7 +4,6 @@ import os
 import json
 import subprocess
 import sys
-import threading
 from datetime import UTC, datetime
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -12,6 +11,8 @@ from pathlib import Path
 from uuid import uuid4
 
 import pytest
+
+from tests.http_support import serving
 
 from mnemosyne.consolidation import (
     CONSOLIDATE_EVIDENCE_JOB,
@@ -41,7 +42,7 @@ from mnemosyne.command_line import join_command
 from tests.records import seed_assertion, seed_evidence, seed_relation
 
 
-pytest.importorskip("psycopg")
+psycopg = pytest.importorskip("psycopg")
 
 
 def live_dsn() -> str:
@@ -49,6 +50,33 @@ def live_dsn() -> str:
     if not dsn:
         pytest.skip("MNEMOSYNE_POSTGRES_DSN is not set")
     return dsn
+
+
+def test_postgres_pool_resets_session_gucs_and_roles(monkeypatch) -> None:
+    """A new lease on the same backend must still be a single transaction."""
+    dsn = os.environ.get("MNEMOSYNE_POSTGRES_TEST_DSN") or live_dsn()
+    monkeypatch.setenv("MNEMOSYNE_PG_CONN_REUSE", "1")
+    with PostgresEngine(dsn, require_safe_role=True) as engine:
+        with engine.connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT pg_backend_pid(), current_user")
+            owner = cur.fetchone()
+            cur.execute("SET mnemosyne.test_leak_check = 'should_not_leak'")
+            cur.execute("SELECT pg_has_role(current_user, oid, 'MEMBER') FROM pg_roles WHERE rolname='mnemosyne_app'")
+            if cur.fetchone() == (True,):
+                cur.execute("SET ROLE mnemosyne_app")
+            conn.commit()
+            cur.connection.autocommit = True
+            cur.connection.read_only = cur.connection.deferrable = True
+            cur.connection.isolation_level = psycopg.IsolationLevel.SERIALIZABLE
+        with engine.connect() as conn, conn.cursor() as cur:
+            cur.execute("SELECT pg_backend_pid(), current_user, current_setting('mnemosyne.test_leak_check', true)")
+            pid, user, value = cur.fetchone()
+            assert (pid, user) == owner and not value
+            assert not conn.autocommit
+            assert (conn.read_only, conn.deferrable, conn.isolation_level) == (None, None, None)
+            cur.execute("SET LOCAL mnemosyne.test_leak_check = 'same_transaction'")
+            cur.execute("SELECT current_setting('mnemosyne.test_leak_check')")
+            assert cur.fetchone() == ("same_transaction",)
 
 
 def run_postgres_cli_raw(*args: str) -> subprocess.CompletedProcess[str]:
@@ -207,7 +235,7 @@ def test_postgres_assertion_structured_field_masking_live() -> None:
         assert match.id == key and match.channel == "postgres_pgvector" and match.text == raw
 
 
-def start_fake_retrieval_provider(*, malformed_embedding: bool = False) -> tuple[ThreadingHTTPServer, str, dict[str, list[dict]]]:
+def fake_retrieval_provider(*, malformed_embedding: bool = False) -> tuple[ThreadingHTTPServer, str, dict[str, list[dict]]]:
     calls: dict[str, list[dict]] = {"embedding": [], "reranker": []}
 
     def vector_for(text: str) -> list[float]:
@@ -258,8 +286,6 @@ def start_fake_retrieval_provider(*, malformed_embedding: bool = False) -> tuple
             return
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
     return server, f"http://127.0.0.1:{server.server_port}", calls
 
 
@@ -1201,7 +1227,7 @@ def test_postgres_engine_live_shared_contract_parity() -> None:
         Relation(tenant, "branch-only parity", "proves", "tenant scoped merge", source_evidence_cids=[cid]),
         branch=branch,
     )
-    main_before = engine.retrieve("branch-only parity", tenant)
+    main_before = engine.retrieve("branch-only parity live contract status", tenant)
     branch_result = engine.retrieve("branch-only parity", tenant, branch=branch)
     merge_report = engine.merge(branch, tenant_id=tenant)
     main_after = engine.retrieve("branch-only parity", tenant)
@@ -1224,7 +1250,8 @@ def test_postgres_engine_live_shared_contract_parity() -> None:
     assert by_id[first_id]["superseded_by"] == second_id
     assert by_id[second_id]["status"] == "active"
     assert not isolated.hits
-    assert all(hit.id != branch_id for hit in main_before.hits)
+    before_ids = {hit.id for hit in main_before.hits}
+    assert branch_id not in before_ids and (second_id in before_ids or cid in before_ids)
     assert any(hit.id == branch_id for hit in branch_result.hits)
     assert merge_report.assertions_added >= 1
     # Merge replays a clone into main (the source branch keeps its row), so the
@@ -1361,7 +1388,7 @@ def test_postgres_cli_backend_live_smoke() -> None:
 def test_postgres_cli_uses_http_retrieval_providers_live() -> None:
     tenant = f"tenant-http-retrieval-live-{uuid4()}"
     user = "user-http-retrieval-live"
-    server, base_url, calls = start_fake_retrieval_provider()
+    server, base_url, calls = fake_retrieval_provider()
     provider_args = (
         "--embedding-provider",
         "http",
@@ -1380,7 +1407,7 @@ def test_postgres_cli_uses_http_retrieval_providers_live() -> None:
         "--reranker-api-key",
         "rank-live-token",
     )
-    try:
+    with serving(server):
         baseline = run_postgres_cli(
             *provider_args,
             "capture",
@@ -1429,9 +1456,6 @@ def test_postgres_cli_uses_http_retrieval_providers_live() -> None:
             "--query",
             "provider backed retrieval adapter parity",
         )
-    finally:
-        server.shutdown()
-        server.server_close()
 
     db_tenant_id = _stable_uuid("tenant", tenant)
     engine = PostgresEngine(live_dsn())
@@ -1525,9 +1549,9 @@ def test_postgres_cli_uses_command_retrieval_adapters_live(tmp_path: Path) -> No
 
 def test_postgres_cli_http_embedding_provider_fails_closed_live() -> None:
     tenant = f"tenant-bad-http-retrieval-live-{uuid4()}"
-    server, base_url, calls = start_fake_retrieval_provider(malformed_embedding=True)
+    server, base_url, calls = fake_retrieval_provider(malformed_embedding=True)
     result: subprocess.CompletedProcess[str]
-    try:
+    with serving(server):
         result = run_postgres_cli_raw(
             "--embedding-provider",
             "http",
@@ -1545,9 +1569,6 @@ def test_postgres_cli_http_embedding_provider_fails_closed_live() -> None:
             "--trust-tier",
             "0",
         )
-    finally:
-        server.shutdown()
-        server.server_close()
 
     assert result.returncode != 0
     assert "embedding response must contain a non-zero vector" in result.stderr
@@ -1820,7 +1841,7 @@ def test_postgres_media_extract_job_appends_searchable_derived_evidence_live(
     assert derived_relation["source_evidence_cids"] == [result.cid, derived_cid]
     assert search.hits[0].id == derived_cid
     assert forgotten["propagated"]["erased_derived_evidence"] == [derived_cid]
-    assert all(item["cid"] not in {result.cid, derived_cid} for item in exported["evidence"])
+    assert exported["evidence"] == []
     assert exported_assertion["status"] == "retracted"
     assert exported_assertion["source_evidence_cids"] == []
     assert exported_preference["status"] == "retracted"
@@ -2737,3 +2758,76 @@ def test_old_assertion_requires_its_recorded_owner_when_the_user_name_is_missing
         assert {row["id"]: row["user_id"] for row in engine.export_tenant(tenant)["assertions"]} == {
             key: user, other: alias,
         }
+
+
+def test_repeated_passages_recheck_custody_and_only_reproject_changed_rows(monkeypatch, expiry_clock):
+    """Same CID across metadata/permission edits, different callers and an expiry without a write."""
+    from datetime import timedelta
+    from mnemosyne import postgres_engine as pg
+
+    tenant = f"passages-{uuid4()}"
+    scope = {"tenant_id": tenant, "user_id": "u", "query_mode": "passages"}
+    expires = expiry_clock[0] + timedelta(minutes=1)
+    with PostgresEngine(live_dsn()) as engine:
+        cid, temporary = [
+            engine.append_evidence(Evidence(
+                tenant, "u", "user", "chat", "Juniper " + label + " starts tomorrow.",
+                metadata=metadata, access_policy={"allow_principals": ["u"], "allow_roles": ["reader"]},
+            )) for label, metadata in [("meeting", {"note": 1}), ("workshop", {"expires_at": expires.isoformat()})]
+        ]
+        projected = []
+        dates = pg._candidate_time_metadata
+
+        def project(*args, **kwargs):
+            projected.append(kwargs["text"])
+            return dates(*args, **kwargs)
+
+        monkeypatch.setattr(pg, "_candidate_time_metadata", project)
+        monkeypatch.setenv("MNEMOSYNE_CANDIDATE_MEMO", "1")
+
+        def search(**changes):
+            return {h.id: h for h in engine.lexical_search("Juniper", 10, {**scope, **changes})}
+
+        first = search()
+        assert set(first) == {cid, temporary}
+        assert first[cid].metadata["temporal_anchors"] and "Juniper meeting starts tomorrow." in projected
+        first[cid].metadata["note"] = "overwritten"
+        projected.clear()
+        assert search()[cid].metadata["note"] == 1
+        assert "Juniper meeting starts tomorrow." not in projected
+        expiry_clock[0] = expires
+        assert set(search()) == {cid}
+        assert not search(role="agent")
+        assert set(search()) == {cid}
+        assert not search(user_id="other")
+        assert set(search()) == {cid}
+        with engine._tenant_cursor(tenant, write=True) as (cur, db_tenant):
+            cur.execute("UPDATE evidence SET metadata = metadata || %s::jsonb WHERE tenant_id = %s AND cid = %s",
+                        ('{"note":2}', db_tenant, _cid_to_bytes(cid)))
+        assert search()[cid].metadata["note"] == 2
+        with engine._tenant_cursor(tenant, write=True) as (cur, db_tenant):
+            cur.execute("UPDATE evidence SET access_policy = %s::jsonb WHERE tenant_id = %s AND cid = %s",
+                        ('{"allow_principals":["other"]}', db_tenant, _cid_to_bytes(cid)))
+        assert not search()
+        assert set(search(user_id="other")) == {cid}
+        with PostgresEngine(live_dsn()) as writer:
+            assert writer.forget(tenant, cid)["erased"]
+        assert not getattr(engine, "_passage_projections", None)
+        assert not search(user_id="other")
+
+
+def test_bounded_passage_probe_never_truncates_an_import(monkeypatch):
+    from mnemosyne import postgres_engine as pg
+
+    monkeypatch.setenv("MNEMOSYNE_CANDIDATE_MEMO", "1")
+    monkeypatch.setattr(pg, "_PASSAGE_LIMIT", 2)
+    tenant = f"import-{uuid4()}"
+    filt = {"tenant_id": tenant, "query_mode": "passages"}
+    with PostgresEngine(live_dsn()) as reader, PostgresEngine(live_dsn()) as writer:
+        expected = set()
+        for label in ("tea", "breakfast", "dinner", "lunch"):
+            expected.add(seed_evidence(writer, tenant, "u", f"Juniper {label}"))
+            assert {h.id for h in reader.lexical_search("Juniper", 10, filt)} == expected
+        warm = reader.lexical_search("Juniper", 10, filt)
+        monkeypatch.setenv("MNEMOSYNE_CANDIDATE_MEMO", "0")
+        assert warm == reader.lexical_search("Juniper", 10, filt)

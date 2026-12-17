@@ -189,6 +189,16 @@ def test_answer_grounding_floor_abstains_on_low_grounded_self_dominance() -> Non
     assert answer_grounding_floor_report(padded, policy)["active"] is True
 
 
+def test_invalid_standing_cannot_override_weak_self_generated_support():
+    uncertain = sample_hit("guess", "The locker might be blue.", 0.7, metadata={"reality_class": "self_generated"})
+    for score, authority in [(10**400, True), (float("nan"), True), (0.0, True), (0.9, "false"), (True, True)]:
+        metadata = {"reality_class": "grounded", "standing": {"groundedness": score, "authority": authority}}
+        lead = sample_hit("lead", "The locker is blue.", 0.9, metadata=metadata)
+        floor = answer_grounding_floor_report([lead, uncertain], OperatingPolicy())
+        assert floor["grounded_support_count"] == 0
+        assert floor["abstain"] is True
+
+
 def test_workspace_broadcast_strips_control_shaped_payloads_and_redacts_content() -> None:
     raw_marker = "workspace broadcast control payload must not leak"
 

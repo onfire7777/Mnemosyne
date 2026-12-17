@@ -31,6 +31,73 @@ def queued(content, *, proposed=None, sandbox_check=None):
     return runtime, cid
 
 
+def test_reading_another_owners_note_never_makes_it_a_personal_fact(engine):
+    from mnemosyne.experience.candidates import verification_requests
+    from mnemosyne.experience.hypotheses import factual_proposals
+
+    tenant = f"shared-review-{uuid4()}"
+    runtime = LearningRuntime(engine)
+    text = "I live in Paris."
+    cid = engine.append_evidence(Evidence(
+        tenant, "bob", "user", "chat", text, trust_tier=1, access_policy={"tenant": tenant},
+    ))
+    alice, bob = (dict(id=user, user_id=user, source_cids=[cid], created_at="2026-03-01T00:00:00Z",
+                       task_class="home") for user in ("alice", "bob"))
+    assert not factual_proposals(runtime, tenant, [alice])
+    proposal, = factual_proposals(runtime, tenant, [alice, bob])
+    assert proposal["user_id"] == "bob" and proposal["source_episode_ids"] == ["bob"]
+    assert factual_proposals(runtime, tenant, [bob, alice]) == [proposal]
+
+    # Simulate a mismatched request retained by an older installation.
+    wrong = {**proposal, "id": "old", "user_id": "alice", "source_episode_ids": ["alice"]}
+    runtime.writer.apply(tenant, "queue_review", lambda state: state["policy"].update(hypotheses={"old": wrong}))
+    assert not verification_requests(runtime, tenant, "alice", "home", "home")
+    assert process_reviews(runtime, tenant)["reviewed"] == 1
+    old = runtime.writer.read(tenant)["policy"]["hypotheses"]["old"]
+    assert old["status"] == "inconclusive" and not old["support"]
+    assert engine.assertions_citing(tenant, [cid]) == []
+    runtime.writer.apply(tenant, "queue_review", lambda state: state["policy"]["hypotheses"].update({proposal["id"]: proposal}))
+    requests = verification_requests(runtime, tenant, "bob", "home", "home")
+    assert [item["content"] for item in requests] == [text]
+    assert process_reviews(runtime, tenant)["reviewed"] == 1
+    assert [(f.user_id, f.object) for f in engine.assertions_citing(tenant, [cid])] == [("bob", "Paris")]
+
+
+def test_review_fetches_old_values_only_for_a_change_that_needs_them(engine, monkeypatch):
+    from mnemosyne.experience.hypotheses import factual_proposals
+    from mnemosyne.memory_formation import project_direct_user_memory
+    from tests.records import seed_evidence
+
+    tenant = uuid4().hex
+    runtime = LearningRuntime(engine)
+
+    def episode(text, day):
+        when = datetime(2026, 1, day, tzinfo=UTC)
+        cid = seed_evidence(engine, tenant, "u", text, created_at=when, access_policy={"tenant": tenant})
+        return dict(id=cid, user_id="u", source_cids=[cid], created_at=when.isoformat(), task_class="work")
+
+    before = episode("I use Vim.", 1)
+    project_direct_user_memory(engine, tenant, before["id"])
+    tasks = [episode("Check the deployment.", 2), episode("Is it ready?", 3), episode("I live in Paris.", 4)]
+    switch = episode("I switched from Vim to Zed.", 5)
+    scan, loaded = engine.knowledge_source_batch, []
+
+    def recording(*args, **kwargs):
+        rows = scan(*args, **kwargs)
+        loaded.extend(rows)
+        return rows
+
+    monkeypatch.setattr(engine, "knowledge_source_batch", recording)
+    proposal, = factual_proposals(runtime, tenant, tasks)
+    assert proposal["content"] == "I live in Paris." and proposal["source_cids"] == [tasks[-1]["id"]]
+    assert not loaded
+    changes = factual_proposals(runtime, tenant, [switch])
+    claims = [row["review_contract"]["claim"] for row in changes]
+    assert {(c["predicate"], c["object"]) for c in claims} == {("not_use", "Vim"), ("use", "Zed")}
+    assert any(row["object"] == "Vim" for row in loaded)
+    assert not engine.assertions_citing(tenant, [switch["id"], tasks[-1]["id"]])
+
+
 def test_content_only_review_projects_exact_supported_fact_once():
     runtime, _ = queued("I prefer concise answers.")
     assert process_reviews(runtime, "t")["reviewed"] == 1
@@ -257,6 +324,12 @@ def test_selection_utility_requires_applied_verified_target_and_honors_rollback(
 
 def test_composition_drops_cannot_become_randomized_controls():
     record = {"item_id": "memory", "kind": "item", "revision": 1, "served": False, "propensity": None}
-    assert randomized_opportunity({}, [{"selection_exposures": [record]}], "item", "memory", 1) is None
-    record["propensity"] = 0.9
-    assert randomized_opportunity({}, [{"selection_exposures": [record]}], "item", "memory", 1)["served"] is False
+
+    def opportunity(*rows):
+        return randomized_opportunity({}, [{"selection_exposures": [row]} for row in rows], "item", "memory", 1)
+
+    assert opportunity(record) is None
+    control = dict(record, propensity=0.9)
+    assert opportunity(control, control, dict(record, revision=2))["served"] is False
+    for conflict in (record, dict(control, served=True), dict(control, propensity=0.4)):
+        assert opportunity(control, conflict, control) is None

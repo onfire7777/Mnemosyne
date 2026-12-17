@@ -55,6 +55,18 @@ def model_key(tenant_id: str, model_id: str, branch: str) -> tuple[str, str, str
     return tenant_id, branch, model_id
 
 
+def read_source_changes(db, tenant, branch: str, after: int, current: int | None, *, postgres=False):
+    """A gap anywhere in the tenant log requires a rebuild, even across branches."""
+    if current is None or not 0 <= current - after <= 4096:
+        return [("*", "*", "*")]
+    sql = ("SELECT collection, branch, item_id FROM memory_source_changes "
+           "WHERE tenant_id = ? AND revision > ? AND revision <= ? ORDER BY revision LIMIT 4097")
+    rows = db.execute(sql.replace("?", "%s") if postgres else sql, (tenant, after, current)).fetchall()
+    if len(rows) != current - after:
+        return [("*", "*", "*")]
+    return list(dict.fromkeys(tuple(row) for row in rows if row[1] in (branch, "*")))
+
+
 def expected_version(value: int | None, *, allow_create: bool = False) -> None:
     if value is None and allow_create:
         return

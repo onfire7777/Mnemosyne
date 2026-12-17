@@ -32,13 +32,11 @@ from uuid import uuid4
 import pytest
 
 from mnemosyne.models import (
-    Assertion,
     Contradiction,
     Evidence,
     Hit,
     Justification,
     Preference,
-    Relation,
 )
 from mnemosyne.calibration import CalibrationSet
 from mnemosyne.retrieval import RetrievalAdapters
@@ -1069,32 +1067,15 @@ def test_parity_merge_branch_into_main() -> None:
         cid = engine.append_evidence(
             _evidence(tenant, user, "Branch merge evidence about the topaz beacon."), branch="cand"
         )
-        engine.upsert_assertion(
-            Assertion(
-                tenant_id=tenant,
-                user_id=user,
-                branch="cand",
-                subject="beacon",
-                predicate="is",
-                object="topaz",
-                confidence=0.9,
-                source_evidence_cids=[cid],
-                access_policy={"tenant": tenant},
-                status="active",
-            ),
-            branch="cand",
+        seed_assertion(
+            engine, tenant, "beacon", "is", "topaz",
+            user_id=user, branch="cand", confidence=0.9, source_evidence_cids=[cid],
+            access_policy={"tenant": tenant}, status="active", store_branch="cand",
         )
-        engine.add_relation(
-            Relation(
-                tenant_id=tenant,
-                branch="cand",
-                source="beacon",
-                predicate="emits",
-                target="topaz glow",
-                source_evidence_cids=[cid],
-                access_policy={"tenant": tenant},
-            ),
-            branch="cand",
+        seed_relation(
+            engine, tenant, "beacon", "emits", "topaz glow",
+            branch="cand", source_evidence_cids=[cid], access_policy={"tenant": tenant},
+            store_branch="cand",
         )
         report = engine.merge("cand", into="main", tenant_id=tenant)
         merged_on_main = engine.get_evidence(tenant, cid, branch="main") is not None

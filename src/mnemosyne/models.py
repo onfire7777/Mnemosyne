@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field, fields
+from copy import deepcopy
+from dataclasses import InitVar, asdict, dataclass, field, fields
 from datetime import UTC, date, datetime
 from functools import lru_cache
 from typing import Any, Literal
 
-from mnemosyne.cid_lists import bump_evidence_epoch, evidence_tracked, shared_or_copy
+from mnemosyne.cid_lists import (
+    JSON_LISTS, JSON_MAPS, JSON_SCALARS, CidList, SharedMap, TrackedEvidence, bump_evidence_epoch, shared_or_copy, watch_field,
+)
 from mnemosyne.ids import evidence_cid, new_id, validate_document_segment_id
+from mnemosyne.text import NATIVE
+
+_snapshot_metadata = getattr(NATIVE, "snapshot_metadata", None)
 
 Actor = Literal["user", "assistant", "tool", "system", "external"]
 HitKind = Literal[
@@ -28,6 +34,10 @@ BeliefOperation = Literal["ADD", "UPDATE", "SUPERSEDE", "NOOP", "CONTEST", "CONT
 OPERATIONAL_SOURCE_TYPES = frozenset({"learning_tool_result", "learning_host_amendment"})
 OPERATIONAL_SOURCE_TYPES_SQL = "('learning_tool_result', 'learning_host_amendment')"
 
+TURN_SOURCE_TYPES = frozenset({"learning_turn", "conversation", "chat", "message"})
+DIRECT_SOURCE_TYPES = TURN_SOURCE_TYPES | {"note", "correction", "user"}
+PERSONAL_SOURCE_TYPES = DIRECT_SOURCE_TYPES | {"episode", "user_statement"}
+
 
 @lru_cache
 def _field_names(cls: type) -> tuple[str, ...]:
@@ -39,24 +49,34 @@ class _NestedValue:
     value: Any
 
 
-_ATOMIC = frozenset((str, int, float, bool, type(None), bytes))
-
-
-def snapshot_value(value: Any) -> Any:
-    """Detach plain JSON quickly and retain asdict semantics for richer Python values."""
+def snapshot_value(value: Any, *, export: bool = True) -> Any:
+    """Detach nested data. In-memory hits keep rich types, exports use asdict semantics."""
     cls = type(value)
-    if cls in _ATOMIC:
+    if cls in JSON_SCALARS:
         return value
-    if cls is dict:
-        return {k if type(k) in _ATOMIC else snapshot_value(k): snapshot_value(v) for k, v in value.items()}
-    if cls is list:
+    if cls in JSON_MAPS:
+        if _snapshot_metadata and cls is dict and (plain := _snapshot_metadata(value)) is not None:
+            return plain
+        # Keep the existing hash table and insertion order for JSON keys.
+        snapshot = value.copy()
+        rekey = False
+        for key, item in snapshot.items():
+            if type(key) is not str and type(key) not in JSON_SCALARS:
+                rekey = True
+            if type(item) not in JSON_SCALARS:
+                snapshot[key] = snapshot_value(item, export=export)
+        return {snapshot_value(k, export=export): v for k, v in snapshot.items()} if rekey else snapshot
+    if cls in JSON_LISTS:
         snapshot = value.copy()
         for index, item in enumerate(snapshot):
-            if type(item) not in _ATOMIC:
-                snapshot[index] = snapshot_value(item)
+            if type(item) not in JSON_SCALARS:
+                snapshot[index] = snapshot_value(item, export=export)
         return snapshot
+    # Copy flat, shared records in bulk. Rich values still need recursive export.
+    if export and ((cls is CidList and value._plain_cids()) or (cls is SharedMap and value._plain_items())):
+        return value.copy()
     # Includes nested dataclasses, namedtuples, container subclasses, and custom copy protocols.
-    return asdict(_NestedValue(value))["value"]
+    return asdict(_NestedValue(value))["value"] if export else deepcopy(value)
 
 
 def record_dict(row: Any, /, **encoded: Any) -> dict[str, Any]:
@@ -135,7 +155,7 @@ def strip_nul(value: Any) -> Any:
 
 
 @dataclass(slots=True, weakref_slot=True)
-class Evidence:
+class Evidence(TrackedEvidence):
     tenant_id: str
     user_id: str
     actor: Actor
@@ -167,20 +187,16 @@ class Evidence:
                 self.content, self.metadata = content, metadata
 
     def __setattr__(self, name: str, value: Any) -> None:
-        object.__setattr__(self, name, value)
-        # A row that sits in an engine store changed: per-list caches over evidence are stale.
-        if evidence_tracked(self):
-            bump_evidence_epoch(
-                visibility=name in {
-                    "erased", "retired_at", "access_policy", "trust_tier", "sensitivity",
-                    "embedding", "user_id", "document_segment_id", "metadata", "content",
-                }
-            )
+        tracked = self._stores
+        object.__setattr__(self, name, watch_field(self, name, value) if tracked else value)
+        if tracked:
+            bump_evidence_epoch(visibility=True)
 
     def _mark_access(self, lifecycle: dict[str, Any]) -> None:
         """Replace only access stamps without invalidating unrelated policy decisions."""
-        object.__setattr__(self, "metadata", {**self.metadata, "lifecycle": lifecycle})
-        if evidence_tracked(self):
+        metadata = {**self.metadata, "lifecycle": lifecycle}
+        object.__setattr__(self, "metadata", watch_field(self, "metadata", metadata) if self._stores else metadata)
+        if self._stores:
             bump_evidence_epoch()
 
     def computed_cid(self, *, segment_id: str | None = None) -> str:
@@ -215,8 +231,21 @@ class Evidence:
         return cls(**copy)
 
 
-@dataclass(slots=True)
-class Assertion:
+ASSERTION_TIMES = ("valid_from", "valid_to", "transaction_time", "expired_at", "last_accessed")
+
+
+def assertion_dates(data: dict[str, Any], *, export: bool = False, allow_missing: bool = False) -> dict[str, Any]:
+    """Normalize an owned payload, including legacy timestamps with offsets or missing dates."""
+    for name in ASSERTION_TIMES:
+        stamp = parse_dt(data.get(name) if allow_missing else data[name])
+        if stamp is None and name in ("valid_from", "transaction_time"):
+            stamp = utc_now()
+        data[name] = dt_to_json(stamp) if export else stamp
+    return data
+
+
+@dataclass(slots=True, init=False)
+class _AssertionFields:
     tenant_id: str
     subject: str
     predicate: str
@@ -242,23 +271,45 @@ class Assertion:
     access_count: int = 0
     id: str = field(default_factory=new_id)
 
+    def __post_init__(self, qualifiers=None):
+        if qualifiers is not None:
+            self.calibration = {**self.calibration, "qualifiers": dict(qualifiers)}
+
+
+@dataclass(slots=True)
+class _AssertionInit(_AssertionFields):
+    qualifiers: InitVar[dict[str, Any] | None] = field(default=None, kw_only=True)
+
+
+class Assertion(_AssertionFields):
+    """Qualifiers live only in calibration, including when copying or restoring a record."""
+
+    # Accept the keyword without making dataclasses.replace copy it over a new calibration.
+    __slots__ = ()
+    __init__ = _AssertionInit.__init__
+
+    @property
+    def qualifiers(self) -> dict[str, Any]:
+        values = self.calibration.get("qualifiers")
+        if not isinstance(values, dict):
+            values = {}
+            self.calibration = {**self.calibration, "qualifiers": values}
+        return values
+
+    @qualifiers.setter
+    def qualifiers(self, values: dict[str, Any]) -> None:
+        # dataclasses.replace may have passed the original calibration dictionary.
+        self.calibration = {**self.calibration, "qualifiers": dict(values or {})}
+
     def statement(self) -> str:
         return f"{self.subject} {self.predicate} {self.object}"
 
     def to_dict(self) -> dict[str, Any]:
-        dates = ("valid_from", "valid_to", "transaction_time", "expired_at", "last_accessed")
-        return record_dict(self, **{key: dt_to_json(getattr(self, key)) for key in dates})
+        return record_dict(self, **{key: dt_to_json(getattr(self, key)) for key in ASSERTION_TIMES})
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "Assertion":
-        copy = dict(data)
-        for key in ("valid_from", "valid_to", "transaction_time", "expired_at", "last_accessed"):
-            copy[key] = parse_dt(copy.get(key))
-        if copy.get("valid_from") is None:
-            copy["valid_from"] = utc_now()
-        if copy.get("transaction_time") is None:
-            copy["transaction_time"] = utc_now()
-        return cls(**copy)
+        return cls(**assertion_dates(dict(data), allow_missing=True))
 
 
 # Older JSON records omit SQL-only history. Keep their wire shape on unchanged reads.

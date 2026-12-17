@@ -24,6 +24,7 @@
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::{PyFloat, PyList};
 use rayon::prelude::*;
 
@@ -122,6 +123,57 @@ fn cosine_seq_row_le(query: &[f64], row_le: &[u8]) -> f64 {
     )
 }
 
+// Only build an offset list when at least three quarters of the query is zero.
+fn sparse_terms(query: &[f64], n: usize) -> Option<Vec<(usize, f64)>> {
+    if n < 2 || query.len() < 16 || query.iter().filter(|&&x| x != 0.).count() > query.len() / 4 {
+        return None;
+    }
+    Some(
+        query
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &x)| (x != 0.).then_some((8 * i, x)))
+            .collect(),
+    )
+}
+
+// Amortize scheduling over approximately 16K products, even on short vectors.
+fn rows_per_job(dims: usize) -> usize {
+    (16384 / dims.max(1)).max(1)
+}
+
+fn f64_at(row: &[u8], offset: usize) -> f64 {
+    f64::from_le_bytes(row[offset..offset + 8].try_into().unwrap())
+}
+
+// Finite times zero never changes a compensated dot. Check exponents in
+// one vectorizable pass: even an infinity at a zero weight produces NaN.
+fn packed_dot(query: &[f64], terms: Option<&[(usize, f64)]>, row: &[u8]) -> f64 {
+    if let Some(terms) = terms {
+        const EXP: u64 = 0x7ff0_0000_0000_0000;
+        let nonfinite = row.chunks_exact(8).fold(false, |bad, x| {
+            bad | (u64::from_le_bytes(x.try_into().unwrap()) & EXP == EXP)
+        });
+        if !nonfinite {
+            return neumaier_sum(terms.iter().map(|&(offset, x)| x * f64_at(row, offset)));
+        }
+    }
+    cosine_seq_row_le(query, row)
+}
+
+// Interleave two independent sums without changing the product order in any row.
+fn dot_pair(query: &[f64], rows: &[u8], stride: usize, out: &mut [Option<f64>]) {
+    let mut sums = [CompensatedSum::default(); 2];
+    for (i, &x) in query.iter().enumerate() {
+        for (j, sum) in sums.iter_mut().enumerate() {
+            sum.add(x * f64_at(rows, j * stride + i * 8));
+        }
+    }
+    for (result, sum) in out.iter_mut().zip(sums) {
+        *result = Some(sum.total());
+    }
+}
+
 #[pyfunction]
 pub fn cosine(a: Vec<f64>, b: Vec<f64>) -> f64 {
     cosine_seq(&a, &b)
@@ -139,9 +191,73 @@ pub fn dense_scan(
 ) -> Vec<Option<f64>> {
     py.detach(|| {
         rows.par_iter()
+            .with_min_len(rows_per_job(query_vec.len()))
             .map(|row| row.as_ref().map(|r| cosine_seq(&query_vec, r)))
             .collect()
     })
+}
+
+/// Score each readable source in place. Keep its first highest positive
+/// segment, skipping vectors from other embedding widths. Borrowed immutable
+/// Python buffers stay alive until the parallel scan finishes.
+#[pyfunction]
+pub fn packed_segment_maxima(
+    py: Python<'_>,
+    query: Vec<f64>,
+    groups: Vec<Vec<PyBackedBytes>>,
+) -> Vec<Option<(usize, f64)>> {
+    let width = std::mem::size_of_val(query.as_slice());
+    py.detach(|| {
+        groups
+            .par_iter()
+            .map(|rows| {
+                let mut best = None;
+                let mut high = 0.0;
+                for (index, row) in rows.iter().enumerate() {
+                    if row.len() == width {
+                        let score = cosine_seq_row_le(&query, row);
+                        if score > high {
+                            high = score;
+                            best = Some((index, score));
+                        }
+                    }
+                }
+                best
+            })
+            .collect()
+    })
+}
+
+type RankedRows = (Vec<(usize, f64)>, Vec<f64>);
+
+/// Keep the full scan in Rust. Sample unmodified evidence scores for
+/// calibration, then boost positive parents before the stable cutoff.
+/// A segment without a positive parent is ranked separately by the caller.
+#[pyfunction]
+pub fn dense_rank_packed(
+    py: Python<'_>,
+    query: &[u8],
+    rows: &[u8],
+    mask: &[u8],
+    k: usize,
+    boosts: Vec<(usize, f64)>,
+    sample: Vec<usize>,
+) -> PyResult<RankedRows> {
+    let mut scores = dense_scan_packed(py, query, rows, query.len() / 8, mask)?;
+    let invalid = || PyValueError::new_err("invalid packed row position");
+    let background = sample
+        .into_iter()
+        .map(|i| scores.get(i).copied().flatten().ok_or_else(invalid))
+        .collect::<PyResult<_>>()?;
+    for (i, score) in boosts {
+        if let Some(parent) = scores.get_mut(i).ok_or_else(invalid)? {
+            if *parent > 0.0 && score > *parent {
+                *parent = score;
+            }
+        }
+    }
+    let ranked = crate::positive_top_k(scores.into_iter().map(Option::unwrap_or_default), k);
+    Ok((ranked, background))
 }
 
 /// Packed-bytes `dense_scan`: `query` and `rows` are little-endian f64 buffers
@@ -186,18 +302,27 @@ pub fn dense_scan_packed(
         .map(|chunk| f64::from_le_bytes(chunk.try_into().expect("8-byte chunk")))
         .collect();
     Ok(py.detach(|| {
-        (0..n)
-            .into_par_iter()
-            .map(|i| {
-                if row_mask[i] == 0 {
-                    None
+        let sparse = sparse_terms(&query_vec, n);
+        let mut scores = vec![None; n];
+        scores
+            .par_chunks_mut(2)
+            .with_min_len((rows_per_job(dims) / 2).max(1))
+            .enumerate()
+            .for_each(|(block, dest)| {
+                let start = block * 2;
+                let mask = &row_mask[start..start + dest.len()];
+                let data = &rows[start * row_bytes..(start + dest.len()) * row_bytes];
+                if sparse.is_none() && dest.len() == 2 && !mask.contains(&0) {
+                    dot_pair(&query_vec, data, row_bytes, dest);
                 } else {
-                    Some(cosine_seq_row_le(
-                        &query_vec,
-                        &rows[i * row_bytes..(i + 1) * row_bytes],
-                    ))
+                    for (i, result) in dest.iter_mut().enumerate() {
+                        if mask[i] != 0 {
+                            let row = &data[i * row_bytes..(i + 1) * row_bytes];
+                            *result = Some(packed_dot(&query_vec, sparse.as_deref(), row));
+                        }
+                    }
                 }
-            })
-            .collect()
+            });
+        scores
     }))
 }

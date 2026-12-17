@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import copy
 import math
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from operator import ge, gt, le, lt
 from typing import Any, Literal
 
 from mnemosyne._callables import accepts_keywords
@@ -19,9 +21,8 @@ _TRIGGER_TYPES: frozenset[str] = frozenset(
     {"exact_time", "time_window", "event", "condition", "dependency_completion"}
 )
 
-_CONDITION_OPERATORS: frozenset[str] = frozenset(
-    {"eq", "ne", "lt", "lte", "gt", "gte", "in"}
-)
+_ORDERING = {"lt": lt, "lte": le, "gt": gt, "gte": ge}
+_CONDITION_OPERATORS = frozenset({"eq", "ne", "in", *_ORDERING})
 
 
 def _parse_aware_iso(value: Any, *, field: str) -> datetime:
@@ -34,14 +35,6 @@ def _parse_aware_iso(value: Any, *, field: str) -> datetime:
     if parsed.tzinfo is None:
         raise ValueError(f"{field} must be timezone-aware")
     return parsed.astimezone(UTC)
-
-
-def _to_utc_opt(dt: datetime | None) -> datetime | None:
-    if dt is None:
-        return None
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=UTC)
-    return dt.astimezone(UTC)
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,13 +56,10 @@ class ProspectiveOperatingPoint:
     measurement_cid: str
 
     def __post_init__(self) -> None:
-        if (
-            type(self.operating_point_id) is not str
-            or not self.operating_point_id.strip()
-        ):
-            raise ValueError("operating_point_id must be a non-empty string")
-        if type(self.measurement_cid) is not str or not self.measurement_cid.strip():
-            raise ValueError("measurement_cid must be a non-empty string")
+        for name in ("operating_point_id", "measurement_cid"):
+            value = getattr(self, name)
+            if type(value) is not str or not value.strip():
+                raise ValueError(f"{name} must be a non-empty string")
         for name in ("threshold", "measured_precision", "measured_recall"):
             value = getattr(self, name)
             if type(value) is not float or not math.isfinite(value):
@@ -78,13 +68,11 @@ class ProspectiveOperatingPoint:
                 raise ValueError(f"{name} must be in [0, 1]")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "operating_point_id": self.operating_point_id,
-            "threshold": self.threshold,
-            "measured_precision": self.measured_precision,
-            "measured_recall": self.measured_recall,
-            "measurement_cid": self.measurement_cid,
-        }
+        return {name: getattr(self, name) for name in ProspectiveOperatingPoint.__slots__}
+
+
+_EVENT_KEYS = frozenset({"event_id", "event_type", "occurred_at", "payload", "confidence", "tenant_id"})
+_CONDITION_KEYS = frozenset({"value", "observed_at", "confidence", "tenant_id"})
 
 
 @dataclass(slots=True)
@@ -109,153 +97,72 @@ class TriggerEvaluationContext:
             raise ValueError("infrastructure_available must be a bool")
         if type(self.tenant_id) is not str or not self.tenant_id.strip():
             raise ValueError("tenant_id must be a non-empty string")
-        if type(self.events) is not list:
-            raise ValueError("events must be a list of JSON objects")
-        if type(self.conditions) is not dict:
-            raise ValueError(
-                "conditions must be a mapping of condition_id -> JSON object"
-            )
-        seen_event_ids: set[str] = set()
-        normalized_events: list[dict[str, Any]] = []
-        for index, event in enumerate(self.events):
-            if type(event) is not dict:
-                raise ValueError(f"events[{index}] must be a JSON object")
-            event = _normalize_json_value(event, path=f"events[{index}]")
-            unknown_keys = set(event) - {
-                "event_id",
-                "event_type",
-                "occurred_at",
-                "payload",
-                "confidence",
-                "tenant_id",
-            }
-            if unknown_keys:
-                raise ValueError(
-                    f"events[{index}] contains unknown keys: {sorted(unknown_keys)}"
-                )
-            event_id = event.get("event_id")
-            if type(event_id) is not str or not event_id.strip():
-                raise ValueError(f"events[{index}].event_id must be a non-empty string")
-            if event_id in seen_event_ids:
-                raise ValueError(
-                    f"events[{index}].event_id must be unique within context"
-                )
-            seen_event_ids.add(event_id)
-            event_tenant_id = event.get("tenant_id")
-            if type(event_tenant_id) is not str or not event_tenant_id.strip():
-                raise ValueError(
-                    f"events[{index}].tenant_id must be a non-empty string"
-                )
-            if event_tenant_id != self.tenant_id:
-                raise ValueError(
-                    f"events[{index}].tenant_id must match context tenant_id"
-                )
-            event["tenant_id"] = event_tenant_id
-            event_type = event.get("event_type")
-            if type(event_type) is not str or not event_type.strip():
-                raise ValueError(
-                    f"events[{index}].event_type must be a non-empty string"
-                )
-            occurred_at = event.get("occurred_at")
-            if type(occurred_at) is not str:
-                raise ValueError(
-                    f"events[{index}].occurred_at must be an ISO-8601 string"
-                )
-            try:
-                parsed = datetime.fromisoformat(occurred_at)
-            except ValueError as exc:
-                raise ValueError(
-                    f"events[{index}].occurred_at must be ISO-8601"
-                ) from exc
-            if parsed.tzinfo is None:
-                raise ValueError(f"events[{index}].occurred_at must be timezone-aware")
-            event["occurred_at"] = parsed.astimezone(UTC).isoformat()
-            payload = event.get("payload")
-            if type(payload) is not dict:
-                raise ValueError(f"events[{index}].payload must be a JSON object")
-            payload_tenant_id = payload.get("tenant_id")
-            if payload_tenant_id is not None and payload_tenant_id != self.tenant_id:
-                raise ValueError(
-                    f"events[{index}].payload tenant_id must match context tenant_id"
-                )
-            event["payload"] = _normalize_json_value(
-                payload, path=f"events[{index}].payload"
-            )
-            confidence = event.get("confidence")
-            if type(confidence) not in {int, float} or not math.isfinite(
-                float(confidence)
-            ):
-                raise ValueError(f"events[{index}].confidence must be a finite number")
-            if not (0.0 <= float(confidence) <= 1.0):
-                raise ValueError(f"events[{index}].confidence must be in [0, 1]")
-            event["confidence"] = float(confidence)
-            normalized_events.append(event)
-        self.events = normalized_events
-        normalized_conditions: dict[str, dict[str, Any]] = {}
-        for condition_id, observation in self.conditions.items():
-            if type(condition_id) is not str or not condition_id.strip():
-                raise ValueError("conditions keys must be non-empty strings")
-            if type(observation) is not dict:
-                raise ValueError(f"conditions[{condition_id}] must be a JSON object")
-            observation = _normalize_json_value(
-                observation, path=f"conditions[{condition_id}]"
-            )
-            unknown_keys = set(observation) - {
-                "value",
-                "observed_at",
-                "confidence",
-                "tenant_id",
-            }
-            if unknown_keys:
-                raise ValueError(
-                    f"conditions[{condition_id}] contains unknown keys: "
-                    f"{sorted(unknown_keys)}"
-                )
-            if "value" not in observation:
-                raise ValueError(f"conditions[{condition_id}].value is required")
-            observation_tenant_id = observation.get("tenant_id")
-            if (
-                type(observation_tenant_id) is not str
-                or not observation_tenant_id.strip()
-            ):
-                raise ValueError(
-                    f"conditions[{condition_id}].tenant_id must be a non-empty string"
-                )
-            if observation_tenant_id != self.tenant_id:
-                raise ValueError(
-                    f"conditions[{condition_id}].tenant_id must match context tenant_id"
-                )
-            observation["tenant_id"] = observation_tenant_id
-            observed_at = observation.get("observed_at")
-            if type(observed_at) is not str:
-                raise ValueError(
-                    f"conditions[{condition_id}].observed_at must be an ISO-8601 string"
-                )
-            try:
-                parsed = datetime.fromisoformat(observed_at)
-            except ValueError as exc:
-                raise ValueError(
-                    f"conditions[{condition_id}].observed_at must be ISO-8601"
-                ) from exc
-            if parsed.tzinfo is None:
-                raise ValueError(
-                    f"conditions[{condition_id}].observed_at must be timezone-aware"
-                )
-            observation["observed_at"] = parsed.astimezone(UTC).isoformat()
-            confidence = observation.get("confidence")
-            if type(confidence) not in {int, float} or not math.isfinite(
-                float(confidence)
-            ):
-                raise ValueError(
-                    f"conditions[{condition_id}].confidence must be a finite number"
-                )
-            if not (0.0 <= float(confidence) <= 1.0):
-                raise ValueError(
-                    f"conditions[{condition_id}].confidence must be in [0, 1]"
-                )
-            observation["confidence"] = float(confidence)
-            normalized_conditions[condition_id] = observation
-        self.conditions = normalized_conditions
+        events = []
+        for at, event in _events(self.tenant_id, self.events):
+            event["occurred_at"] = at.isoformat()
+            events.append(event)
+        self.events = events
+        conditions = {}
+        for key, at, row in _conditions(self.tenant_id, self.conditions):
+            row["observed_at"] = at.isoformat()
+            conditions[key] = row
+        self.conditions = conditions
+
+
+def _signal(tenant: str, data: Any, path: str, fields: frozenset[str], timestamp: str):
+    if type(data) is not dict:
+        raise ValueError(f"{path} must be a JSON object")
+    row = _normalize_json_value(data, path=path)
+    if not fields.issuperset(row):
+        raise ValueError(f"{path} contains unknown keys: {sorted(row.keys() - fields)}")
+    owner = row.get("tenant_id")
+    if type(owner) is not str or not owner.strip():
+        raise ValueError(f"{path}.tenant_id must be a non-empty string")
+    if owner != tenant:
+        raise ValueError(f"{path}.tenant_id must match context tenant_id")
+    at = _parse_aware_iso(row.get(timestamp), field=f"{path}.{timestamp}")
+    confidence = row.get("confidence")
+    if type(confidence) not in {int, float}:
+        raise ValueError(f"{path}.confidence must be a finite number")
+    if not 0 <= confidence <= 1:
+        raise ValueError(f"{path}.confidence must be in [0, 1]")
+    row["confidence"] = float(confidence)
+    return at, row
+
+
+def _events(tenant: str, events: list[dict[str, Any]]):
+    if type(events) is not list:
+        raise ValueError("events must be a list of JSON objects")
+    seen = set()
+    for i, data in enumerate(events):
+        path = f"events[{i}]"
+        at, event = _signal(tenant, data, path, _EVENT_KEYS, "occurred_at")
+        for key in ("event_id", "event_type"):
+            value = event.get(key)
+            if type(value) is not str or not value.strip():
+                raise ValueError(f"{path}.{key} must be a non-empty string")
+        if event["event_id"] in seen:
+            raise ValueError(f"{path}.event_id must be unique within context")
+        seen.add(event["event_id"])
+        payload = event.get("payload")
+        if type(payload) is not dict:
+            raise ValueError(f"{path}.payload must be a JSON object")
+        if payload.get("tenant_id") is not None and payload["tenant_id"] != tenant:
+            raise ValueError(f"{path}.payload tenant_id must match context tenant_id")
+        yield at, event
+
+
+def _conditions(tenant: str, conditions: dict[str, dict[str, Any]]):
+    if type(conditions) is not dict:
+        raise ValueError("conditions must be a mapping of condition_id -> JSON object")
+    for key, observation in conditions.items():
+        if type(key) is not str or not key.strip():
+            raise ValueError("conditions keys must be non-empty strings")
+        path = f"conditions[{key}]"
+        at, row = _signal(tenant, observation, path, _CONDITION_KEYS, "observed_at")
+        if "value" not in row:
+            raise ValueError(f"{path}.value is required")
+        yield key, at, row
 
 
 @dataclass(slots=True)
@@ -346,6 +253,9 @@ class Intention:
             type(self.session_id) is not str or not self.session_id.strip()
         ):
             raise ValueError("session_id must be a non-empty string when provided")
+        # The other containers are detached while validating their JSON.
+        self.dependencies = self.dependencies.copy()
+        self.evidence_ids = self.evidence_ids.copy()
         self.recurrence_policy = _normalize_recurrence_policy(self.recurrence_policy)
         self.recurrence_state = _normalize_recurrence_state(self.recurrence_state)
         watermark = self.recurrence_state.get("consumed_signal")
@@ -430,26 +340,27 @@ class Intention:
                     "dependency_completion trigger_expression.require must be 'all'"
                 )
 
+    def _fields(self) -> dict[str, Any]:
+        """Borrow nested fields until the constructor or JSON validator takes ownership."""
+        row = {name: getattr(self, name) for name in Intention.__slots__}
+        row["due_at"] = self.due_at.isoformat()
+        return row
+
+    def _rescheduled_fields(self, due: datetime) -> dict[str, Any]:
+        """Move both ends of a window without mutating the stored trigger."""
+        row = self._fields()
+        row["due_at"] = stamp = due.isoformat()
+        if self.trigger_type == "exact_time":
+            row["trigger_expression"] = {**self.trigger_expression, "at": stamp}
+        elif self.trigger_type == "time_window":
+            end = _parse_aware_iso(self.trigger_expression["end"], field="time_window.end")
+            row["trigger_expression"] = {
+                **self.trigger_expression, "start": stamp, "end": (due + (end - self.due_at)).isoformat(),
+            }
+        return row
+
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "intention_id": self.intention_id,
-            "tenant_id": self.tenant_id,
-            "user_id": self.user_id,
-            "agent_id": self.agent_id,
-            "trigger_type": self.trigger_type,
-            "trigger_expression": copy.deepcopy(self.trigger_expression),
-            "action": copy.deepcopy(self.action),
-            "due_at": self.due_at.isoformat(),
-            "status": self.status,
-            "priority": self.priority,
-            "dependencies": list(self.dependencies),
-            "reschedule_history": copy.deepcopy(self.reschedule_history),
-            "cancellation_state": copy.deepcopy(self.cancellation_state),
-            "evidence_ids": list(self.evidence_ids),
-            "session_id": self.session_id,
-            "recurrence_policy": copy.deepcopy(self.recurrence_policy),
-            "recurrence_state": copy.deepcopy(self.recurrence_state),
-        }
+        return _normalize_json_value(self._fields(), path="intention")
 
     @classmethod
     def from_dict(cls, row: dict[str, Any]) -> Intention:
@@ -461,38 +372,22 @@ class Intention:
         due_at = row.get("due_at")
         if type(due_at) is not str:
             raise ValueError("stored intention due_at must be an ISO-8601 string")
-        dependencies = row.get("dependencies", [])
-        reschedule_history = row.get("reschedule_history", [])
-        evidence_ids = row.get("evidence_ids", [])
-        if type(dependencies) is not list:
-            raise ValueError("stored intention dependencies must be a list")
-        if type(reschedule_history) is not list:
-            raise ValueError("stored intention reschedule_history must be a list")
-        if type(evidence_ids) is not list:
-            raise ValueError("stored intention evidence_ids must be a list")
-        cancellation_state = copy.deepcopy(row.get("cancellation_state"))
+        for key in ("dependencies", "reschedule_history", "evidence_ids"):
+            if key in row and type(row[key]) is not list:
+                raise ValueError(f"stored intention {key} must be a list")
+        cancellation_state = row.get("cancellation_state")
+        # __post_init__ validates each JSON value and returns fresh containers.
+        # Never deepcopy unchecked fields or invoke a caller's copy protocol.
         record = cls(
-            intention_id=row["intention_id"],
-            tenant_id=row["tenant_id"],
-            user_id=row["user_id"],
-            agent_id=row["agent_id"],
-            trigger_type=row["trigger_type"],
-            trigger_expression=copy.deepcopy(row["trigger_expression"]),
-            action=copy.deepcopy(row["action"]),
-            due_at=datetime.fromisoformat(due_at),
-            status="scheduled",
-            priority=row.get("priority", "normal"),
-            dependencies=copy.deepcopy(dependencies),
-            reschedule_history=copy.deepcopy(reschedule_history),
-            cancellation_state=None,
-            evidence_ids=copy.deepcopy(evidence_ids),
-            session_id=row.get("session_id"),
-            recurrence_policy=copy.deepcopy(
-                row.get("recurrence_policy", {"type": "none"})
-            ),
-            recurrence_state=copy.deepcopy(
-                row.get("recurrence_state", {"occurrence": 0})
-            ),
+            intention_id=row["intention_id"], tenant_id=row["tenant_id"],
+            user_id=row["user_id"], agent_id=row["agent_id"],
+            trigger_type=row["trigger_type"], trigger_expression=row["trigger_expression"],
+            action=row["action"], due_at=datetime.fromisoformat(due_at),
+            priority=row.get("priority", "normal"), session_id=row.get("session_id"),
+            dependencies=row.get("dependencies", []), evidence_ids=row.get("evidence_ids", []),
+            reschedule_history=row.get("reschedule_history", []),
+            recurrence_policy=row.get("recurrence_policy", {"type": "none"}),
+            recurrence_state=row.get("recurrence_state", {"occurrence": 0}),
         )
         record.status = status
         if status == "cancelled":
@@ -674,7 +569,11 @@ def validate_intention_idempotency_key(key: str | None) -> None:
 
 def intention_revision(intention: Intention) -> str:
     """Content revision (ETag), not a monotonic edit counter."""
-    return content_cid("prospective_intention_state/v1", intention.to_dict())
+    return intention_record_revision(intention.to_dict())
+
+
+def intention_record_revision(record: dict[str, Any]) -> str:
+    return content_cid("prospective_intention_state/v1", record)
 
 
 def _intention_request_receipt(
@@ -834,35 +733,22 @@ def _updated_intention(
         raise ValueError("due_at must be timezone-aware")
     if action is not None and type(action) is not dict:
         raise ValueError("action must be a JSON object")
-    row = current.to_dict()
-    row["status"] = "scheduled"
-    row["session_id"] = session_id
-    if due_at is not None and due_at.astimezone(UTC) != current.due_at:
-        normalized_due = due_at.astimezone(UTC)
+    if due_at is not None and (due := due_at.astimezone(UTC)) != current.due_at:
+        try:
+            row = current._rescheduled_fields(due)
+        except OverflowError:
+            raise ValueError("rescheduled time_window exceeds the representable datetime range") from None
         row["reschedule_history"] = [
             *current.reschedule_history,
-            {"from": current.due_at.isoformat(), "to": normalized_due.isoformat()},
+            {"from": current.due_at.isoformat(), "to": row["due_at"]},
         ]
-        row["due_at"] = normalized_due.isoformat()
-        if current.trigger_type == "exact_time":
-            row["trigger_expression"]["at"] = normalized_due.isoformat()
-        elif current.trigger_type == "time_window":
-            old_end = _parse_aware_iso(
-                current.trigger_expression["end"], field="time_window.end"
-            )
-            duration = old_end - current.due_at
-            try:
-                new_end = (normalized_due + duration).isoformat()
-            except OverflowError:
-                raise ValueError(
-                    "rescheduled time_window exceeds the representable datetime range"
-                ) from None
-            row["trigger_expression"]["start"] = normalized_due.isoformat()
-            row["trigger_expression"]["end"] = new_end
+    else:
+        row = current._fields()
+    row["session_id"] = session_id
     if action is not None:
-        row["action"] = copy.deepcopy(action)
+        row["action"] = action
     if recurrence_policy is not None:
-        row["recurrence_policy"] = copy.deepcopy(recurrence_policy)
+        row["recurrence_policy"] = recurrence_policy
     return Intention.from_dict(row)
 
 
@@ -882,7 +768,7 @@ def _cancelled_intention(
         raise ValueError("a fired intention cannot be cancelled")
     if current.status == "cancelled":
         return copy.deepcopy(current)
-    row = current.to_dict()
+    row = current._fields()
     row["session_id"] = session_id
     row["status"] = "cancelled"
     row["cancellation_state"] = {"cancelled_by": cancelled_by}
@@ -920,11 +806,13 @@ def _advance_intention_after_fire(
     intention: Intention, *, evaluated_at: datetime, matched_signal: dict[str, Any]
 ) -> tuple[Intention, Intention]:
     """Return the detached fired occurrence and atomically stored next state."""
-    fired = copy.deepcopy(intention)
+    from mnemosyne._engine_common import clone_record
+
+    fired = clone_record(intention)
     fired.status = "fired"
     policy = intention.recurrence_policy
     if policy["type"] == "none":
-        return fired, copy.deepcopy(fired)
+        return fired, clone_record(fired)
     occurrence = intention.recurrence_state["occurrence"]
     maximum = policy.get("max_occurrences")
     next_state: dict[str, Any] = {
@@ -933,36 +821,25 @@ def _advance_intention_after_fire(
     }
     if matched_signal:
         next_state["consumed_signal"] = copy.deepcopy(matched_signal)
-    fired.recurrence_state = copy.deepcopy(next_state)
+    fired.recurrence_state = next_state.copy()
     if maximum is not None and occurrence + 1 >= maximum:
-        return copy.deepcopy(fired), fired
+        return clone_record(fired), fired
     try:
         next_due = intention.due_at + timedelta(seconds=policy["interval_seconds"])
-        if intention.trigger_type == "time_window":
-            end = _parse_aware_iso(
-                intention.trigger_expression["end"], field="time_window.end"
-            )
-            next_end = next_due + (end - intention.due_at)
+        row = intention._rescheduled_fields(next_due)
     except OverflowError:
-        return copy.deepcopy(fired), fired
-    row = intention.to_dict()
-    row["due_at"] = next_due.isoformat()
+        return clone_record(fired), fired
     next_state["occurrence"] = occurrence + 1
     row["recurrence_state"] = next_state
     row["reschedule_history"] = _bounded_reschedule_history(
         intention.reschedule_history,
         {
             "from": intention.due_at.isoformat(),
-            "to": next_due.isoformat(),
+            "to": row["due_at"],
             "reason": "recurrence",
             "occurrence": occurrence + 1,
         },
     )
-    if intention.trigger_type == "exact_time":
-        row["trigger_expression"]["at"] = next_due.isoformat()
-    elif intention.trigger_type == "time_window":
-        row["trigger_expression"]["start"] = next_due.isoformat()
-        row["trigger_expression"]["end"] = next_end.isoformat()
     return fired, Intention.from_dict(row)
 
 
@@ -979,73 +856,56 @@ def _is_replayed_evaluation(intention: Intention, evaluated_at: datetime) -> boo
     return current == last
 
 
-def _json_deep_contains(haystack: Any, needle: Any) -> bool:
-    """Return True if ``haystack`` deeply equals ``needle`` for every key in needle."""
+def _json_deep_contains(haystack: Any, needle: Any, exact: bool = False) -> bool:
+    """Events match subsets. Conditions require every key and type, including nested booleans."""
+    if type(haystack) is not type(needle):
+        return False
     if type(needle) is dict:
-        if type(haystack) is not dict:
+        if exact and len(haystack) != len(needle):
             return False
         for key, value in needle.items():
-            if key not in haystack or not _json_deep_contains(haystack[key], value):
+            if key not in haystack or not _json_deep_contains(haystack[key], value, exact):
                 return False
         return True
     if type(needle) is list:
-        if type(haystack) is not list:
-            return False
-        return len(needle) == len(haystack) and all(
-            _json_deep_contains(haystack[i], needle[i]) for i in range(len(needle))
-        )
-    return type(haystack) is type(needle) and haystack == needle
+        return len(haystack) == len(needle) and all(_json_deep_contains(a, b, exact) for a, b in zip(haystack, needle))
+    return haystack == needle
 
 
 def _compare_condition(observed: Any, operator: str, expected: Any) -> bool:
-    """Typed deterministic comparison for condition triggers."""
-    if operator == "eq":
-        return type(observed) is type(expected) and observed == expected
-    if operator == "ne":
-        return not (type(observed) is type(expected) and observed == expected)
+    if operator in {"eq", "ne"}:
+        return _json_deep_contains(observed, expected, True) == (operator == "eq")
     if operator == "in":
         if type(expected) is not list:
             raise ValueError("condition 'in' operator requires a JSON-list value")
-        return any(
-            type(observed) is type(item) and observed == item for item in expected
-        )
-    if operator in {"lt", "lte", "gt", "gte"}:
-        if type(observed) not in {int, float, str} or type(expected) not in {
-            int,
-            float,
-            str,
-        }:
-            raise ValueError(
-                f"condition {operator} operator requires same-type finite numbers or strings"
-            )
-        if type(observed) is not type(expected):
-            raise ValueError(
-                f"condition {operator} operator requires same-type operands"
-            )
-        if type(observed) in {int, float}:
-            if not math.isfinite(float(observed)) or not math.isfinite(float(expected)):
-                raise ValueError(
-                    f"condition {operator} operator requires finite numbers"
-                )
-        if operator == "lt":
-            return observed < expected
-        if operator == "lte":
-            return observed <= expected
-        if operator == "gt":
-            return observed > expected
-        return observed >= expected
-    raise ValueError(f"unsupported condition operator: {operator!r}")
+        return any(_json_deep_contains(observed, item, True) for item in expected)
+    compare = _ORDERING.get(operator)
+    if compare is None:
+        raise ValueError(f"unsupported condition operator: {operator!r}")
+    if type(observed) is not type(expected) or type(observed) not in {int, float, str}:
+        raise ValueError(f"condition {operator} operator requires same-type finite numbers or strings")
+    # Validation has already rejected nonfinite floats. Keep integers exact.
+    return compare(observed, expected)
+
+
+@dataclass(slots=True)
+class _Signals:
+    """Validated, eligible signals in this evaluation only."""
+    events: dict[str, list[tuple[datetime, str, dict[str, Any] | None]]] = field(default_factory=dict)
+    conditions: dict[str, tuple[datetime, Any]] = field(default_factory=dict)
 
 
 def _evaluate_trigger(
     intention: Intention,
     *,
     evaluated_at: datetime,
-    context: TriggerEvaluationContext,
+    context: _Signals | TriggerEvaluationContext,
     operating_point: ProspectiveOperatingPoint,
     tenant_intentions: dict[tuple[str, str], Intention],
 ) -> tuple[bool, dict[str, Any]]:
     """Return (fires, matched_signal) for a single intention."""
+    if isinstance(context, TriggerEvaluationContext):
+        context = _eligible_signals(intention.tenant_id, evaluated_at, context, operating_point, [intention])
     expr = intention.trigger_expression
     evaluated_utc = evaluated_at.astimezone(UTC)
     due_utc = intention.due_at.astimezone(UTC)
@@ -1062,63 +922,29 @@ def _evaluate_trigger(
         return fires, {}
 
     if intention.trigger_type == "event":
-        event_type = expr["event_type"]
-        match = expr.get("match", {})
-        threshold = operating_point.threshold
-        candidates = []
-        watermark = intention.recurrence_state.get("consumed_signal")
-        for event in context.events:
-            if event["event_type"] != event_type:
-                continue
-            if event["confidence"] < threshold:
-                continue
-            occurred = _parse_aware_iso(event["occurred_at"], field="event.occurred_at")
-            if not (due_utc <= occurred <= evaluated_utc):
-                continue
-            payload = event.get("payload", {})
-            if not _json_deep_contains(payload, match):
-                continue
-            signal = {
-                "event_id": event["event_id"],
-                "occurred_at": occurred.isoformat(),
-            }
-            if watermark is not None and _signal_cursor_key(
-                signal
-            ) <= _signal_cursor_key(watermark):
-                continue
-            candidates.append((event, signal))
-        if not candidates:
-            return False, {}
-        _, canonical = min(
-            candidates, key=lambda candidate: _signal_cursor_key(candidate[1])
-        )
-        return True, canonical
+        signals = context.events.get(expr["event_type"])
+        if signals:
+            match = expr.get("match", {})
+            start = bisect_left(signals, (due_utc,))
+            watermark = intention.recurrence_state.get("consumed_signal")
+            if watermark:
+                start = bisect_right(signals, _signal_cursor_key(watermark), lo=start, key=lambda r: r[:2])
+            for i in range(start, len(signals)):
+                occurred, event_id, payload = signals[i]
+                if payload is None or _json_deep_contains(payload, match):
+                    return True, {"event_id": event_id, "occurred_at": occurred.isoformat()}
+        return False, {}
 
     if intention.trigger_type == "condition":
         condition_id = expr["condition_id"]
-        operator = expr["operator"]
-        expected = expr["value"]
         observation = context.conditions.get(condition_id)
-        if observation is None:
-            return False, {}
-        if observation["confidence"] < operating_point.threshold:
-            return False, {}
-        observed_at = _parse_aware_iso(
-            observation["observed_at"], field="condition.observed_at"
-        )
-        matched_signal = {
-            "condition_id": condition_id,
-            "observed_at": observed_at.isoformat(),
-        }
-        watermark = intention.recurrence_state.get("consumed_signal")
-        if watermark is not None and _signal_cursor_key(
-            matched_signal
-        ) <= _signal_cursor_key(watermark):
-            return False, {}
-        if not (due_utc <= observed_at <= evaluated_utc):
-            return False, {}
-        if _compare_condition(observation["value"], operator, expected):
-            return True, matched_signal
+        if observation is not None:
+            at, value = observation
+            watermark = intention.recurrence_state.get("consumed_signal")
+            if at < due_utc or (watermark and (at, condition_id) <= _signal_cursor_key(watermark)):
+                return False, {}
+            if _compare_condition(value, expr["operator"], expr["value"]):
+                return True, {"condition_id": condition_id, "observed_at": at.isoformat()}
         return False, {}
 
     if intention.trigger_type == "dependency_completion":
@@ -1140,7 +966,8 @@ def find_intention(engine, tenant_id: str, identifier: str | None) -> Intention 
         return None
     read = engine.list_intentions
     options = {"_identifier": identifier} if accepts_keywords(read, "_identifier", explicit=True) else {}
-    return next((i for i in read(tenant_id, **options) if i.intention_id == identifier), None)
+    return next((i for i in read(tenant_id, **options)
+                 if i.tenant_id == tenant_id and i.intention_id == identifier), None)
 
 
 def canonicalize_intention(
@@ -1150,7 +977,7 @@ def canonicalize_intention(
 
     if not isinstance(intention, Intention):
         raise ValueError("intention must be an Intention")
-    normalized = Intention.from_dict(intention.to_dict())
+    normalized = Intention.from_dict(Intention._fields(intention))
     if require_scheduled and normalized.status != "scheduled":
         raise ValueError("only scheduled intentions may be persisted")
     return normalized
@@ -1220,27 +1047,14 @@ def intention_audit_context(
 def intention_audit_diff(intention: Intention, *, status: str) -> dict[str, Any]:
     """Build the canonical immutable intention audit payload."""
 
-    immutable_snapshot = {
-        "intention_id": intention.intention_id,
-        "tenant_id": intention.tenant_id,
-        "user_id": intention.user_id,
-        "agent_id": intention.agent_id,
-        "trigger_type": intention.trigger_type,
-        "trigger_expression": intention.trigger_expression,
-        "action": intention.action,
-        "priority": intention.priority,
-        "due_at": intention.due_at.isoformat(),
-        "dependencies": intention.dependencies,
-        "reschedule_history": intention.reschedule_history,
-        "evidence_ids": intention.evidence_ids,
-        "session_id": intention.session_id,
-        "recurrence_policy": intention.recurrence_policy,
-        "recurrence_state": intention.recurrence_state,
-    }
+    # Creation and firing use the same digest. Neither terminal field
+    # participates in the identity of a scheduled action.
+    immutable_snapshot = intention._fields()
+    del immutable_snapshot["status"], immutable_snapshot["cancellation_state"]
     return {
         "intention_digest": content_cid("prospective_intention", immutable_snapshot),
         "trigger_type": intention.trigger_type,
-        "due_at": intention.due_at.isoformat(),
+        "due_at": immutable_snapshot["due_at"],
         "evidence_ids": list(intention.evidence_ids),
         "status": status,
     }
@@ -1299,28 +1113,59 @@ def validate_intention_dependencies(
 
 
 def validate_intention_evaluation_inputs(
-    tenant_id: str,
-    *,
-    evaluated_at: datetime,
-    trigger_context: TriggerEvaluationContext,
+    tenant_id: str, *, evaluated_at: datetime, trigger_context: TriggerEvaluationContext,
     operating_point: ProspectiveOperatingPoint,
     infrastructure_error: str = "evaluate_due_intentions requires infrastructure_available=True",
 ) -> datetime:
-    """Validate shared evaluator inputs and return a UTC evaluation instant."""
-
+    """Check the caller and evaluation clock before opening the store."""
     if type(tenant_id) is not str or not tenant_id.strip():
         raise ValueError("tenant_id must be a non-empty string")
     if not isinstance(evaluated_at, datetime) or evaluated_at.tzinfo is None:
         raise ValueError("evaluated_at must be timezone-aware")
     if not isinstance(trigger_context, TriggerEvaluationContext):
         raise ValueError("trigger_context must be a TriggerEvaluationContext")
-    if trigger_context.tenant_id != tenant_id:
-        raise ValueError("trigger_context tenant_id must match tenant_id")
     if not isinstance(operating_point, ProspectiveOperatingPoint):
         raise ValueError("operating_point must be a ProspectiveOperatingPoint")
-    if not trigger_context.infrastructure_available:
+    if type(trigger_context.tenant_id) is not str or trigger_context.tenant_id != tenant_id:
+        raise ValueError("trigger_context tenant_id must match tenant_id")
+    if trigger_context.infrastructure_available is not True:
         raise RuntimeError(infrastructure_error)
     return evaluated_at.astimezone(UTC)
+
+
+def _eligible_signals(
+    tenant_id: str, now: datetime, context: TriggerEvaluationContext,
+    point: ProspectiveOperatingPoint, due: Iterable[Intention],
+) -> _Signals:
+    """Revalidate mutable input without retaining unrelated event bodies."""
+    snapshot = _Signals()
+    patterns = {}
+    for item in due:
+        if item.trigger_type == "event":
+            expr = item.trigger_expression
+            kind, match = expr["event_type"], expr["match"]
+            common = patterns.setdefault(kind, match)
+            if common is not None and common is not match and not _json_deep_contains(common, match, exact=True):
+                patterns[kind] = None
+    for at, event in _events(tenant_id, context.events):
+        kind = event["event_type"]
+        if kind not in patterns or at > now or event["confidence"] < point.threshold:
+            continue
+        payload = event["payload"]
+        # A single pattern can be resolved once and discarded. When rules
+        # differ, keep one validated payload for all rules of that type.
+        if (pattern := patterns[kind]) is not None:
+            if not _json_deep_contains(payload, pattern):
+                continue
+            payload = None
+        snapshot.events.setdefault(kind, []).append((at, event["event_id"], payload))
+    # Unique event IDs break ties without ever comparing payload objects.
+    for signals in snapshot.events.values():
+        signals.sort()
+    for key, at, row in _conditions(tenant_id, context.conditions):
+        if at <= now and row["confidence"] >= point.threshold:
+            snapshot.conditions[key] = at, row["value"]
+    return snapshot
 
 
 def build_fire_audit_diff(
@@ -1353,7 +1198,7 @@ def evaluate_due_intentions_core(
     evaluated_at_utc: datetime,
     trigger_context: TriggerEvaluationContext,
     operating_point: ProspectiveOperatingPoint,
-    candidates: Sequence[Intention],
+    candidates: Iterable[Intention] | None = None,
     tenant_intentions: dict[tuple[str, str], Intention],
     load_sources: Callable[[Iterable[str]], Mapping[str, dict[str, Any]]],
     max_trust_tier: int,
@@ -1364,13 +1209,18 @@ def evaluate_due_intentions_core(
 ) -> list[Intention]:
     """Shared candidate-selection, provenance-prevalidation, and firing loop."""
 
+    if candidates is None:
+        candidates = (item for (tenant, _), item in tenant_intentions.items() if tenant == tenant_id)
+
     # Check the recurrence clock before excluding future items. A clock that
     # moved backwards must fail even when the next occurrence is still ahead.
     due = [
         item for item in candidates
-        if item.status == "scheduled" and not _is_replayed_evaluation(item, evaluated_at_utc)
+        if item.tenant_id == tenant_id and item.status == "scheduled"
+        and not _is_replayed_evaluation(item, evaluated_at_utc)
         and (item.due_at <= evaluated_at_utc or item.trigger_type == "dependency_completion")
     ]
+    signals = _eligible_signals(tenant_id, evaluated_at_utc, trigger_context, operating_point, due)
     if not due:
         return []
     sources = load_sources(cid for item in due for cid in item.evidence_ids)
@@ -1386,12 +1236,13 @@ def evaluate_due_intentions_core(
         ):
             continue
         fires, signal = _evaluate_trigger(
-            item, evaluated_at=evaluated_at_utc, context=trigger_context,
+            item, evaluated_at=evaluated_at_utc, context=signals,
             operating_point=operating_point, tenant_intentions=tenant_intentions,
         )
         if fires:
             provenance = intention_provenance(item, sources, max_trust_tier)
             ready.append((item, signal, intention_audit_context(provenance)))
+    del signals  # The audit needs only the matched IDs and times.
     # Validate the entire batch before recording even its first delivery.
     ready.sort(key=lambda result: (result[0].due_at, result[0].intention_id))
     fired: list[Intention] = []

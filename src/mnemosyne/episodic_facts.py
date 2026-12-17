@@ -18,10 +18,22 @@ from __future__ import annotations
 import calendar
 import re
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any, Sequence
 
-from mnemosyne._temporal_anchors import resolve_inline_temporal_expressions
+from mnemosyne.text import _TURN_LABEL, _role, _turn_role, _word_in
+from mnemosyne._temporal_anchors import (
+    _DATE_FOLD, _DATED_DAY, _MONTH_MAP, _NUMERIC_DATE_FORMS_RE, _NUMERIC_DATE_TOKEN,
+    _SENTENCE_BREAK, _named_day, _numeric_date,
+    _WEEKDAY_NAMES as _WEEKDAYS, _relative_date, _temporal_cues, resolve_inline_temporal_expressions,
+)
+from mnemosyne._nouns import (
+    _ALT_PLURAL_SINGULARS, _IRREGULAR_PLURAL_SINGULARS, _PLURAL_ACRONYM_IS_NOUNS,
+    _PLURAL_CHE_E_NOUNS, _PLURAL_S_EXCEPTIONS, _SINGULAR_AS_NOUNS, singular_noun,
+)
+from mnemosyne.event_ledger import (
+    _NUMBER_WORDS, _QUANTITY, _SUBSET, _SUFFIX, _SYMBOL, _inventory, _payments, _price,
+)
 from mnemosyne.models import Assertion, Relation, parse_dt, utc_now
 from mnemosyne.security import TrustTier
 
@@ -127,76 +139,16 @@ class IsoDateTime(str):
         return self == other or self > other
 
 
-if not hasattr(Assertion, "qualifiers"):
-    _orig_assertion_init = Assertion.__init__
-
-    def _assertion_init_with_qualifiers(
-        self: Assertion,
-        *args: Any,
-        qualifiers: dict[str, Any] | None = None,
-        **kwargs: Any,
-    ) -> None:
-        _orig_assertion_init(self, *args, **kwargs)
-        if qualifiers is not None:
-            self.calibration["qualifiers"] = dict(qualifiers)
-
-    def _get_assertion_qualifiers(self: Assertion) -> dict[str, Any]:
-        q = self.calibration.get("qualifiers")
-        if not isinstance(q, dict):
-            q = {}
-            self.calibration["qualifiers"] = q
-        return q
-
-    def _set_assertion_qualifiers(self: Assertion, value: dict[str, Any]) -> None:
-        self.calibration["qualifiers"] = dict(value or {})
-
-    Assertion.__init__ = _assertion_init_with_qualifiers  # type: ignore[method-assign]
-    Assertion.qualifiers = property(
-        _get_assertion_qualifiers, _set_assertion_qualifiers
-    )  # type: ignore[attr-defined]
-
-MONTH_MAP: dict[str, int] = {
-    "january": 1,
-    "jan": 1,
-    "february": 2,
-    "feb": 2,
-    "march": 3,
-    "mar": 3,
-    "april": 4,
-    "apr": 4,
-    "may": 5,
-    "june": 6,
-    "jun": 6,
-    "july": 7,
-    "jul": 7,
-    "august": 8,
-    "aug": 8,
-    "september": 9,
-    "sep": 9,
-    "sept": 9,
-    "october": 10,
-    "oct": 10,
-    "november": 11,
-    "nov": 11,
-    "december": 12,
-    "dec": 12,
-}
-
-WORD_TO_NUM: dict[str, int] = {
-    "zero": 0,
-    "one": 1,
-    "two": 2,
-    "three": 3,
-    "four": 4,
-    "five": 5,
-    "six": 6,
-    "seven": 7,
-    "eight": 8,
-    "nine": 9,
-    "ten": 10,
-    "eleven": 11,
-    "twelve": 12,
-}
+# Keep the published mappings independent of the shared grammar.
+MONTH_MAP = _MONTH_MAP.copy()
+WORD_TO_NUM = _NUMBER_WORDS.copy()
+# "Two Sony cameras" and "two bags of dog food" are objects. A family
+# member, a pet or a duration is not an inventory item.
+_NOT_INVENTORY = re.compile(
+    r"\b(?:dogs?|cats?|daughters?|sons?|sisters?|brothers?|wife|wives|husbands?|pets?)\b"
+    r"(?=$|\s+(?:named|called|who|aged|now|at)\b)"
+    r"|\b(?:remaining|left)\s+(?:to|until|before)\b|^(?:minutes?|hours?|days?|weeks?|months?|years?)(?:$|\s+(?:left|until|to|before|remaining|off)\b)", re.I,
+)
 
 
 @dataclass(slots=True)
@@ -564,12 +516,8 @@ def build_episodic_user_digest(
 
     filtered_assertions: list[Assertion] = []
     for a in raw_assertions:
-        s_role = str(a.qualifiers.get("speaker_role") or "user").strip().lower()
-        if s_role in {"assistant", "agent", "bot", "ai", "model"}:
-            continue
-        if a.qualifiers.get("epistemic_class") == "agent_experience":
-            continue
-        if a.subject.strip().lower() in {"assistant", "agent", "bot", "ai", "model"}:
+        if (_role(a.qualifiers.get("speaker_role")) != "user"
+                or a.qualifiers.get("epistemic_class") == "agent_experience" or _role(a.subject) == "assistant"):
             continue
         if (
             a.qualifiers.get("is_hypothetical")
@@ -698,63 +646,44 @@ def build_episodic_user_digest(
     return EpisodicUserDigest(facts=tuple(distilled), trajectories=trajectories)
 
 
+_YEAR = r"((?:19|20)\d\d)\b"
+_NAMED_MONTH = r"\b(" + "|".join(MONTH_MAP) + r")\.?\s+"
+_MONTH_YEAR = re.compile(_NAMED_MONTH + _YEAR, re.I)
+_ISO_DAY = re.compile(r"\b((?:19|20)\d\d)-(\d{2})-(\d{2})\b")
+_YEAR_ONLY = re.compile(r"(?<![$€£])\b" + _YEAR + r"(?!\s*(?:" + _SUFFIX + r")\b)", re.I)
+
+
+def _explicit_point(text: str) -> tuple[datetime | None, str]:
+    """Prefer days to whole months or years. Never reuse an impossible date's year."""
+    if not text or ("19" not in text and "20" not in text):
+        return None, "none"
+    year = _YEAR_ONLY.search(text)
+    if not year and "年" not in text:
+        return None, "none"
+    try:
+        if m := _DATED_DAY.search(text):
+            return datetime.combine(_named_day(m), time.min, UTC), "day"
+        if m := _ISO_DAY.search(text):
+            return datetime(int(m[1]), int(m[2]), int(m[3]), tzinfo=UTC), "day"
+        if "/" in text or "年" in text or ".19" in text or ".20" in text:
+            dates = {_numeric_date(m[0]) for m in _NUMERIC_DATE_FORMS_RE.finditer(text)}
+            if dates:
+                if len(dates) != 1 or None in dates:
+                    return None, "none"
+                day, ambiguous = dates.pop()
+                return (None, "none") if ambiguous else (datetime.combine(day, time.min, UTC), "day")
+        if not year:
+            return None, "none"
+        if m := _MONTH_YEAR.search(text):
+            return datetime(int(m[2]), MONTH_MAP[m[1].translate(_DATE_FOLD).lower()], 1, tzinfo=UTC), "month"
+        return datetime(int(year[1]), 1, 1, tzinfo=UTC), "year"
+    except ValueError:
+        return None, "none"
+
+
 def parse_explicit_date(date_str: str | None) -> datetime | None:
-    """Parse an explicit date, month+year, or 4-digit year into a UTC datetime."""
-    if not date_str:
-        return None
-    cleaned = date_str.strip().strip(",.;")
-    if not cleaned:
-        return None
-
-    # 1. Full date: Month Day, Year (e.g. "May 4, 2018", "June 15 2020", "October 12, 2015")
-    m_full = re.search(
-        r"(?i)\b(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(19\d\d|20\d\d)\b",
-        cleaned,
-    )
-    if m_full:
-        month_name = m_full.group(1).lower()
-        day = int(m_full.group(2))
-        year = int(m_full.group(3))
-        month = MONTH_MAP.get(month_name, 1)
-        try:
-            return datetime(year, month, day, 0, 0, 0, tzinfo=UTC)
-        except ValueError:
-            pass
-
-    # 2. ISO date: YYYY-MM-DD
-    m_iso = re.search(r"\b(19\d\d|20\d\d)-(\d{2})-(\d{2})\b", cleaned)
-    if m_iso:
-        try:
-            return datetime(
-                int(m_iso.group(1)),
-                int(m_iso.group(2)),
-                int(m_iso.group(3)),
-                0,
-                0,
-                0,
-                tzinfo=UTC,
-            )
-        except ValueError:
-            pass
-
-    # 3. Month and Year: (e.g. "May 2018", "August 2023")
-    m_my = re.search(
-        r"(?i)\b(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\.?\s+(19\d\d|20\d\d)\b",
-        cleaned,
-    )
-    if m_my:
-        month_name = m_my.group(1).lower()
-        year = int(m_my.group(2))
-        month = MONTH_MAP.get(month_name, 1)
-        return datetime(year, month, 1, 0, 0, 0, tzinfo=UTC)
-
-    # 4. 4-digit Year: (e.g. "2021", "2024")
-    m_yr = re.search(r"\b(19\d\d|20\d\d)\b", cleaned)
-    if m_yr:
-        year = int(m_yr.group(1))
-        return datetime(year, 1, 1, 0, 0, 0, tzinfo=UTC)
-
-    return None
+    """Parse an explicit date, month and year, or four-digit year into UTC."""
+    return _explicit_point(date_str or "")[0]
 
 
 def _clean_location(loc: str) -> str:
@@ -770,6 +699,48 @@ def _clean_location(loc: str) -> str:
     return cleaned.strip()
 
 
+# Keep all residence frames on the same location and date boundaries.
+# "Moved to" is also used for employers, departments and platforms.
+_LOCATION = r"(?P<place>[^\W\d_][\w\s'’.-]+?)"
+_LOCATION_END = r"(?:[.,;!?]|\s+(?:with|and)\b|\s*$)"
+_MOVE = r"moved\s+(?:from\s+[\w\s'’.-]+?\s+)?to\s+"
+_BEFORE_DATE = rf"(?P<before>{_NUMERIC_DATE_TOKEN}|[a-z0-9, ]+?),?\s+"
+_AFTER_DATE = rf"(?P<after>{_NUMERIC_DATE_TOKEN}|[a-z0-9, ]+?)"
+_RESIDENCES = tuple((kind, re.compile(r"\b" + pattern, re.I)) for kind, pattern in (
+    ("move", rf"(?:(?:in|on)\s+{_BEFORE_DATE})?(?:i|we)\s+{_MOVE}{_LOCATION}"
+             rf"(?:\s+(?:in|on)\s+{_AFTER_DATE})?{_LOCATION_END}"),
+    ("negative", r"(?:i|we)\s+(?:(?:do|did)\s+not|no\s+longer|never)\s+"
+                 r"(?:live|reside)\s+in\s+(?P<place>[^.!?;]+)"),
+    ("live", rf"(?:(?:in|since)\s+{_BEFORE_DATE})?(?:i|we)\s+(?:currently\s+|used\s+to\s+)?"
+             rf"(?:live|reside|lived|resided)\s+in\s+{_LOCATION}(?:\s+(?:in|since)\s+{_AFTER_DATE})?{_LOCATION_END}"),
+    ("living", rf"(?:i\s+am|i['’]m)\s+(?:currently\s+)?living\s+in\s+{_LOCATION}"
+               rf"(?:\s+(?:in|since)\s+{_AFTER_DATE})?{_LOCATION_END}"),
+    ("home", rf"my\s+(?:current\s+)?(?:apartment|flat|house|home|condo|place)\s+(?:is\s+)?in\s+{_LOCATION}{_LOCATION_END}"),
+    ("bought", rf"(?:i|we)\s+bought\s+(?:an?\s+)?(?:apartment|house|home|condo)\s+in\s+{_LOCATION}{_LOCATION_END}"),
+))
+_NON_PLACE = re.compile(
+    r"^(?:slack|teams|discord|zoom|whatsapp|telegram|github|gitlab|bitbucket|webex|skype)$|"
+    r"^(?:sales|marketing|engineering|finance|operations|accounting|hr|it|linux|macos|windows|android|ios|"
+    r"postgres(?:ql)?|sqlite|mysql|team|another|different)\b|"
+    r"\b(?:labs|llc|inc|corp|ltd|plc|software|technologies|systems|department|division|team|platform|"
+    r"servers?|databases?|apps?|projects?|workflow)\b", re.I,
+)
+_MOVE_REASON = re.compile(r"\s+for (?:work|school|college|university|(?:an?|my|the) (?:new )?(?:job|position|role))$", re.I)
+
+
+def move_destination(text: str) -> str:
+    """Reject explicit non-residential moves without rewriting the original evidence."""
+    place = _MOVE_REASON.sub("", _clean_location(_strip_temporal_affixes(text)))
+    return "" if _NON_PLACE.search(place) else place
+
+
+def _speaker(text, owner, current):
+    if ":" in text and (label := _TURN_LABEL.match(text)):
+        # Inline roles can separate a user transcript, never promote assistant text.
+        return text[label.end():], _role(_turn_role(label)) if owner == "user" else owner
+    return text, current
+
+
 def classify_epistemic_fact(text: str, speaker_role: str = "user") -> str:
     """Classify an episodic statement into one of four biomimetic epistemic classes:
     - 'world_fact': objective external statements without personal/agent experiential framing
@@ -777,25 +748,9 @@ def classify_epistemic_fact(text: str, speaker_role: str = "user") -> str:
     - 'user_experience': first-person user experiences, preferences, possessions, or personal states
     - 'observation': sensory/observational statements ('I noticed', 'It seems', 'Observed that', etc.)
     """
-    raw_role = (speaker_role or "user").strip().lower()
-    cleaned = (text or "").strip()
-
-    # Check inline speaker prefix if present
-    m_prefix = re.match(
-        r"(?i)^(assistant|agent|bot|ai|model|user|human|observer|observation|sensor|monitor)\s*:\s*(.*)$",
-        cleaned,
-    )
-    if m_prefix:
-        prefix_role = m_prefix.group(1).lower()
-        cleaned = m_prefix.group(2).strip()
-        if prefix_role in {"assistant", "agent", "bot", "ai", "model"}:
-            raw_role = "assistant"
-        elif prefix_role in {"observer", "observation", "sensor", "monitor"}:
-            raw_role = "observation"
-        elif prefix_role in {"user", "human"}:
-            raw_role = "user"
-
-    if raw_role in {"observer", "observation", "sensor", "monitor"}:
+    raw_role = _role(speaker_role)
+    cleaned, raw_role = _speaker((text or "").strip(), raw_role, raw_role)
+    if raw_role == "observation":
         return "observation"
 
     # Explicit observational markers
@@ -808,8 +763,10 @@ def classify_epistemic_fact(text: str, speaker_role: str = "user") -> str:
     ):
         return "observation"
 
-    if raw_role in {"assistant", "agent", "bot", "ai", "model"}:
+    if raw_role in ("assistant", "tool"):
         return "agent_experience"
+    if raw_role != "user":
+        return "world_fact"
 
     # Explicit assistant/agent references in text
     if re.search(
@@ -833,281 +790,107 @@ def _end_of_month_dt(year: int, month: int) -> datetime:
     return datetime(year, month, last_day, 23, 59, 59, tzinfo=UTC)
 
 
-def _parse_number_token(token: str) -> int:
-    t = token.strip().lower()
-    if t in {"a", "an"}:
-        return 1
-    if t.isdigit():
-        return int(t)
-    return WORD_TO_NUM.get(t, 1)
+_OFFSET = r"\b(\d+|a|an|" + _QUANTITY + r")\s+(day|week|month|year)s?\s+"
+_FROM_DATE = re.compile(_OFFSET + r"(after|before|following|prior\s+to)\s+(" + _NUMERIC_DATE_TOKEN + r"|[A-Za-z0-9,.\s-]+)", re.I)
+_AGO = re.compile(_OFFSET + r"ago\b", re.I)
+_QUARTER = re.compile(r"\bQ([1-4])\s*(?:of\s+)?" + _YEAR + r"|\b((?:19|20)\d\d)\s*[-/]?\s*Q([1-4])\b", re.I)
+_PART_YEAR = re.compile(r"\b(early|mid|middle\s+of|late|beginning\s+of|end\s+of)[\s-]+(?:of\s+)?" + _YEAR, re.I)
+_SEASONS = {"spring": 3, "summer": 6, "fall": 9, "autumn": 9, "winter": 12}
+_SEASON = "(" + "|".join(_SEASONS) + ")"
+_SEASON_YEAR = re.compile(r"\b" + _SEASON + r"\s+(?:of\s+)?" + _YEAR, re.I)
+_REL_SEASON = re.compile(r"\b(last|this|previous)\s+" + _SEASON + r"\b", re.I)
+_NO_INTERVAL = None, None, "none"
+
+
+def _parse_number_token(token: str) -> int | None:
+    if token.isdecimal():
+        digits = token.lstrip("0") or "0"
+        # Even the entire supported calendar spans fewer than ten million days.
+        return int(digits) if len(digits) <= 7 else None
+    return WORD_TO_NUM.get(token.translate(_DATE_FOLD).lower(), 1)
+
+
+def _interval(first: date, precision="day", last_month=None):
+    start = datetime.combine(first, time.min, UTC)
+    end = _end_of_month_dt(first.year, last_month) if last_month else start.replace(hour=23, minute=59, second=59)
+    return start, end, precision
+
+
+def _offset_interval(base, unit, amount, *, anchored=False):
+    shifted = _relative_date(base.date(), amount, unit)
+    if shifted is None:
+        return _NO_INTERVAL
+    if unit == "year":
+        return _interval(shifted.replace(month=1, day=1), "year", 12)
+    if unit == "month":
+        # "A month after Jan 10" starts Feb 10. "A month ago" spans the month.
+        return _interval(shifted if anchored else shifted.replace(day=1), "month", shifted.month)
+    return _interval(shifted)
 
 
 def parse_relative_or_prose_date(
-    text: str,
-    reference_time: datetime | None = None,
+    text: str, reference_time: datetime | None = None,
 ) -> tuple[datetime | None, datetime | None, str]:
-    """Resolve explicit, quarter, part-of-year, seasonal, and relative date expressions.
-
-    Returns (occurrence_start, occurrence_end, temporal_precision) where temporal_precision
-    is one of 'day', 'week', 'month', 'quarter', 'season', 'year', or 'none'.
-    """
-    if not text or not text.strip():
-        return None, None, "none"
-    cleaned = text.strip()
-    ref = (
-        reference_time.astimezone(UTC)
-        if (reference_time is not None and reference_time.tzinfo is not None)
-        else (
-            reference_time.replace(tzinfo=UTC)
-            if reference_time is not None
-            else utc_now()
-        )
-    )
-
-    # 1. Relative offset from an explicit date: "N days/weeks/months/years after/before <explicit date>"
-    m_rel_explicit = re.search(
-        r"(?i)\b(\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+"
-        r"(day|week|month|year)s?\s+(after|before|following|prior\s+to)\s+([A-Za-z0-9,.\s-]+)",
-        cleaned,
-    )
-    if m_rel_explicit:
-        n = _parse_number_token(m_rel_explicit.group(1))
-        unit = m_rel_explicit.group(2).lower()
-        direction = (
-            -1 if m_rel_explicit.group(3).lower().startswith(("before", "prior")) else 1
-        )
-        anchor = parse_explicit_date(m_rel_explicit.group(4))
-        if anchor is not None:
-            if unit == "day":
-                dt = anchor + timedelta(days=direction * n)
-                return (
-                    datetime(dt.year, dt.month, dt.day, 0, 0, 0, tzinfo=UTC),
-                    datetime(dt.year, dt.month, dt.day, 23, 59, 59, tzinfo=UTC),
-                    "day",
-                )
-            if unit == "week":
-                dt = anchor + timedelta(days=7 * direction * n)
-                return (
-                    datetime(dt.year, dt.month, dt.day, 0, 0, 0, tzinfo=UTC),
-                    datetime(dt.year, dt.month, dt.day, 23, 59, 59, tzinfo=UTC),
-                    "day",
-                )
-            if unit == "month":
-                total_m = (anchor.year * 12 + (anchor.month - 1)) + direction * n
-                y, m0 = divmod(total_m, 12)
-                m_val = m0 + 1
-                day = min(anchor.day, calendar.monthrange(y, m_val)[1])
-                start_dt = datetime(y, m_val, day, 0, 0, 0, tzinfo=UTC)
-                return start_dt, _end_of_month_dt(y, m_val), "month"
-            if unit == "year":
-                y = anchor.year + direction * n
-                return (
-                    datetime(y, 1, 1, 0, 0, 0, tzinfo=UTC),
-                    datetime(y, 12, 31, 23, 59, 59, tzinfo=UTC),
-                    "year",
-                )
-
-    # 2. Quarter expressions: "Q1 2024", "in Q3 2023", "2024 Q2"
-    m_quarter = re.search(
-        r"(?i)\bQ([1-4])\s*(?:of\s+)?(19\d\d|20\d\d)\b|\b(19\d\d|20\d\d)\s*[-/]?\s*Q([1-4])\b",
-        cleaned,
-    )
-    if m_quarter:
-        q = int(m_quarter.group(1) or m_quarter.group(4))
-        y = int(m_quarter.group(2) or m_quarter.group(3))
-        start_month = (q - 1) * 3 + 1
-        end_month = start_month + 2
-        return (
-            datetime(y, start_month, 1, 0, 0, 0, tzinfo=UTC),
-            _end_of_month_dt(y, end_month),
-            "quarter",
-        )
-
-    # 3. Part-of-year expressions: "early 2023", "mid 2022", "late 2024" -> 4-month interval, precision "season"
-    m_part = re.search(
-        r"(?i)\b(early|mid|middle\s+of|late|beginning\s+of|end\s+of)[\s-]+(?:of\s+)?(19\d\d|20\d\d)\b",
-        cleaned,
-    )
-    if m_part:
-        part = m_part.group(1).lower()
-        y = int(m_part.group(2))
-        if part.startswith(("early", "begin")):
-            return (
-                datetime(y, 1, 1, 0, 0, 0, tzinfo=UTC),
-                _end_of_month_dt(y, 4),
-                "season",
-            )
-        if part.startswith("mid"):
-            return (
-                datetime(y, 5, 1, 0, 0, 0, tzinfo=UTC),
-                _end_of_month_dt(y, 8),
-                "season",
-            )
-        return datetime(y, 9, 1, 0, 0, 0, tzinfo=UTC), _end_of_month_dt(y, 12), "season"
-
-    # 4. Seasonal expressions with explicit year: "summer 2022", "winter 2023", "spring of 2021", "fall 2020"
-    m_season_yr = re.search(
-        r"(?i)\b(spring|summer|fall|autumn|winter)\s+(?:of\s+)?(19\d\d|20\d\d)\b",
-        cleaned,
-    )
-    if m_season_yr:
-        season = m_season_yr.group(1).lower()
-        y = int(m_season_yr.group(2))
-        return _season_interval(season, y)
-
-    # 5. Relative seasonal expressions: "last summer", "last spring", "last fall", "last winter", "this summer"
-    m_rel_season = re.search(
-        r"(?i)\b(last|this|previous)\s+(spring|summer|fall|autumn|winter)\b",
-        cleaned,
-    )
-    if m_rel_season:
-        mod = m_rel_season.group(1).lower()
-        season = m_rel_season.group(2).lower()
-        y = ref.year - 1 if mod in {"last", "previous"} else ref.year
-        return _season_interval(season, y)
-
-    # 6. Relative offsets to reference_time: "N days/weeks/months/years ago"
-    m_ago = re.search(
-        r"(?i)\b(\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+"
-        r"(day|week|month|year)s?\s+ago\b",
-        cleaned,
-    )
-    if m_ago:
-        n = _parse_number_token(m_ago.group(1))
-        unit = m_ago.group(2).lower()
-        if unit == "day":
-            dt = ref - timedelta(days=n)
-            return (
-                datetime(dt.year, dt.month, dt.day, 0, 0, 0, tzinfo=UTC),
-                datetime(dt.year, dt.month, dt.day, 23, 59, 59, tzinfo=UTC),
-                "day",
-            )
-        if unit == "week":
-            dt = ref - timedelta(days=7 * n)
-            return (
-                datetime(dt.year, dt.month, dt.day, 0, 0, 0, tzinfo=UTC),
-                datetime(dt.year, dt.month, dt.day, 23, 59, 59, tzinfo=UTC),
-                "day",
-            )
-        if unit == "month":
-            total_m = (ref.year * 12 + (ref.month - 1)) - n
-            y, m0 = divmod(total_m, 12)
-            m_val = m0 + 1
-            return (
-                datetime(y, m_val, 1, 0, 0, 0, tzinfo=UTC),
-                _end_of_month_dt(y, m_val),
-                "month",
-            )
-        if unit == "year":
-            y = ref.year - n
-            return (
-                datetime(y, 1, 1, 0, 0, 0, tzinfo=UTC),
-                datetime(y, 12, 31, 23, 59, 59, tzinfo=UTC),
-                "year",
-            )
-
-    # 7. "last month", "last year", "yesterday", "today"
-    if re.search(r"(?i)\blast\s+month\b", cleaned):
-        total_m = (ref.year * 12 + (ref.month - 1)) - 1
-        y, m0 = divmod(total_m, 12)
-        m_val = m0 + 1
-        return (
-            datetime(y, m_val, 1, 0, 0, 0, tzinfo=UTC),
-            _end_of_month_dt(y, m_val),
-            "month",
-        )
-    if re.search(r"(?i)\blast\s+year\b", cleaned):
-        y = ref.year - 1
-        return (
-            datetime(y, 1, 1, 0, 0, 0, tzinfo=UTC),
-            datetime(y, 12, 31, 23, 59, 59, tzinfo=UTC),
-            "year",
-        )
-    # Day-level deictic dates share the write-time anchor resolver so facts and evidence agree.
-    days = {
-        a.resolved_date
-        for a in resolve_inline_temporal_expressions(
-            cleaned, session_index=0, turn_index=0, speaker="user",
-            anchor_date=ref.date(), query_date=ref.date(),
-        )
-        if not a.is_ambiguous
-    }
-    if len(days) == 1:
-        dt = next(iter(days))
-        return (
-            datetime(dt.year, dt.month, dt.day, 0, 0, 0, tzinfo=UTC),
-            datetime(dt.year, dt.month, dt.day, 23, 59, 59, tzinfo=UTC),
-            "day",
-        )
-
-    # 8. Explicit dates via parse_explicit_date (precision "day", "month", or "year")
-    m_full = re.search(
-        r"(?i)\b(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(19\d\d|20\d\d)\b",
-        cleaned,
-    )
-    if m_full:
-        dt = parse_explicit_date(m_full.group(0))
-        if dt is not None:
-            return (
-                dt,
-                datetime(dt.year, dt.month, dt.day, 23, 59, 59, tzinfo=UTC),
-                "day",
-            )
-
-    m_iso = re.search(r"\b(19\d\d|20\d\d)-(\d{2})-(\d{2})\b", cleaned)
-    if m_iso:
-        dt = parse_explicit_date(m_iso.group(0))
-        if dt is not None:
-            return (
-                dt,
-                datetime(dt.year, dt.month, dt.day, 23, 59, 59, tzinfo=UTC),
-                "day",
-            )
-
-    m_my = re.search(
-        r"(?i)\b(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\.?\s+(19\d\d|20\d\d)\b",
-        cleaned,
-    )
-    if m_my:
-        dt = parse_explicit_date(m_my.group(0))
-        if dt is not None:
-            return dt, _end_of_month_dt(dt.year, dt.month), "month"
-
-    m_yr = re.search(r"\b(19\d\d|20\d\d)\b", cleaned)
-    if m_yr:
-        dt = parse_explicit_date(m_yr.group(0))
-        if dt is not None:
-            return dt, datetime(dt.year, 12, 31, 23, 59, 59, tzinfo=UTC), "year"
-
-    return None, None, "none"
+    """Return the inclusive UTC interval and precision of the stated occurrence."""
+    return _prose_window(text, reference_time, _explicit_point(text))
 
 
-def _season_interval(season: str, year: int) -> tuple[datetime, datetime, str]:
-    s = season.lower()
-    if s == "spring":
-        return (
-            datetime(year, 3, 1, 0, 0, 0, tzinfo=UTC),
-            _end_of_month_dt(year, 5),
-            "season",
-        )
-    if s == "summer":
-        return (
-            datetime(year, 6, 1, 0, 0, 0, tzinfo=UTC),
-            _end_of_month_dt(year, 8),
-            "season",
-        )
-    if s in {"fall", "autumn"}:
-        return (
-            datetime(year, 9, 1, 0, 0, 0, tzinfo=UTC),
-            _end_of_month_dt(year, 11),
-            "season",
-        )
-    # winter: Dec 1 to Dec 31 of that year (keeps both start and end in `year`)
-    return (
-        datetime(year, 12, 1, 0, 0, 0, tzinfo=UTC),
-        _end_of_month_dt(year, 12),
-        "season",
-    )
+def _prose_window(text, reference_time, explicit):
+    if not text or not (text := text.strip()):
+        return _NO_INTERVAL
+    folded = text.lower() if text.isascii() else text.translate(_DATE_FOLD).lower()
+    dated = "19" in text or "20" in text
+    if dated:
+        if m := _FROM_DATE.search(text):
+            anchor = parse_explicit_date(m[4])
+            if anchor:
+                count = _parse_number_token(m[1])
+                if count is None:
+                    return _NO_INTERVAL
+                offset = -count if m[3].lower().startswith(("before", "prior")) else count
+                return _offset_interval(anchor, m[2].lower(), offset, anchored=True)
+        if "q" in folded and (m := _QUARTER.search(text)):
+            month = 3 * int(m[1] or m[4])
+            return _interval(date(int(m[2] or m[3]), month - 2, 1), "quarter", month)
+        if m := _PART_YEAR.search(text):
+            part = m[1].lower()
+            month = 1 if part.startswith(("early", "begin")) else 5 if part.startswith("mid") else 9
+            return _interval(date(int(m[2]), month, 1), "season", month + 3)
+
+    cues = _temporal_cues(text[:12000])
+    seasonal = any(word in folded for word in _SEASONS)
+    if cues or seasonal or "ago" in folded or "last" in folded:
+        ref = _safe_astimezone_utc(reference_time) if reference_time else utc_now()
+        if seasonal:
+            if dated and (m := _SEASON_YEAR.search(folded)):
+                return _season_interval(m[1], int(m[2]))
+            if m := _REL_SEASON.search(folded):
+                return _season_interval(m[2], ref.year - int(m[1] != "this"))
+        if "ago" in folded and (m := _AGO.search(text)):
+            count = _parse_number_token(m[1])
+            return _offset_interval(ref, m[2].lower(), -count) if count is not None else _NO_INTERVAL
+        for unit in ("month", "year"):
+            if "last" in folded and re.search(r"\blast\s+" + unit + r"\b", folded):
+                return _offset_interval(ref, unit, -1)
+        if cues:
+            days = {a.resolved_date for a in resolve_inline_temporal_expressions(
+                text, session_index=0, turn_index=0, speaker="user",
+                anchor_date=ref.date(), query_date=ref.date(), _cues=cues,
+            ) if not a.is_ambiguous}
+            if len(days) == 1:
+                return _interval(days.pop())
+
+    first, precision = explicit
+    if first is None:
+        return _NO_INTERVAL
+    end_month = 12 if precision == "year" else first.month if precision == "month" else None
+    return _interval(first, precision, end_month)
+
+
+def _season_interval(season: str, year: int):
+    # Winter ends in December so both bounds remain in the given year.
+    month = _SEASONS[season]
+    return _interval(date(year, month, 1), "season", min(12, month + 2)) if year > 0 else _NO_INTERVAL
 
 
 class OpenDomainFacts(list[Assertion]):
@@ -1130,172 +913,41 @@ class OpenDomainFacts(list[Assertion]):
 
 _OPEN_DOMAIN_STOP_SUBJECTS = frozenset(
     {
-        "what",
-        "who",
-        "when",
-        "where",
-        "why",
-        "how",
-        "which",
-        "there",
-        "here",
-        "it",
-        "this",
-        "that",
-        "these",
-        "those",
-        "hello",
-        "hi",
-        "hey",
-        "thanks",
-        "thank",
-        "please",
-        "okay",
-        "ok",
-        "yes",
-        "no",
+        "what", "who", "when", "where", "why", "how", "which", "there", "here", "it", "this", "that",
+        "these", "those", "hello", "hi", "hey", "thanks", "thank", "please", "okay", "ok", "yes", "no",
     }
 )
 _DETERMINER_TOKENS = frozenset({"the", "a", "an", "my", "our", "this", "that", "these", "those"})
 _COPULA_VERBS = frozenset({"is", "are", "was", "were", "am", "be", "been", "being"})
 _BARE_PRONOUN_OBJECTS = frozenset(
     {
-        "it",
-        "this",
-        "that",
-        "these",
-        "those",
-        "something",
-        "anything",
-        "everything",
-        "nothing",
-        "someone",
-        "anyone",
-        "everyone",
-        "none",
-        "one",
+        "it", "this", "that", "these", "those", "something", "anything", "everything", "nothing",
+        "someone", "anyone", "everyone", "none", "one",
     }
 )
 _VACUOUS_GENERIC_NOUNS = frozenset(
     {
-        "memory",
-        "tool",
-        "system",
-        "language",
-        "project",
-        "program",
-        "application",
-        "app",
-        "service",
-        "file",
-        "thing",
-        "item",
-        "concept",
-        "feature",
-        "bug",
-        "issue",
-        "test",
-        "helper",
-        "module",
-        "database",
-        "pet",
-        "animal",
-        "creature",
-        "software",
-        "library",
-        "package",
-        "framework",
-        "platform",
-        "server",
-        "client",
-        "script",
-        "command",
-        "function",
-        "class",
-        "method",
-        "object",
-        "entity",
-        "record",
-        "value",
-        "string",
-        "number",
-        "type",
-        "kind",
-        "category",
-        "example",
-        "placeholder",
-        "device",
-        "machine",
-        "computer",
-        "person",
-        "human",
-        "user",
-        "stuff",
-        "data",
-        "code",
-        "text",
-        "word",
-        "term",
-        "name",
-        "component",
-        "utility",
-        "engine",
-        "product",
-        "resource",
-        "asset",
-        "document",
-        "note",
-        "fact",
-        "task",
-        "process",
-        "worker",
-        "agent",
-        "bot",
-        "model",
+        "memory", "tool", "system", "language", "project", "program", "application", "app", "service",
+        "file", "thing", "item", "concept", "feature", "bug", "issue", "test", "helper", "module",
+        "database", "pet", "animal", "creature", "software", "library", "package", "framework",
+        "platform", "server", "client", "script", "command", "function", "class", "method", "object",
+        "entity", "record", "value", "string", "number", "type", "kind", "category", "example",
+        "placeholder", "device", "machine", "computer", "person", "human", "user", "stuff", "data",
+        "code", "text", "word", "term", "name", "component", "utility", "engine", "product", "resource",
+        "asset", "document", "note", "fact", "task", "process", "worker", "agent", "bot", "model",
     }
 )
 _VACUOUS_MODIFIERS = frozenset(
     {
-        "simple",
-        "basic",
-        "general",
-        "generic",
-        "common",
-        "standard",
-        "good",
-        "great",
-        "cool",
-        "nice",
-        "useful",
-        "helpful",
-        "trivial",
-        "plain",
-        "regular",
-        "ordinary",
-        "typical",
-        "normal",
+        "simple", "basic", "general", "generic", "common", "standard", "good", "great", "cool", "nice",
+        "useful", "helpful", "trivial", "plain", "regular", "ordinary", "typical", "normal",
     }
 )
 _VACUOUS_MOD_PATTERN = "|".join(sorted(_VACUOUS_MODIFIERS))
 _HEDGING_ADVERBS = frozenset(
     {
-        "just",
-        "simply",
-        "merely",
-        "only",
-        "basically",
-        "essentially",
-        "really",
-        "very",
-        "quite",
-        "pretty",
-        "fairly",
-        "rather",
-        "mostly",
-        "generally",
-        "literally",
-        "still",
-        "always",
+        "just", "simply", "merely", "only", "basically", "essentially", "really", "very", "quite",
+        "pretty", "fairly", "rather", "mostly", "generally", "literally", "still", "always",
     }
 )
 _VACUOUS_MOD_OR_HEDGE_PATTERN = "|".join(sorted(_VACUOUS_MODIFIERS | _HEDGING_ADVERBS))
@@ -1340,201 +992,19 @@ _AUX_COPULA_PREDS = frozenset(
 )
 _AUX_MODAL_TOKENS = frozenset(
     {
-        "do",
-        "does",
-        "did",
-        "can",
-        "could",
-        "will",
-        "would",
-        "should",
-        "shall",
-        "must",
-        "may",
-        "might",
-        "have",
-        "has",
-        "had",
-        "cannot",
-        "not",
-        "never",
+        "do", "does", "did", "can", "could", "will", "would", "should", "shall", "must", "may", "might",
+        "have", "has", "had", "cannot", "not", "never",
     }
 )
 _COORD_CONJ_TOKENS = frozenset({"and", "or", "but"})
 _NON_VERB_PRED_TOKENS = frozenset(
     {
-        "and",
-        "or",
-        "but",
-        "nor",
-        "yet",
-        "so",
-        "for",
-        "with",
-        "from",
-        "into",
-        "onto",
-        "upon",
-        "about",
-        "after",
-        "before",
-        "during",
-        "while",
-        "because",
-        "although",
-        "though",
-        "since",
-        "unless",
-        "until",
-        "than",
-        "then",
-        "also",
-        "very",
-        "too",
-        "quite",
-        "just",
-        "only",
-        "even",
-        "still",
-        "already",
-        "now",
-        "here",
-        "there",
+        "and", "or", "but", "nor", "yet", "so", "for", "with", "from", "into", "onto", "upon", "about",
+        "after", "before", "during", "while", "because", "although", "though", "since", "unless",
+        "until", "than", "then", "also", "very", "too", "quite", "just", "only", "even", "still",
+        "already", "now", "here", "there",
     }
 )
-_PLURAL_CHE_E_NOUNS = frozenset(
-    {
-        "caches",
-        "niches",
-        "psyches",
-        "cliches",
-        "avalanches",
-        "headaches",
-        "toothaches",
-        "backaches",
-        "earaches",
-        "stomachaches",
-    }
-)
-_PLURAL_S_EXCEPTIONS = frozenset(
-    {
-        "aliases",
-        "atlases",
-        "biases",
-        "bonuses",
-        "buses",
-        "campuses",
-        "canvases",
-        "censuses",
-        "choruses",
-        "circuses",
-        "consensuses",
-        "corpuses",
-        "focuses",
-        "gases",
-        "geniuses",
-        "irises",
-        "lenses",
-        "minibuses",
-        "nexuses",
-        "omnibuses",
-        "pluses",
-        "statuses",
-        "syllabuses",
-        "terminuses",
-        "viruses",
-    }
-)
-_PLURAL_ACRONYM_IS_NOUNS = frozenset(
-    {
-        "apis", "clis", "dbs", "guis", "ids", "ips", "kpis", "prs", "uis", "uris", "urls", "vms",
-        "slos", "slas", "crds", "jwts", "sdks", "orms", "cpus", "gpus",
-    }
-)
-
-
-_SINGULAR_AS_NOUNS = frozenset(
-    {"alias", "atlas", "bias", "canvas", "christmas", "gas", "pancreas"}
-)
-_IRREGULAR_PLURAL_SINGULARS = {
-    "analyses": "analysis",
-    "theses": "thesis",
-    "crises": "crisis",
-    "hypotheses": "hypothesis",
-    "syntheses": "synthesis",
-    "diagnoses": "diagnosis",
-    "synopses": "synopsis",
-    "parentheses": "parenthesis",
-    "ellipses": "ellipsis",
-    "oases": "oasis",
-    "emphases": "emphasis",
-    "geneses": "genesis",
-    "indices": "index",
-    "matrices": "matrix",
-    "vertices": "vertex",
-    "appendices": "appendix",
-    "codices": "codex",
-    "vortices": "vortex",
-    "helices": "helix",
-    "quizzes": "quiz",
-    "fezzes": "fez",
-    "whizzes": "whiz",
-    "phenomena": "phenomenon",
-    "criteria": "criterion",
-    "automata": "automaton",
-    "memoranda": "memorandum",
-    "spectra": "spectrum",
-    "strata": "stratum",
-    "addenda": "addendum",
-    "errata": "erratum",
-    "curricula": "curriculum",
-    "stimuli": "stimulus",
-    "radii": "radius",
-    "foci": "focus",
-    "nuclei": "nucleus",
-    "fungi": "fungus",
-    "cacti": "cactus",
-    "alumni": "alumnus",
-    "syllabi": "syllabus",
-    "termini": "terminus",
-    "antennae": "antenna",
-    "formulae": "formula",
-    "nebulae": "nebula",
-    "vertebrae": "vertebra",
-    "larvae": "larva",
-}
-_ALT_PLURAL_SINGULARS = {
-    "bases": ("basis", "base"),
-    "axes": ("axis", "axe", "ax"),
-}
-
-
-def _singularize_tautology_token(token: str) -> str:
-    raw = token.strip()
-    if len(raw) >= 3 and raw.endswith("s") and raw[:-1].isupper():
-        return raw[:-1].lower()
-    if len(raw) >= 4 and raw.endswith("es") and raw[:-2].isupper():
-        return raw[:-2].lower()
-    w = raw.lower()
-    if w in _PLURAL_ACRONYM_IS_NOUNS:
-        return w[:-1]
-    if w in _IRREGULAR_PLURAL_SINGULARS:
-        return _IRREGULAR_PLURAL_SINGULARS[w]
-    if w in _ALT_PLURAL_SINGULARS:
-        return _ALT_PLURAL_SINGULARS[w][0]
-    if len(w) <= 3 or w in _SINGULAR_AS_NOUNS:
-        return w
-    if w in _PLURAL_S_EXCEPTIONS:
-        return w[:-2]
-    if w in _PLURAL_CHE_E_NOUNS:
-        return w[:-1]
-    if w.endswith("ies") and len(w) > 4:
-        return w[:-3] + "y"
-    if w.endswith(("ches", "shes", "sses", "xes", "zes")) and len(w) > 4:
-        return w[:-2]
-    if w.endswith("s") and not w.endswith(("ss", "us", "is")):
-        return w[:-1]
-    return w
 
 
 def _canonical_tautology_variants(phrase: str) -> set[str]:
@@ -1544,7 +1014,7 @@ def _canonical_tautology_variants(phrase: str) -> set[str]:
     prefix = [t.lower() for t in tokens[:-1]]
     last_raw = tokens[-1]
     last_low = last_raw.lower()
-    singulars = [_singularize_tautology_token(last_raw)]
+    singulars = [singular_noun(last_raw)]
     if last_low in _ALT_PLURAL_SINGULARS:
         for alt in _ALT_PLURAL_SINGULARS[last_low]:
             if alt not in singulars:
@@ -1609,7 +1079,7 @@ def _is_trivial_copular_tautology(
     obj_tokens = obj_for_cat.split()
     last_obj_tok = obj_tokens[-1] if obj_tokens else ""
     obj_is_plural = bool(
-        last_obj_tok and _singularize_tautology_token(last_obj_tok) != last_obj_tok.lower()
+        last_obj_tok and singular_noun(last_obj_tok) != last_obj_tok.lower()
     )
     m_tax_direct = re.match(
         rf"^(?:(?:{_VACUOUS_MOD_OR_HEDGE_PATTERN})\s+)*"
@@ -1656,11 +1126,11 @@ def _is_trivial_copular_tautology(
             return False
         if any(tok[0].isupper() for tok in tokens if tok):
             return False
-        while tokens and tokens[0].lower() in (_VACUOUS_MODIFIERS | _HEDGING_ADVERBS):
+        while tokens and _word_in(tokens[0].lower(), _VACUOUS_MODIFIERS, _HEDGING_ADVERBS):
             tokens = tokens[1:]
         if not tokens:
             return False
-        head_singular = _singularize_tautology_token(tokens[-1])
+        head_singular = singular_noun(tokens[-1])
         if len(tokens) != 1 or head_singular not in _VACUOUS_GENERIC_NOUNS:
             return False
     return True
@@ -1999,16 +1469,10 @@ def _prefix_has_finite_verb(
             and low.endswith("ed")
             and low not in _NON_ED_VERB_WORDS
             and tokens[idx + 1].islower()
-            and tokens[idx + 1].lower()
-            not in (
-                _DETERMINER_TOKENS
-                | _SUBJECT_PP_PREPS
-                | _SPLIT_TRAILING_ADVERBS
-                | _SPLIT_DEGREE_ADVERBS
-                | _COORD_CONJ_TOKENS
-            )
+            and not _word_in(tokens[idx + 1].lower(), _DETERMINER_TOKENS, _SUBJECT_PP_PREPS,
+                _SPLIT_TRAILING_ADVERBS, _SPLIT_DEGREE_ADVERBS, _COORD_CONJ_TOKENS)
             and all(
-                tokens[k].lower() in (_PRENOMINAL_MOD_BEFORE_ED | _PRENOMINAL_MODIFIER_TOKENS)
+                _word_in(tokens[k].lower(), _PRENOMINAL_MOD_BEFORE_ED, _PRENOMINAL_MODIFIER_TOKENS)
                 or tokens[k].lower().endswith("ly")
                 for k in range(1, idx)
             )
@@ -2032,12 +1496,8 @@ def _prefix_has_finite_verb(
                         sec_cannot_coordinate
                         or (
                             low in _INTRANSITIVE_SVO_VERBS
-                            and low
-                            not in (
-                                _NOUN_FIRST_HOMOGRAPHS_PLURAL
-                                | _COMPOUND_PLURAL_HEAD_NOUNS
-                                | _PURE_PLURAL_NOUNS
-                            )
+                            and not _word_in(low, _NOUN_FIRST_HOMOGRAPHS_PLURAL,
+                                _COMPOUND_PLURAL_HEAD_NOUNS, _PURE_PLURAL_NOUNS)
                         )
                     )
                 )
@@ -2070,24 +1530,11 @@ def _prefix_has_finite_verb(
             and low not in _NON_VERB_PRED_TOKENS
             and low not in _SPLIT_PREP_TOKENS
             and low not in _DETERMINER_TOKENS
-            and low
-            not in (
-                _PURE_PLURAL_NOUNS
-                | _COMPOUND_PLURAL_HEAD_NOUNS
-                | _NOUN_FIRST_HOMOGRAPHS_PLURAL
-                | _NON_VERB_MODIFIER_TOKENS
-                | _SINGULAR_S_TOKENS
-                | _SINGULAR_AS_NOUNS
-                | _PLURAL_S_EXCEPTIONS
-                | _PLURAL_ACRONYM_IS_NOUNS
-                | _IRREGULAR_PLURAL_SINGULARS.keys()
-                | _ALT_PLURAL_SINGULARS.keys()
-                | _PLURAL_CHE_E_NOUNS
-                | _OPEN_DOMAIN_STOP_SUBJECTS
-                | _COORD_CONJ_TOKENS
-                | _REL_CLAUSE_TOKENS
-                | _SPLIT_TRAILING_ADVERBS
-            )
+            and not _word_in(low, _PURE_PLURAL_NOUNS, _COMPOUND_PLURAL_HEAD_NOUNS,
+                _NOUN_FIRST_HOMOGRAPHS_PLURAL, _NON_VERB_MODIFIER_TOKENS, _SINGULAR_S_TOKENS,
+                _SINGULAR_AS_NOUNS, _PLURAL_S_EXCEPTIONS, _PLURAL_ACRONYM_IS_NOUNS,
+                _IRREGULAR_PLURAL_SINGULARS, _ALT_PLURAL_SINGULARS, _PLURAL_CHE_E_NOUNS,
+                _OPEN_DOMAIN_STOP_SUBJECTS, _COORD_CONJ_TOKENS, _REL_CLAUSE_TOKENS, _SPLIT_TRAILING_ADVERBS)
             and (
                 low.endswith("ed")
                 or (
@@ -2192,8 +1639,8 @@ def _is_valid_split_second_clause(
         has_clause_obj = (
             first_after[0].isupper()
             or any(ch.isdigit() for ch in first_after)
-            or first_after_low
-            in (_SPLIT_OBJ_DETERMINERS | _SPLIT_PREP_TOKENS | _SPLIT_TRAILING_ADVERBS | _SPLIT_DEGREE_ADVERBS)
+            or _word_in(first_after_low, _SPLIT_OBJ_DETERMINERS, _SPLIT_PREP_TOKENS,
+                _SPLIT_TRAILING_ADVERBS, _SPLIT_DEGREE_ADVERBS)
             or (last_after_low.endswith("s") and not last_after_low.endswith(("ss", "us", "is")))
             or (subj_first_low not in {"a", "an"} and last_after_low in _SPLIT_MASS_NOUNS)
         )
@@ -2212,19 +1659,13 @@ def _is_valid_split_second_clause(
             and first_after_low.isalpha()
             and len(first_after_low) >= 4
             and first_after_low.endswith("ed")
-            and first_after_low
-            not in (_NON_ED_VERB_WORDS | _NON_CLAUSE_ED_ADJECTIVES | _NON_VERB_MODIFIER_TOKENS)
+            and not _word_in(first_after_low, _NON_ED_VERB_WORDS, _NON_CLAUSE_ED_ADJECTIVES,
+                _NON_VERB_MODIFIER_TOKENS)
             and not (
                 first_after_low in _PRENOMINAL_ED_ADJECTIVES
                 and second_after_clean.islower()
-                and second_after_low
-                not in (
-                    _SPLIT_PREP_TOKENS
-                    | _SPLIT_TRAILING_ADVERBS
-                    | _DETERMINER_TOKENS
-                    | _COORD_CONJ_TOKENS
-                    | _NON_VERB_PRED_TOKENS
-                )
+                and not _word_in(second_after_low, _SPLIT_PREP_TOKENS, _SPLIT_TRAILING_ADVERBS,
+                    _DETERMINER_TOKENS, _COORD_CONJ_TOKENS, _NON_VERB_PRED_TOKENS)
             )
         )
         is_adjunct_obj_pair = (
@@ -2232,23 +1673,15 @@ def _is_valid_split_second_clause(
             and len(after_tokens) == 2
             and second_after_clean.islower()
             and second_after_low.isalpha()
-            and second_after_low
-            not in (
-                _SPLIT_OBJ_DETERMINERS
-                | _SPLIT_PREP_TOKENS
-                | _SPLIT_TRAILING_ADVERBS
-                | _SPLIT_DEGREE_ADVERBS
-                | _COORD_CONJ_TOKENS
-                | _COPULA_VERBS
-                | _AUX_MODAL_TOKENS
-                | _SPLIT_MASS_NOUNS
-            )
+            and not _word_in(second_after_low, _SPLIT_OBJ_DETERMINERS, _SPLIT_PREP_TOKENS,
+                _SPLIT_TRAILING_ADVERBS, _SPLIT_DEGREE_ADVERBS, _COORD_CONJ_TOKENS, _COPULA_VERBS,
+                _AUX_MODAL_TOKENS, _SPLIT_MASS_NOUNS)
         )
         if (
             is_det_subj
             and first_after_clean.islower()
             and (
-                first_after_low in (_COPULA_VERBS | _AUX_MODAL_TOKENS)
+                (first_after_low in _COPULA_VERBS or first_after_low in _AUX_MODAL_TOKENS)
                 or (len(after_tokens) == 1 and first_after_is_past_ed)
             )
         ):
@@ -2256,7 +1689,7 @@ def _is_valid_split_second_clause(
         if (
             is_det_subj
             and (
-                v_low in (_NOUN_FIRST_HOMOGRAPHS_PLURAL | _COMPOUND_PLURAL_HEAD_NOUNS)
+                (v_low in _NOUN_FIRST_HOMOGRAPHS_PLURAL or v_low in _COMPOUND_PLURAL_HEAD_NOUNS)
                 or (
                     v_low not in _KNOWN_FINITE_VERBS
                     and not v_low.endswith(("izes", "ises", "ifies", "ates"))
@@ -2265,12 +1698,14 @@ def _is_valid_split_second_clause(
             and first_after_clean.islower()
             and not is_adjunct_obj_pair
             and (
-                first_after_low in (_CLEAR_PLURAL_VERBS | _COPULA_VERBS | _AUX_MODAL_TOKENS | _PAST_FINITE_VERBS)
+                _word_in(first_after_low, _CLEAR_PLURAL_VERBS, _COPULA_VERBS, _AUX_MODAL_TOKENS,
+                    _PAST_FINITE_VERBS)
                 or first_after_is_past_ed
             )
             and (
                 len(after_tokens) >= 2
-                or first_after_low in (_COPULA_VERBS | _AUX_MODAL_TOKENS | _PAST_FINITE_VERBS | _INTRANSITIVE_SVO_VERBS)
+                or _word_in(first_after_low, _COPULA_VERBS, _AUX_MODAL_TOKENS, _PAST_FINITE_VERBS,
+                    _INTRANSITIVE_SVO_VERBS)
                 or first_after_is_past_ed
             )
         ):
@@ -2288,7 +1723,7 @@ def _is_valid_split_second_clause(
         )
         is_unlisted_s = v_low not in _KNOWN_FINITE_VERBS and not v_low.endswith(("izes", "ifies", "ates"))
         if is_unlisted_s or is_homograph_bare:
-            if all(t.lower() in (_SPLIT_TRAILING_ADVERBS | _SPLIT_DEGREE_ADVERBS) for t in after_tokens):
+            if all(_word_in(t.lower(), _SPLIT_TRAILING_ADVERBS, _SPLIT_DEGREE_ADVERBS) for t in after_tokens):
                 return False
             blocked_preps = (_SPLIT_PREP_TOKENS - {"into", "onto"}) | _COORD_CONJ_TOKENS
             if first_after_low in blocked_preps:
@@ -2381,7 +1816,7 @@ def split_episodic_clauses(text: str) -> list[str]:
     inherited only before a recognizable verb, never from arbitrary prose.
     """
     clauses: list[str] = []
-    for sentence in re.split(r"(?<=[.!?])\s+|[;\n]+", text or ""):
+    for sentence in re.split(_SENTENCE_BREAK + r"|[;\n]+", text or ""):
         speaker = re.match(r"(?i)^\s*(I|We)\b", sentence)
         # A hypothetical's ", so ..." consequence stays with its premise.
         so_branch = "" if _HYPOTHETICAL_PATTERN.search(sentence) else r"|,\s+so"
@@ -2430,9 +1865,6 @@ def _state_window_slot(predicate: str) -> bool:
     return key in _STATE_WINDOW_PREDICATES and (key != "like" or sentiment_degree(predicate) == 1)
 
 
-_WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
-
-
 def _bounded_present_window(text: str, reference_time: datetime) -> datetime | None:
     """End of a present state the text bounds ("for the next two weeks", "until May 3", "this week")."""
     if _historical_state_window(text, reference_time) is not None:
@@ -2448,12 +1880,8 @@ def _bounded_present_window(text: str, reference_time: datetime) -> datetime | N
         span = None  # "I've lived here for two years" measures the past, it bounds nothing ahead
     if span:
         count, unit = _parse_number_token(span.group(1)), span.group(2).lower()
-        if unit in {"day", "week"}:
-            end = ref + timedelta(days=count * (7 if unit == "week" else 1))
-        else:
-            months = count * (12 if unit == "year" else 1)
-            year, month = ref.year + (ref.month - 1 + months) // 12, (ref.month - 1 + months) % 12 + 1
-            end = ref.replace(year=year, month=month, day=min(ref.day, calendar.monthrange(year, month)[1]))
+        day = _relative_date(ref.date(), count, unit) if count is not None else None
+        return datetime.combine(day, ref.timetz()) if day and day > ref.date() else None
     elif until:
         phrase = until.group(1).strip().lower()
         day = parse_explicit_date(phrase)
@@ -2552,35 +1980,25 @@ _STATE_ADVERB_TAIL = re.compile(
 )
 
 
+_LAST_PERIOD = r"last\s+(?:spring|summer|fall|autumn|winter|month|year|week)"
+_YEAR_PART = r"(?:Q[1-4]|(?:early|mid|late|spring|summer|fall|autumn|winter)(?:\s+of)?)\s+\d{4}"
+_CALENDAR_POINT = r"(?:(?:" + "|".join(_MONTH_MAP) + r")[a-z.,\s0-9]*?\d{4}|\d{4}(?:-\d{2}-\d{2})?)"
+_ELAPSED = r"(?:about\s+)?" + _OFFSET
+_TIME_PREFIX = re.compile(
+    r"^(?:(?:in|on|during|around|by|since|from|after|before)\s+(?:" + _YEAR_PART + "|" + _LAST_PERIOD
+    + "|" + _CALENDAR_POINT + ")|" + _ELAPSED + r"(?:ago|(?:after|before)\s+[^,]+)|yesterday|today|"
+    + _LAST_PERIOD + r")\s*,\s*", re.I,
+)
+_TIME_SUFFIX = re.compile(
+    r"\s+(?:in\s+" + _YEAR_PART + r"|(?:(?:until|till|through)\s+)?" + _LAST_PERIOD + "|" + _ELAPSED
+    + r"(?:ago|(?:after|before)\s+[a-z0-9,\s-]+)|(?:in|on|since)\s+(?:" + _CALENDAR_POINT
+    + "|" + _NUMERIC_DATE_TOKEN + r"))$", re.I,
+)
+
+
 def _strip_temporal_affixes(clause: str) -> str:
-    s = clause.strip().strip(",.;!")
-    # Strip leading temporal phrase followed by comma
-    s = re.sub(
-        r"(?i)^(?:(?:in|on|during|around|by|since|from|after|before)\s+"
-        r"(?:Q[1-4]\s+\d{4}|(?:early|mid|late|spring|summer|fall|autumn|winter)\s+(?:of\s+)?\d{4}|"
-        r"last\s+(?:spring|summer|fall|autumn|winter|month|year|week)|"
-        r"(?:january|february|march|april|may|june|july|august|september|october|november|december|"
-        r"jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)[a-z.,\s0-9]*?\d{4}|\d{4}(?:-\d{2}-\d{2})?)|"
-        r"(?:\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+"
-        r"(?:day|week|month|year)s?\s+(?:ago|after\s+[^,]+|before\s+[^,]+)|"
-        r"yesterday|today|last\s+(?:month|year|week|spring|summer|fall|autumn|winter))\s*,\s*",
-        "",
-        s,
-    )
-    # Strip trailing temporal modifier
-    s = re.sub(
-        r"(?i)\s+(?:in\s+Q[1-4]\s+\d{4}|"
-        r"in\s+(?:early|mid|late|spring|summer|fall|autumn|winter)\s+(?:of\s+)?\d{4}|"
-        r"last\s+(?:spring|summer|fall|autumn|winter|month|year|week)|"
-        r"(?:\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+"
-        r"(?:day|week|month|year)s?\s+(?:ago|after\s+[A-Za-z0-9,\s-]+|before\s+[A-Za-z0-9,\s-]+)|"
-        r"(?:in|on|since)\s+(?:january|february|march|april|may|june|july|august|september|october|november|december|"
-        r"jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)[a-z.,\s0-9]*?\d{4}|"
-        r"(?:in|on|since)\s+\d{4}(?:-\d{2}-\d{2})?)$",
-        "",
-        s,
-    )
-    return s.strip().strip(",.;!")
+    text = _TIME_PREFIX.sub("", clause.strip().strip(",.;!"))
+    return _TIME_SUFFIX.sub("", text).strip().strip(",.;!")
 
 
 _HYPOTHETICAL_PATTERN = re.compile(
@@ -2620,12 +2038,7 @@ def _normalize_open_subject(raw_subj: str, speaker_role: str = "user") -> str:
     s = re.sub(r"(?i)^(?:and|but|so|also|then)\s+", "", s).strip()
     low = s.lower()
     if low in {"i", "we", "me", "us"}:
-        return (
-            "assistant"
-            if speaker_role.strip().lower()
-            in {"assistant", "agent", "bot", "ai", "model"}
-            else "user"
-        )
+        return _role(speaker_role)
     if low.startswith(("my ", "our ")):
         return s[s.find(" ") + 1 :].strip()
     if low.startswith(("the ", "a ", "an ")):
@@ -2906,16 +2319,8 @@ def _is_plural_noun_tok(tok: str) -> bool:
     if len(clean) < 3 or clean.isupper():
         return False
     low = clean.lower()
-    if low in (
-        _SINGULAR_S_TOKENS
-        | _SINGULAR_AS_NOUNS
-        | _COPULA_VERBS
-        | _AUX_MODAL_TOKENS
-        | _NON_VERB_PRED_TOKENS
-        | _DETERMINER_TOKENS
-        | _OPEN_DOMAIN_STOP_SUBJECTS
-        | _SPLIT_PREP_TOKENS
-    ):
+    if _word_in(low, _SINGULAR_S_TOKENS, _SINGULAR_AS_NOUNS, _COPULA_VERBS, _AUX_MODAL_TOKENS,
+        _NON_VERB_PRED_TOKENS, _DETERMINER_TOKENS, _OPEN_DOMAIN_STOP_SUBJECTS, _SPLIT_PREP_TOKENS):
         return False
     if clean.endswith("s") and clean[:-1].isupper():
         return True
@@ -2923,12 +2328,8 @@ def _is_plural_noun_tok(tok: str) -> bool:
         return True
     if low in _PLURAL_ACRONYM_IS_NOUNS:
         return True
-    if low in (
-        _PURE_PLURAL_NOUNS
-        | _PLURAL_S_EXCEPTIONS
-        | _IRREGULAR_PLURAL_SINGULARS.keys()
-        | _ALT_PLURAL_SINGULARS.keys()
-    ):
+    if _word_in(low, _PURE_PLURAL_NOUNS, _PLURAL_S_EXCEPTIONS, _IRREGULAR_PLURAL_SINGULARS,
+        _ALT_PLURAL_SINGULARS):
         return True
     if clean.endswith("S"):
         return False
@@ -2946,16 +2347,8 @@ def _is_valid_verb_word(tok: str) -> bool:
     low = clean.lower()
     if not clean or not clean.islower() or not low.isalpha() or len(low) < 2:
         return False
-    return low not in (
-        _NON_VERB_PRED_TOKENS
-        | _DETERMINER_TOKENS
-        | _OPEN_DOMAIN_STOP_SUBJECTS
-        | _COPULA_VERBS
-        | _AUX_MODAL_TOKENS
-        | _COORD_CONJ_TOKENS
-        | _TRAILING_PREPS
-        | _REL_CLAUSE_TOKENS
-    )
+    return not _word_in(low, _NON_VERB_PRED_TOKENS, _DETERMINER_TOKENS, _OPEN_DOMAIN_STOP_SUBJECTS,
+        _COPULA_VERBS, _AUX_MODAL_TOKENS, _COORD_CONJ_TOKENS, _TRAILING_PREPS, _REL_CLAUSE_TOKENS)
 
 
 def _clause_end_index(spans: list[tuple[str, int, int]], start_idx: int) -> int:
@@ -2965,7 +2358,7 @@ def _clause_end_index(spans: list[tuple[str, int, int]], start_idx: int) -> int:
             if prev_raw.endswith((".", "!", "?", ";")):
                 return k
         tok_low = spans[k][0].strip(",.;:!?\"'()[]{}").lower()
-        if tok_low in (_COORD_CONJ_TOKENS | _REL_CLAUSE_TOKENS):
+        if (tok_low in _COORD_CONJ_TOKENS or tok_low in _REL_CLAUSE_TOKENS):
             return k
     return len(spans)
 
@@ -2985,18 +2378,18 @@ def _is_downstream_past_verb(
         return False
     prev1_low = spans[k - 1][0].strip(",.;:!?\"'()[]{}").lower() if k >= 1 else ""
     prev2_low = spans[k - 2][0].strip(",.;:!?\"'()[]{}").lower() if k >= 2 else ""
-    in_det_mod = (prev1_low in (_DETERMINER_TOKENS | _SPLIT_OBJ_DETERMINERS)) or (
-        prev2_low in (_DETERMINER_TOKENS | _SPLIT_OBJ_DETERMINERS)
+    in_det_mod = ((prev1_low in _DETERMINER_TOKENS or prev1_low in _SPLIT_OBJ_DETERMINERS)) or (
+        (prev2_low in _DETERMINER_TOKENS or prev2_low in _SPLIT_OBJ_DETERMINERS)
         and (
-            prev1_low in (_PRENOMINAL_MOD_BEFORE_ED | _PRENOMINAL_MODIFIER_TOKENS)
+            (prev1_low in _PRENOMINAL_MOD_BEFORE_ED or prev1_low in _PRENOMINAL_MODIFIER_TOKENS)
             or prev1_low.endswith("ly")
         )
     )
     if w_low in _PAST_FINITE_VERBS:
-        if w_low == "left" and prev1_low in (_DETERMINER_TOKENS | _SUBJECT_PP_PREPS):
+        if w_low == "left" and (prev1_low in _DETERMINER_TOKENS or prev1_low in _SUBJECT_PP_PREPS):
             return False
         if w_low == "read":
-            if prev1_low in (_DETERMINER_TOKENS | _SUBJECT_PP_PREPS):
+            if (prev1_low in _DETERMINER_TOKENS or prev1_low in _SUBJECT_PP_PREPS):
                 return False
             if k + 1 < clause_end:
                 nxt_read_low = spans[k + 1][0].strip(",.;:!?\"'()[]{}").lower()
@@ -3019,17 +2412,11 @@ def _is_downstream_past_verb(
         if w_low == "cost":
             return bool(
                 (nxt_clean and (nxt_clean[0].isdigit() or nxt_clean[0] == "$"))
-                or nxt_low in (_DETERMINER_TOKENS | _SPLIT_OBJ_DETERMINERS)
+                or (nxt_low in _DETERMINER_TOKENS or nxt_low in _SPLIT_OBJ_DETERMINERS)
             )
         if (
-            nxt_low
-            in (
-                _DETERMINER_TOKENS
-                | _SPLIT_OBJ_DETERMINERS
-                | _SPLIT_PREP_TOKENS
-                | _SPLIT_TRAILING_ADVERBS
-                | _SPLIT_MASS_NOUNS
-            )
+            _word_in(nxt_low, _DETERMINER_TOKENS, _SPLIT_OBJ_DETERMINERS, _SPLIT_PREP_TOKENS,
+                _SPLIT_TRAILING_ADVERBS, _SPLIT_MASS_NOUNS)
             or (nxt_clean and (nxt_clean[0].isdigit() or nxt_clean[0] == "$" or nxt_clean[0].isupper()))
             or _is_plural_noun_tok(nxt_clean)
             or (
@@ -3042,21 +2429,14 @@ def _is_downstream_past_verb(
     if (
         w_low.endswith("ed")
         and len(w_low) >= 4
-        and w_low not in (_NON_ED_VERB_WORDS | _NON_VERB_MODIFIER_TOKENS | _NON_CLAUSE_ED_ADJECTIVES)
+        and not _word_in(w_low, _NON_ED_VERB_WORDS, _NON_VERB_MODIFIER_TOKENS, _NON_CLAUSE_ED_ADJECTIVES)
     ):
         nxt_clean = spans[k + 1][0].strip(",.;:!?\"'()[]{}") if k + 1 < clause_end else ""
         nxt_low = nxt_clean.lower()
         is_explicit_verb_tail = (
             k + 1 >= clause_end
-            or nxt_low
-            in (
-                _DETERMINER_TOKENS
-                | _SPLIT_OBJ_DETERMINERS
-                | _SPLIT_PREP_TOKENS
-                | _SPLIT_TRAILING_ADVERBS
-                | _PRENOMINAL_MOD_BEFORE_ED
-                | _COORD_CONJ_TOKENS
-            )
+            or _word_in(nxt_low, _DETERMINER_TOKENS, _SPLIT_OBJ_DETERMINERS, _SPLIT_PREP_TOKENS,
+                _SPLIT_TRAILING_ADVERBS, _PRENOMINAL_MOD_BEFORE_ED, _COORD_CONJ_TOKENS)
             or bool(nxt_clean and (nxt_clean[0].isdigit() or nxt_clean[0] == "$"))
         )
         if in_det_mod and not is_explicit_verb_tail:
@@ -3067,8 +2447,8 @@ def _is_downstream_past_verb(
                 if k == anchor_idx + 1:
                     return False
                 if all(
-                    spans[m][0].strip(",.;:!?\"'()[]{}").lower()
-                    in (_PRENOMINAL_MODIFIER_TOKENS | _PRENOMINAL_MOD_BEFORE_ED)
+                    _word_in(spans[m][0].strip(",.;:!?\"'()[]{}").lower(), _PRENOMINAL_MODIFIER_TOKENS,
+                        _PRENOMINAL_MOD_BEFORE_ED)
                     or spans[m][0].strip(",.;:!?\"'()[]{}").lower().endswith(("ly", "ed"))
                     for m in range(anchor_idx + 1, k)
                 ):
@@ -3076,7 +2456,7 @@ def _is_downstream_past_verb(
         if k + 1 >= clause_end or is_explicit_verb_tail:
             return True
         if (
-            prev1_low in (_PRENOMINAL_MODIFIER_TOKENS | _PRENOMINAL_MOD_BEFORE_ED)
+            (prev1_low in _PRENOMINAL_MODIFIER_TOKENS or prev1_low in _PRENOMINAL_MOD_BEFORE_ED)
             or prev1_low.endswith("ly")
             or (
                 nxt_low in _SPLIT_MASS_NOUNS
@@ -3094,8 +2474,8 @@ def _is_downstream_past_verb(
                 and not (
                     anchor_idx == 2
                     and (
-                        spans[1][0].strip(",.;:!?\"'()[]{}").lower()
-                        in (_PRENOMINAL_MODIFIER_TOKENS | _PRENOMINAL_MOD_BEFORE_ED)
+                        _word_in(spans[1][0].strip(",.;:!?\"'()[]{}").lower(),
+                            _PRENOMINAL_MODIFIER_TOKENS, _PRENOMINAL_MOD_BEFORE_ED)
                         or spans[1][0].strip(",.;:!?\"'()[]{}").lower().endswith("ly")
                     )
                 )
@@ -3103,19 +2483,13 @@ def _is_downstream_past_verb(
                 return False
             has_following_lowercase_noun = any(
                 spans[m][0].strip(",.;:!?\"'()[]{}").islower()
-                and spans[m][0].strip(",.;:!?\"'()[]{}").lower()
-                not in (
-                    _SPLIT_PREP_TOKENS
-                    | _SPLIT_TRAILING_ADVERBS
-                    | _DETERMINER_TOKENS
-                    | _COORD_CONJ_TOKENS
-                    | _NON_VERB_PRED_TOKENS
-                )
+                and not _word_in(spans[m][0].strip(",.;:!?\"'()[]{}").lower(), _SPLIT_PREP_TOKENS,
+                    _SPLIT_TRAILING_ADVERBS, _DETERMINER_TOKENS, _COORD_CONJ_TOKENS, _NON_VERB_PRED_TOKENS)
                 for m in range(k + 2, clause_end)
             )
             return not has_following_lowercase_noun
         if nxt_clean and nxt_clean.islower():
-            if nxt_low in (_PRENOMINAL_MODIFIER_TOKENS | _PRENOMINAL_MOD_BEFORE_ED):
+            if (nxt_low in _PRENOMINAL_MODIFIER_TOKENS or nxt_low in _PRENOMINAL_MOD_BEFORE_ED):
                 return True
             if anchor_idx is not None:
                 anchor_low = spans[anchor_idx][0].strip(",.;:!?\"'()[]{}").lower()
@@ -3130,8 +2504,8 @@ def _is_downstream_past_verb(
                     or (
                         anchor_idx == 2
                         and (
-                            spans[1][0].strip(",.;:!?\"'()[]{}").lower()
-                            in (_PRENOMINAL_MODIFIER_TOKENS | _PRENOMINAL_MOD_BEFORE_ED)
+                            _word_in(spans[1][0].strip(",.;:!?\"'()[]{}").lower(),
+                                _PRENOMINAL_MODIFIER_TOKENS, _PRENOMINAL_MOD_BEFORE_ED)
                             or spans[1][0].strip(",.;:!?\"'()[]{}").lower().endswith("ly")
                         )
                     )
@@ -3199,12 +2573,8 @@ def _has_downstream_finite_verb(
                     and len(w_low) >= 4
                     and w_low not in _NON_ED_VERB_WORDS
                 )
-                or w_low
-                in (
-                    _IRREGULAR_PARTICIPLES
-                    | _INVARIABLE_DOWNSTREAM_PAST_VERBS
-                    | {"heard", "understood", "laid", "fed", "fought", "sought"}
-                )
+                or _word_in(w_low, _IRREGULAR_PARTICIPLES, _INVARIABLE_DOWNSTREAM_PAST_VERBS,
+                    ('heard', 'understood', 'laid', 'fed', 'fought', 'sought'))
             )
         )
         after_to_be = (prev2_low == "to" and prev1_low == "be") or (
@@ -3214,8 +2584,8 @@ def _has_downstream_finite_verb(
             and prev1_low.isalpha()
             and (
                 prev1_low.endswith("ly")
-                or prev1_low
-                in (_PRENOMINAL_MOD_BEFORE_ED | _PREVERBAL_ADVERBS_SVO | {"not", "never", "being"})
+                or _word_in(prev1_low, _PRENOMINAL_MOD_BEFORE_ED, _PREVERBAL_ADVERBS_SVO,
+                    ('not', 'never', 'being'))
             )
         )
         if after_to_be and (
@@ -3227,24 +2597,18 @@ def _has_downstream_finite_verb(
             return True
         if _is_downstream_past_verb(spans, k, clause_end, anchor_idx=anchor_idx):
             return True
-        in_det_np = (prev1_low in (_DETERMINER_TOKENS | _SPLIT_OBJ_DETERMINERS)) or (
-            prev2_low in (_DETERMINER_TOKENS | _SPLIT_OBJ_DETERMINERS)
+        in_det_np = ((prev1_low in _DETERMINER_TOKENS or prev1_low in _SPLIT_OBJ_DETERMINERS)) or (
+            (prev2_low in _DETERMINER_TOKENS or prev2_low in _SPLIT_OBJ_DETERMINERS)
             and (
-                prev1_low in (_PRENOMINAL_MOD_BEFORE_ED | _PRENOMINAL_MODIFIER_TOKENS)
+                (prev1_low in _PRENOMINAL_MOD_BEFORE_ED or prev1_low in _PRENOMINAL_MODIFIER_TOKENS)
                 or prev1_low.endswith("ly")
             )
         )
         if (
             w.islower()
             and w_low.isalpha()
-            and w_low not in (
-                _NON_VERB_MODIFIER_TOKENS
-                | _COMPOUND_PLURAL_HEAD_NOUNS
-                | _PURE_PLURAL_NOUNS
-                | _TRAILING_PREPS
-                | _DETERMINER_TOKENS
-                | _NON_VERB_PRED_TOKENS
-            )
+            and not _word_in(w_low, _NON_VERB_MODIFIER_TOKENS, _COMPOUND_PLURAL_HEAD_NOUNS,
+                _PURE_PLURAL_NOUNS, _TRAILING_PREPS, _DETERMINER_TOKENS, _NON_VERB_PRED_TOKENS)
         ):
             if (
                 not in_det_np
@@ -3291,17 +2655,9 @@ def _is_plural_following_verb(
         if (
             nxt_clean.islower()
             and nxt_low.isalpha()
-            and nxt_low
-            not in (
-                _DETERMINER_TOKENS
-                | _SPLIT_OBJ_DETERMINERS
-                | _TRAILING_PREPS
-                | _SPLIT_TRAILING_ADVERBS
-                | _COORD_CONJ_TOKENS
-                | _COPULA_VERBS
-                | _AUX_MODAL_TOKENS
-                | _SPLIT_MASS_NOUNS
-            )
+            and not _word_in(nxt_low, _DETERMINER_TOKENS, _SPLIT_OBJ_DETERMINERS, _TRAILING_PREPS,
+                _SPLIT_TRAILING_ADVERBS, _COORD_CONJ_TOKENS, _COPULA_VERBS, _AUX_MODAL_TOKENS,
+                _SPLIT_MASS_NOUNS)
         ):
             return _has_downstream_finite_verb(
                 spans, idx + 2, anchor_idx=anchor_idx, subject_can_be_plural=True
@@ -3325,25 +2681,14 @@ def _is_plural_following_verb(
                 anchor_is_unlisted_noun_s
                 and not tok_low.endswith("ing")
                 and not tok_low.endswith(_NON_VERB_PLUR_SUFFIXES)
-                and tok_low
-                not in (
-                    _PURE_PLURAL_NOUNS
-                    | _SPLIT_MASS_NOUNS
-                    | _PRENOMINAL_MODIFIER_TOKENS
-                    | _PRENOMINAL_MOD_BEFORE_ED
-                    | _SPLIT_TRAILING_ADVERBS
-                    | _PREVERBAL_ADVERBS_SVO
-                )
+                and not _word_in(tok_low, _PURE_PLURAL_NOUNS, _SPLIT_MASS_NOUNS,
+                    _PRENOMINAL_MODIFIER_TOKENS, _PRENOMINAL_MOD_BEFORE_ED, _SPLIT_TRAILING_ADVERBS,
+                    _PREVERBAL_ADVERBS_SVO)
             )
         )
         and (not tok_low.endswith("s") or (tok_low.endswith("ss") and tok_low not in _PURE_NOUN_SS))
-        and tok_low not in (
-            _NON_VERB_MODIFIER_TOKENS
-            | _COMPOUND_PLURAL_HEAD_NOUNS
-            | _TRAILING_PREPS
-            | _DETERMINER_TOKENS
-            | _NON_VERB_PRED_TOKENS
-        )
+        and not _word_in(tok_low, _NON_VERB_MODIFIER_TOKENS, _COMPOUND_PLURAL_HEAD_NOUNS,
+            _TRAILING_PREPS, _DETERMINER_TOKENS, _NON_VERB_PRED_TOKENS)
     ):
         return idx + 1 < len(spans) or tok_low in _INTRANSITIVE_SVO_VERBS
     return False
@@ -3386,8 +2731,8 @@ def _has_coordinated_subject_verb_at_coord(
                     coord_idx + 3 == len(spans) - 1
                     or (
                         coord_idx + 4 < len(spans)
-                        and spans[coord_idx + 4][0].strip(",.;:!?\"'()[]{}").lower()
-                        in (_SUBJECT_PP_PREPS | _TRAILING_PREPS | _COORD_CONJ_TOKENS)
+                        and _word_in(spans[coord_idx + 4][0].strip(",.;:!?\"'()[]{}").lower(),
+                            _SUBJECT_PP_PREPS, _TRAILING_PREPS, _COORD_CONJ_TOKENS)
                     )
                 )
             )
@@ -3408,8 +2753,8 @@ def _has_coordinated_subject_verb_at_coord(
         coord_idx + 2 < len(spans)
         and _is_plural_noun_tok(after_coord_clean)
         and (
-            spans[coord_idx + 2][0].strip(",.;:!?\"'()[]{}").lower()
-            in (_PLURAL_COPULA_AUX | _PAST_FINITE_VERBS)
+            _word_in(spans[coord_idx + 2][0].strip(",.;:!?\"'()[]{}").lower(), _PLURAL_COPULA_AUX,
+                _PAST_FINITE_VERBS)
             or is_coord_ed_finite_verb
             or (
                 not spans[coord_idx + 2][0].strip(",.;:!?\"'()[]{}").lower().endswith("ed")
@@ -3420,7 +2765,7 @@ def _has_coordinated_subject_verb_at_coord(
         )
     )
     if after_coord_low not in _DETERMINER_TOKENS and not is_coord_plural_noun_before_terminal_verb and (
-        after_coord_low in (_COPULA_VERBS | _AUX_MODAL_TOKENS | _PAST_FINITE_VERBS)
+        _word_in(after_coord_low, _COPULA_VERBS, _AUX_MODAL_TOKENS, _PAST_FINITE_VERBS)
         or (
             after_coord_clean.islower()
             and after_coord_low.endswith("s")
@@ -3445,15 +2790,8 @@ def _has_coordinated_subject_verb_at_coord(
             w.islower()
             and w_low.isalpha()
             and w_low in _CLEAR_PLURAL_VERBS
-            and w_low
-            not in (
-                _NON_VERB_MODIFIER_TOKENS
-                | _COMPOUND_PLURAL_HEAD_NOUNS
-                | _PURE_PLURAL_NOUNS
-                | _TRAILING_PREPS
-                | _DETERMINER_TOKENS
-                | _NON_VERB_PRED_TOKENS
-            )
+            and not _word_in(w_low, _NON_VERB_MODIFIER_TOKENS, _COMPOUND_PLURAL_HEAD_NOUNS,
+                _PURE_PLURAL_NOUNS, _TRAILING_PREPS, _DETERMINER_TOKENS, _NON_VERB_PRED_TOKENS)
         ):
             return True
     return False
@@ -3473,17 +2811,9 @@ def _is_active_verb_boundary(spans: list[tuple[str, int, int]], i: int) -> bool:
         return False
     if len(tok_low) < 3 and tok_low not in {"go", "do"}:
         return False
-    if tok_low in (
-        _NON_VERB_PRED_TOKENS
-        | _DETERMINER_TOKENS
-        | _OPEN_DOMAIN_STOP_SUBJECTS
-        | _COPULA_VERBS
-        | _AUX_MODAL_TOKENS
-        | _COORD_CONJ_TOKENS
-        | _TRAILING_PREPS
-        | _REL_CLAUSE_TOKENS
-        | _NON_VERB_MODIFIER_TOKENS
-    ):
+    if _word_in(tok_low, _NON_VERB_PRED_TOKENS, _DETERMINER_TOKENS, _OPEN_DOMAIN_STOP_SUBJECTS,
+        _COPULA_VERBS, _AUX_MODAL_TOKENS, _COORD_CONJ_TOKENS, _TRAILING_PREPS, _REL_CLAUSE_TOKENS,
+        _NON_VERB_MODIFIER_TOKENS):
         return False
 
     prev_clean = spans[i - 1][0].strip(",.;:!?\"'()[]{}")
@@ -3524,8 +2854,8 @@ def _is_active_verb_boundary(spans: list[tuple[str, int, int]], i: int) -> bool:
         or any(
             _is_plural_noun_tok(spans[k][0])
             for k in range(1, subj_head_end)
-            if spans[k][0].strip(",.;:!?\"'()[]{}").lower()
-            in (_COMPOUND_PLURAL_HEAD_NOUNS | _PURE_PLURAL_NOUNS)
+            if _word_in(spans[k][0].strip(",.;:!?\"'()[]{}").lower(), _COMPOUND_PLURAL_HEAD_NOUNS,
+                _PURE_PLURAL_NOUNS)
             or (
                 k + 1 < subj_head_end
                 and spans[k + 1][0].strip(",.;:!?\"'()[]{}").lower() in _SUBJECT_PP_PREPS
@@ -3547,7 +2877,7 @@ def _is_active_verb_boundary(spans: list[tuple[str, int, int]], i: int) -> bool:
             and nxt_clean.islower()
             and nxt_low.isalpha()
             and not _is_plural_noun_tok(nxt_clean)
-            and nxt_low not in (_DETERMINER_TOKENS | _SPLIT_PREP_TOKENS | _COORD_CONJ_TOKENS)
+            and not _word_in(nxt_low, _DETERMINER_TOKENS, _SPLIT_PREP_TOKENS, _COORD_CONJ_TOKENS)
         ):
             nxt2_clean = spans[i + 2][0].strip(",.;:!?\"'()[]{}")
             nxt2_low = nxt2_clean.lower()
@@ -3556,13 +2886,14 @@ def _is_active_verb_boundary(spans: list[tuple[str, int, int]], i: int) -> bool:
                 and nxt2_low.isalpha()
                 and nxt2_low.endswith("s")
                 and not nxt2_low.endswith(("ss", "us", "is", "as", "os"))
-                and nxt2_low not in (_PURE_PLURAL_NOUNS | _COMPOUND_PLURAL_HEAD_NOUNS | _SINGULAR_S_TOKENS)
+                and not _word_in(nxt2_low, _PURE_PLURAL_NOUNS, _COMPOUND_PLURAL_HEAD_NOUNS,
+                    _SINGULAR_S_TOKENS)
             ):
                 return False
         if prev_is_plural or prev_low == "data" or subj_has_plural_head:
             return True
         return bool(
-            nxt_low in (_DETERMINER_TOKENS | _TRAILING_PREPS)
+            (nxt_low in _DETERMINER_TOKENS or nxt_low in _TRAILING_PREPS)
             or (nxt_clean and (nxt_clean[0].isdigit() or nxt_clean[0] == "$" or nxt_clean[0].isupper()))
             or (
                 prev_low not in _PRENOMINAL_MODIFIER_TOKENS
@@ -3580,13 +2911,8 @@ def _is_active_verb_boundary(spans: list[tuple[str, int, int]], i: int) -> bool:
                         )
                         and nxt_clean.islower()
                         and nxt_low.isalpha()
-                        and nxt_low
-                        not in (
-                            _COPULA_VERBS
-                            | _AUX_MODAL_TOKENS
-                            | _NON_VERB_PRED_TOKENS
-                            | _DETERMINER_TOKENS
-                        )
+                        and not _word_in(nxt_low, _COPULA_VERBS, _AUX_MODAL_TOKENS,
+                            _NON_VERB_PRED_TOKENS, _DETERMINER_TOKENS)
                     )
                 )
             )
@@ -3596,7 +2922,7 @@ def _is_active_verb_boundary(spans: list[tuple[str, int, int]], i: int) -> bool:
         if (
             (
                 prev_low.endswith("ly")
-                or prev_low in (_PRENOMINAL_MOD_BEFORE_ED | _PRENOMINAL_MODIFIER_TOKENS)
+                or (prev_low in _PRENOMINAL_MOD_BEFORE_ED or prev_low in _PRENOMINAL_MODIFIER_TOKENS)
                 or tok_low in _IRREGULAR_PARTICIPLES
             )
             and _has_downstream_finite_verb(
@@ -3608,11 +2934,11 @@ def _is_active_verb_boundary(spans: list[tuple[str, int, int]], i: int) -> bool:
             return True
 
     if tok_low.endswith("ed") and tok_low not in _NON_ED_VERB_WORDS:
-        if nxt_low in (_DETERMINER_TOKENS | _SPLIT_OBJ_DETERMINERS):
+        if (nxt_low in _DETERMINER_TOKENS or nxt_low in _SPLIT_OBJ_DETERMINERS):
             return True
         is_prenominal_ed_candidate = (
             prev_low.endswith("ly")
-            or prev_low in (_PRENOMINAL_MOD_BEFORE_ED | _PRENOMINAL_MODIFIER_TOKENS)
+            or (prev_low in _PRENOMINAL_MOD_BEFORE_ED or prev_low in _PRENOMINAL_MODIFIER_TOKENS)
             or tok_low in _PRENOMINAL_ED_ADJECTIVES
         )
         if _has_downstream_finite_verb(
@@ -3634,13 +2960,14 @@ def _is_active_verb_boundary(spans: list[tuple[str, int, int]], i: int) -> bool:
             and head_clean[0].isupper()
             and not (head_clean.endswith("s") and head_clean[:-1].isupper())
             and not (head_clean.endswith("es") and len(head_clean) >= 4 and head_clean[:-2].isupper())
-            and head_low not in (_PURE_PLURAL_NOUNS | _PLURAL_ACRONYM_IS_NOUNS)
+            and (head_low not in _PURE_PLURAL_NOUNS and head_low not in _PLURAL_ACRONYM_IS_NOUNS)
             and spans[0][0].strip(",.;:!?\"'()[]{}").lower() not in {"these", "those"}
             and (
                 tok_low in _EXPANDED_FINITE_VERBS
                 or tok_low.endswith(("izes", "ises", "ifies", "ates"))
             )
-            and tok_low not in (_NOUN_FIRST_HOMOGRAPHS_PLURAL | _COMPOUND_PLURAL_HEAD_NOUNS | _PURE_PLURAL_NOUNS)
+            and not _word_in(tok_low, _NOUN_FIRST_HOMOGRAPHS_PLURAL, _COMPOUND_PLURAL_HEAD_NOUNS,
+                _PURE_PLURAL_NOUNS)
         )
         if (head_is_plural and head_low != "data" and not is_cap_proper_singular_before_pure_3sg) or has_coord_and:
             return False
@@ -3649,7 +2976,8 @@ def _is_active_verb_boundary(spans: list[tuple[str, int, int]], i: int) -> bool:
         if tok_low not in _EXPANDED_FINITE_VERBS and tok_low.endswith(_PLURAL_ONLY_NOUN_SUFFIXES):
             return False
         if (
-            tok_low in (_COMPOUND_PLURAL_HEAD_NOUNS | _PURE_PLURAL_NOUNS | _NOUN_FIRST_HOMOGRAPHS_PLURAL)
+            _word_in(tok_low, _COMPOUND_PLURAL_HEAD_NOUNS, _PURE_PLURAL_NOUNS,
+                _NOUN_FIRST_HOMOGRAPHS_PLURAL)
             or tok_low not in _EXPANDED_FINITE_VERBS
         ):
             if _is_plural_following_verb(spans, i + 1, anchor_idx=i):
@@ -3675,22 +3003,14 @@ def _is_active_verb_boundary(spans: list[tuple[str, int, int]], i: int) -> bool:
             or (
                 (not tok_low.endswith("s") or (tok_low.endswith("ss") and tok_low not in _PURE_NOUN_SS))
                 and not tok_low.endswith(_NON_VERB_PLUR_SUFFIXES)
-                and tok_low
-                not in (
-                    _NON_VERB_MODIFIER_TOKENS
-                    | _PURE_PLURAL_NOUNS
-                    | _COMPOUND_PLURAL_HEAD_NOUNS
-                    | _SPLIT_MASS_NOUNS
-                    | _PRENOMINAL_MODIFIER_TOKENS
-                    | _PRENOMINAL_MOD_BEFORE_ED
-                    | _SPLIT_TRAILING_ADVERBS
-                    | _PREVERBAL_ADVERBS_SVO
-                )
+                and not _word_in(tok_low, _NON_VERB_MODIFIER_TOKENS, _PURE_PLURAL_NOUNS,
+                    _COMPOUND_PLURAL_HEAD_NOUNS, _SPLIT_MASS_NOUNS, _PRENOMINAL_MODIFIER_TOKENS,
+                    _PRENOMINAL_MOD_BEFORE_ED, _SPLIT_TRAILING_ADVERBS, _PREVERBAL_ADVERBS_SVO)
             )
         )
         if not is_candidate_verb:
             return False
-        if nxt_low in (_COPULA_VERBS | _AUX_MODAL_TOKENS | _PAST_FINITE_VERBS):
+        if _word_in(nxt_low, _COPULA_VERBS, _AUX_MODAL_TOKENS, _PAST_FINITE_VERBS):
             return False
         if _is_downstream_past_verb(spans, i + 1, len(spans), anchor_idx=i):
             return False
@@ -3732,7 +3052,7 @@ def _parse_aux_or_neg_predicate_at(
     tok_low = spans[i][0].strip(",.;:!?\"'()[]{}").lower()
     stem_low = _NEG_CONTRACTION_STEMS.get(tok_low, tok_low)
     is_neg_contraction = tok_low in _NEG_CONTRACTION_STEMS
-    if stem_low in (_MODALS | _DO_AUX | _HAVE_AUX):
+    if _word_in(stem_low, _MODALS, _DO_AUX, _HAVE_AUX):
         idx = i + 1
         has_neg = is_neg_contraction
         if not is_neg_contraction and idx < len(spans) and spans[idx][0].strip(",.;:!?\"'()[]{}").lower() in {"not", "never"}:
@@ -3920,9 +3240,7 @@ def extract_open_domain_facts(
     relations: list[Relation] = []
     seen: set[tuple[str, str, str]] = set()
 
-    sentence_pairs = [(clause, clause) for clause in split_episodic_clauses(text)]
-
-    for sentence, parent_sentence in sentence_pairs:
+    for sentence in split_episodic_clauses(text):
         if sentence.endswith("?"):
             continue
         cleaned_sent, sent_hypo1 = strip_hypothetical_prefix(sentence)
@@ -3939,17 +3257,12 @@ def extract_open_domain_facts(
             or sent_hypo1
             or sent_hypo2
             or bool(_HYPOTHETICAL_PATTERN.search(sentence))
-            or bool(_HYPOTHETICAL_PATTERN.search(parent_sentence))
         )
 
         epistemic_class = classify_epistemic_fact(sentence, speaker_role=speaker_role)
         occ_start, occ_end, precision = parse_relative_or_prose_date(
             sentence, reference_time=ref_time
         )
-        if precision == "none":
-            occ_start, occ_end, precision = parse_relative_or_prose_date(
-                parent_sentence, reference_time=ref_time
-            )
 
         qualifiers: dict[str, Any] = {
             "epistemic_class": epistemic_class,
@@ -4151,7 +3464,7 @@ def extract_open_domain_facts(
                     trust_tier=trust_tier,
                     access_policy=policy,
                     status="active",
-                    qualifiers=qualifiers,
+                    calibration={"qualifiers": dict(qualifiers)},
                 )
                 assertions.append(a)
                 relations.append(
@@ -4222,12 +3535,10 @@ def extract_episodic_facts(
             valid_from = ev_obj.valid_from
         if access_policy is None and getattr(ev_obj, "access_policy", None):
             access_policy = dict(ev_obj.access_policy)
-        if speaker_role == "user" and getattr(ev_obj, "actor", None):
-            actor_str = str(ev_obj.actor).lower()
-            if actor_str in {"agent", "assistant", "bot", "ai", "model"}:
-                speaker_role = "assistant"
+        if _role(speaker_role) == "user":
+            speaker_role = _role(getattr(ev_obj, "actor", None))
         meta = getattr(ev_obj, "metadata", None)
-        if isinstance(meta, dict) and meta.get("speaker_role"):
+        if _role(speaker_role) == "user" and isinstance(meta, dict) and meta.get("speaker_role"):
             speaker_role = str(meta["speaker_role"])
 
     cids = list(source_evidence_cids or evidence_ids or evidence_cids or [])
@@ -4283,7 +3594,7 @@ def extract_episodic_facts(
             trust_tier=trust_tier,
             access_policy=policy,
             status="active",
-            qualifiers=q,
+            calibration={"qualifiers": q},
         )
         assertions.append(a)
 
@@ -4315,6 +3626,12 @@ def extract_episodic_facts(
         relations.append(r)
 
     # Split text into sentence/clause candidates while preserving context
+    # Attribute prices before splitting coordinated clauses. A conditional
+    # or quoted statement can look like a direct claim after a split.
+    owner = sentence_speaker_role = _role(speaker_role)
+    payments = iter(_payments(text))
+    payment = next(payments, None)
+    cursor = 0
     sentences = split_episodic_clauses(text)
     if not sentences:
         sentences = [text.strip()]
@@ -4324,29 +3641,9 @@ def extract_episodic_facts(
         if not s_clean:
             continue
 
-        sentence_speaker_role = (speaker_role or "user").strip().lower()
-        m_prefix = re.match(
-            r"(?i)^(assistant|agent|bot|ai|model|user|human|observer|observation|sensor|monitor)\s*:\s*(.*)$",
-            s_clean,
-        )
-        if m_prefix:
-            prefix_role = m_prefix.group(1).lower()
-            s_clean = m_prefix.group(2).strip()
-            if prefix_role in {"assistant", "agent", "bot", "ai", "model"}:
-                sentence_speaker_role = "assistant"
-            elif prefix_role in {"user", "human"}:
-                sentence_speaker_role = "user"
-            elif prefix_role in {"observer", "observation", "sensor", "monitor"}:
-                sentence_speaker_role = "observation"
-
-        is_assistant = sentence_speaker_role in {
-            "assistant",
-            "agent",
-            "bot",
-            "ai",
-            "model",
-        }
-        effective_subject = "assistant" if is_assistant else "user"
+        s_clean, sentence_speaker_role = _speaker(s_clean, owner, sentence_speaker_role)
+        is_assistant = sentence_speaker_role == "assistant"
+        effective_subject = sentence_speaker_role
 
         # Hypothetical check: assistant hypothetical statements must NEVER be extracted as facts
         is_hypo = bool(_HYPOTHETICAL_PATTERN.search(s_clean))
@@ -4354,13 +3651,12 @@ def extract_episodic_facts(
             continue
 
         # Check explicit date and relative/prose occurrence interval in this sentence
-        sentence_date = parse_explicit_date(s_clean)
+        explicit = _explicit_point(s_clean)
+        sentence_date = explicit[0]
         # Kinship/pet facts start at the sentence date only when the clause states their onset (birth/adoption) and it is not in the future.
         identity_vf = sentence_date if (sentence_date is not None and sentence_date <= base_valid_from and re.search(
             r"(?i)\b(?:was|were)\s+born\b|\badopt(?:ed|ion)\b", s_clean)) else None
-        occ_start, occ_end, precision = parse_relative_or_prose_date(
-            s_clean, reference_time=ref_time
-        )
+        occ_start, occ_end, precision = _prose_window(s_clean, ref_time, explicit)
         effective_class = (
             "agent_experience"
             if is_assistant
@@ -4382,110 +3678,23 @@ def extract_episodic_facts(
         # ----------------------------------------------------------------------
         # 1. Residence & Location
         # ----------------------------------------------------------------------
-        # Moves: "I moved to Halden in 2024", "In 2024, I moved to Halden", "I moved from Brookvale to Halden"
-        m_move = re.search(
-            r"(?i)(?:(?:in|on)\s+([A-Za-z0-9, ]+?),?\s+)?(?:I|we)\s+moved\s+(?:from\s+[A-Za-z0-9\s'.-]+?\s+to\s+|to\s+)([A-Z][A-Za-z0-9\s'.-]+?)(?:\s+(?:in|on)\s+([A-Za-z0-9, ]+?))?(?:[.,;]|\s+with|\s+and|\s*$)",
-            s_clean,
-        )
-        if m_move:
-            loc = _clean_location(_strip_temporal_affixes(m_move.group(2)))
-            dt = (
-                parse_explicit_date(m_move.group(1))
-                or parse_explicit_date(m_move.group(3))
-                or sentence_date
-            )
-            if (
-                loc
-                and len(loc) > 1
-                and not loc.lower().startswith(("a ", "an ", "the ", "my "))
-            ):
+        for kind, frame in _RESIDENCES:
+            match = frame.search(s_clean)
+            if not match:
+                continue
+            fields = match.groupdict()
+            raw = fields["place"]
+            loc = move_destination(raw) if kind == "move" else _clean_location(_strip_temporal_affixes(raw))
+            if kind == "negative":
+                if loc:
+                    add_assertion(effective_subject, "not_residence", loc)
+                    add_relation(effective_subject, "not_residence", loc)
+            elif len(loc) > 1 and not loc.lower().startswith(("a ", "an ", "the ", "my ")):
+                dt = (parse_explicit_date(fields.get("before")) or parse_explicit_date(fields.get("after"))
+                      or sentence_date)
                 add_assertion(effective_subject, "residence", loc, vf=dt, scope={})
                 add_relation(effective_subject, "lives_in", loc, vf=dt)
                 add_relation(effective_subject, "residence", loc, vf=dt)
-
-        m_negative_residence = re.search(
-            r"(?i)\b(?:I|we)\s+(?:(?:do|did)\s+not|no\s+longer|never)\s+"
-            r"(?:live|reside)\s+in\s+([^.!?;]+)", s_clean,
-        )
-        if m_negative_residence:
-            loc = _clean_location(_strip_temporal_affixes(m_negative_residence.group(1)))
-            if loc:
-                add_assertion(effective_subject, "not_residence", loc)
-                add_relation(effective_subject, "not_residence", loc)
-
-        # Current residence: "I live in Brookvale", "I currently live in Brookvale", "I reside in Brookvale"
-        m_live = re.search(
-            r"(?i)(?:(?:in|since)\s+([A-Za-z0-9, ]+?),?\s+)?(?:I|we)\s+(?:currently\s+|used\s+to\s+)?(?:live|reside|lived|resided)\s+in\s+([A-Z][A-Za-z0-9\s'.-]+?)(?:\s+(?:in|since)\s+([A-Za-z0-9, ]+?))?(?:[.,;]|\s+with|\s+and|\s*$)",
-            s_clean,
-        )
-        if m_live:
-            loc = _clean_location(_strip_temporal_affixes(m_live.group(2)))
-            dt = (
-                parse_explicit_date(m_live.group(1))
-                or parse_explicit_date(m_live.group(3))
-                or sentence_date
-            )
-            if (
-                loc
-                and len(loc) > 1
-                and not loc.lower().startswith(("a ", "an ", "the ", "my "))
-            ):
-                add_assertion(effective_subject, "residence", loc, vf=dt, scope={})
-                add_relation(effective_subject, "lives_in", loc, vf=dt)
-                add_relation(effective_subject, "residence", loc, vf=dt)
-
-        # "I am living in Eastgate", "I'm currently living in Eastgate"
-        m_living = re.search(
-            r"(?i)(?:I\s+am|I'm)\s+(?:currently\s+)?living\s+in\s+([A-Z][A-Za-z0-9\s'.-]+?)(?:\s+(?:in|since)\s+([A-Za-z0-9, ]+?))?(?:[.,;]|\s+with|\s+and|\s*$)",
-            s_clean,
-        )
-        if m_living:
-            loc = _clean_location(_strip_temporal_affixes(m_living.group(1)))
-            dt = parse_explicit_date(m_living.group(2)) or sentence_date
-            if (
-                loc
-                and len(loc) > 1
-                and not loc.lower().startswith(("a ", "an ", "the ", "my "))
-            ):
-                add_assertion(effective_subject, "residence", loc, vf=dt, scope={})
-                add_relation(effective_subject, "lives_in", loc, vf=dt)
-                add_relation(effective_subject, "residence", loc, vf=dt)
-
-        # "My apartment is in Eastgate", "My flat is in Eastgate", "My house in Halden"
-        m_apt = re.search(
-            r"(?i)my\s+(?:current\s+)?(?:apartment|house|home|condo|place)\s+(?:is\s+)?in\s+([A-Z][A-Za-z0-9\s'.-]+?)(?:[.,;]|\s+with|\s+and|\s*$)",
-            s_clean,
-        )
-        if m_apt:
-            loc = _clean_location(m_apt.group(1))
-            if (
-                loc
-                and len(loc) > 1
-                and not loc.lower().startswith(("a ", "an ", "the ", "my "))
-            ):
-                add_assertion(
-                    effective_subject, "residence", loc, vf=sentence_date, scope={}
-                )
-                add_relation(effective_subject, "lives_in", loc, vf=sentence_date)
-                add_relation(effective_subject, "residence", loc, vf=sentence_date)
-
-        # "I bought a house in Halden", "I bought an apartment in Brookvale"
-        m_bought_home = re.search(
-            r"(?i)(?:I|we)\s+bought\s+(?:an?\s+)?(?:apartment|house|home|condo)\s+in\s+([A-Z][A-Za-z0-9\s'.-]+?)(?:[.,;]|\s+with|\s+and|\s*$)",
-            s_clean,
-        )
-        if m_bought_home:
-            loc = _clean_location(m_bought_home.group(1))
-            if (
-                loc
-                and len(loc) > 1
-                and not loc.lower().startswith(("a ", "an ", "the ", "my "))
-            ):
-                add_assertion(
-                    effective_subject, "residence", loc, vf=sentence_date, scope={}
-                )
-                add_relation(effective_subject, "lives_in", loc, vf=sentence_date)
-                add_relation(effective_subject, "residence", loc, vf=sentence_date)
 
         # ----------------------------------------------------------------------
         # 2. Family & Pets
@@ -4578,85 +3787,43 @@ def extract_episodic_facts(
         # ----------------------------------------------------------------------
         # 3. Expenses & Counts
         # ----------------------------------------------------------------------
-        # Expenses: "I spent $450 on bike repairs", "I spent 120 dollars on groceries"
-        m_spent = re.search(
-            r"(?i)(?:(?:I|we)\s+spent|\$)\s*(\$?\d+(?:,\d+)*(?:\.\d+)?)\s*(?:dollars?)?\s+(?:on|for)\s+([a-zA-Z0-9\s'-]+?)(?:[.,;]|\s+in\s+\d{4}|\s*$)",
-            s_clean,
-        )
-        if m_spent:
-            amt_raw = m_spent.group(1).replace("$", "").replace(",", "")
-            item_raw = m_spent.group(2).strip().strip(",.;")
-            try:
-                amt_float = float(amt_raw)
-                obj_str = f"${int(amt_float) if amt_float.is_integer() else amt_float} on {item_raw}"
-                add_assertion(
-                    effective_subject,
-                    "expense",
-                    obj_str,
-                    vf=sentence_date,
-                    scope={"amount": amt_float, "item": item_raw},
-                )
-                add_relation(effective_subject, "expense", item_raw, vf=sentence_date)
-                add_relation(effective_subject, "spent_on", item_raw, vf=sentence_date)
-            except ValueError:
-                pass
+        if payment:
+            # The clause splitter can insert an inherited "I" or "we".
+            fragment = re.sub(r"(?i)^(?:i|we)\s+", "", s_clean)
+            start = text.find(fragment, cursor)
+            if start >= 0:
+                cursor = start + len(fragment)
+            while payment and payment.start() < cursor:
+                match, payment = payment, next(payments, None)
+                if match.start() < start or not (price := _price(match, implicit=True)):
+                    continue
+                currency, value = price
+                item = match["item"].strip()
+                amount = int(value) if value.is_integer() else value
+                obj = f"{_SYMBOL[currency]}{amount} on {item}"
+                scope = {"amount": value, "item": item, "currency": currency}
+                if match["estimate"]:
+                    scope["approximate"] = True
+                    obj = "about " + obj
+                vf, qualifiers = sentence_date, {}
+                if year := match["year"]:
+                    vf = datetime(int(year), 1, 1, tzinfo=UTC)
+                    qualifiers = {"occurrence_start": IsoDateTime(vf), "temporal_precision": "year",
+                                  "occurrence_end": IsoDateTime(_end_of_month_dt(vf.year, 12))}
+                add_assertion(effective_subject, "expense", obj, vf=vf, scope=scope, qualifiers=qualifiers)
+                for predicate in ("expense", "spent_on"):
+                    add_relation(effective_subject, predicate, item, vf=vf)
 
-        # "I paid $80 for dinner"
-        m_paid = re.search(
-            r"(?i)(?:I|we)\s+paid\s+\$?(\d+(?:,\d+)*(?:\.\d+)?)\s*(?:dollars?)?\s+(?:for|on)\s+([a-zA-Z0-9\s'-]+?)(?:[.,;]|\s*$)",
-            s_clean,
-        )
-        if m_paid:
-            amt_raw = m_paid.group(1).replace(",", "")
-            item_raw = m_paid.group(2).strip().strip(",.;")
-            try:
-                amt_float = float(amt_raw)
-                obj_str = f"${int(amt_float) if amt_float.is_integer() else amt_float} on {item_raw}"
-                add_assertion(
-                    effective_subject,
-                    "expense",
-                    obj_str,
-                    vf=sentence_date,
-                    scope={"amount": amt_float, "item": item_raw},
-                )
-                add_relation(effective_subject, "expense", item_raw, vf=sentence_date)
-            except ValueError:
-                pass
-
-        # Counts: "I bought 3 lamps", "I have 5 bicycles", "I own two cars"
-        for m_count in re.finditer(
-            r"(?i)\b(?:I|we)\s+(?:bought|purchased|have|own|got)\s+(\d+|one|two|three|four|five|six|seven|eight|nine|ten)\s+([a-zA-Z0-9'-]+(?:\s+(?!and\b|or\b|with\b|in\s+\d{4}\b)[a-zA-Z0-9'-]+)*)",
-            s_clean,
-        ):
-            num_raw = m_count.group(1).lower()
-            item_raw = m_count.group(2).strip().strip(",.;")
-            count_val = (
-                int(num_raw) if num_raw.isdigit() else WORD_TO_NUM.get(num_raw, 1)
-            )
-            # Avoid matching family or pets as generic counts (e.g. "I have a daughter" or "I have 2 dogs")
-            if not any(
-                w in item_raw.lower()
-                for w in (
-                    "dog",
-                    "cat",
-                    "daughter",
-                    "son",
-                    "sister",
-                    "brother",
-                    "wife",
-                    "husband",
-                    "pet",
-                )
-            ):
-                obj_str = f"{count_val} {item_raw}"
-                add_assertion(
-                    effective_subject,
-                    "count",
-                    obj_str,
-                    vf=sentence_date,
-                    scope={"count": count_val, "item": item_raw},
-                )
-                add_relation(effective_subject, "owns", item_raw, vf=sentence_date)
+        for _, match, count, _ in _inventory(s_clean):
+            item = _strip_temporal_affixes(match["item"])
+            if not item or _NOT_INVENTORY.search(item):
+                continue
+            scope = {"count": count, "item": item}
+            if _SUBSET.search(item):
+                scope["subset"] = True
+            else:
+                add_relation(effective_subject, "owns", item, vf=sentence_date)
+            add_assertion(effective_subject, "count", f"{count} {item}", vf=sentence_date, scope=scope)
 
         # ----------------------------------------------------------------------
         # 4. Dated Milestones

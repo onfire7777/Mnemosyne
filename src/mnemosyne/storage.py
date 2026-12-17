@@ -22,6 +22,7 @@ from mnemosyne.command_line import split_command
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from mnemosyne._file_lock import exclusive_file_lock, publish_locked_text
 from mnemosyne.ids import bytes_cid
 from mnemosyne.models import Resource
 from mnemosyne.network_safety import safe_urlopen, validate_fetch_url
@@ -327,15 +328,20 @@ class JsonKeyManager:
     def key_id(self, tenant_id: str, cid: str) -> str:
         return bytes_cid(f"{tenant_id}:{cid}".encode("utf-8"))
 
+    def _lock(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        return exclusive_file_lock(self.path.with_name(self.path.name + ".lock"))
+
     def get_or_create_key(self, tenant_id: str, cid: str) -> bytes:
-        data = self._load()
-        key_id = self.key_id(tenant_id, cid)
-        record = data.setdefault("keys", {}).get(key_id)
-        if not record:
-            record = {"tenant_id": tenant_id, "cid": cid, "key": _b64encode(os.urandom(32))}
-            data["keys"][key_id] = record
-            self._save(data)
-        return _b64decode(str(record["key"]))
+        with self._lock():
+            data = self._load()
+            key_id = self.key_id(tenant_id, cid)
+            record = data.setdefault("keys", {}).get(key_id)
+            if not record:
+                record = {"tenant_id": tenant_id, "cid": cid, "key": _b64encode(os.urandom(32))}
+                data["keys"][key_id] = record
+                self._save(data)
+            return _b64decode(str(record["key"]))
 
     def get_key(self, tenant_id: str, cid: str) -> bytes:
         data = self._load()
@@ -349,12 +355,13 @@ class JsonKeyManager:
         return self.key_id(tenant_id, cid) in self._load().get("keys", {})
 
     def shred_key(self, tenant_id: str, cid: str) -> bool:
-        data = self._load()
-        key_id = self.key_id(tenant_id, cid)
-        existed = data.get("keys", {}).pop(key_id, None) is not None
-        if existed:
-            self._save(data)
-        return existed
+        with self._lock():
+            data = self._load()
+            key_id = self.key_id(tenant_id, cid)
+            existed = data.get("keys", {}).pop(key_id, None) is not None
+            if existed:
+                self._save(data)
+            return existed
 
     def _load(self) -> dict[str, Any]:
         if not self.path.exists():
@@ -362,11 +369,7 @@ class JsonKeyManager:
         return json.loads(self.path.read_text(encoding="utf-8"))
 
     def _save(self, data: dict[str, Any]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-        tmp.write_text(json.dumps(data, sort_keys=True, indent=2), encoding="utf-8", newline="\n")
-        tmp.chmod(0o600)
-        tmp.replace(self.path)
+        publish_locked_text(self.path, json.dumps(data, sort_keys=True, indent=2))
 
 
 class CommandKeyManager:

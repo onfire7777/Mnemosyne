@@ -85,7 +85,9 @@ def _schedule(state, **changes):
     )
 
 
-def test_owner_can_manage_reminders_without_exposing_restricted_source_text(setup):
+def test_owner_can_manage_reminders_without_exposing_restricted_source_text(setup, monkeypatch):
+    from functools import wraps
+
     engine, tenant = setup["engine"], setup["tenant"]
     tools = MemoryTools(engine)
     identity = setup["arguments"]["session_identity"]
@@ -95,6 +97,17 @@ def test_owner_can_manage_reminders_without_exposing_restricted_source_text(setu
     source = seed_evidence(engine, tenant, "owner", "Call", metadata={"source_evidence_cids": [hidden]})
     item = _schedule(setup, evidence_ids=[source], session_identity=operator)
     identifier = item["intention_id"]
+    other = seed_evidence(engine, tenant, "second", "Second account")
+    _schedule(setup, user_id="second", evidence_ids=[other], session_identity=replace(identity, user_id="second"))
+    read = engine.list_intentions
+
+    @wraps(read)
+    def owner_only(*args, **kwargs):
+        rows = read(*args, **kwargs)
+        assert [row.user_id for row in rows] == ["owner"]
+        return rows
+
+    monkeypatch.setattr(engine, "list_intentions", owner_only)
     [visible] = tools.list_intentions(tenant, operator)["intentions"]
     assert visible["action"] == item["action"]
     assert tools.list_intentions(tenant, identity, include_revision=True)["intentions"] == []
@@ -106,6 +119,20 @@ def test_owner_can_manage_reminders_without_exposing_restricted_source_text(setu
     assert cancelled == {"intention_id": identifier, "status": "cancelled"}
     [after] = tools.list_intentions(tenant, operator)["intentions"]
     assert after["status"] == "cancelled" and after["action"] == item["action"]
+
+
+def test_legacy_reader_rejects_matching_id_and_owner_from_another_tenant(setup, monkeypatch):
+    from mnemosyne._engine_prospective import find_intention
+
+    engine, tenant = setup["engine"], setup["tenant"]
+    identifier = _schedule(setup)["intention_id"]
+    [item] = engine.list_intentions(tenant)
+    foreign = replace(item, tenant_id="different", action={"message": "hidden"})
+    monkeypatch.setattr(engine, "list_intentions", lambda tenant_id: [foreign, item])
+
+    result = MemoryTools(engine).list_intentions(tenant, setup["arguments"]["session_identity"])
+    assert result["intentions"] == [item.to_dict()]
+    assert find_intention(engine, tenant, identifier) == item
 
 
 def test_concurrent_retries_survive_reopening_without_duplicate_audit(setup):

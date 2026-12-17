@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import random
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 
 from types import SimpleNamespace
 
@@ -50,15 +50,18 @@ class Posterior:
     def lower_bound(self) -> float:
         return wilson_interval(self.alpha - 1, self.n).low if self.n else 0.0
 
+    def confidence_fields(self):
+        lower = self.lower_bound
+        return {"confidence": self.mean, "lower_bound": lower, "low_confidence": lower < 0.8}
+
     def to_dict(self) -> dict:
-        return asdict(self)
+        return {"alpha": self.alpha, "beta": self.beta, "n": self.n}
 
     @classmethod
     def from_dict(cls, value: dict | None) -> Posterior:
-        value = value or {}
-        return cls(
-            **{key: value[key] for key in ("alpha", "beta", "n") if key in value}
-        )
+        if not value:
+            return cls()
+        return cls(value.get("alpha", 1.0), value.get("beta", 1.0), value.get("n", 0.0))
 
 
 def prob_better(
@@ -87,4 +90,12 @@ def contingency_lower_bound(
     return (
         wilson_interval(served_successes, served_n).low
         - wilson_interval(control_successes, control_n).high
+    )
+
+
+def trial_bound(counts: dict, direction: str, minimum: int = 8) -> float | None:
+    first, second = ("control", "served") if direction == "harmful" else ("served", "control")
+    return contingency_lower_bound(
+        counts[first + "_successes"], counts[first + "_n"],
+        counts[second + "_successes"], counts[second + "_n"], minimum=minimum,
     )

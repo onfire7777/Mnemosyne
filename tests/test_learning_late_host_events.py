@@ -256,3 +256,23 @@ def test_sqlite_late_repair_allows_a_concurrent_capture_and_preserves_both(tmp_p
     events = second.writer.store.history("t")
     assert [row["op"] for row in events].count("learning.outcome_reprocess") == 1
     assert [row["revision"] for row in events] == list(range(1, len(events) + 1))
+
+
+def test_audit_erasure_follows_nested_ids_without_treating_tool_names_as_ids():
+    state = empty_state()
+    linked = {
+        "collection": "episodes", "key": "episode",
+        "before": {"details": [{"source_cids": (["old"],)}]},
+        "after": {"tool_events": [{"target_id": "new"}, {"target_id": "new"}]},
+    }
+    unrelated = {
+        "collection": "receipts", "key": "receipt", "before": None,
+        "after": {"available_tools": ["old", "new", "episode"]},
+    }
+    sealed = LearningStore._seal_event(state, {"op": "change", "changes": [linked, unrelated]})
+    for term in ("old", "new", "episode"):
+        revoked = deepcopy(state)
+        LearningStore._revoke_audit_keys(revoked, [term])
+        hidden, kept = LearningStore._open_event(revoked, sealed)["changes"]
+        assert hidden["redacted"] and hidden["before"] is hidden["after"] is None
+        assert kept == unrelated

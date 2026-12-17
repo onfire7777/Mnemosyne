@@ -1,12 +1,12 @@
 # Mnemosyne
 
-### Long-term memory for AI agents that cites its sources, keeps its history and never takes orders from what it reads
+### Long-term memory with citations for AI agents
 
-Most AI memory is a pile of text snippets with a similarity search on top. Mnemosyne is a memory
-*compiler*: everything an assistant learns is kept as source evidence, turned into time-aware
-beliefs with provenance, checked by regression gates before it is trusted, and recalled with
-citations - or not at all. It runs on your own machine, speaks the Model Context Protocol (MCP),
-works with any model, and is the memory behind [BurnOS](https://github.com/onfire7777/BurnOS).
+Give your assistants a shared record of what you said, when it was true and where it came
+from. A user can change a preference in one client and ask another client for the current
+value and its source. Mnemosyne stores the original evidence, links corrections to earlier
+versions and checks access on recall. It runs locally, exposes a CLI and the Model Context
+Protocol (MCP), and powers [BurnOS](https://github.com/onfire7777/BurnOS).
 
 **Version 1.7.0 · Python 3.12+ · Apache 2.0 · Local, SQLite and PostgreSQL backends**
 
@@ -16,23 +16,22 @@ works with any model, and is the memory behind [BurnOS](https://github.com/onfir
 
 ## Why Mnemosyne
 
-- **It answers from evidence, or it says it does not know.** Grounded `reflect` gathers authorized
-  memory over bounded hops, replays every citation against its source and abstains when the
-  support is missing or has changed. Generated text is never written back as evidence.
-- **It remembers how things changed, not just the latest value.** Facts are bitemporal: when
-  something was true is kept apart from when it was learned. A correction supersedes the old
-  belief instead of overwriting it, so you can ask what was true at any past moment.
-- **What it reads cannot give it orders.** Trust tiers, capabilities and sensitivity limits decide
-  what may become a belief or an instruction. Low-trust content stays data, and memory changes
-  pass a promotion gate before they are trusted.
-- **Forgetting is real.** Erasure propagates through everything derived from a source, on every
-  branch, with signed deletion records - not a soft hide.
-- **You can try a change before you commit to it.** Memory has branches: experiment, then merge
-  or discard.
-- **It learns procedures as well as facts.** Agent Skills, Markdown and whole PDF or EPUB books
-  become source-linked BurnSkills that any MCP client can use as prompts.
-- **It is yours.** The core runs offline with no model service and no account. Bring any model
-  for embeddings or answers; switch whenever you like and keep the same memory.
+- **Trace an answer.** Grounded `reflect` collects authorized evidence, checks citations
+  against their sources and can abstain. A saved [maintained answer](docs/mental-models.md)
+  is advisory and remains separate from the evidence it cites.
+- **Ask about changes.** Mnemosyne tracks when something was true and when it was
+  recorded. Corrections can supersede a belief while retaining the earlier history.
+- **Control what gets learned.** Trust, sensitivity and write permissions limit how
+  captured material can influence recall. Treat retrieved text as data in the calling agent.
+  [Learning and feedback](docs/learning.md)
+- **Inspect erasure.** A forget operation reports its scope and any failures. Review the
+  report and account for independent exports and backups you keep outside the store.
+  [Backup and deletion behavior](docs/shared-profiles.md#backups)
+- **Try changes on a branch.** Inspect proposed changes before merging or discarding them.
+- **Reuse procedures.** Import Agent Skills, Markdown, PDF or EPUB sources and make
+  source-linked BurnSkills available to compatible clients.
+- **Choose where it runs.** The core works offline without a model account. Add a local
+  embedding model or a configured provider when you need it.
 
 ## Results
 
@@ -98,25 +97,36 @@ Prerequisites: Python 3.12+, Git and [uv](https://docs.astral.sh/uv/getting-star
 
 ### Shared memory for your AI clients
 
-On Linux, Windows or macOS, create one personal profile and connect the clients you use. Each registration points to the same SQLite store. A memory captured in one client is immediately available to another, with its original source ID and writer.
-
-Start from the branch containing this guide. While using the development version, add `--branch dev` to the clone command. If you already have a personal Mnemosyne SQLite store, pass its original directory, tenant and owner to `profile init`. [Attach existing memories](docs/shared-profiles.md#existing-memories)
+Use a personal profile to point multiple clients at the same SQLite directory, tenant
+and owner. Each client keeps its own identity. If you already have a store, follow
+[Attach existing memories](docs/shared-profiles.md#existing-memories) before running
+`profile init`. For an upgrade, [update all clients together](docs/shared-profiles.md#upgrade-a-shared-store).
 
 ```sh
 git clone https://github.com/onfire7777/Mnemosyne.git
 cd Mnemosyne
 uv sync --locked --extra mcp --extra native
-uv run --locked --extra mcp mneme profile init
-uv run --locked --extra mcp mneme profile connect claude-code --hooks
-uv run --locked --extra mcp mneme profile connect codex --hooks
-uv run --locked --extra mcp mneme profile doctor
+uv run --no-sync mneme profile init
+uv run --no-sync mneme profile connect claude-code --hooks
+uv run --no-sync mneme profile connect codex --hooks
+uv run --no-sync mneme profile doctor
 ```
 
-`--extra native` builds the Rust kernels in `rust/mnemosyne-native` with maturin and needs `cargo`. Without a Rust toolchain, drop `--extra native` and Mnemosyne runs the slower pure-Python path; `mneme profile doctor` reports which one is active. `uv sync` is exact: re-running it without an extra you installed earlier (native, postgres, sqlite-vec) removes that extra.
+The optional `native` extra builds [Rust kernels](rust/mnemosyne-native) with Cargo.
+Omit `--extra native` for pure Python. Keep all requested extras in each `uv sync`.
+The examples use `uv run --no-sync` after installation to reuse that environment.
+You can also activate it and run `mneme` directly.
 
-`--hooks` adds automatic memory: recall before each prompt and capture after each reply. Without it the clients use memory only when the agent calls a tool; `mneme profile disconnect <client>` removes the hooks. Reopen the connected clients. In Claude Code, ask Mnemosyne to remember a fictional workshop name. In Codex, ask Mnemosyne for the name and its source. To add Hermes or Gemini CLI, run the same connect command with `hermes` or `gemini-cli`. [Shared profile guide](docs/shared-profiles.md)
+Connect only the clients you use. `--hooks` enables automatic recall and capture in
+Claude Code and Codex. Omit it for tool calls only. Reopen the clients, save a fictional
+workshop name in one, then ask the other to retrieve the name and its source ID.
+The [shared profile guide](docs/shared-profiles.md) covers Gemini CLI, Hermes, multiple
+accounts, diagnostics and disconnection.
 
-The profile searches by keyword plus hashing vectors until you enable a local embedding model, so a question worded differently from a memory can miss it. To add one (a one-time download, then fully offline): `uv sync --locked --extra mcp --extra semantic`, then `uv run --locked --extra mcp --extra semantic mneme profile embeddings enable --yes`. [Semantic recall](docs/shared-profiles.md#semantic-recall)
+By default, a profile uses keywords and hashing vectors. A paraphrase can miss.
+For [local semantic recall](docs/shared-profiles.md#semantic-recall), include
+`--extra semantic` in the install command and run
+`uv run --no-sync mneme profile embeddings enable --yes` to download the model.
 
 To bring in past conversations, run `mneme profile import EXPORT.zip` on a ChatGPT or Claude.ai data export (a dry run; add `--apply` to write, `--since DATE` to limit it). Each visible message becomes one dated capture with its conversation as the session, and re-running it adds nothing. [Import chat history](docs/shared-profiles.md#import-chatgpt-and-claudeai-history)
 
@@ -132,23 +142,23 @@ cd Mnemosyne
 uv sync --locked --extra mcp --extra native --group dev
 
 # Use an explicit file so both processes share the same memory.
-uv run --locked mneme --store .mnemosyne/demo.json capture \
+uv run --no-sync mneme --store .mnemosyne/demo.json capture \
   --tenant demo --user demo-user --source-type chat \
   --content "Aurora is a beginner workshop lasting 90 minutes." --trust-tier 0
 
-uv run --locked mneme --store .mnemosyne/demo.json search \
+uv run --no-sync mneme --store .mnemosyne/demo.json search \
   --tenant demo --user demo-user --query "How long is the Aurora workshop?"
 ```
 
-The search output should include the saved workshop context. This demonstrates persistent
-retrieval, not generated answer quality. Trust tier `0` denotes direct user/operator input;
-higher numbers mean less trusted input. Use fictional data for the demo.
+Match the `cid` returned by capture to the evidence in the search result. This checks
+persistence across two processes. Trust tier `0` denotes direct user or operator input.
+Higher numbers carry less trust. Use fictional data for the demo.
 
 For complete command arguments:
 
 ```bash
-uv run --locked mneme --help
-uv run --locked mneme-mcp --help
+uv run --no-sync mneme --help
+uv run --no-sync mneme-mcp --help
 ```
 
 ### MCP server
@@ -156,7 +166,7 @@ uv run --locked mneme-mcp --help
 Recommended for Streamable HTTP clients:
 
 ```bash
-uv run --locked mneme-mcp --backend sqlite --store ~/.mnemosyne/sqlite \
+uv run --no-sync mneme-mcp --backend sqlite --store ~/.mnemosyne/sqlite \
   --sdk-streamable-http --http-host 127.0.0.1 --http-port 8765
 ```
 
@@ -167,7 +177,7 @@ The SDK transport is distinct from the legacy `--http` JSON-RPC endpoint.
 For a local stdio client:
 
 ```bash
-uv run --locked mneme-mcp --backend sqlite --store ~/.mnemosyne/sqlite --sdk
+uv run --no-sync mneme-mcp --backend sqlite --store ~/.mnemosyne/sqlite --sdk
 ```
 
 For durable personal memory shared across clients, prefer `mneme profile init` and
@@ -189,14 +199,14 @@ exposing a server to other machines.
 
 ```bash
 # Local SQLite
-uv run --locked mneme --backend sqlite --store .mnemosyne/sqlite search \
+uv run --no-sync mneme --backend sqlite --store .mnemosyne/sqlite search \
   --tenant demo --user demo-user --query "workshop"
 
 # PostgreSQL development service
 uv sync --locked --extra mcp --extra native --extra postgres --group dev
 docker compose up -d postgres
 export MNEMOSYNE_POSTGRES_DSN=postgresql://mnemosyne:mnemosyne-local-dev@127.0.0.1:54329/mnemosyne
-uv run --locked mneme --backend postgres search --tenant demo --user demo-user --query "workshop"
+uv run --no-sync mneme --backend postgres search --tenant demo --user demo-user --query "workshop"
 ```
 
 Each example selects its own storage backend; data is not automatically copied between them.
@@ -217,10 +227,10 @@ PDF and EPUB imports create a BurnSkill in the background. Scanned PDFs need ext
 or OCR before import.
 
 ```bash
-uv run --locked mneme framework-import --help
-uv run --locked mneme skill-make-burnskill --help
-uv run --locked mneme skill-get --help
-uv run --locked mneme skill-validate --path ./example.burnskill
+uv run --no-sync mneme framework-import --help
+uv run --no-sync mneme skill-make-burnskill --help
+uv run --no-sync mneme skill-get --help
+uv run --no-sync mneme skill-validate --path ./example.burnskill
 ```
 
 Books receive chapter mapping with bounded parallel processing, source inventories and
@@ -331,8 +341,8 @@ and confidence corrections, with linked regression evidence.
 
 ```bash
 uv sync --locked --extra mcp --extra native --group dev
-uv run --locked ruff check .
-uv run --locked python -m pytest
+uv run --no-sync ruff check .
+uv run --no-sync python -m pytest
 ```
 
 Without a PostgreSQL DSN, live database tests skip. The current

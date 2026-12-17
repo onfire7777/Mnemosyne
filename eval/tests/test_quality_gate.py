@@ -10,6 +10,7 @@ import copy
 from collections import Counter
 import hashlib
 import json
+from functools import cache, partial
 import subprocess
 import sys
 from pathlib import Path
@@ -84,10 +85,15 @@ def _run_report(tmp_path: Path, split: str, label: str = "candidate") -> dict:
     return json.loads(report_path.read_text(encoding="utf-8"))
 
 
+def report_runner(tmp_path: Path):
+    """Start a fresh process per split and attempt. Reports are read-only within this session."""
+    return cache(partial(_run_report, tmp_path))
+
+
 @pytest.mark.parametrize("split", ["dev", "held-out", "all"])
-def test_quality_gate_release_partition_nonregression(tmp_path: Path, split: str) -> None:
+def test_quality_gate_release_partition_nonregression(quality_reports, split: str) -> None:
     baseline = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))
-    report = _run_report(tmp_path, split)
+    report = quality_reports(split)
     _assert_fresh_coverage(report, split)
     _assert_nonregression(report, baseline, split)
 

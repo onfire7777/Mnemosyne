@@ -54,9 +54,7 @@ def _is_http_provider_env():
 
 
 SOCKET = STATE / 'recall.sock'
-# Local Apple Silicon Unix-socket embeddings typically complete in ~10–15 ms (~0.78 s
-# cold warmup), so a 1.5 s deadline gives >100x steady-state margin while failing fast
-# inside hook deadlines. Remote HTTP/OpenRouter providers keep 4.0 s / 1.4 s hedging.
+# The local service uses the shorter timeout once the model is warm.
 _DEFAULT_EMBED_TIMEOUT = '4.0' if _is_http_provider_env() else '1.5'
 _DEFAULT_EMBED_HEDGE_AFTER = '1.4' if _is_http_provider_env() else '0.5'
 EMBED_TIMEOUT = float(os.environ.get('MNEMOSYNE_RECALL_EMBED_TIMEOUT', _DEFAULT_EMBED_TIMEOUT))
@@ -154,7 +152,7 @@ class HedgedEmbedder:
                     return future.result()
                 error = future.exception()
             should_hedge = self.hedge_after is not None and attempts == 1 and time.monotonic() >= hedge_at
-            if attempts < 3 and (done or should_hedge):
+            if attempts < 3 and (done or should_hedge) and time.monotonic() < end:
                 pending.add(self.pool.submit(call, text))
                 attempts += 1
         raise error or TimeoutError('query embedding exceeded its deadline')
@@ -182,13 +180,17 @@ def client_gone(connection):
 def local_invoke(facade, tool, arguments, session_id, agent):
     """Run one request in the runtime's local-recall mode, then restore provider retrieval."""
     engine, saved = facade.engine, facade.engine.adapters
-    os.environ['MNEMOSYNE_LOCAL_RECALL'] = '1'
+    # Prefetch runs outside the engine lock. Keep the fallback local to this facade.
+    override = engine.__dict__.get('vector_search')
+    had_override = 'vector_search' in engine.__dict__
     try:
-        configure_retrieval(facade)
+        configure_retrieval(facade, local=True)
         return invoke(facade, tool, arguments, session_id, agent)
     finally:
-        os.environ.pop('MNEMOSYNE_LOCAL_RECALL', None)
-        engine.__dict__.pop('vector_search', None)  # local mode shadows the method on the instance
+        if had_override:
+            engine.vector_search = override
+        else:
+            engine.__dict__.pop('vector_search', None)
         engine.adapters = saved
 
 
@@ -223,19 +225,18 @@ def _execute_recall(server, tool, arguments, session_id, agent, deadline, connec
     query = args.get('query')
     prefetch_error = None
     scoped = getattr(server, 'scoped_embedder', None)
-    if (
-        isinstance(query, str)
-        and query.strip()
-        and scoped is not None
-        and os.environ.get('MNEMOSYNE_LOCAL_RECALL') != '1'
-    ):
+    embedder = getattr(server, 'embedder', None)
+    local_only = os.environ.get('MNEMOSYNE_LOCAL_RECALL') == '1'
+    provider_budget = expires_at - time.monotonic() - LOCAL_FLOOR if expires_at is not None else deadline
+    if provider_budget > 0 and isinstance(query, str) and query.strip() and scoped is not None and not local_only:
         if connection is not None and client_gone(connection):
             raise _ClientAbandoned()
-        if expires_at is not None:
-            deadline = min(deadline, max(0.5, expires_at - time.monotonic() - LOCAL_FLOOR))
-        with _deadline_context(getattr(server, 'embedder', None), deadline):
+        deadline = min(deadline, provider_budget)
+        with _deadline_context(embedder, deadline):
             try:
                 scoped.embed_query(query)
+                if isinstance(embedder, HedgedEmbedder):
+                    server.default_embed_timeout = embedder.deadline
             except PermissionError:
                 raise
             except Exception as error:
@@ -246,6 +247,8 @@ def _execute_recall(server, tool, arguments, session_id, agent, deadline, connec
         remaining = None if expires_at is None else expires_at - time.monotonic()
         if remaining is not None and remaining <= 0:
             raise _ClientAbandoned()  # the client stopped waiting while this request queued
+        if local_only:
+            return invoke(server.facade, tool, args, session_id, agent), 'local'
         if remaining is not None and remaining < LOCAL_FLOOR:
             return local_invoke(server.facade, tool, args, session_id, agent), 'local'
         if prefetch_error is not None:
@@ -255,7 +258,7 @@ def _execute_recall(server, tool, arguments, session_id, agent, deadline, connec
                 flush=True,
             )
             return local_invoke(server.facade, tool, args, session_id, agent), 'local'
-        with _deadline_context(getattr(server, 'embedder', None), deadline):
+        with _deadline_context(embedder, deadline):
             return recall(server.facade, tool, args, session_id, agent)
 
 
@@ -405,35 +408,28 @@ def main():
     SOCKET.unlink(missing_ok=True)
     started_with = fingerprint()
     with open_facade() as facade:
-        scoped = facade.engine.adapters.embedding  # ScopedQueryEmbeddingProvider around the active provider
+        scoped = facade.engine.adapters.embedding
+        provider = getattr(scoped, 'provider', None)  # absent in local-only mode
         timeout_override = os.environ.get('MNEMOSYNE_RECALL_EMBED_TIMEOUT')
         hedge_override = os.environ.get('MNEMOSYNE_RECALL_EMBED_HEDGE_AFTER')
-        embed_timeout = float(timeout_override) if timeout_override else (
-            1.5 if _is_unix_socket_provider(scoped.provider) else 4.0
-        )
-        if hedge_override:
-            embed_hedge = float(hedge_override)
-        elif _is_unix_socket_provider(scoped.provider):
-            embed_hedge = None
-        else:
-            embed_hedge = 1.4
-        embedder = scoped.provider = HedgedEmbedder(scoped.provider, embed_hedge, embed_timeout)
+        unix = _is_unix_socket_provider(provider)
+        embed_timeout = float(timeout_override) if timeout_override else (1.5 if unix else 4.0)
+        embedder = None
+        if provider is not None:
+            hedge = float(hedge_override) if hedge_override else (None if unix else 1.4)
+            embedder = scoped.provider = HedgedEmbedder(provider, hedge, embed_timeout)
         from mnemosyne.experience.integration import configure_learning
         # Reply before the learning receipt is written; shutdown flushes it.
         configure_learning(facade.engine, defer_receipt_writes=True)
-        # Warm the fast retrieval, learning, and knowledge-page caches before accepting
-        # requests. `search` records no learning receipt.
+        # Warm local state directly. Even an unrecorded search updates access history
+        # and can send real evidence to the configured reranker.
         try:
-            invoke(facade, 'search', {'tenant_id': 'personal', 'query': 'recent work'}, 'recall-server-warmup')
-        except Exception:  # a cold cache is slower, not broken; never crash-loop on warm-up
-            pass
-        try:
-            facade.tools._learning_runtime().writer.read('personal')
+            facade.tools._learning_runtime().writer.read(TENANT)
         except Exception:
             pass
         try:
             from mnemosyne.knowledge_maintenance import _cached_knowledge_pages
-            _cached_knowledge_pages(facade.engine, 'personal', 'main')
+            _cached_knowledge_pages(facade.engine, TENANT, 'main')
         except Exception:
             pass
         try:
@@ -447,31 +443,11 @@ def main():
             os.umask(old_umask)
         server.facade, server.lock, server.started_with = facade, threading.Lock(), started_with
         server.embedder = embedder
-        server.default_embed_timeout = embed_timeout
-        server.scoped_embedder = scoped
+        # The first real query may have to initialize a cold local model.
+        # Explicit deadlines and the client's remaining budget always win.
+        server.default_embed_timeout = 4.0 if unix and not timeout_override else embed_timeout
+        server.scoped_embedder = scoped if embedder is not None else None
         server.stopping = threading.Event()
-
-        def warm_passages():
-            warmup_query = 'what did we discuss yesterday about recent work'
-            try:
-                if hasattr(scoped, 'embed_query'):
-                    scoped.embed_query(warmup_query)
-            except Exception:
-                pass
-            with server.lock:
-                if server.stopping.is_set():
-                    return
-                try:
-                    invoke(
-                        facade,
-                        'search',
-                        {'tenant_id': 'personal', 'query': warmup_query},
-                        'recall-server-warmup',
-                    )
-                except Exception:
-                    pass
-
-        threading.Thread(target=warm_passages, daemon=True).start()
         threading.Thread(target=exit_on_redeploy, args=(server,), daemon=True).start()
         try:
             server.serve_forever()

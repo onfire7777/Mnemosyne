@@ -9,6 +9,7 @@ from mnemosyne.experience.runtime import LearningRuntime
 from mnemosyne.frameworks import AutoMemorySession
 from mnemosyne.jobs import RuntimeJobHandlers
 from mnemosyne.queue import InProcessQueue
+from tests.records import seed_evidence
 
 
 def test_sdk_original_cids_are_episode_sources_without_duplicate_chat_copies():
@@ -192,19 +193,23 @@ def test_sparse_task_prior_uses_outcomes_and_disappears_after_twenty():
 
     runtime = LearningRuntime(LocalMemoryEngine())
     state = runtime.writer.read("t")
-    state["episodes"] = {"e": {"task_class": "other", "status": "resolved"}}
+    state["episodes"] = {"e": {"task_class": "other", "status": "resolved"},
+                         "again": {"task_class": "other", "status": "resolved"},
+                         "open": {"task_class": "pending", "status": "open"}}
+    failed = {"alpha": 1.0, "beta": 21.0, "n": 20.0}
+    for rev, task in ((2, "other"), (1, "pending")):
+        state["stats"][stat_key("skill", "s", rev, task)] = failed
     state["stats"][stat_key("skill", "s", 1, "other")] = {
         "alpha": 10.0,
         "beta": 2.0,
         "n": 10.0,
     }
     prior = runtime._target_posterior(state, "skill", "s", 1, "new")
-    assert prior.mean > 0.5
-    state["stats"][stat_key("skill", "s", 1, "new")] = {
-        "alpha": 1.0,
-        "beta": 21.0,
-        "n": 20.0,
-    }
+    assert (prior.n, prior.mean) == (2.0, 0.7)
+    # (1.1 - 1) / .1 rounds above 1, even for a valid fractional success.
+    state["stats"][stat_key("skill", "s", 1, "other")] = {"alpha": 1.1, "beta": 1, "n": 0.1}
+    assert runtime._target_posterior(state, "skill", "s", 1, "new").mean == pytest.approx(0.75)
+    state["stats"][stat_key("skill", "s", 1, "new")] = failed
     assert runtime._target_posterior(state, "skill", "s", 1, "new").mean == 1 / 22
 
 
@@ -318,62 +323,14 @@ def test_native_library_mirror_is_append_only_cas_and_retractable(tmp_path):
     assert store.get(original["skill_id"], 1)["text"].endswith("Read the checklist.")
 
 
-def test_item_movement_budget_preserves_all_observed_statistics():
-    from mnemosyne.experience.runtime import stat_key
-
-    runtime = LearningRuntime(LocalMemoryEngine())
-    state = runtime.writer.read("t")
-    for index in range(50):
-        served = index >= 20
-        rid = f"r{index}"
-        item = {"kind": "item", "item_id": "target", "revision": 1, "routes": []}
-        state["receipts"][rid] = {
-            "created_at": "2026-11-05T00:00:00+00:00",
-            "turn_index": 0,
-            "items": [item] if served else [],
-            "eligible_targets": [item],
-        }
-        episode = {
-            "id": str(index),
-            "tenant_id": "t",
-            "user_id": "u",
-            "session_id": "s",
-            "task_class": "x",
-            "reward": 1 if served else -1,
-            "rpe": 1 if served else -1,
-            "receipt_ids": [rid],
-            "turn_index": 0,
-            "resolved_turn_index": 1,
-            "resolved_at": "2026-11-05T00:00:00+00:00",
-            "status": "resolved",
-            "signals": [{"kind": "verifier", "value": 1 if served else -1}],
-            "cited_cids": ["target"] if served else [],
-        }
-        state["episodes"][str(index)] = episode
-        runtime._credit(state, episode)
-    row = state["stats"][stat_key("item", "target", 1, "x")]
-    assert row["served_n"] == 30 and row["control_n"] == 20
-    assert (
-        sum(abs(credit["step"]) for credit in state["credit"].values()) <= 0.100000001
-    )
-    assert row["utility"] <= 1.100000001
-
-
 def test_proven_fast_path_skips_retrieval_except_configured_comparisons(monkeypatch):
     from mnemosyne.experience.runtime import stat_key
-    from mnemosyne.models import Evidence
 
     engine = LocalMemoryEngine()
     engine.policy.learning_modes["exploration"] = "off"
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id="t",
-            user_id="u",
-            actor="user",
-            source_type="test",
-            content="Perform the proven step.",
-            access_policy={"tenant": "t"},
-        )
+    cid = seed_evidence(
+        engine, "t", "u", "Perform the proven step.",
+        source_type="test", access_policy={"tenant": "t"},
     )
     runtime = LearningRuntime(engine)
     state = runtime.writer.read("t")

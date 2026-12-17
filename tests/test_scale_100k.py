@@ -236,6 +236,7 @@ def test_before_after_counts_and_rollback_noop_proof() -> None:
     gate = production_backfill_gate(operator_authorized=False)
     assert gate["allowed"] is False
     assert gate["reason"] == "operator_window_required"
+    assert production_backfill_gate(operator_authorized=True) == {"allowed": True, "reason": None}
 
 
 def test_committed_receipt_is_harness_ready_stub_not_measured_cap006() -> None:

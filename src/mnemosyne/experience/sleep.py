@@ -770,22 +770,21 @@ def _dream_hypotheses(
     for episode in episodes:
         groups[(episode["user_id"], episode["task_class"])].append(episode)
     hypotheses = []
+    dreamer = SandboxedDreamer()
     for (user, task), rows in groups.items():
-        sources = {}
-        for _, cid in _live_references(runtime, tenant, rows):
-            source = runtime.engine.get_evidence(tenant, cid)
-            if source is not None and source.actor != "assistant":
-                sources[cid] = source
-        report = SandboxedDreamer().dream(list(sources.values()), tenant_id=tenant)
-        for item in report.candidates:
-            if item.candidate_kind != "contradiction":
-                continue  # association/structural-hole word pairs can never pass _review
+        sources = []
+        for _, source in _live_references(runtime, tenant, rows):
+            if source.actor != "assistant":
+                sources.append(source)
+                if len(sources) == dreamer.max_sources:
+                    break
+        # References are already unique. Only contradictions can enter source review.
+        for item in dreamer.detect_contradictions(sources, tenant_id=tenant, limit=dreamer.max_candidates):
             hypotheses.append(typed_hypothesis(runtime, tenant,
                 {
                     "id": item.id,
                     "content": item.content,
-                    "source_cids": sorted(set(item.source_evidence_cids)
-                                          | ({item.metadata["bridge_cid"]} if item.metadata.get("bridge_cid") in sources else set())),
+                    "source_cids": sorted(item.source_evidence_cids),
                     "task_class": task,
                     "user_id": user,
                     "source_episode_ids": [row["id"] for row in rows],

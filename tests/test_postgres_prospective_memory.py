@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import os
 from concurrent.futures import ThreadPoolExecutor
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Barrier, Event
 from typing import Any
@@ -36,6 +36,9 @@ from mnemosyne.mcp_tools import MemoryTools
 from mnemosyne.postgres_engine import PostgresEngine, _cid_to_bytes, _stable_uuid
 from mnemosyne.privacy import ErasureMode
 from mnemosyne.security import SessionIdentity, TrustTier
+from tests.prospective import (
+    EVALUATED_AT as _EVALUATED_AT, intention as build_intention, trigger_context as _ctx,
+)
 from tests.records import seed_evidence
 
 psycopg = pytest.importorskip("psycopg")
@@ -43,8 +46,6 @@ psycopg_sql = pytest.importorskip("psycopg.sql")
 
 _DSN = os.environ.get("MNEMOSYNE_POSTGRES_DSN")
 _RLS_TEST_ROLE = os.environ.get("MNEMOSYNE_POSTGRES_RLS_TEST_ROLE", "mnemosyne_pm_app")
-TENANT_ID = "tenant-a"
-_EVALUATED_AT = datetime(2026, 7, 16, 12, 0, tzinfo=timezone.utc)
 _OP = ProspectiveOperatingPoint(
     operating_point_id="op-test",
     threshold=0.5,
@@ -54,72 +55,34 @@ _OP = ProspectiveOperatingPoint(
 )
 
 
-def _ctx(
-    infra: bool = True, events=None, conditions=None, tenant_id: str | None = None
-) -> TriggerEvaluationContext:
-    tenant_id = tenant_id or TENANT_ID
-    normalized_events = [
-        {**event, "tenant_id": event.get("tenant_id", tenant_id)} for event in events or []
-    ]
-    normalized_conditions = {
-        condition_id: {
-            **observation,
-            "tenant_id": observation.get("tenant_id", tenant_id),
-        }
-        for condition_id, observation in (conditions or {}).items()
-    }
-    return TriggerEvaluationContext(
-        infrastructure_available=infra,
-        tenant_id=tenant_id,
-        events=normalized_events,
-        conditions=normalized_conditions,
+def _evaluate_due(engine, tid, context: TriggerEvaluationContext | None = None) -> list[Intention]:
+    return engine.evaluate_due_intentions(
+        tid, evaluated_at=_EVALUATED_AT, trigger_context=_ctx(tid) if context is None else context,
+        operating_point=_OP,
     )
 
 
 def _make_intention(
-    *,
-    tenant_id: str,
-    user_id: str,
-    agent_id: str,
-    evidence_id: str,
-    trigger_type: str,
-    trigger_expression: dict[str, Any],
-    due_at: datetime,
-    intention_id: str | None = None,
-    dependencies: list[str] | None = None,
-    action: dict[str, Any] | None = None,
-    session_id: str | None = None,
-    recurrence_policy: dict[str, Any] | None = None,
+    principals: tuple[str, str, str], evidence_id: str, due_at: datetime, **options: Any,
 ) -> Intention:
-    """Construct an intention through the canonical public contract."""
-
-    return Intention(
-        intention_id=intention_id or f"intention-{uuid4().hex[:12]}",
-        tenant_id=tenant_id,
-        user_id=user_id,
-        agent_id=agent_id,
-        trigger_type=trigger_type,
-        trigger_expression=dict(trigger_expression),
-        action=action or {"type": "remind", "message": "Submit the report."},
-        due_at=due_at.astimezone(UTC),
-        dependencies=list(dependencies or []),
-        evidence_ids=[evidence_id],
-        session_id=session_id,
-        recurrence_policy=recurrence_policy or {"type": "none"},
+    tenant, owner, agent = principals
+    options.setdefault("trigger_expression", {"at": due_at.isoformat()})
+    return build_intention(
+        evidence_id, due_at.astimezone(UTC), tenant_id=tenant, user_id=owner, agent_id=agent,
+        intention_id=options.pop("intention_id", None) or f"intention-{uuid4().hex[:12]}",
+        **options,
     )
 
 
 def _append_evidence(
     engine: PostgresEngine,
+    principals: tuple[str, str, str],
     *,
-    tenant_id: str,
-    user_id: str,
-    agent_id: str,
     trust_tier: int = 2,
     capability_tags=None,
     content: str = "Remind me to submit the report.",
 ) -> str:
-    engine._prospective_test_tenants.add(tenant_id)
+    tenant_id, user_id, agent_id = principals
     return seed_evidence(
         engine, tenant_id, user_id, content,
         actor="assistant", source_type="episode",
@@ -133,7 +96,6 @@ def engine():
     if not _DSN:
         pytest.skip("MNEMOSYNE_POSTGRES_DSN is not set")
     eng = PostgresEngine(_DSN, require_safe_role=False)
-    eng._prospective_test_tenants = set()
     try:
         with eng.connect() as conn:
             with conn.cursor() as cur:
@@ -180,14 +142,10 @@ def _require_rls_test_role(engine: PostgresEngine) -> None:
 
 @pytest.fixture
 def tenant_user_agent():
-    global TENANT_ID
-    original = TENANT_ID
     tid = f"tenant-pm-{uuid4().hex[:8]}"
-    TENANT_ID = tid
     uid = f"user-pm-{uuid4().hex[:8]}"
     aid = f"agent-pm-{uuid4().hex[:8]}"
-    yield tid, uid, aid
-    TENANT_ID = original
+    return tid, uid, aid
 
 
 def test_postgres_schema_migration_is_additive_and_occurrence_aware() -> None:
@@ -273,27 +231,20 @@ def test_live_schema_upgrade_preserves_legacy_receipts_and_adds_v2() -> None:
                 assert cur.fetchone() == (legacy_event,)
 
             engine = PostgresEngine(isolated_dsn, require_safe_role=False)
-            engine._prospective_test_tenants = set()
             tenant = runtime_tenant
             user = "upgrade-user"
             agent = "upgrade-agent"
-            evidence_id = _append_evidence(
-                engine, tenant_id=tenant, user_id=user, agent_id=agent
-            )
+            evidence_id = _append_evidence(engine, (tenant, user, agent))
             due = _EVALUATED_AT
             legacy_collision = _make_intention(
-                tenant_id=tenant, user_id=user, agent_id=agent,
-                evidence_id=evidence_id, trigger_type="exact_time",
-                trigger_expression={"at": due.isoformat()}, due_at=due,
-                intention_id="legacy-intention", session_id="upgrade-session",
+                (tenant, user, agent), evidence_id, due, intention_id="legacy-intention",
+                session_id="upgrade-session",
             )
             with pytest.raises(ValueError, match="durable firing receipt"):
                 engine.schedule_intention(legacy_collision)
             intention = _make_intention(
-                tenant_id=tenant, user_id=user, agent_id=agent,
-                evidence_id=evidence_id, trigger_type="exact_time",
-                trigger_expression={"at": due.isoformat()}, due_at=due,
-                intention_id="upgrade-recurrence", session_id="upgrade-session",
+                (tenant, user, agent), evidence_id, due, intention_id="upgrade-recurrence",
+                session_id="upgrade-session",
                 recurrence_policy={
                     "type": "interval", "interval_seconds": 60, "max_occurrences": 2
                 },
@@ -303,7 +254,7 @@ def test_live_schema_upgrade_preserves_legacy_receipts_and_adds_v2() -> None:
                 evaluated = due + timedelta(minutes=index)
                 assert len(engine.evaluate_due_intentions(
                     tenant, evaluated_at=evaluated,
-                    trigger_context=_ctx(tenant_id=tenant), operating_point=_OP,
+                    trigger_context=_ctx(tenant), operating_point=_OP,
                 )) == 1
             engine.close_connections()
             engine = None
@@ -340,17 +291,15 @@ def test_live_schema_upgrade_preserves_legacy_receipts_and_adds_v2() -> None:
 def test_backwards_evaluation_raises_even_after_recurrence_advance(
     engine, tenant_user_agent
 ) -> None:
-    tid, uid, aid = tenant_user_agent
-    evidence_id = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+    tid, _, _ = tenant_user_agent
+    evidence_id = _append_evidence(engine, tenant_user_agent)
     due = _EVALUATED_AT
     engine.schedule_intention(_make_intention(
-        tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=evidence_id,
-        trigger_type="exact_time", trigger_expression={"at": due.isoformat()},
-        due_at=due, session_id="session-a",
+        tenant_user_agent, evidence_id, due, session_id="session-a",
         recurrence_policy={"type": "interval", "interval_seconds": 3600},
     ))
     assert len(engine.evaluate_due_intentions(
-        tid, evaluated_at=due, trigger_context=_ctx(tenant_id=tid),
+        tid, evaluated_at=due, trigger_context=_ctx(tid),
         operating_point=_OP,
     )) == 1
     # The recurrence advanced due_at past the next evaluation clock; the
@@ -359,7 +308,7 @@ def test_backwards_evaluation_raises_even_after_recurrence_advance(
     with pytest.raises(ValueError, match="evaluated_at cannot move backwards"):
         engine.evaluate_due_intentions(
             tid, evaluated_at=due - timedelta(minutes=1),
-            trigger_context=_ctx(tenant_id=tid), operating_point=_OP,
+            trigger_context=_ctx(tid), operating_point=_OP,
         )
 
 
@@ -367,13 +316,9 @@ def test_cancel_accepts_owner_external_id_on_pre_backfill_rows(
     engine, tenant_user_agent
 ) -> None:
     tid, uid, aid = tenant_user_agent
-    evidence_id = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+    evidence_id = _append_evidence(engine, tenant_user_agent)
     due = _EVALUATED_AT + timedelta(hours=1)
-    intention = _make_intention(
-        tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=evidence_id,
-        trigger_type="exact_time", trigger_expression={"at": due.isoformat()},
-        due_at=due,
-    )
+    intention = _make_intention(tenant_user_agent, evidence_id, due)
     engine.schedule_intention(intention)
     db_tenant_id = _stable_uuid("tenant", tid)
     with engine.connect() as conn:
@@ -404,13 +349,9 @@ def test_update_accepts_owner_external_id_on_pre_backfill_rows(
     engine, tenant_user_agent
 ) -> None:
     tid, uid, aid = tenant_user_agent
-    evidence_id = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+    evidence_id = _append_evidence(engine, tenant_user_agent)
     due = _EVALUATED_AT + timedelta(hours=1)
-    intention = _make_intention(
-        tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=evidence_id,
-        trigger_type="exact_time", trigger_expression={"at": due.isoformat()},
-        due_at=due,
-    )
+    intention = _make_intention(tenant_user_agent, evidence_id, due)
     engine.schedule_intention(intention)
     db_tenant_id = _stable_uuid("tenant", tid)
     with engine.connect() as conn:
@@ -444,13 +385,9 @@ def test_tools_cancel_agent_principal_accepts_owner_on_pre_backfill_rows(
     engine, tenant_user_agent
 ) -> None:
     tid, uid, aid = tenant_user_agent
-    evidence_id = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+    evidence_id = _append_evidence(engine, tenant_user_agent)
     due = _EVALUATED_AT + timedelta(hours=1)
-    intention = _make_intention(
-        tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=evidence_id,
-        trigger_type="exact_time", trigger_expression={"at": due.isoformat()},
-        due_at=due,
-    )
+    intention = _make_intention(tenant_user_agent, evidence_id, due)
     engine.schedule_intention(intention)
     db_tenant_id = _stable_uuid("tenant", tid)
     with engine.connect() as conn:
@@ -488,14 +425,13 @@ class TestUpdateAndRecurrence:
         self, engine, tenant_user_agent, trigger_type
     ):
         tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT + timedelta(hours=1)
         expression = {"at": due.isoformat()} if trigger_type == "exact_time" else {
             "start": due.isoformat(), "end": (due + timedelta(minutes=30)).isoformat()
         }
         intention = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=eid,
-            trigger_type=trigger_type, trigger_expression=expression, due_at=due,
+            tenant_user_agent, eid, due, trigger_type=trigger_type, trigger_expression=expression,
             session_id="session-a",
         )
         engine.schedule_intention(intention)
@@ -518,31 +454,29 @@ class TestUpdateAndRecurrence:
         assert stored == updated == replay
         assert len(stored.reschedule_history) == 1
         assert engine.evaluate_due_intentions(
-            tid, evaluated_at=moved, trigger_context=_ctx(tenant_id=tid),
+            tid, evaluated_at=moved, trigger_context=_ctx(tid),
             operating_point=_OP,
         )[0].intention_id == intention.intention_id
 
     def test_recurrence_has_per_occurrence_receipts_and_terminal_max(
         self, engine, tenant_user_agent
     ):
-        tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        tid, _, _ = tenant_user_agent
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT
         intention = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=eid,
-            trigger_type="exact_time", trigger_expression={"at": due.isoformat()},
-            due_at=due, session_id="session-a",
+            tenant_user_agent, eid, due, session_id="session-a",
             recurrence_policy={"type": "interval", "interval_seconds": 60, "max_occurrences": 2},
         )
         engine.schedule_intention(intention)
         for index in range(2):
             evaluated = due + timedelta(minutes=index)
             assert len(engine.evaluate_due_intentions(
-                tid, evaluated_at=evaluated, trigger_context=_ctx(tenant_id=tid),
+                tid, evaluated_at=evaluated, trigger_context=_ctx(tid),
                 operating_point=_OP,
             )) == 1
             assert engine.evaluate_due_intentions(
-                tid, evaluated_at=evaluated, trigger_context=_ctx(tenant_id=tid),
+                tid, evaluated_at=evaluated, trigger_context=_ctx(tid),
                 operating_point=_OP,
             ) == []
         assert engine.list_intentions(tid)[0].status == "fired"
@@ -557,22 +491,23 @@ class TestUpdateAndRecurrence:
                 assert [row[0] for row in cur.fetchall()] == [0, 1]
 
     def test_event_watermark_survives_fresh_engine_reload(self, engine, tenant_user_agent):
-        tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        tid, _, _ = tenant_user_agent
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT
         intention = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=eid,
-            trigger_type="event",
+            tenant_user_agent, eid, due, trigger_type="event",
             trigger_expression={"event_type": "report.submitted", "match": {}},
-            due_at=due,
             recurrence_policy={"type": "interval", "interval_seconds": 60},
         )
         engine.schedule_intention(intention)
         first = due + timedelta(minutes=1)
-        context = _ctx(events=[{
-            "event_id": "event-1", "event_type": "report.submitted",
-            "occurred_at": first.isoformat(), "payload": {}, "confidence": 0.99,
-        }], tenant_id=tid)
+        context = _ctx(
+            tid,
+            events=[{
+                "event_id": "event-1", "event_type": "report.submitted",
+                "occurred_at": first.isoformat(), "payload": {}, "confidence": 0.99,
+            }],
+        )
         assert len(engine.evaluate_due_intentions(
             tid, evaluated_at=first, trigger_context=context, operating_point=_OP,
         )) == 1
@@ -594,17 +529,9 @@ class TestUpdateAndRecurrence:
         self, engine, tenant_user_agent
     ):
         tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT + timedelta(hours=1)
-        intention = _make_intention(
-            tenant_id=tid,
-            user_id=uid,
-            agent_id=aid,
-            evidence_id=eid,
-            trigger_type="exact_time",
-            trigger_expression={"at": due.isoformat()},
-            due_at=due,
-        )
+        intention = _make_intention(tenant_user_agent, eid, due)
         engine.schedule_intention(intention)
         bound = engine.update_intention(
             tid,
@@ -639,18 +566,9 @@ class TestUpdateAndRecurrence:
         self, engine, tenant_user_agent, monkeypatch
     ):
         tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT + timedelta(hours=1)
-        intention = _make_intention(
-            tenant_id=tid,
-            user_id=uid,
-            agent_id=aid,
-            evidence_id=eid,
-            trigger_type="exact_time",
-            trigger_expression={"at": due.isoformat()},
-            due_at=due,
-            session_id="session-a",
-        )
+        intention = _make_intention(tenant_user_agent, eid, due, session_id="session-a")
         engine.schedule_intention(intention)
         before = engine.list_intentions(tid)[0]
         audit_before = list(engine.export_tenant(tid)["audit_log"])
@@ -689,19 +607,13 @@ class TestUpdateAndRecurrence:
 
 class TestExactTime:
     def test_due_exact_time_fires_once_with_audit(self, engine, tenant_user_agent):
-        tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        tid, _, _ = tenant_user_agent
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT - timedelta(minutes=1)
-        intention = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=eid,
-            trigger_type="exact_time",
-            trigger_expression={"at": due.isoformat()},
-            due_at=due,
-            intention_id="intention-exact-1",
-        )
+        intention = _make_intention(tenant_user_agent, eid, due, intention_id="intention-exact-1")
         engine.schedule_intention(intention)
-        fired = engine.evaluate_due_intentions(tid, evaluated_at=_EVALUATED_AT, trigger_context=_ctx(), operating_point=_OP)
-        replay = engine.evaluate_due_intentions(tid, evaluated_at=_EVALUATED_AT, trigger_context=_ctx(), operating_point=_OP)
+        fired = _evaluate_due(engine, tid)
+        replay = _evaluate_due(engine, tid)
         assert [f.intention_id for f in fired] == ["intention-exact-1"]
         assert fired[0].status == "fired"
         assert replay == []
@@ -711,290 +623,241 @@ class TestExactTime:
         assert stored[0].evidence_ids == [eid]
 
     def test_future_exact_time_does_not_fire(self, engine, tenant_user_agent):
-        tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        tid, _, _ = tenant_user_agent
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT + timedelta(minutes=1)
-        intention = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=eid,
-            trigger_type="exact_time",
-            trigger_expression={"at": due.isoformat()},
-            due_at=due,
-        )
+        intention = _make_intention(tenant_user_agent, eid, due)
         engine.schedule_intention(intention)
-        assert engine.evaluate_due_intentions(tid, evaluated_at=_EVALUATED_AT, trigger_context=_ctx(), operating_point=_OP) == []
+        assert _evaluate_due(engine, tid) == []
         assert engine.list_intentions(tid)[0].status == "scheduled"
 
 
 class TestTimeWindow:
     def test_time_window_fires_within_window(self, engine, tenant_user_agent):
-        tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        tid, _, _ = tenant_user_agent
+        eid = _append_evidence(engine, tenant_user_agent)
         start = _EVALUATED_AT - timedelta(minutes=5)
         end = _EVALUATED_AT + timedelta(minutes=5)
         intention = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=eid,
-            trigger_type="time_window",
+            tenant_user_agent, eid, start, trigger_type="time_window",
             trigger_expression={"start": start.isoformat(), "end": end.isoformat()},
-            due_at=start,
         )
         engine.schedule_intention(intention)
-        fired = engine.evaluate_due_intentions(tid, evaluated_at=_EVALUATED_AT, trigger_context=_ctx(), operating_point=_OP)
+        fired = _evaluate_due(engine, tid)
         assert len(fired) == 1
         assert engine.list_intentions(tid)[0].status == "fired"
 
     def test_time_window_does_not_fire_at_or_after_end(self, engine, tenant_user_agent):
-        tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        tid, _, _ = tenant_user_agent
+        eid = _append_evidence(engine, tenant_user_agent)
         start = _EVALUATED_AT - timedelta(minutes=10)
         end = _EVALUATED_AT - timedelta(minutes=1)
         intention = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=eid,
-            trigger_type="time_window",
+            tenant_user_agent, eid, start, trigger_type="time_window",
             trigger_expression={"start": start.isoformat(), "end": end.isoformat()},
-            due_at=start,
         )
         engine.schedule_intention(intention)
-        assert engine.evaluate_due_intentions(tid, evaluated_at=_EVALUATED_AT, trigger_context=_ctx(), operating_point=_OP) == []
+        assert _evaluate_due(engine, tid) == []
         assert engine.list_intentions(tid)[0].status == "scheduled"
 
 
 class TestEvent:
     def test_event_fires_on_matching_event(self, engine, tenant_user_agent):
-        tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        tid, _, _ = tenant_user_agent
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT - timedelta(minutes=5)
         intention = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=eid,
-            trigger_type="event",
+            tenant_user_agent, eid, due, trigger_type="event",
             trigger_expression={"event_type": "deploy", "match": {"service": "api"}},
-            due_at=due,
         )
         engine.schedule_intention(intention)
-        ctx = _ctx(events=[{
-            "event_id": "evt-1",
-            "event_type": "deploy",
-            "occurred_at": (_EVALUATED_AT - timedelta(minutes=1)).isoformat(),
-            "payload": {"service": "api", "version": "2.0"},
-            "confidence": 0.9,
-        }])
-        fired = engine.evaluate_due_intentions(tid, evaluated_at=_EVALUATED_AT, trigger_context=ctx, operating_point=_OP)
+        ctx = _ctx(
+            tid,
+            events=[{
+                "event_id": "evt-1",
+                "event_type": "deploy",
+                "occurred_at": (_EVALUATED_AT - timedelta(minutes=1)).isoformat(),
+                "payload": {"service": "api", "version": "2.0"},
+                "confidence": 0.9,
+            }],
+        )
+        fired = _evaluate_due(engine, tid, ctx)
         assert len(fired) == 1
         assert engine.list_intentions(tid)[0].status == "fired"
 
     def test_event_does_not_fire_on_non_matching_payload(self, engine, tenant_user_agent):
-        tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        tid, _, _ = tenant_user_agent
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT - timedelta(minutes=5)
         intention = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=eid,
-            trigger_type="event",
+            tenant_user_agent, eid, due, trigger_type="event",
             trigger_expression={"event_type": "deploy", "match": {"service": "api"}},
-            due_at=due,
         )
         engine.schedule_intention(intention)
-        ctx = _ctx(events=[{
-            "event_id": "evt-2",
-            "event_type": "deploy",
-            "occurred_at": (_EVALUATED_AT - timedelta(minutes=1)).isoformat(),
-            "payload": {"service": "web"},
-            "confidence": 0.9,
-        }])
-        assert engine.evaluate_due_intentions(tid, evaluated_at=_EVALUATED_AT, trigger_context=ctx, operating_point=_OP) == []
+        ctx = _ctx(
+            tid,
+            events=[{
+                "event_id": "evt-2",
+                "event_type": "deploy",
+                "occurred_at": (_EVALUATED_AT - timedelta(minutes=1)).isoformat(),
+                "payload": {"service": "web"},
+                "confidence": 0.9,
+            }],
+        )
+        assert _evaluate_due(engine, tid, ctx) == []
         assert engine.list_intentions(tid)[0].status == "scheduled"
 
     def test_event_low_confidence_does_not_fire(self, engine, tenant_user_agent):
-        tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        tid, _, _ = tenant_user_agent
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT - timedelta(minutes=5)
         intention = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=eid,
-            trigger_type="event",
+            tenant_user_agent, eid, due, trigger_type="event",
             trigger_expression={"event_type": "deploy", "match": {}},
-            due_at=due,
         )
         engine.schedule_intention(intention)
-        ctx = _ctx(events=[{
-            "event_id": "evt-3",
-            "event_type": "deploy",
-            "occurred_at": (_EVALUATED_AT - timedelta(minutes=1)).isoformat(),
-            "payload": {},
-            "confidence": 0.3,
-        }])
-        assert engine.evaluate_due_intentions(tid, evaluated_at=_EVALUATED_AT, trigger_context=ctx, operating_point=_OP) == []
+        ctx = _ctx(
+            tid,
+            events=[{
+                "event_id": "evt-3",
+                "event_type": "deploy",
+                "occurred_at": (_EVALUATED_AT - timedelta(minutes=1)).isoformat(),
+                "payload": {},
+                "confidence": 0.3,
+            }],
+        )
+        assert _evaluate_due(engine, tid, ctx) == []
 
 
 class TestCondition:
     def test_condition_eq_fires(self, engine, tenant_user_agent):
-        tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        tid, _, _ = tenant_user_agent
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT - timedelta(minutes=5)
         intention = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=eid,
-            trigger_type="condition",
+            tenant_user_agent, eid, due, trigger_type="condition",
             trigger_expression={"condition_id": "temp", "operator": "gt", "value": 30},
-            due_at=due,
         )
         engine.schedule_intention(intention)
-        ctx = _ctx(conditions={
-            "temp": {"value": 35, "observed_at": (_EVALUATED_AT - timedelta(minutes=1)).isoformat(), "confidence": 0.9},
-        })
-        fired = engine.evaluate_due_intentions(tid, evaluated_at=_EVALUATED_AT, trigger_context=ctx, operating_point=_OP)
+        ctx = _ctx(
+            tid,
+            conditions={
+                "temp": {"value": 35, "observed_at": (_EVALUATED_AT - timedelta(minutes=1)).isoformat(), "confidence": 0.9},
+            },
+        )
+        fired = _evaluate_due(engine, tid, ctx)
         assert len(fired) == 1
         assert engine.list_intentions(tid)[0].status == "fired"
 
     def test_condition_lt_does_not_fire_when_false(self, engine, tenant_user_agent):
-        tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        tid, _, _ = tenant_user_agent
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT - timedelta(minutes=5)
         intention = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=eid,
-            trigger_type="condition",
+            tenant_user_agent, eid, due, trigger_type="condition",
             trigger_expression={"condition_id": "temp", "operator": "lt", "value": 30},
-            due_at=due,
         )
         engine.schedule_intention(intention)
-        ctx = _ctx(conditions={
-            "temp": {"value": 35, "observed_at": (_EVALUATED_AT - timedelta(minutes=1)).isoformat(), "confidence": 0.9},
-        })
-        assert engine.evaluate_due_intentions(tid, evaluated_at=_EVALUATED_AT, trigger_context=ctx, operating_point=_OP) == []
+        ctx = _ctx(
+            tid,
+            conditions={
+                "temp": {"value": 35, "observed_at": (_EVALUATED_AT - timedelta(minutes=1)).isoformat(), "confidence": 0.9},
+            },
+        )
+        assert _evaluate_due(engine, tid, ctx) == []
 
     def test_condition_in_operator_fires(self, engine, tenant_user_agent):
-        tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        tid, _, _ = tenant_user_agent
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT - timedelta(minutes=5)
         intention = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=eid,
-            trigger_type="condition",
+            tenant_user_agent, eid, due, trigger_type="condition",
             trigger_expression={"condition_id": "status", "operator": "in", "value": ["ready", "done"]},
-            due_at=due,
         )
         engine.schedule_intention(intention)
-        ctx = _ctx(conditions={
-            "status": {"value": "ready", "observed_at": (_EVALUATED_AT - timedelta(minutes=1)).isoformat(), "confidence": 0.9},
-        })
-        fired = engine.evaluate_due_intentions(tid, evaluated_at=_EVALUATED_AT, trigger_context=ctx, operating_point=_OP)
+        ctx = _ctx(
+            tid,
+            conditions={
+                "status": {"value": "ready", "observed_at": (_EVALUATED_AT - timedelta(minutes=1)).isoformat(), "confidence": 0.9},
+            },
+        )
+        fired = _evaluate_due(engine, tid, ctx)
         assert len(fired) == 1
 
 
 class TestDependencyCompletion:
     def test_dependency_completion_fires_when_all_deps_fired(self, engine, tenant_user_agent):
-        tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        tid, _, _ = tenant_user_agent
+        eid = _append_evidence(engine, tenant_user_agent)
         due_a = _EVALUATED_AT - timedelta(minutes=10)
         due_b = _EVALUATED_AT - timedelta(minutes=5)
-        intention_a = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=eid,
-            trigger_type="exact_time",
-            trigger_expression={"at": due_a.isoformat()},
-            due_at=due_a,
-            intention_id="dep-a",
-        )
+        intention_a = _make_intention(tenant_user_agent, eid, due_a, intention_id="dep-a")
         engine.schedule_intention(intention_a)
-        engine.evaluate_due_intentions(tid, evaluated_at=_EVALUATED_AT, trigger_context=_ctx(), operating_point=_OP)
+        _evaluate_due(engine, tid)
         assert engine.list_intentions(tid)[0].status == "fired"
         intention_b = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=eid,
-            trigger_type="dependency_completion",
-            trigger_expression={"require": "all"},
-            due_at=due_b,
-            intention_id="dep-b",
-            dependencies=["dep-a"],
+            tenant_user_agent, eid, due_b, trigger_type="dependency_completion",
+            trigger_expression={"require": "all"}, intention_id="dep-b", dependencies=["dep-a"],
         )
         engine.schedule_intention(intention_b)
-        fired = engine.evaluate_due_intentions(tid, evaluated_at=_EVALUATED_AT, trigger_context=_ctx(), operating_point=_OP)
+        fired = _evaluate_due(engine, tid)
         assert [f.intention_id for f in fired] == ["dep-b"]
 
     def test_dependency_completion_does_not_fire_when_dep_not_fired(self, engine, tenant_user_agent):
-        tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        tid, _, _ = tenant_user_agent
+        eid = _append_evidence(engine, tenant_user_agent)
         due_a = _EVALUATED_AT + timedelta(minutes=10)
         due_b = _EVALUATED_AT - timedelta(minutes=5)
-        intention_a = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=eid,
-            trigger_type="exact_time",
-            trigger_expression={"at": due_a.isoformat()},
-            due_at=due_a,
-            intention_id="dep-pending-a",
-        )
+        intention_a = _make_intention(tenant_user_agent, eid, due_a, intention_id="dep-pending-a")
         engine.schedule_intention(intention_a)
         intention_b = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=eid,
-            trigger_type="dependency_completion",
-            trigger_expression={"require": "all"},
-            due_at=due_b,
-            intention_id="dep-pending-b",
+            tenant_user_agent, eid, due_b, trigger_type="dependency_completion",
+            trigger_expression={"require": "all"}, intention_id="dep-pending-b",
             dependencies=["dep-pending-a"],
         )
         engine.schedule_intention(intention_b)
         # dep-pending-a is still scheduled (future due_at), not fired
-        result = engine.evaluate_due_intentions(tid, evaluated_at=_EVALUATED_AT, trigger_context=_ctx(), operating_point=_OP)
+        result = _evaluate_due(engine, tid)
         assert [f.intention_id for f in result] == []
         assert engine.list_intentions(tid)[1].status == "scheduled"
 
 
 class TestProvenanceFailClosed:
     def test_schedule_rejects_missing_evidence(self, engine, tenant_user_agent):
-        tid, uid, aid = tenant_user_agent
+        tid, _, _ = tenant_user_agent
         due = _EVALUATED_AT - timedelta(minutes=1)
-        intention = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id="missing-evidence",
-            trigger_type="exact_time",
-            trigger_expression={"at": due.isoformat()},
-            due_at=due,
-        )
+        intention = _make_intention(tenant_user_agent, "missing-evidence", due)
         with pytest.raises(ValueError, match="missing or outside"):
             engine.schedule_intention(intention)
         assert engine.list_intentions(tid) == []
 
     def test_schedule_rejects_foreign_tenant_evidence(self, engine, tenant_user_agent):
         tid, uid, aid = tenant_user_agent
-        other_eid = _append_evidence(engine, tenant_id="other-tenant", user_id=uid, agent_id=aid)
+        other_eid = _append_evidence(engine, ("other-tenant", uid, aid))
         due = _EVALUATED_AT - timedelta(minutes=1)
-        intention = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=other_eid,
-            trigger_type="exact_time",
-            trigger_expression={"at": due.isoformat()},
-            due_at=due,
-        )
+        intention = _make_intention(tenant_user_agent, other_eid, due)
         with pytest.raises(ValueError, match="missing or outside"):
             engine.schedule_intention(intention)
 
     def test_schedule_rejects_wrong_user_evidence(self, engine, tenant_user_agent):
         tid, uid, aid = tenant_user_agent
-        other_eid = _append_evidence(engine, tenant_id=tid, user_id="other-user", agent_id=aid)
+        other_eid = _append_evidence(engine, (tid, "other-user", aid))
         due = _EVALUATED_AT - timedelta(minutes=1)
-        intention = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=other_eid,
-            trigger_type="exact_time",
-            trigger_expression={"at": due.isoformat()},
-            due_at=due,
-        )
+        intention = _make_intention(tenant_user_agent, other_eid, due)
         with pytest.raises(ValueError, match="intention user must match"):
             engine.schedule_intention(intention)
 
     def test_schedule_rejects_tainted_evidence(self, engine, tenant_user_agent):
-        tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid, capability_tags=["data-only", "no-write-authority"])
+        eid = _append_evidence(engine, tenant_user_agent, capability_tags=["data-only", "no-write-authority"])
         due = _EVALUATED_AT - timedelta(minutes=1)
-        intention = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=eid,
-            trigger_type="exact_time",
-            trigger_expression={"at": due.isoformat()},
-            due_at=due,
-        )
+        intention = _make_intention(tenant_user_agent, eid, due)
         with pytest.raises(PermissionError, match="data-only evidence"):
             engine.schedule_intention(intention)
 
     def test_schedule_rejects_over_ceiling_trust(self, engine, tenant_user_agent):
-        tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid, trust_tier=5)
+        eid = _append_evidence(engine, tenant_user_agent, trust_tier=5)
         due = _EVALUATED_AT - timedelta(minutes=1)
-        intention = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=eid,
-            trigger_type="exact_time",
-            trigger_expression={"at": due.isoformat()},
-            due_at=due,
-        )
+        intention = _make_intention(tenant_user_agent, eid, due)
         eng = PostgresEngine(_DSN, require_safe_role=False)
         eng.policy.max_trust_tier = 1
         with pytest.raises(PermissionError, match="write trust ceiling"):
@@ -1002,15 +865,10 @@ class TestProvenanceFailClosed:
         eng.close_connections()
 
     def test_evaluate_fails_closed_if_provenance_erased(self, engine, tenant_user_agent):
-        tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        tid, _, _ = tenant_user_agent
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT - timedelta(minutes=1)
-        intention = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=eid,
-            trigger_type="exact_time",
-            trigger_expression={"at": due.isoformat()},
-            due_at=due,
-        )
+        intention = _make_intention(tenant_user_agent, eid, due)
         engine.schedule_intention(intention)
         with engine.connect() as conn:
             with conn.cursor() as cur:
@@ -1020,48 +878,25 @@ class TestProvenanceFailClosed:
                     (_stable_uuid("tenant", tid), _cid_to_bytes(eid)),
                 )
         with pytest.raises(ValueError, match="missing or outside"):
-            engine.evaluate_due_intentions(
-                tid,
-                evaluated_at=_EVALUATED_AT,
-                trigger_context=_ctx(),
-                operating_point=_OP,
-            )
+            _evaluate_due(engine, tid)
         assert engine.list_intentions(tid)[0].status == "scheduled"
 
     def test_unsatisfied_trigger_does_not_validate_erased_provenance(
         self, engine, tenant_user_agent
     ):
-        tid, uid, aid = tenant_user_agent
-        valid_eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        tid, _, _ = tenant_user_agent
+        valid_eid = _append_evidence(engine, tenant_user_agent)
         invalid_eid = _append_evidence(
-            engine,
-            tenant_id=tid,
-            user_id=uid,
-            agent_id=aid,
-            content="Only fire when the condition is true.",
+            engine, tenant_user_agent, content="Only fire when the condition is true.",
         )
         due = _EVALUATED_AT - timedelta(minutes=1)
         engine.schedule_intention(
-            _make_intention(
-                tenant_id=tid,
-                user_id=uid,
-                agent_id=aid,
-                evidence_id=valid_eid,
-                trigger_type="exact_time",
-                trigger_expression={"at": due.isoformat()},
-                due_at=due,
-                intention_id="valid-fire",
-            )
+            _make_intention(tenant_user_agent, valid_eid, due, intention_id="valid-fire")
         )
         engine.schedule_intention(
             _make_intention(
-                tenant_id=tid,
-                user_id=uid,
-                agent_id=aid,
-                evidence_id=invalid_eid,
-                trigger_type="condition",
+                tenant_user_agent, invalid_eid, due, trigger_type="condition",
                 trigger_expression={"condition_id": "never", "operator": "eq", "value": True},
-                due_at=due,
                 intention_id="invalid-no-fire",
             )
         )
@@ -1076,7 +911,7 @@ class TestProvenanceFailClosed:
         fired = engine.evaluate_due_intentions(
             tid,
             evaluated_at=_EVALUATED_AT,
-            trigger_context=_ctx(conditions={"never": {"value": False, "confidence": 1.0, "observed_at": _EVALUATED_AT.isoformat()}}),
+            trigger_context=_ctx(tid, conditions={"never": {"value": False, "confidence": 1.0, "observed_at": _EVALUATED_AT.isoformat()}}),
             operating_point=_OP,
         )
         assert [item.intention_id for item in fired] == ["valid-fire"]
@@ -1087,17 +922,9 @@ class TestCancel:
         self, engine, tenant_user_agent
     ):
         tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT + timedelta(hours=1)
-        intention = _make_intention(
-            tenant_id=tid,
-            user_id=uid,
-            agent_id=aid,
-            evidence_id=eid,
-            trigger_type="exact_time",
-            trigger_expression={"at": due.isoformat()},
-            due_at=due,
-        )
+        intention = _make_intention(tenant_user_agent, eid, due)
         engine.schedule_intention(intention)
         engine.cancel_intention(
             tid,
@@ -1132,14 +959,9 @@ class TestCancel:
 
     def test_cancel_by_owner_user(self, engine, tenant_user_agent):
         tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT - timedelta(minutes=1)
-        intention = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=eid,
-            trigger_type="exact_time",
-            trigger_expression={"at": due.isoformat()},
-            due_at=due,
-        )
+        intention = _make_intention(tenant_user_agent, eid, due)
         engine.schedule_intention(intention)
         engine.cancel_intention(tid, intention.intention_id, cancelled_by=uid, session_id="session-a")
         stored = engine.list_intentions(tid)[0]
@@ -1148,28 +970,18 @@ class TestCancel:
 
     def test_cancel_by_owner_agent(self, engine, tenant_user_agent):
         tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT - timedelta(minutes=1)
-        intention = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=eid,
-            trigger_type="exact_time",
-            trigger_expression={"at": due.isoformat()},
-            due_at=due,
-        )
+        intention = _make_intention(tenant_user_agent, eid, due)
         engine.schedule_intention(intention)
         engine.cancel_intention(tid, intention.intention_id, cancelled_by=aid, session_id="session-a")
         assert engine.list_intentions(tid)[0].status == "cancelled"
 
     def test_cancel_by_non_owner_raises(self, engine, tenant_user_agent):
-        tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        tid, _, _ = tenant_user_agent
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT - timedelta(minutes=1)
-        intention = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=eid,
-            trigger_type="exact_time",
-            trigger_expression={"at": due.isoformat()},
-            due_at=due,
-        )
+        intention = _make_intention(tenant_user_agent, eid, due)
         engine.schedule_intention(intention)
         with pytest.raises(PermissionError, match="owning user or agent"):
             engine.cancel_intention(tid, intention.intention_id, cancelled_by="other-user", session_id="session-a")
@@ -1181,29 +993,19 @@ class TestCancel:
 
     def test_cancel_fired_raises_valueerror(self, engine, tenant_user_agent):
         tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT - timedelta(minutes=1)
-        intention = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=eid,
-            trigger_type="exact_time",
-            trigger_expression={"at": due.isoformat()},
-            due_at=due,
-        )
+        intention = _make_intention(tenant_user_agent, eid, due)
         engine.schedule_intention(intention)
-        engine.evaluate_due_intentions(tid, evaluated_at=_EVALUATED_AT, trigger_context=_ctx(), operating_point=_OP)
+        _evaluate_due(engine, tid)
         with pytest.raises(ValueError, match="cannot be cancelled"):
             engine.cancel_intention(tid, intention.intention_id, cancelled_by=uid, session_id="session-a")
 
     def test_cancel_already_cancelled_is_noop(self, engine, tenant_user_agent):
         tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT - timedelta(minutes=1)
-        intention = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=eid,
-            trigger_type="exact_time",
-            trigger_expression={"at": due.isoformat()},
-            due_at=due,
-        )
+        intention = _make_intention(tenant_user_agent, eid, due)
         engine.schedule_intention(intention)
         engine.cancel_intention(tid, intention.intention_id, cancelled_by=uid, session_id="session-a")
         engine.cancel_intention(tid, intention.intention_id, cancelled_by=uid, session_id="session-a")
@@ -1217,18 +1019,9 @@ class TestCancel:
 
     def test_two_connections_cancel_once(self, engine, tenant_user_agent):
         tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT + timedelta(minutes=1)
-        intention = _make_intention(
-            tenant_id=tid,
-            user_id=uid,
-            agent_id=aid,
-            evidence_id=eid,
-            trigger_type="exact_time",
-            trigger_expression={"at": due.isoformat()},
-            due_at=due,
-            intention_id="two-connection-cancel",
-        )
+        intention = _make_intention(tenant_user_agent, eid, due, intention_id="two-connection-cancel")
         engine.schedule_intention(intention)
         contenders = [
             PostgresEngine(_DSN, require_safe_role=False),
@@ -1261,18 +1054,9 @@ class TestCancel:
         self, engine, tenant_user_agent
     ):
         tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT - timedelta(minutes=1)
-        intention = _make_intention(
-            tenant_id=tid,
-            user_id=uid,
-            agent_id=aid,
-            evidence_id=eid,
-            trigger_type="exact_time",
-            trigger_expression={"at": due.isoformat()},
-            due_at=due,
-            intention_id="cancel-fire-race",
-        )
+        intention = _make_intention(tenant_user_agent, eid, due, intention_id="cancel-fire-race")
         engine.schedule_intention(intention)
         cancel_engine = PostgresEngine(_DSN, require_safe_role=False)
         fire_engine = PostgresEngine(_DSN, require_safe_role=False)
@@ -1294,7 +1078,7 @@ class TestCancel:
             fired = fire_engine.evaluate_due_intentions(
                 tid,
                 evaluated_at=_EVALUATED_AT,
-                trigger_context=_ctx(),
+                trigger_context=_ctx(tid),
                 operating_point=_OP,
             )
             if not fired:
@@ -1333,44 +1117,27 @@ class TestCancel:
 
 class TestTenantIsolation:
     def test_list_is_tenant_scoped(self, engine, tenant_user_agent):
-        tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT - timedelta(minutes=1)
-        intention = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=eid,
-            trigger_type="exact_time",
-            trigger_expression={"at": due.isoformat()},
-            due_at=due,
-        )
+        intention = _make_intention(tenant_user_agent, eid, due)
         engine.schedule_intention(intention)
         assert engine.list_intentions("other-tenant") == []
 
     def test_evaluate_is_tenant_scoped(self, engine, tenant_user_agent):
-        tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT - timedelta(minutes=1)
-        intention = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=eid,
-            trigger_type="exact_time",
-            trigger_expression={"at": due.isoformat()},
-            due_at=due,
-        )
+        intention = _make_intention(tenant_user_agent, eid, due)
         engine.schedule_intention(intention)
         assert engine.evaluate_due_intentions(
             "other-tenant", evaluated_at=_EVALUATED_AT,
-            trigger_context=_ctx(tenant_id="other-tenant"), operating_point=_OP,
+            trigger_context=_ctx("other-tenant"), operating_point=_OP,
         ) == []
 
     def test_cancel_cross_tenant_raises_keyerror(self, engine, tenant_user_agent):
         tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT - timedelta(minutes=1)
-        intention = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=eid,
-            trigger_type="exact_time",
-            trigger_expression={"at": due.isoformat()},
-            due_at=due,
-        )
+        intention = _make_intention(tenant_user_agent, eid, due)
         engine.schedule_intention(intention)
         with pytest.raises(KeyError):
             engine.cancel_intention("other-tenant", intention.intention_id, cancelled_by=uid, session_id="session-a")
@@ -1387,23 +1154,9 @@ class TestTenantIsolation:
             (tid, uid, aid, "visible-intention"),
             (other_tid, other_uid, other_aid, "hidden-intention"),
         ):
-            evidence_id = _append_evidence(
-                engine,
-                tenant_id=tenant_id,
-                user_id=user_id,
-                agent_id=agent_id,
-            )
+            evidence_id = _append_evidence(engine, (tenant_id, user_id, agent_id))
             engine.schedule_intention(
-                _make_intention(
-                    tenant_id=tenant_id,
-                    user_id=user_id,
-                    agent_id=agent_id,
-                    evidence_id=evidence_id,
-                    trigger_type="exact_time",
-                    trigger_expression={"at": due.isoformat()},
-                    due_at=due,
-                    intention_id=intention_id,
-                )
+                _make_intention((tenant_id, user_id, agent_id), evidence_id, due, intention_id=intention_id)
             )
 
         with pytest.raises(PermissionError, match="owning user or agent"):
@@ -1415,7 +1168,7 @@ class TestTenantIsolation:
             fired = engine.evaluate_due_intentions(
                 tenant_id,
                 evaluated_at=_EVALUATED_AT,
-                trigger_context=_ctx(tenant_id=tenant_id),
+                trigger_context=_ctx(tenant_id),
                 operating_point=_OP,
             )
             assert len(fired) == 1
@@ -1444,16 +1197,9 @@ class TestIdempotency:
         self, engine, tenant_user_agent, terminal_operation
     ):
         tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        eid = _append_evidence(engine, tenant_user_agent)
         intention = _make_intention(
-            tenant_id=tid,
-            user_id=uid,
-            agent_id=aid,
-            evidence_id=eid,
-            trigger_type="exact_time",
-            trigger_expression={"at": _EVALUATED_AT.isoformat()},
-            due_at=_EVALUATED_AT,
-            intention_id=f"update-{terminal_operation}-race",
+            tenant_user_agent, eid, _EVALUATED_AT, intention_id=f"update-{terminal_operation}-race",
         )
         engine.schedule_intention(intention)
         contenders = [
@@ -1488,7 +1234,7 @@ class TestIdempotency:
                         contenders[1].evaluate_due_intentions(
                             tid,
                             evaluated_at=_EVALUATED_AT,
-                            trigger_context=_ctx(tenant_id=tid),
+                            trigger_context=_ctx(tid),
                             operating_point=_OP,
                         ),
                     )
@@ -1534,20 +1280,11 @@ class TestIdempotency:
     def test_two_connections_race_to_one_durable_firing(
         self, engine, tenant_user_agent
     ):
-        tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        tid, _, _ = tenant_user_agent
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT - timedelta(minutes=1)
         engine.schedule_intention(
-            _make_intention(
-                tenant_id=tid,
-                user_id=uid,
-                agent_id=aid,
-                evidence_id=eid,
-                trigger_type="exact_time",
-                trigger_expression={"at": due.isoformat()},
-                due_at=due,
-                intention_id="two-connection-race",
-            )
+            _make_intention(tenant_user_agent, eid, due, intention_id="two-connection-race")
         )
 
         contenders = [
@@ -1563,7 +1300,7 @@ class TestIdempotency:
                 for item in contender.evaluate_due_intentions(
                     tid,
                     evaluated_at=_EVALUATED_AT,
-                    trigger_context=_ctx(),
+                    trigger_context=_ctx(tid),
                     operating_point=_OP,
                 )
             ]
@@ -1600,21 +1337,16 @@ class TestIdempotency:
         assert fire_audits[0]["id"] == fire_audits[0]["diff"]["canonical_event_id"]
 
     def test_replay_evaluation_returns_empty(self, engine, tenant_user_agent):
-        tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        tid, _, _ = tenant_user_agent
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT - timedelta(minutes=1)
-        intention = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=eid,
-            trigger_type="exact_time",
-            trigger_expression={"at": due.isoformat()},
-            due_at=due,
-        )
+        intention = _make_intention(tenant_user_agent, eid, due)
         engine.schedule_intention(intention)
-        engine.evaluate_due_intentions(tid, evaluated_at=_EVALUATED_AT, trigger_context=_ctx(), operating_point=_OP)
+        _evaluate_due(engine, tid)
         assert engine.evaluate_due_intentions(
             tid,
             evaluated_at=_EVALUATED_AT + timedelta(hours=1),
-            trigger_context=_ctx(),
+            trigger_context=_ctx(tid),
             operating_point=_OP,
         ) == []
         db_tenant_id = _stable_uuid("tenant", tid)
@@ -1638,18 +1370,10 @@ class TestIdempotency:
     def test_audit_failure_rolls_back_receipt_and_state(
         self, engine, tenant_user_agent, monkeypatch
     ):
-        tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        tid, _, _ = tenant_user_agent
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT - timedelta(minutes=1)
-        intention = _make_intention(
-            tenant_id=tid,
-            user_id=uid,
-            agent_id=aid,
-            evidence_id=eid,
-            trigger_type="exact_time",
-            trigger_expression={"at": due.isoformat()},
-            due_at=due,
-        )
+        intention = _make_intention(tenant_user_agent, eid, due)
         engine.schedule_intention(intention)
 
         def fail_audit(*_args, **_kwargs):
@@ -1657,12 +1381,7 @@ class TestIdempotency:
 
         monkeypatch.setattr(engine, "_audit", fail_audit)
         with pytest.raises(RuntimeError, match="injected audit failure"):
-            engine.evaluate_due_intentions(
-                tid,
-                evaluated_at=_EVALUATED_AT,
-                trigger_context=_ctx(),
-                operating_point=_OP,
-            )
+            _evaluate_due(engine, tid)
 
         assert engine.list_intentions(tid)[0].status == "scheduled"
         db_tenant_id = _stable_uuid("tenant", tid)
@@ -1680,16 +1399,9 @@ class TestIdempotency:
                 assert cur.fetchone() == (0,)
 
     def test_duplicate_schedule_raises(self, engine, tenant_user_agent):
-        tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT - timedelta(minutes=1)
-        intention = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=eid,
-            trigger_type="exact_time",
-            trigger_expression={"at": due.isoformat()},
-            due_at=due,
-            intention_id="dup-1",
-        )
+        intention = _make_intention(tenant_user_agent, eid, due, intention_id="dup-1")
         engine.schedule_intention(intention)
         with pytest.raises(ValueError, match="already exists"):
             engine.schedule_intention(intention)
@@ -1697,19 +1409,9 @@ class TestIdempotency:
     def test_concurrent_duplicate_schedule_raises_value_error(
         self, engine, tenant_user_agent
     ):
-        tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT - timedelta(minutes=1)
-        intention = _make_intention(
-            tenant_id=tid,
-            user_id=uid,
-            agent_id=aid,
-            evidence_id=eid,
-            trigger_type="exact_time",
-            trigger_expression={"at": due.isoformat()},
-            due_at=due,
-            intention_id="concurrent-duplicate",
-        )
+        intention = _make_intention(tenant_user_agent, eid, due, intention_id="concurrent-duplicate")
         contenders = [
             PostgresEngine(_DSN, require_safe_role=False),
             PostgresEngine(_DSN, require_safe_role=False),
@@ -1747,29 +1449,18 @@ class TestSnapshotLocks:
     def test_schedule_holds_dependency_and_evidence_snapshots(
         self, engine, tenant_user_agent
     ):
-        tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        tid, _, _ = tenant_user_agent
+        eid = _append_evidence(engine, tenant_user_agent)
         dependency = _make_intention(
-            tenant_id=tid,
-            user_id=uid,
-            agent_id=aid,
-            evidence_id=eid,
-            trigger_type="exact_time",
+            tenant_user_agent, eid, _EVALUATED_AT + timedelta(hours=1),
             trigger_expression={"at": (_EVALUATED_AT + timedelta(hours=1)).isoformat()},
-            due_at=_EVALUATED_AT + timedelta(hours=1),
             intention_id="locked-schedule-dependency",
         )
         engine.schedule_intention(dependency)
         dependent = _make_intention(
-            tenant_id=tid,
-            user_id=uid,
-            agent_id=aid,
-            evidence_id=eid,
-            trigger_type="dependency_completion",
-            trigger_expression={"require": "all"},
-            due_at=_EVALUATED_AT + timedelta(hours=2),
-            intention_id="locked-schedule-dependent",
-            dependencies=[dependency.intention_id],
+            tenant_user_agent, eid, _EVALUATED_AT + timedelta(hours=2),
+            trigger_type="dependency_completion", trigger_expression={"require": "all"},
+            intention_id="locked-schedule-dependent", dependencies=[dependency.intention_id],
         )
         contender = PostgresEngine(_DSN, require_safe_role=False)
         original = contender._intention_sources
@@ -1816,35 +1507,19 @@ class TestSnapshotLocks:
     def test_evaluation_holds_dependency_snapshot_until_fire_commits(
         self, engine, tenant_user_agent
     ):
-        tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        tid, _, _ = tenant_user_agent
+        eid = _append_evidence(engine, tenant_user_agent)
         dependency = _make_intention(
-            tenant_id=tid,
-            user_id=uid,
-            agent_id=aid,
-            evidence_id=eid,
-            trigger_type="exact_time",
+            tenant_user_agent, eid, _EVALUATED_AT - timedelta(minutes=2),
             trigger_expression={"at": (_EVALUATED_AT - timedelta(minutes=2)).isoformat()},
-            due_at=_EVALUATED_AT - timedelta(minutes=2),
             intention_id="locked-evaluate-dependency",
         )
         engine.schedule_intention(dependency)
-        engine.evaluate_due_intentions(
-            tid,
-            evaluated_at=_EVALUATED_AT,
-            trigger_context=_ctx(),
-            operating_point=_OP,
-        )
+        _evaluate_due(engine, tid)
         dependent = _make_intention(
-            tenant_id=tid,
-            user_id=uid,
-            agent_id=aid,
-            evidence_id=eid,
-            trigger_type="dependency_completion",
-            trigger_expression={"require": "all"},
-            due_at=_EVALUATED_AT - timedelta(minutes=1),
-            intention_id="locked-evaluate-dependent",
-            dependencies=[dependency.intention_id],
+            tenant_user_agent, eid, _EVALUATED_AT - timedelta(minutes=1),
+            trigger_type="dependency_completion", trigger_expression={"require": "all"},
+            intention_id="locked-evaluate-dependent", dependencies=[dependency.intention_id],
         )
         engine.schedule_intention(dependent)
         contender = PostgresEngine(_DSN, require_safe_role=False)
@@ -1867,7 +1542,7 @@ class TestSnapshotLocks:
                     contender.evaluate_due_intentions,
                     tid,
                     evaluated_at=_EVALUATED_AT,
-                    trigger_context=_ctx(),
+                    trigger_context=_ctx(tid),
                     operating_point=_OP,
                 )
                 assert snapshots_locked.wait(timeout=5)
@@ -1893,52 +1568,27 @@ class TestSnapshotLocks:
 
 class TestHostileDependencyId:
     def test_dependency_id_is_bound_data_not_sql(self, engine, tenant_user_agent):
-        tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        tid, _, _ = tenant_user_agent
+        eid = _append_evidence(engine, tenant_user_agent)
         hostile_id = "dep'); DROP TABLE intentions; --"
         dependency_due = _EVALUATED_AT - timedelta(minutes=2)
         dependent_due = _EVALUATED_AT - timedelta(minutes=1)
         engine.schedule_intention(
-            _make_intention(
-                tenant_id=tid,
-                user_id=uid,
-                agent_id=aid,
-                evidence_id=eid,
-                trigger_type="exact_time",
-                trigger_expression={"at": dependency_due.isoformat()},
-                due_at=dependency_due,
-                intention_id=hostile_id,
-            )
+            _make_intention(tenant_user_agent, eid, dependency_due, intention_id=hostile_id)
         )
         assert [
             item.intention_id
-            for item in engine.evaluate_due_intentions(
-                tid,
-                evaluated_at=_EVALUATED_AT,
-                trigger_context=_ctx(),
-                operating_point=_OP,
-            )
+            for item in _evaluate_due(engine, tid)
         ] == [hostile_id]
 
         engine.schedule_intention(
             _make_intention(
-                tenant_id=tid,
-                user_id=uid,
-                agent_id=aid,
-                evidence_id=eid,
-                trigger_type="dependency_completion",
-                trigger_expression={"require": "all"},
-                due_at=dependent_due,
-                intention_id="hostile-id-dependent",
+                tenant_user_agent, eid, dependent_due, trigger_type="dependency_completion",
+                trigger_expression={"require": "all"}, intention_id="hostile-id-dependent",
                 dependencies=[hostile_id],
             )
         )
-        fired = engine.evaluate_due_intentions(
-            tid,
-            evaluated_at=_EVALUATED_AT,
-            trigger_context=_ctx(),
-            operating_point=_OP,
-        )
+        fired = _evaluate_due(engine, tid)
 
         assert [item.intention_id for item in fired] == ["hostile-id-dependent"]
         assert [item.intention_id for item in engine.list_intentions(tid)] == [
@@ -1953,40 +1603,29 @@ class TestInfrastructureGate:
             engine.evaluate_due_intentions(
                 "",
                 evaluated_at=_EVALUATED_AT,
-                trigger_context=_ctx(),
+                trigger_context=_ctx("tenant-a"),
                 operating_point=_OP,
             )
 
     def test_infra_unavailable_raises_runtimeerror(self, engine, tenant_user_agent):
-        tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        tid, _, _ = tenant_user_agent
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT - timedelta(minutes=1)
-        intention = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=eid,
-            trigger_type="exact_time",
-            trigger_expression={"at": due.isoformat()},
-            due_at=due,
-        )
+        intention = _make_intention(tenant_user_agent, eid, due)
         engine.schedule_intention(intention)
         with pytest.raises(RuntimeError, match="infrastructure is not available"):
-            engine.evaluate_due_intentions(tid, evaluated_at=_EVALUATED_AT, trigger_context=_ctx(infra=False), operating_point=_OP)
+            engine.evaluate_due_intentions(tid, evaluated_at=_EVALUATED_AT, trigger_context=_ctx(tid, infrastructure_available=False), operating_point=_OP)
         assert engine.list_intentions(tid)[0].status == "scheduled"
 
 
 class TestAudit:
     def test_fire_audit_has_prospective_memory_source(self, engine, tenant_user_agent):
-        tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        tid, _, _ = tenant_user_agent
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT - timedelta(minutes=1)
-        intention = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=eid,
-            trigger_type="exact_time",
-            trigger_expression={"at": due.isoformat()},
-            due_at=due,
-            intention_id="audit-1",
-        )
+        intention = _make_intention(tenant_user_agent, eid, due, intention_id="audit-1")
         engine.schedule_intention(intention)
-        engine.evaluate_due_intentions(tid, evaluated_at=_EVALUATED_AT, trigger_context=_ctx(), operating_point=_OP)
+        _evaluate_due(engine, tid)
         exported = engine.export_tenant(tid)
         fire_audits = [e for e in exported["audit_log"] if e["op"] == "fire_intention" and e["target_id"] == "audit-1"]
         assert len(fire_audits) == 1
@@ -2010,25 +1649,11 @@ class TestAudit:
         self, engine, tenant_user_agent
     ):
         tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT - timedelta(minutes=1)
-        intention = _make_intention(
-            tenant_id=tid,
-            user_id=uid,
-            agent_id=aid,
-            evidence_id=eid,
-            trigger_type="exact_time",
-            trigger_expression={"at": due.isoformat()},
-            due_at=due,
-            intention_id="unique-audit-event",
-        )
+        intention = _make_intention(tenant_user_agent, eid, due, intention_id="unique-audit-event")
         engine.schedule_intention(intention)
-        engine.evaluate_due_intentions(
-            tid,
-            evaluated_at=_EVALUATED_AT,
-            trigger_context=_ctx(),
-            operating_point=_OP,
-        )
+        _evaluate_due(engine, tid)
         event_id = content_cid(
             "fire_intention",
             {"tenant_id": tid, "intention_id": intention.intention_id, "op": "fire"},
@@ -2048,16 +1673,10 @@ class TestAudit:
                     )
 
     def test_schedule_audit_has_provenance(self, engine, tenant_user_agent):
-        tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        tid, _, _ = tenant_user_agent
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT - timedelta(minutes=1)
-        intention = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=eid,
-            trigger_type="exact_time",
-            trigger_expression={"at": due.isoformat()},
-            due_at=due,
-            intention_id="audit-sched-1",
-        )
+        intention = _make_intention(tenant_user_agent, eid, due, intention_id="audit-sched-1")
         engine.schedule_intention(intention)
         exported = engine.export_tenant(tid)
         sched_audits = [e for e in exported["audit_log"] if e["op"] == "schedule_intention"]
@@ -2072,16 +1691,10 @@ class TestAudit:
 
 class TestForget:
     def test_forget_removes_intentions_derived_from_erased_evidence(self, engine, tenant_user_agent):
-        tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        tid, _, _ = tenant_user_agent
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT - timedelta(minutes=1)
-        intention = _make_intention(
-            tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=eid,
-            trigger_type="exact_time",
-            trigger_expression={"at": due.isoformat()},
-            due_at=due,
-            intention_id="forget-1",
-        )
+        intention = _make_intention(tenant_user_agent, eid, due, intention_id="forget-1")
         engine.schedule_intention(intention)
         report = engine.forget(tid, eid, erasure_mode=ErasureMode.TOMBSTONE_RECOMPUTE)
         assert report["erased"] is True
@@ -2091,32 +1704,11 @@ class TestForget:
     def test_forget_removes_multi_source_intention_instead_of_trimming(
         self, engine, tenant_user_agent
     ):
-        tid, uid, aid = tenant_user_agent
-        first_eid = _append_evidence(
-            engine,
-            tenant_id=tid,
-            user_id=uid,
-            agent_id=aid,
-            content="First prospective source.",
-        )
-        second_eid = _append_evidence(
-            engine,
-            tenant_id=tid,
-            user_id=uid,
-            agent_id=aid,
-            content="Second prospective source.",
-        )
+        tid, _, _ = tenant_user_agent
+        first_eid = _append_evidence(engine, tenant_user_agent, content="First prospective source.")
+        second_eid = _append_evidence(engine, tenant_user_agent, content="Second prospective source.")
         due = _EVALUATED_AT - timedelta(minutes=1)
-        intention = _make_intention(
-            tenant_id=tid,
-            user_id=uid,
-            agent_id=aid,
-            evidence_id=first_eid,
-            trigger_type="exact_time",
-            trigger_expression={"at": due.isoformat()},
-            due_at=due,
-            intention_id="forget-multi-source",
-        )
+        intention = _make_intention(tenant_user_agent, first_eid, due, intention_id="forget-multi-source")
         intention.evidence_ids.append(second_eid)
         engine.schedule_intention(intention)
 
@@ -2132,26 +1724,12 @@ class TestForget:
     def test_fired_receipt_and_audit_survive_intention_forget(
         self, engine, tenant_user_agent
     ):
-        tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        tid, _, _ = tenant_user_agent
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT - timedelta(minutes=1)
-        intention = _make_intention(
-            tenant_id=tid,
-            user_id=uid,
-            agent_id=aid,
-            evidence_id=eid,
-            trigger_type="exact_time",
-            trigger_expression={"at": due.isoformat()},
-            due_at=due,
-            intention_id="forget-fired-receipt",
-        )
+        intention = _make_intention(tenant_user_agent, eid, due, intention_id="forget-fired-receipt")
         engine.schedule_intention(intention)
-        engine.evaluate_due_intentions(
-            tid,
-            evaluated_at=_EVALUATED_AT,
-            trigger_context=_ctx(),
-            operating_point=_OP,
-        )
+        _evaluate_due(engine, tid)
         expected_event_id = content_cid(
             "fire_intention",
             {"tenant_id": tid, "intention_id": intention.intention_id, "op": "fire"},
@@ -2181,21 +1759,10 @@ class TestForget:
         assert [item["id"] for item in fire_audits] == [expected_event_id]
 
         replacement_eid = _append_evidence(
-            engine,
-            tenant_id=tid,
-            user_id=uid,
-            agent_id=aid,
-            content="Replacement evidence must not reuse a fired intention id.",
+            engine, tenant_user_agent, content="Replacement evidence must not reuse a fired intention id.",
         )
         replacement = _make_intention(
-            tenant_id=tid,
-            user_id=uid,
-            agent_id=aid,
-            evidence_id=replacement_eid,
-            trigger_type="exact_time",
-            trigger_expression={"at": due.isoformat()},
-            due_at=due,
-            intention_id=intention.intention_id,
+            tenant_user_agent, replacement_eid, due, intention_id=intention.intention_id,
         )
         with pytest.raises(ValueError, match="already has a durable firing receipt"):
             engine.schedule_intention(replacement)
@@ -2203,26 +1770,12 @@ class TestForget:
     def test_firing_receipts_reject_update_and_delete(
         self, engine, tenant_user_agent
     ):
-        tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        tid, _, _ = tenant_user_agent
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT - timedelta(minutes=1)
-        intention = _make_intention(
-            tenant_id=tid,
-            user_id=uid,
-            agent_id=aid,
-            evidence_id=eid,
-            trigger_type="exact_time",
-            trigger_expression={"at": due.isoformat()},
-            due_at=due,
-            intention_id="immutable-receipt",
-        )
+        intention = _make_intention(tenant_user_agent, eid, due, intention_id="immutable-receipt")
         engine.schedule_intention(intention)
-        engine.evaluate_due_intentions(
-            tid,
-            evaluated_at=_EVALUATED_AT,
-            trigger_context=_ctx(),
-            operating_point=_OP,
-        )
+        _evaluate_due(engine, tid)
         db_tenant_id = _stable_uuid("tenant", tid)
 
         for statement in (
@@ -2240,30 +1793,28 @@ class TestForget:
 
 class TestFiringOrder:
     def test_firing_order_is_due_at_then_intention_id(self, engine, tenant_user_agent):
-        tid, uid, aid = tenant_user_agent
-        eid = _append_evidence(engine, tenant_id=tid, user_id=uid, agent_id=aid)
+        tid, _, _ = tenant_user_agent
+        eid = _append_evidence(engine, tenant_user_agent)
         due = _EVALUATED_AT - timedelta(minutes=2)
         for iid in ["intention-b", "intention-a", "intention-c"]:
             intention = _make_intention(
-                tenant_id=tid, user_id=uid, agent_id=aid, evidence_id=eid,
-                trigger_type="exact_time",
+                tenant_user_agent, eid, due if iid != "intention-c" else _EVALUATED_AT - timedelta(minutes=1),
                 trigger_expression={"at": (due if iid != "intention-c" else _EVALUATED_AT - timedelta(minutes=1)).isoformat()},
-                due_at=due if iid != "intention-c" else _EVALUATED_AT - timedelta(minutes=1),
                 intention_id=iid,
             )
             engine.schedule_intention(intention)
-        fired = engine.evaluate_due_intentions(tid, evaluated_at=_EVALUATED_AT, trigger_context=_ctx(), operating_point=_OP)
+        fired = _evaluate_due(engine, tid)
         assert [f.intention_id for f in fired] == ["intention-a", "intention-b", "intention-c"]
 
 
 class TestNaiveClock:
     def test_naive_evaluated_at_raises(self, engine, tenant_user_agent):
-        tid, uid, aid = tenant_user_agent
+        tid, _, _ = tenant_user_agent
         with pytest.raises(ValueError, match="evaluated_at must be timezone-aware"):
             engine.evaluate_due_intentions(
                 tid,
                 evaluated_at=_EVALUATED_AT.replace(tzinfo=None),
-                trigger_context=_ctx(),
+                trigger_context=_ctx(tid),
                 operating_point=_OP,
             )
 
@@ -2271,12 +1822,9 @@ class TestNaiveClock:
 @pytest.mark.parametrize("operation", ["update", "cancel"])
 def test_current_reminder_owner_is_the_external_identity(engine, tenant_user_agent, operation):
     tenant, owner, agent = tenant_user_agent
-    cid = _append_evidence(engine, tenant_id=tenant, user_id=owner, agent_id=agent)
+    cid = _append_evidence(engine, tenant_user_agent)
     due = _EVALUATED_AT + timedelta(hours=1)
-    item = _make_intention(
-        tenant_id=tenant, user_id=owner, agent_id=agent, evidence_id=cid,
-        trigger_type="exact_time", trigger_expression={"at": due.isoformat()}, due_at=due,
-    )
+    item = _make_intention(tenant_user_agent, cid, due)
     identifier = engine.schedule_intention(item)
     internal = _stable_uuid("user", owner)
     before = engine.export_tenant(tenant)
@@ -2294,10 +1842,7 @@ def test_current_reminder_owner_is_the_external_identity(engine, tenant_user_age
 def test_invalid_first_reminder_rolls_back_new_tenant(engine, tenant_user_agent):
     tenant, owner, agent = tenant_user_agent
     due = _EVALUATED_AT + timedelta(hours=1)
-    item = _make_intention(
-        tenant_id=tenant, user_id=owner, agent_id=agent, evidence_id="ab" * 32,
-        trigger_type="exact_time", trigger_expression={"at": due.isoformat()}, due_at=due,
-    )
+    item = _make_intention(tenant_user_agent, "ab" * 32, due)
     with pytest.raises(ValueError, match="missing"):
         engine.schedule_intention(item)
     with engine.connect() as conn, conn.cursor() as cur:

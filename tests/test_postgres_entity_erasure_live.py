@@ -56,7 +56,7 @@ def test_entity_erasure_cascades_aliases_with_restricted_consolidator(entity_eng
     assert result["erased"] is True
     assert canonical in result["propagated"]["removed_entities"]
     assert engine.get_evidence(tenant, cid) is None
-    assert all(row["canonical"] != canonical for row in engine.export_tenant(tenant)["entities"])
+    assert engine.export_tenant(tenant)["entities"] == []
     assert alias_count(engine, tenant) == 0
 
 

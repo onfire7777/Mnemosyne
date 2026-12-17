@@ -118,41 +118,66 @@ def test_as_of_date_is_a_point_window_on_the_state_axis() -> None:
     assert query_time_window("As of now, where do I live?", asked, query_timezone="UTC") is None
 
 
-@pytest.mark.parametrize("engine_name", ["local", "sqlite"])
-def test_as_of_question_returns_the_value_in_force_first(engine_name: str, tmp_path) -> None:
+@pytest.mark.parametrize("shared", [False, True], ids=["private-history", "shared-history"])
+def test_as_of_question_returns_the_value_in_force_first(engine, shared):
+    from uuid import uuid4
+
     from mnemosyne.memory_formation import project_direct_user_memory
+    from tests.records import seed_assertion, seed_evidence
 
-    engine = SqliteEngine(str(tmp_path)) if engine_name == "sqlite" else LocalMemoryEngine()
-    try:
-        for text, when in [
-            ("I live in Boston.", datetime(2025, 1, 10, 12, tzinfo=UTC)),
-            ("I adopted a cat named Miso.", datetime(2025, 2, 3, 12, tzinfo=UTC)),
-            ("I moved to Seattle.", datetime(2025, 6, 12, 12, tzinfo=UTC)),
-        ]:
-            cid = engine.append_evidence(Evidence(
-                tenant_id="t", user_id="u", actor="user", source_type="conversation", content=text,
-                created_at=when, access_policy={"tenant": "t"},
-            ))
-            project_direct_user_memory(engine, "t", cid)
+    tenant = uuid4().hex
+    boston, seattle = "I live in Boston.", "I moved to Seattle."
+    adoption = "I adopted a cat named Miso."
+    move = datetime(2025, 6, 12, 12, tzinfo=UTC)
+    for text, when in [(boston, datetime(2025, 1, 10, 12, tzinfo=UTC)),
+                       (adoption, datetime(2025, 2, 3, 12, tzinfo=UTC)),
+                       ("I like tea.", datetime(2025, 3, 1, 12, tzinfo=UTC)), (seattle, move)]:
+        cid = seed_evidence(engine, tenant, "u", text, source_type="conversation",
+                            created_at=when, access_policy={"tenant": tenant})
+        if shared and text in (boston, seattle):
+            seed_assertion(engine, tenant, "user", "residence", "Boston" if text == boston else "Seattle",
+                           source_evidence_cids=[cid], valid_from=when, valid_to=move if text == boston else None,
+                           access_policy={"tenant": tenant}, status="superseded" if text == boston else "active")
+        else:
+            project_direct_user_memory(engine, tenant, cid)
 
-        def ask(question: str):
-            return engine.retrieve(
-                question, tenant_id="t", record_access=False, filt={"evaluated_at": "2025-12-01T12:00:00+00:00"}
-            )
+    def ask(question, **scope):
+        return engine.retrieve(question, tenant, record_access=False,
+                               filt={"evaluated_at": "2025-12-01T12:00:00+00:00", **scope})
 
-        for question, expected, other in [
-            ("As of 2025-03-15, where did I live?", "I live in Boston.", "I moved to Seattle."),
-            ("As of 2025-08-01, where did I live?", "I moved to Seattle.", "I live in Boston."),
-        ]:
-            result = ask(question)
-            assert result.abstained is False
-            assert result.explain["time_window"]["axis"] == "state"
-            texts = [hit.text for hit in result.hits]
-            assert texts[0] == expected and result.hits[0].metadata["temporal_match"]["axis"] == "state"
-            assert other in texts[1:]  # the other value is still returned, after
-        assert ask("As of 2025-05-20, what did I adopt?").abstained is True  # an event, not a state
-    finally:
-        engine.close()
+    # Both histories have the same public messages. Personal projections add an owner restriction.
+    assert ask("Boston").hits[0].text == boston
+    for question, expected, other in [
+        ("As of 2025-03-15, where did I live?", boston, seattle),
+        ("As of 2025-08-01, where did I live?", seattle, boston),
+        ("Where did I live in March 2025?", boston, seattle),
+        ("Where did I live in May 2025?", boston, seattle),
+    ]:
+        for reader in ({}, {"user_id": "u"}, {"user_id": "v", "principal": "v"}):
+            result = ask(question, **reader)
+            if reader.get("user_id") == "v":
+                # Even a shared statement by u cannot answer where v lived.
+                assert result.abstained and not result.hits
+                continue
+            if not shared and not reader:
+                assert result.abstained and "state_in_force" not in result.explain["time_window"]
+                # Public observation timestamps are points. Only the private facts connect them.
+                for hit in result.hits:
+                    stamp = hit.metadata["temporal_match"]
+                    assert stamp["start"] == stamp["end"]
+                continue
+            assert not result.abstained and result.explain["time_window"]["state_in_force"] == 1
+            if question.startswith("As of"):
+                assert result.explain["time_window"]["axis"] == "state"
+            first, *rest = result.hits
+            assert first.text == expected and first.metadata["temporal_match"]["axis"] == "state"
+            assert any(h.text == other and h.metadata.get("temporal_fallback") for h in rest)
+
+    # A dated event should only answer the month in which it happened.
+    february = ask("What did I adopt in February 2025?", user_id="u")
+    assert not february.abstained and february.hits[0].text == adoption
+    for query in ("What did I adopt in May 2025?", "As of 2025-05-20, what did I adopt?"):
+        assert ask(query, user_id="u").abstained
 
 
 def test_effective_dates_outweigh_import_order_for_the_same_setting(engine):

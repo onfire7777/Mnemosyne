@@ -831,6 +831,8 @@ def test_global_sensemaking_drops_summary_when_source_now_requires_redaction() -
         source_cids=[source],
     )
     evidence = engine.evidence[engine._evidence_key(tenant, "main", source)]
+    before = _sensemaking(engine, tenant, "amber harbor code", role="reader")
+    assert root in {hit.id for hit in before.hits}
     evidence.access_policy = {
         **dict(evidence.access_policy),
         "redact_fields": ["secret"],
@@ -839,9 +841,8 @@ def test_global_sensemaking_drops_summary_when_source_now_requires_redaction() -
 
     result = _sensemaking(engine, tenant, "amber harbor code", role="reader")
 
-    assert root not in {hit.id for hit in result.hits}
-    assert all("amber harbor code" not in hit.text for hit in result.hits)
-    assert result.abstained is True
+    assert result.abstained and not result.hits
+    assert root not in str(result.explain) and source not in str(result.explain)
 
 
 def test_global_sensemaking_drops_parent_when_child_summary_is_hidden() -> None:

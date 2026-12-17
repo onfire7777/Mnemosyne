@@ -39,6 +39,77 @@ def run(server, plan, deadline=2.0):
         return type(error).__name__, len(calls)
 
 
+@pytest.mark.parametrize("local", [False, True])
+def test_service_only_searches_on_request_and_honors_embedding_budgets(server, monkeypatch, tmp_path, local):
+    """A restart must not send documents to a model or boost synthetic reads."""
+    import contextlib
+    from types import SimpleNamespace
+
+    from mnemosyne.experience import integration
+    from mnemosyne.retrieval import RetrievalAdapters
+
+    calls = []
+    from mnemosyne.hosts.query_embedding import ScopedQueryEmbeddingProvider
+
+    @dataclass(frozen=True)
+    class LocalModel:
+        name: str = "unix-local-embedding"
+        timeout_seconds: float = 1.5
+
+        def embed(self, text):
+            calls.append((text, self.timeout_seconds))
+            return [1.0]
+
+    provider = ScopedQueryEmbeddingProvider(LocalModel(), owner_query_cache=True)
+    adapters = RetrievalAdapters() if local else RetrievalAdapters(embedding=provider)
+    facade = SimpleNamespace(engine=SimpleNamespace(adapters=adapters))
+    monkeypatch.setenv("MNEMOSYNE_LOCAL_RECALL", str(int(local)))
+    monkeypatch.delenv("MNEMOSYNE_RECALL_EMBED_TIMEOUT", raising=False)
+    monkeypatch.setattr(server, "open_facade", lambda: contextlib.nullcontext(facade))
+    monkeypatch.setattr(server, "invoke", lambda *args: calls.append(args[1]))
+    monkeypatch.setattr(server, "configure_warm_server_env", lambda: None)
+    monkeypatch.setattr(integration, "configure_learning", lambda *args, **kwargs: None)
+    monkeypatch.setattr(server, "SOCKET", tmp_path / "idle.sock")
+    def serve():
+        calls.append("ready")
+        for word in ("first", "next"):
+            _, mode = server._execute_recall(
+                daemon, "search", {"query": word}, "s", "codex", daemon.default_embed_timeout,
+            )
+            assert mode == ("local" if local else "provider")
+
+    daemon = SimpleNamespace(serve_forever=serve, server_close=lambda: calls.append("closed"))
+    monkeypatch.setattr(server, "Server", lambda *args: daemon)
+    server.main()
+    expected = ["search", "search"] if local else [("first", 4.0), "search", ("next", 1.5), "search"]
+    assert calls == ["ready", *expected, "closed"]
+
+
+def test_fallback_restores_vector_search_and_keeps_concurrent_requests_in_provider_mode(server, monkeypatch):
+    import os
+    from types import SimpleNamespace
+
+    from mnemosyne.retrieval import RetrievalAdapters
+
+    monkeypatch.setenv("MNEMOSYNE_LOCAL_RECALL", "0")
+    saved = RetrievalAdapters(passage_graph=object())
+    engine = SimpleNamespace(adapters=saved, vector_search=object())
+    before = engine.vector_search
+    observed = []
+
+    def failing_call(*_):
+        observed.append((os.environ.get("MNEMOSYNE_LOCAL_RECALL"), engine.vector_search("q", 1, {}),
+                         engine.adapters.passage_graph))
+        raise RuntimeError("lookup interrupted")
+
+    monkeypatch.setattr(server, "invoke", failing_call)
+    with pytest.raises(RuntimeError, match="lookup interrupted"):
+        server.local_invoke(SimpleNamespace(engine=engine), "search", {}, "s", "codex")
+    assert observed == [("0", [], None)]
+    assert os.environ["MNEMOSYNE_LOCAL_RECALL"] == "0"
+    assert engine.adapters is saved and engine.vector_search is before
+
+
 def test_fast_error_is_retried(server):
     assert run(server, (("error", 0), ("ok", 0.05))) == ([1], 2)
 

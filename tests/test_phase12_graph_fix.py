@@ -25,9 +25,9 @@ def test_simple_fact_extractor_scans_prose_deterministically() -> None:
         ("Helios", "ships in", "Q3 2026"),
         ("Mara", "owns", "Helios"),
     ]
-    assert _extract_simple_fact(text, strip_title=True) == _extract_simple_fact(
-        text, strip_title=True
-    )
+    # Changing the input order and repeating a fact must not change the fact set.
+    reordered = "Helios ships in Q3 2026. Mara owns Helios. Mara owns Helios."
+    assert _extract_simple_fact(reordered) == _extract_simple_fact(text, strip_title=True)
 
 
 def test_simple_fact_extractor_strips_only_explicit_title_prefixes() -> None:

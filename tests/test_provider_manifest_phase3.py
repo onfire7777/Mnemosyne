@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import json
+from tests.http_support import serving
+
 from mnemosyne.command_line import join_command
 import subprocess
 import sys
-import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -101,8 +102,6 @@ def test_provider_manifest_runs_http_retrieval_and_all_consolidation_role_checks
             return
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
     base = f"http://127.0.0.1:{server.server_port}"
     state = tmp_path / "role-calls.json"
     manifest = tmp_path / "provider-manifest.json"
@@ -173,17 +172,13 @@ def test_provider_manifest_runs_http_retrieval_and_all_consolidation_role_checks
         encoding="utf-8",
      newline="\n")
 
-    try:
+    with serving(server):
         report = _run_cli(
             tmp_path / "mnemosyne.json",
             "provider-check",
             "--provider-manifest",
             str(manifest),
         )
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
 
     assert report["ok"] is True
     assert report["manifest"]["forbid_local"] is True

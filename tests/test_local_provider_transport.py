@@ -6,12 +6,14 @@ import json
 import os
 import socket
 import ssl
-import threading
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import pytest
+
+from tests.http_support import serving
 
 from mnemosyne.cli import build_parser, load_retrieval_adapters
 from mnemosyne.models import Hit
@@ -27,7 +29,6 @@ def isolated_environment(monkeypatch):
 
 @pytest.fixture
 def service_factory():
-    servers = []
 
     def start(*, tls_context=None):
         state = SimpleNamespace(requests=[], redirect=None, redirect_status=302, batch_status=200)
@@ -74,20 +75,13 @@ def service_factory():
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         if tls_context is not None:
             server.socket = tls_context.wrap_socket(server.socket, server_side=True)
-        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
-        thread.start()
-        servers.append((server, thread))
+        servers.enter_context(serving(server))
         scheme = "https" if tls_context is not None else "http"
         state.url = f"{scheme}://127.0.0.1:{server.server_address[1]}"
         return state
 
-    try:
+    with ExitStack() as servers:
         yield start
-    finally:
-        for server, thread in reversed(servers):
-            server.shutdown()
-            server.server_close()
-            thread.join(timeout=2)
 
 
 def cli_adapters(service, monkeypatch, tmp_path, *, read_only=False, host="127.0.0.1", kind="auto"):

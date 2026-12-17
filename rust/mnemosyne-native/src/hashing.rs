@@ -29,8 +29,41 @@ fn weights(text: &str, dims: usize) -> PyResult<impl Iterator<Item = (usize, f64
         .map_err(|_| PyValueError::new_err("invalid width"))?;
     counts.resize(dims, f64::NAN);
     let mut active = Vec::new();
+    let hash = |word: &str| -> [u8; 8] { Blake2b::<U8>::digest(word.as_bytes()).into() };
+    // Repeated short terms in longer documents dominate BLAKE2b calls.
+    // A per-document table holds no text after this invocation returns.
+    const SLOTS: usize = 512;
+    let mut misses = 0;
+    let mut cache = if text.len() >= 512 {
+        vec![(0u128, [0; 8]); SLOTS]
+    } else {
+        Vec::new()
+    };
     for_each_term(text, |token| {
-        let digest = Blake2b::<U8>::digest(token.as_bytes());
+        let digest = if !cache.is_empty() && token.len() <= 16 {
+            // Terms contain no NUL. Compare the entire padded token on every hit.
+            let mut k = [0u8; 16];
+            k[..token.len()].copy_from_slice(token.as_bytes());
+            let key = u128::from_le_bytes(k);
+            let mixed = (key as u64) ^ ((key >> 64) as u64);
+            // Multiplicative hashing only selects a slot. Collisions recompute.
+            let slot = (mixed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - SLOTS.ilog2())) as usize;
+            let entry = &mut cache[slot];
+            if entry.0 == key {
+                misses = 0;
+                entry.1
+            } else {
+                let value = hash(token);
+                *entry = (key, value);
+                misses += 1;
+                if misses == 64 {
+                    cache.clear(); // Stop probing on streams of distinct identifiers.
+                }
+                value
+            }
+        } else {
+            hash(token)
+        };
         let index =
             u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) as usize % dims;
         let count = &mut counts[index];

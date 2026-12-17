@@ -247,6 +247,20 @@ def test_reader_rows_are_dated_flag_supersession_and_run_oldest_first(sessions: 
     assert result.answer == "Berlin"
 
 
+def test_reader_uses_effective_time_keeps_ties_in_turn_order_and_puts_undated_last():
+    from mnemosyne.answering import AnswerEvidence, _reader_rows
+
+    rows = _reader_rows([
+        AnswerEvidence("missing", "unknown", None, None, None, 0),
+        AnswerEvidence("later", "later", None, None, None, 0, created_at="2026-03-01T09:00:01Z"),
+        AnswerEvidence("z", "first", "chat", "s", 0, 0, created_at="2026-03-02",
+                       valid_from="2026-03-01T10:00+01:00"),
+        AnswerEvidence("a", "second", "chat", "s", 1, 0, created_at="2026-03-01T09:00Z"),
+    ])
+    assert [row["cid"] for row in rows] == ["z", "a", "later", "missing"]
+    assert [row["date"] for row in rows] == ["2026-03-01"] * 3 + [None]
+
+
 def test_record_date_operations_answer_when_and_how_long_between_rows() -> None:
     engine, (flight, dentist) = _dated_store(
         [("I flew to Lisbon today.", 20, "s2"), ("I had my dentist appointment today.", 2, "s1")]

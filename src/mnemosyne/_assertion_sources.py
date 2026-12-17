@@ -3,25 +3,32 @@
 from __future__ import annotations
 
 import json
+from collections import namedtuple
 from itertools import chain
-from types import SimpleNamespace
 
-from mnemosyne._engine_common import classify_evidence_reality, classify_source, independent_corroboration_report_from_evidence
+from mnemosyne._engine_common import (
+    classify_evidence_reality, corroboration_rejection, independent_corroboration_report_from_evidence,
+)
 from mnemosyne._engine_custody import cid_bytes_or_none
 from mnemosyne.engine import reality_monitoring_report, strip_erased_citations
 
 _FIELDS = ("cid, actor, source_type, source_identity, content_pointer, metadata, "
-           "trust_tier, erased, retired_at, capability_tags")
+           "trust_tier, erased, retired_at, capability_tags, sensitivity, access_policy")
+_Source = namedtuple("_Source", _FIELDS)
+# Do not send and decode an empty JSON policy for every source in a search.
+_PG_FIELDS = _FIELDS.removesuffix("access_policy") + "NULLIF(access_policy, '{}'::jsonb) AS access_policy"
+# The full Evidence decoder can read these columns with a NULL vector.
+# Qualify created_at at the call site when joining another table.
+TEXT_EVIDENCE_FIELDS = (_FIELDS + ", tenant_id, branch, user_id, session_id, content, document_segment_id, "
+                        "modality, NULL AS embedding, signed_provenance")
 
 
 def pg_source(row, cid):
     """Expose only the fields the common source checks consume, including on graph reads."""
-    return SimpleNamespace(
-        cid=cid, actor=row.get("actor") or "", source_type=row.get("source_type") or "evidence",
-        source_identity=row.get("source_identity"), content_pointer=row.get("content_pointer"),
-        metadata=row.get("metadata", {}), trust_tier=row.get("trust_tier") or 0,
-        erased=row.get("erased"), retired_at=row.get("retired_at"), capability_tags=row.get("capability_tags") or [],
-        sensitivity=row.get("sensitivity"), access_policy=row.get("access_policy"),
+    return _Source(
+        cid, row.get("actor") or "", row.get("source_type") or "evidence", row.get("source_identity"),
+        row.get("content_pointer"), row.get("metadata", {}), row.get("trust_tier") or 0, row.get("erased"),
+        row.get("retired_at"), row.get("capability_tags") or (), row.get("sensitivity"), row.get("access_policy"),
     )
 
 
@@ -38,36 +45,40 @@ class AssertionSources:
                 f"SELECT {fields} FROM evidence WHERE tenant_id = %s AND branch = %s AND cid = ANY(%s::bytea[])",
                 (*self.scope, [cid_bytes_or_none(cid) for cid in ids]),
             )
-            return self.cursor.fetchall()
+            return self.cursor
         return self.cursor.execute(
             f"SELECT {fields} FROM evidence WHERE tenant_id = ? AND branch = ? AND cid IN (SELECT value FROM json_each(?))",
             (*self.scope, json.dumps(ids)),
         )
 
-    def grounded(self, cids):
-        """Read only the classification inputs, including for citations older than the budget window."""
-        live = set()
-        for row in self._select(list(cids), "cid, actor, source_type, trust_tier, metadata, erased"):
-            key, actor, kind, tier, metadata, erased = row.values() if isinstance(row, dict) else row
-            if not erased and classify_source(actor, kind, tier, metadata if self.postgres else json.loads(metadata)) == "grounded":
-                live.add(bytes(key) if self.postgres else key)
-        return {cid for cid in cids if cid_bytes_or_none(cid) in live} if self.postgres else live
+    def _read(self, cids):
+        for row in self._select(cids, _PG_FIELDS if self.postgres else _FIELDS):
+            values = row.values() if isinstance(row, dict) else row
+            cid, actor, kind, root, pointer, meta, tier, erased, retired, tags, sensitivity, policy = values
+            if self.postgres:
+                cid = bytes(cid).hex()
+                if policy is None:
+                    policy = {}
+            else:
+                meta = json.loads(meta)
+                tags = () if tags == "[]" else json.loads(tags)
+                policy = {} if policy == "{}" else json.loads(policy)
+            yield _Source(cid, actor, kind, root, pointer, meta, tier, erased, retired, tags, sensitivity, policy)
 
-    def load(self, cids, *, policies=True):
+    def grounded(self, cids):
+        """Read one budget page at a time without retaining older citation batches."""
+        cids = list(cids)
+        live = {ev.cid for ev in self._read(cids) if not corroboration_rejection(ev, classify_evidence_reality(ev))}
+        if self.postgres:
+            return {cid for cid in cids if (key := cid_bytes_or_none(cid)) and key.hex() in live}
+        return live
+
+    def load(self, cids):
         """Reinforcement may add citations. Derived evidence may require additional parents."""
         missing = [cid for cid in dict.fromkeys(cids) if cid not in self.rows]
         if missing:
             self.rows.update(dict.fromkeys(missing))
-            if self.postgres:
-                for row in self._select(missing, _FIELDS + (", sensitivity, access_policy" if policies else "")):
-                    cid = bytes(row["cid"]).hex()
-                    self.rows[cid] = pg_source(row, cid)
-            else:
-                for row in self._select(missing, _FIELDS):
-                    item = SimpleNamespace(**row)
-                    item.metadata = json.loads(item.metadata)
-                    item.capability_tags = json.loads(item.capability_tags)
-                    self.rows[item.cid] = item
+            self.rows.update((item.cid, item) for item in self._read(missing))
         return self.rows
 
     def guard(self, incoming):
@@ -100,7 +111,7 @@ class AssertionSources:
     def standing_reports(self, groups):
         # Materialize only the source fields, so neither cursor nor transaction
         # needs to stay open while the caller consumes one report per hit.
-        rows = self.load(chain.from_iterable(groups), policies=False)
+        rows = self.load(chain.from_iterable(groups))
         return (_corroboration(rows, sorted(set(cids))) for cids in groups)
 
 

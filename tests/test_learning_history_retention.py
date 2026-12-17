@@ -487,9 +487,30 @@ def test_copy_on_write_rows_compare_unequal_to_a_missing_sentinel():
     """Erasure diffs policy rows against a missing-value sentinel; that must not raise."""
     from mnemosyne.experience.store import _CowDict, _CowList
 
-    sentinel = object()
-    assert _CowDict({"a": 1}) != sentinel and _CowList([1]) != sentinel
+    for sentinel in (None, object()):
+        assert _CowDict({"a": 1}) != sentinel and _CowList([1]) != sentinel
     assert not _CowDict({"a": 1}) != {"a": 1} and not _CowList([1]) != [1]
+
+
+def test_new_learning_rows_keep_live_references_across_reads_and_leave_history_intact():
+    from mnemosyne.experience.store import _CowDict, _to_plain
+
+    original = {"events": [{"id": "old"}]}
+    view = _CowDict(original)
+    stats = view.setdefault("stats", {"count": 1})
+    events = view["events"]
+    event = {"id": "new"}
+    events.append(event)
+    events.reverse()
+    assert view.get("stats") == {"count": 1} and events[0]["id"] == "new"
+    stats["count"] += 1
+    event["verified"] = True
+    events[-1]["id"] = "updated"
+    assert original == {"events": [{"id": "old"}]}
+    saved = _to_plain(view, original)
+    stats.clear()
+    event.clear()
+    assert saved == {"stats": {"count": 2}, "events": [{"id": "new", "verified": True}, {"id": "updated"}]}
 
 
 def _twin_stores(backend, tmp_path, request):

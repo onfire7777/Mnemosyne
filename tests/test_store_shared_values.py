@@ -181,6 +181,41 @@ def test_a_reference_index_out_of_range_is_read_as_data_not_a_crash(tmp_path: Pa
     assert _decode_shared_values(payload, {}) == payload
 
 
+def test_plain_user_fields_never_resolve_internal_shared_references(tmp_path):
+    from mnemosyne.models import Preference
+    from mnemosyne.store_migrate import _read_local
+
+    store = tmp_path / "notes.json"
+    markers = [{"$mnemosyne:shared_cids": 0}, {"$mnemosyne:shared_map": 0}, {"$mnemosyne:literal": "text"}]
+    with LocalMemoryEngine(store) as engine, engine.defer_persistence():
+        _fill(engine, 25)
+        engine._learning_data = {"t": {"stats": {"keys": markers}}}
+        key = engine.add_preference(Preference("t", "alice", "tone", "Short replies", scope={"keys": markers}))
+
+    with LocalMemoryEngine(store, read_only=True) as engine:
+        assert engine.preferences[key].scope["keys"] == markers
+        assert engine._learning_data["t"]["stats"]["keys"] == markers
+    document = _read_local(store)
+    assert document["preferences"][0]["scope"]["keys"] == document["learning_state"]["t"]["stats"]["keys"] == markers
+
+
+def test_literal_metadata_survives_database_round_trip_and_unicode_escape(tmp_path):
+    from mnemosyne.store_migrate import migrate_store
+
+    store, sqlite, back = tmp_path / "notes.json", tmp_path / "sqlite", tmp_path / "again.json"
+    value = {"$mnemosyne:literal": {"$mnemosyne:shared_cids": 3}}
+    with LocalMemoryEngine(store) as engine:
+        cid = engine.append_evidence(Evidence("t", "alice", "user", "note", "Keep the literal", metadata={"key": value}))
+    # Even without a shared table, a JSON escape can spell the marker key.
+    store.write_text(store.read_text().replace("$", r"\u0024"))
+    with LocalMemoryEngine(store, read_only=True) as engine:
+        assert engine.get_evidence("t", cid).metadata["key"] == value
+    migrate_store(f"local:{store}", f"sqlite:{sqlite}", apply=True)
+    migrate_store(f"sqlite:{sqlite}", f"local:{back}", apply=True)
+    with LocalMemoryEngine(back, read_only=True) as engine:
+        assert engine.get_evidence("t", cid).metadata["key"] == value
+
+
 def test_reloaded_state_equals_the_state_written(tmp_path: Path) -> None:
     store = tmp_path / "store.json"
     engine = LocalMemoryEngine(store_path=store)

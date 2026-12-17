@@ -59,7 +59,7 @@ from mnemosyne.knowledge_maintenance import (
     read_knowledge_context,
 )
 from mnemosyne.knowledge_pages import KnowledgePage
-from mnemosyne.models import Assertion, Hit, utc_now
+from mnemosyne.models import Hit, utc_now
 from mnemosyne.observations import Observation
 from mnemosyne.policy import OperatingPolicy
 from mnemosyne.premise_verifier import PremiseConsistencyVerifier
@@ -75,7 +75,7 @@ from mnemosyne.retrieval import (
 from mnemosyne.security import SessionIdentity
 from mnemosyne.sqlite_engine import SqliteEngine
 from tests.recall_host import load_recall_server
-from tests.records import sample_hit
+from tests.records import sample_hit, seed_assertion
 from tests.e2e_mnemosyne.harness import (
     DeterministicCandidateExtractor,
     DeterministicEmbeddingProvider,
@@ -1493,24 +1493,15 @@ def test_tier3_f1_f16_volatile_git_diff_ttl_and_forget_parity_across_engines(
             },
         )
     )
-    eng.upsert_assertion(
-        Assertion(
-            tenant_id=tenant,
-            subject="src/mnemosyne/engine.py",
-            predicate="decision",
-            object="unify advisory lock ordering across engines",
-            user_id="user-1",
-            branch="main",
-            source_evidence_cids=[dec_cid],
-            status="active",
-            trust_tier=0,
-            access_policy={
-                "tenant": tenant,
-                "allow_principals": ["user-1"],
-                "expires_at": ttl_iso,
-            },
-        ),
-        branch="main",
+    seed_assertion(
+        eng, tenant, "src/mnemosyne/engine.py", "decision", "unify advisory lock ordering across engines",
+        user_id="user-1", branch="main", source_evidence_cids=[dec_cid], status="active", trust_tier=0,
+        access_policy={
+            "tenant": tenant,
+            "allow_principals": ["user-1"],
+            "expires_at": ttl_iso,
+        },
+        store_branch="main",
     )
 
     writer_ctx = AnswerReadContext(

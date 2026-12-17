@@ -11,7 +11,7 @@ import pytest
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.models import Assertion, Evidence, Hit, Preference
 from mnemosyne.postgres_engine import PostgresEngine
-from mnemosyne.retrieval import projection_sources_readable, read_evidence_for_context
+from mnemosyne.retrieval import is_derived_evidence, projection_sources_readable, read_evidence_for_context
 from mnemosyne.sqlite_engine import SqliteEngine
 from mnemosyne.text import hashing_embedding
 
@@ -79,6 +79,28 @@ def read(store: Any, route: str, **kwargs: Any) -> list[Any]:
     if route == "retrieve":
         return engine.retrieve(QUERY, tenant_id=tenant, filt=filt, record_access=False).hits
     return getattr(engine, route + "_search")(QUERY, 30, filt)
+
+
+def test_incomplete_source_is_withheld_even_without_remaining_citation_fields(store):
+    engine, tenant = store
+    cid = source(store)
+    visible = source(store, "The public launch code is amber too.")
+
+    def routes():
+        return {
+            "read": engine.get_evidence_for_read(tenant, cid, access_context=context(tenant)) is not None,
+            "export": any(row["cid"] == cid for row in engine.export_tenant_filtered(tenant, context(tenant))["evidence"]),
+            **{route: cid in {hit.id for hit in read(store, route)} for route in ("lexical", "vector", "retrieve")},
+        }
+
+    assert all(routes().values())
+    engine.update_evidence_metadata(tenant, cid, {"derived_source_custody": "complete"})
+    assert not is_derived_evidence(engine.get_evidence(tenant, cid))
+    assert all(routes().values())
+    engine.update_evidence_metadata(tenant, cid, {"derived_source_custody": "incomplete"})
+    assert not any(routes().values())
+    assert visible in {hit.id for hit in read(store, "retrieve")}
+    assert engine.get_evidence(tenant, cid).metadata["derived_source_custody"] == "incomplete"
 
 
 @pytest.mark.parametrize("route", ["lexical", "vector", "retrieve"])
@@ -222,6 +244,24 @@ def test_malformed_projection_lineage_fails_closed(sources):
     )
 
 
+def test_shared_ancestor_is_read_once_per_decision_and_rechecked_after_redaction(monkeypatch):
+    engine, tenant = store = LocalMemoryEngine(), "shared"
+    root = source(store)
+    refs = [summary(store, [root]), summary(store, [root], proposal=True)]
+    read_row, calls = engine.get_evidence, []
+
+    def record(owner, cid, branch):
+        calls.append(cid)
+        return read_row(owner, cid, branch)
+
+    monkeypatch.setattr(engine, "get_evidence", record)
+    options = dict(tenant_id=tenant, branch="main", filt=context(tenant), policy=engine.policy)
+    assert projection_sources_readable(engine, refs, **options)
+    assert calls.count(root) == 1 and set(calls) == {*refs, root}
+    engine.backfill_evidence_privacy(tenant, root, ["secret"])
+    assert not projection_sources_readable(engine, refs, **options)
+
+
 @pytest.mark.parametrize("mutation", ["retired", "malformed", "cycle"])
 def test_derived_source_mutation_invalidates_warm_fact(store, mutation):
     engine, tenant = store
@@ -340,3 +380,28 @@ def test_thin_canary_cached_projection_obeys_source_expiry(expiry_clock):
     expiry_clock[0] = expires
     assert fact not in {hit.id for hit in engine.lexical_search(QUERY, 30, filt)}
     assert engine._overlays
+
+
+def test_local_citation_batch_keeps_one_scope_and_honors_reader_overrides(monkeypatch):
+    engine = LocalMemoryEngine()
+    tenant = "batch-reader"
+    keys = [source((engine, tenant), f"Corrected claim {i}") for i in range(12)]
+    engine.branch("trial", kind="canary", tenant_id=tenant)
+    operation = engine._source_operation
+    calls = []
+
+    def counted(owner, branch):
+        calls.append((owner, branch))
+        return operation(owner, branch)
+
+    monkeypatch.setattr(engine, "_source_operation", counted)
+    rows = engine._citation_rows(tenant, "trial", [*keys, "missing"])
+    assert list(rows) == keys and {r.branch for r in rows.values()} == {"trial"}
+    assert calls == [(tenant, "trial")]
+    assert engine.get_evidence(tenant, keys[0]).branch == "main"
+
+    read = engine._get_evidence_readonly
+    monkeypatch.setattr(
+        engine, "_get_evidence_readonly", lambda owner, cid, branch: None if cid == keys[0] else read(owner, cid, branch)
+    )
+    assert list(engine._citation_rows(tenant, "main", keys)) == keys[1:]

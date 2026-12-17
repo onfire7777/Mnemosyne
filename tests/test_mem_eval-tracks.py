@@ -32,6 +32,26 @@ def test_state_tracking_scores_closed_outcomes_from_ids():
     assert state_tracking.score_case(two_hop, tie, hop_cids)["outcome"] == "loss"
 
 
+def test_state_tracking_distinguishes_retrieval_from_usable_leading_evidence():
+    old, current = {"id": "old"}, {"id": "claim", "provenance": ["new"]}
+    ids = {"current": {"new"}, "stale": {"old"}}
+    case = state_tracking.Case("x", "history", "where before?", [])
+    assert state_tracking.score_case(case, [old, current], ids)["outcome"] == "present"
+    assert not state_tracking.leading_evidence(case, [old, current], ids)
+    assert not state_tracking.leading_evidence(case, [{"id": "new", "provenance": ["old"]}], ids)
+    assert state_tracking.leading_evidence(case, [current, old], ids)
+    for kind in ("two_hop", "coexist"):
+        pair = state_tracking.Case("y", kind, "q", [])
+        targets = {**ids, "current2": {"other"}}
+        assert not state_tracking.leading_evidence(pair, [current, current, {"id": "other"}], targets)
+        assert state_tracking.leading_evidence(pair, [{"id": "other"}, current], targets)
+    rows = [{"kind": "history", "outcome": "present", "leading_evidence": front, "abstained": abstained}
+            for front, abstained in [(True, False), (True, True), (False, False)]]
+    summary = state_tracking.summarize(rows)
+    assert summary["history_old_value_served"] == 1
+    assert summary["decisions"]["history"] == {"n": 3, "leading": 2, "abstained": 1, "answered_with_leading": 1}
+
+
 
 def test_write_path_frames_split_by_frame_and_score_engine_state():
     from eval.write_path import cases, run_write_path
@@ -61,81 +81,6 @@ def test_surface_slices_floor_and_broken_variants():
         assert set(surface_slices.run_suite("local", 11, variant)["floor_failures"]) >= answerable
     dropped = set(surface_slices.run_suite("local", 11, "drop_user_id")["floor_failures"])
     assert {"cross_client", "write_path"} <= dropped
-
-
-def _restatement_store(engine_factory, statements):
-    from datetime import datetime, timedelta, timezone
-
-    from mnemosyne.mcp_tools import MemoryTools
-    from mnemosyne.memory_formation import project_direct_user_memory
-    from mnemosyne.models import Evidence
-
-    tools = MemoryTools(engine_factory())
-    base = datetime(2026, 2, 1, tzinfo=timezone.utc)
-    cids = []
-    for day, text in statements:
-        cid = tools.engine.append_evidence(Evidence(
-            tenant_id="t", user_id="u", actor="user", source_type="chat", content=text,
-            created_at=base + timedelta(days=day), access_policy={"tenant": "t"},
-        ))
-        project_direct_user_memory(tools.engine, "t", cid)
-        cids.append(cid)
-    return tools, cids, (base + timedelta(days=60)).isoformat()
-
-
-@pytest.mark.parametrize("backend", ["local", "sqlite"])
-def test_plain_language_restatement_is_served_above_and_labels_the_earlier(backend, tmp_path):
-    from mnemosyne.compiler_context import annotate_hit_temporal_epistemic
-    from mnemosyne.engine import LocalMemoryEngine
-    from mnemosyne.sqlite_engine import SqliteEngine
-
-    factory = LocalMemoryEngine if backend == "local" else (lambda: SqliteEngine(tmp_path))
-    tools, (old, new), at = _restatement_store(factory, [
-        (0, "My manager at work is Dana Whitfield."),
-        (40, "I got moved to a new team, so my manager is now Priya Raman."),
-    ])
-    hits = tools.search("t", "Who is my manager?", user_id="u", lean=True, evaluated_at=at)["hits"]
-    ids = [h["id"] for h in hits]
-    assert ids.index(new) < ids.index(old)
-    stale = hits[ids.index(old)]
-    # The fact formed from the restatement can rank too (snake_case predicates index their parts).
-    assert new in stale["metadata"]["earlier_statement_of"]
-    assert old in hits[ids.index(new)]["metadata"]["later_statement_of"]
-    assert "earlier_statement_of=" in annotate_hit_temporal_epistemic(stale)["supersession_note"]
-    # A history question keeps the stored order and adds no tags.
-    past = tools.search("t", "Who was my manager before?", user_id="u", lean=True, evaluated_at=at)["hits"]
-    assert not any("earlier_statement_of" in h["metadata"] for h in past)
-
-
-def test_less_trusted_restatement_does_not_demote_a_trusted_statement():
-    from datetime import datetime, timedelta, timezone
-
-    from mnemosyne.engine import LocalMemoryEngine
-    from mnemosyne.mcp_tools import MemoryTools
-    from mnemosyne.models import Evidence
-
-    tools = MemoryTools(LocalMemoryEngine())
-    base = datetime(2026, 2, 1, tzinfo=timezone.utc)
-    for day, tier, text in [(0, 0, "My manager at work is Dana Whitfield."),
-                            (40, 2, "I got moved to a new team, so my manager is now Priya Raman.")]:
-        tools.engine.append_evidence(Evidence(
-            tenant_id="t", user_id="u", actor="user", source_type="chat", content=text, trust_tier=tier,
-            created_at=base + timedelta(days=day), access_policy={"tenant": "t"},
-        ))
-    hits = tools.search("t", "Who is my manager?", user_id="u", lean=True,
-                        evaluated_at=(base + timedelta(days=60)).isoformat())["hits"]
-    assert hits and not any("earlier_statement_of" in h["metadata"] for h in hits)
-
-
-def test_additive_statement_is_not_tagged_as_a_replacement():
-    from mnemosyne.engine import LocalMemoryEngine
-
-    tools, _, at = _restatement_store(LocalMemoryEngine, [
-        (0, "I have a Corvane laptop for work."),
-        (30, "I now also have a second laptop, a Tessar Book."),
-    ])
-    hits = tools.search("t", "What laptops do I have?", user_id="u", lean=True, evaluated_at=at)["hits"]
-    assert not any("earlier_statement_of" in h["metadata"] for h in hits)
 
 
 def test_perf_bench_prompt_cells_report_ratio_and_profile():

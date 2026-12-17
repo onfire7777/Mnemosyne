@@ -7,10 +7,11 @@ self-generated thoughts within the self-generated Standing band.
 
 from __future__ import annotations
 
-import math
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import Any, Iterable, Mapping
+
+from mnemosyne._measurements import bounded_unit
 
 
 CREDENTIAL_FN_VERSION = "earned-autonomy.credentials.v1"
@@ -358,14 +359,7 @@ def _mapping(value: Any) -> dict[str, Any]:
 
 
 def _bounded_unit(value: Any, *, default: float) -> float:
-    # Invalid or non-finite input takes the knob's default: 0.0 is the loosest setting for some knobs.
-    try:
-        numeric = float(value)
-    except (TypeError, ValueError):
-        return default
-    if not math.isfinite(numeric):
-        return default
-    return round(max(0.0, min(1.0, numeric)), 6)
+    return round(bounded_unit(value, default=default), 6)
 
 
 def _positive_int(value: Any, *, default: int) -> int:

@@ -7,6 +7,7 @@ import pytest
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.experience.runtime import LearningRuntime
 from mnemosyne.experience.receipts import digest
+from tests.records import sample_hit, seed_evidence
 
 
 def test_calibration_learns_the_raw_input_bucket_after_adjusting_a_prediction():
@@ -74,18 +75,11 @@ def test_legacy_calibration_bins_are_not_reused_as_raw_score_observations():
 
 def _import_probation(runtime, identifier="deployment-skill"):
     from mnemosyne.experience.candidates import register_import
-    from mnemosyne.models import Evidence
 
     content = "Inspect the deployment logs"
-    cid = runtime.engine.append_evidence(
-        Evidence(
-            tenant_id="t",
-            user_id="u",
-            actor="user",
-            source_type="skill",
-            content=content,
-            access_policy={"tenant": "t", "allow_principals": ["u"]},
-        )
+    cid = seed_evidence(
+        runtime.engine, "t", "u", content,
+        source_type="skill", access_policy={"tenant": "t", "allow_principals": ["u"]},
     )
     return register_import(
         runtime,
@@ -122,6 +116,19 @@ def test_probation_collects_balanced_real_trials_without_promoting_unobserved_ou
     )
 
 
+def test_probation_balances_candidates_before_reusing_one():
+    runtime = LearningRuntime(LocalMemoryEngine())
+    ids = sorted(_import_probation(runtime, name)["id"] for name in ("zone", "alert", "logs"))
+    for i in range(6):
+        runtime.prepare_context("t", "u", str(i), "deploy", task_type="deploy")
+    trials = [row["probation_trial"] for row in runtime.writer.read("t")["receipts"].values()]
+    assert [(trial["candidate_id"], trial["index"]) for trial in trials] == [
+        (cid, index) for index in (0, 1) for cid in ids
+    ]
+    for cid in ids:
+        assert {t["arm"] for t in trials if t["candidate_id"] == cid} == {"served", "control"}
+
+
 def test_probation_trials_keep_high_risk_requests_on_the_nonexperimental_path():
     runtime = LearningRuntime(LocalMemoryEngine())
     _import_probation(runtime)
@@ -139,21 +146,13 @@ def test_probation_trials_keep_high_risk_requests_on_the_nonexperimental_path():
     "metadata", [{"must_keep": True}, {"lifecycle": {"must_keep": True}}]
 )
 def test_exploratory_withholding_preserves_must_keep_evidence(metadata):
-    from mnemosyne.models import Evidence
 
     engine = LocalMemoryEngine()
     engine.policy.learning_exploration_rate = 1.0
     runtime = LearningRuntime(engine)
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id="t",
-            user_id="u",
-            actor="user",
-            source_type="note",
-            content="The emergency station code is sapphire.",
-            metadata=metadata,
-            access_policy={"tenant": "t", "allow_principals": ["u"]},
-        )
+    cid = seed_evidence(
+        engine, "t", "u", "The emergency station code is sapphire.",
+        source_type="note", metadata=metadata, access_policy={"tenant": "t", "allow_principals": ["u"]},
     )
     for index in range(4):
         context = runtime.prepare_context(
@@ -233,21 +232,14 @@ def test_protected_projection_checks_source_cids_and_handles_missing_sources(
     lifecycle,
 ):
     from types import SimpleNamespace
-    from mnemosyne.models import Evidence, Hit
 
     engine = LocalMemoryEngine()
     engine.policy.learning_exploration_rate = 1.0
     runtime = LearningRuntime(engine)
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id="t",
-            user_id="u",
-            actor="user",
-            source_type="note",
-            content="Protected fact",
-            metadata={"lifecycle": lifecycle},
-            access_policy={"tenant": "t", "allow_principals": ["u"]},
-        )
+    cid = seed_evidence(
+        engine, "t", "u", "Protected fact",
+        source_type="note", metadata={"lifecycle": lifecycle},
+        access_policy={"tenant": "t", "allow_principals": ["u"]},
     )
     runtime.writer.apply(
         "t",
@@ -271,14 +263,8 @@ def test_protected_projection_checks_source_cids_and_handles_missing_sources(
         "retrieve",
         lambda *args, **kwargs: SimpleNamespace(
             hits=[
-                Hit(
-                    id="assertion-id",
-                    kind="assertion",
-                    tenant_id="t",
-                    branch="main",
-                    text="Protected fact",
-                    score=1,
-                    channel="graph_ppr",
+                sample_hit(
+                    "assertion-id", "Protected fact", 1, kind="assertion", channel="graph_ppr",
                     provenance=list(provenance),
                 )
             ]
@@ -361,7 +347,6 @@ def test_probation_trial_allocation_survives_backend_reload(tmp_path, backend):
 def test_learning_source_liveness_rechecks_transitive_custody(monkeypatch, revocation):
     from datetime import UTC, datetime, timedelta
     from mnemosyne import access_policy
-    from mnemosyne.models import Evidence
 
     engine = LocalMemoryEngine()
     runtime = LearningRuntime(engine)
@@ -373,30 +358,19 @@ def test_learning_source_liveness_rechecks_transitive_custody(monkeypatch, revoc
             return clock[0].astimezone(tz) if tz else clock[0].replace(tzinfo=None)
 
     monkeypatch.setattr(access_policy, "datetime", Clock)
-    root = engine.append_evidence(
-        Evidence(
-            tenant_id="t",
-            user_id="u",
-            actor="user",
-            source_type="note",
-            content="Source task steps",
-            access_policy={
-                "tenant": "t",
-                "allow_principals": ["u"],
-                "expires_at": (clock[0] + timedelta(minutes=1)).isoformat(),
-            },
-        )
+    root = seed_evidence(
+        engine, "t", "u", "Source task steps",
+        source_type="note",
+        access_policy={
+            "tenant": "t",
+            "allow_principals": ["u"],
+            "expires_at": (clock[0] + timedelta(minutes=1)).isoformat(),
+        },
     )
-    summary = engine.append_evidence(
-        Evidence(
-            tenant_id="t",
-            user_id="u",
-            actor="user",
-            source_type="consolidation-summary",
-            content="Summary task steps",
-            metadata={"summary": {"source_evidence_cids": [root]}},
-            access_policy={"tenant": "t", "allow_principals": ["u"]},
-        )
+    summary = seed_evidence(
+        engine, "t", "u", "Summary task steps",
+        source_type="consolidation-summary", metadata={"summary": {"source_evidence_cids": [root]}},
+        access_policy={"tenant": "t", "allow_principals": ["u"]},
     )
     assert runtime._sources_live("t", [summary], "u")
     assert not runtime._sources_live("t", [], "u")
@@ -515,4 +489,4 @@ def test_probation_rechecks_source_expiry_after_real_retrieval(monkeypatch):
     assert context["skills"] == []
     receipt = runtime.writer.read("t")["receipts"][context["receipt_id"]]
     assert receipt["probation_trial"] is None
-    assert all(item["item_id"] != artifact["id"] for item in receipt["items"])
+    assert receipt["items"] == receipt["eligible_targets"] == receipt["source_cids"] == []

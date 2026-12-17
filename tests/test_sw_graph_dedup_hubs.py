@@ -16,6 +16,7 @@ from mnemosyne._engine_common import (
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.models import Evidence, Hit, Relation
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.records import seed_evidence
 
 T0 = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -195,10 +196,7 @@ def _passage_engine(texts):
 
     engine = LocalMemoryEngine(policy=OperatingPolicy(top_k=8))
     for text in texts:
-        engine.append_evidence(Evidence(
-            tenant_id="t", user_id="u", actor="user", source_type="doc", content=text,
-            created_at=T0,
-        ))
+        seed_evidence(engine, "t", "u", text, source_type="doc", created_at=T0)
     return engine
 
 

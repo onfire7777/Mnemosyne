@@ -56,7 +56,10 @@ def test_postgres_backfill_rederives_stale_temporal_anchors_per_row() -> None:
     def add(text: str) -> str:
         return seed_evidence(engine, tenant, "u", text, metadata={"source_timezone": "UTC"})
 
-    old = add("Yesterday I adopted a cat named Miso.")
+    # Imported on a later day. In Los Angeles this was said on February 29.
+    old = seed_evidence(engine, tenant, "u", "Yesterday I adopted a cat named Miso.", metadata={
+        "source_timezone": "America/Los_Angeles", "mentioned_at": "2024-03-01T00:30:00+00:00",
+    })
     newer = add("Tomorrow I fly to Lisbon.")
     gone = add("Yesterday I lost my keys.")
     engine.forget(tenant, gone)
@@ -71,7 +74,7 @@ def test_postgres_backfill_rederives_stale_temporal_anchors_per_row() -> None:
             return {cid: (lex, ver) for cid, lex, ver in cur.fetchall()}
 
     fresh = rows()
-    assert fresh[old][0] and fresh[old][1] >= 1
+    assert "'28'" in fresh[old][0] and "'2024'" in fresh[old][0] and fresh[old][1] >= 1
     with engine.connect() as conn, conn.cursor() as cur:
         engine._set_tenant(cur, db_tenant)
         # An older release's rows: no stamp, no (or stale) lexeme; a newer release's row is left alone.
@@ -94,6 +97,35 @@ def test_postgres_backfill_rederives_stale_temporal_anchors_per_row() -> None:
         engine._set_tenant(cur, db_tenant)
         cur.execute("SELECT coalesce(max(revision), 0) FROM memory_source_changes WHERE tenant_id = %s", (db_tenant,))
         assert cur.fetchone()[0] == revision  # a version bump is not a source change
+
+
+def test_postgres_backfill_resumes_after_busy_and_read_only_passes() -> None:
+    from mnemosyne.postgres_engine import PostgresEngine, _stable_uuid
+
+    dsn = _pg_dsn()
+    from psycopg.conninfo import make_conninfo
+
+    tenant = f"t-reindex-{uuid4()}"
+    owner = _stable_uuid("tenant", tenant)
+    engine = PostgresEngine(dsn)
+    seed_evidence(engine, tenant, "u", "Yesterday I checked the clock.", source_type="learning_tool_result")
+    with engine.connect() as conn, conn.cursor() as cur:
+        engine._set_tenant(cur, owner)
+        cur.execute("UPDATE evidence SET anchor_version=0, temporal_lexeme=to_tsvector('stale') "
+                    "WHERE tenant_id=%s", (owner,))
+    reader = PostgresEngine(make_conninfo(dsn, options="-c default_transaction_read_only=on"))
+    assert reader.backfill_temporal_anchors(tenant) == 0
+    with engine.connect() as conn, conn.cursor() as cur:
+        engine._set_tenant(cur, owner)
+        cur.execute("SELECT cid FROM evidence WHERE tenant_id=%s FOR UPDATE", (owner,))
+        assert cur.fetchone()
+        worker = PostgresEngine(make_conninfo(dsn, options="-c lock_timeout=1s"))
+        assert worker.backfill_temporal_anchors(tenant) == 0
+    assert worker.backfill_temporal_anchors(tenant) == 1
+    with engine.connect() as conn, conn.cursor() as cur:
+        engine._set_tenant(cur, owner)
+        cur.execute("SELECT temporal_lexeme FROM evidence WHERE tenant_id=%s", (owner,))
+        assert cur.fetchone() == (None,)
 
 
 def test_postgres_backfill_waits_for_a_trigger_that_ignores_anchor_version() -> None:
@@ -315,7 +347,7 @@ def test_on_read_embedding_is_one_batch_and_private_text_bypasses_shared_caches(
 
 
 def test_branch_indexed_store_bulk_copy_equals_item_by_item_rebuild(monkeypatch) -> None:
-    from mnemosyne.branch_index import BranchIndexedStore
+    from mnemosyne.branch_index import BranchIndexedStore, assertion_group_key
     from mnemosyne.cid_lists import evidence_tracked
     from mnemosyne.models import Assertion
 
@@ -326,15 +358,23 @@ def test_branch_indexed_store_bulk_copy_equals_item_by_item_rebuild(monkeypatch)
         )
     ]
     store = BranchIndexedStore({f"k{i}": row for i, row in enumerate(rows)}, kind="assertion")
+    branch = store.in_branch("t1", "main")
     clone, rebuilt = store.copy(), BranchIndexedStore(store, kind="assertion")
-    views = lambda s: (  # noqa: E731
-        list(s.items()), s._where,
-        {k: list(v) for k, v in s._branch.items()}, {k: list(v) for k, v in s._branch_any.items()},
-        {k: list(v) for k, v in s._tenant.items()}, {k: list(v) for k, v in s._peer.items()},
-    )
-    assert views(clone) == views(rebuilt)
+
+    def views(s):
+        return [list(view.items()) for view in (
+            s, s.in_branch("t1", "main"), s.in_any_branch("main"), s.of_tenant("t1"),
+            s.peers("t1", "main", "user", assertion_group_key("likes")),
+        )]
+
+    assert views(clone) == views(rebuilt) == views(store)
     clone.pop("k0")
-    assert "k0" in store and "k0" in store.in_branch("t1", "main")  # copy-on-write
+    store.pop("k3")
+    assert list(branch) == ["k0"] and list(clone.in_branch("t1", "main")) == ["k3"]
+    assert list(clone.of_tenant("t1")) == ["k2", "k3"]
+    assert list(rebuilt.in_any_branch("main")) == ["k0", "k1", "k3"]
+    assert not clone.peers("t1", "main", "user", assertion_group_key("likes"))
+    assert list(store.peers("t1", "main", "user", assertion_group_key("likes"))) == ["k0"]
     ev = Evidence(tenant_id="t1", user_id="u", actor="user", source_type="chat", content="x")
     evidence = BranchIndexedStore({"e": ev}, kind="evidence")
     with monkeypatch.context() as check:
@@ -439,6 +479,92 @@ def test_sqlite_opt_in_f32_vectors_widen_to_f64_and_keep_the_width_probe(
     assert [h.id for h in got] == [h.id for h in want] and len(got) == 3
     assert all(h.metadata["stored_embedding_used"] for h in got)
     assert all(abs(a.score - b.score) < 1e-6 for a, b in zip(got, want))
+
+
+def _stored_widths(engine, tenant, widths):
+    from mnemosyne.sqlite_schema import pack_embedding
+
+    conn = engine._connect(tenant)
+    with conn:
+        conn.executemany("""INSERT INTO evidence
+            (tenant_id, cid, user_id, actor, source_type, content, created_at, embedding)
+            VALUES(?, ?, 'u', 'user', 'chat', 'text', '2026-01-01T00:00:00Z', ?)""",
+            ((tenant, str(i), pack_embedding([1.0] * n, dtype=("f16", "f32", "f64")[i % 3]) if n else None)
+             for i, n in enumerate(widths)))
+    return conn
+
+
+@contextmanager
+def _bounded_steps(conn, limit=15):
+    # Count VM work, not wall time. Scanning even one instruction per note exceeds this bound.
+    ticks = []
+    conn.set_progress_handler(lambda: ticks.append(1), 100)
+    try:
+        yield
+    finally:
+        conn.set_progress_handler(None, 0)
+    assert len(ticks) < limit
+
+
+def test_sqlite_repeat_detection_skips_other_sessions_and_malformed_candidates(tmp_path):
+    from mnemosyne.experience.runtime import LearningRuntime
+
+    engine = SqliteEngine(tmp_path)
+    runtime = LearningRuntime(engine)
+    conn = engine._connect("turns")
+    with conn:
+        conn.executemany("""INSERT INTO evidence
+            (tenant_id, cid, user_id, actor, source_type, session_id, content, trust_tier, created_at, metadata)
+            VALUES('turns', ?, 'u', 'user', 'learning_turn', ?, 'same', 1, '2026-01-01T00:00:00Z', ?)""",
+            ((str(i), str(i), "{}" if i else "{") for i in range(2048)))
+    with _bounded_steps(conn):
+        assert runtime._find_existing_learning_turn("turns", "u", "0", "user", "same", 1, None) is None
+        assert not runtime._repeated_template("turns", "u", "0", "a" * 64)
+
+
+def test_sqlite_replay_checks_ignore_unrelated_tombstones_but_keep_legacy_blocks(tmp_path):
+    from mnemosyne.experience.receipts import source_segment_id
+    from mnemosyne.models import Evidence
+
+    engine = SqliteEngine(tmp_path)
+    forgotten = "Please retire this sentence from my notes."
+    old = engine.append_evidence(Evidence("t", "u", "user", "learning_turn", forgotten))
+    assert engine.forget("t", old)["erased"]
+    conn = engine._connect("t")
+    with conn:
+        conn.executemany("""INSERT INTO evidence
+            (tenant_id, cid, user_id, actor, source_type, document_segment_id, content, erased, created_at)
+            VALUES('t', ?, 'u', 'user', 'learning_turn', ?, '', 1, '2026-01-01T00:00:00Z')""",
+            ((str(i), source_segment_id("t", "u", str(i), "user")) for i in range(4096)))
+    segment = source_segment_id("t", "u", "new", "user", workspace="/work")
+    with _bounded_steps(conn, 35):
+        for text in (forgotten, "This one is new."):
+            cid = engine.append_evidence(Evidence("t", "u", "user", "learning_turn", text, document_segment_id=segment))
+            assert (cid == old) == (text == forgotten)
+            assert (engine.get_evidence("t", cid) is None) == (text == forgotten)
+
+
+def test_sqlite_vector_width_skips_unembedded_history_and_tracks_changes(tmp_path):
+    engine = SqliteEngine(tmp_path)
+    conn = _stored_widths(engine, "sparse", [2] + [None] * 2048)
+    with _bounded_steps(conn):
+        assert engine.stored_embedding_dims() == 2
+    with conn:
+        conn.execute("""UPDATE evidence SET metadata='{"media_embedding":true}' WHERE embedding IS NOT NULL""")
+    assert engine.stored_embedding_dims() is None
+
+
+def test_sqlite_vector_width_uses_the_last_256_text_vectors_per_file(tmp_path):
+    engine = SqliteEngine(tmp_path)
+    _stored_widths(engine, "a", [5] * 400 + [3] * 256)
+    assert engine.stored_embedding_dims() == 3
+    other = _stored_widths(engine, "b", [4] * 600)
+    _stored_widths(engine, "c", [3])
+    assert engine.stored_embedding_dims() == 3  # 257 votes to 256, regardless of the older rows.
+    _stored_widths(engine, "d", [4, 4])
+    assert engine.stored_embedding_dims() == 4
+    other.execute("DROP INDEX IF EXISTS evidence_text_width")  # A file still awaiting upgrade.
+    assert engine.stored_embedding_dims() == 4
 
 
 def test_sqlite_packed_buffer_owns_the_vectors_and_results_stay_identical(tmp_path: Path) -> None:
@@ -1728,6 +1854,43 @@ def test_assertion_checks_reuse_cited_source_metadata_without_reading_bodies(eng
     for sql in reads:
         columns = sql.partition(" from ")[0]
         assert not re.search(r"\b(content|embedding)\b|\*", columns), columns
+
+
+def test_expiry_drops_support_without_a_write_and_cannot_activate_a_new_fact(engine_tenant, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    from mnemosyne import _engine_common
+    from mnemosyne.observations import Observation
+    from tests.records import sample_hit, seed_assertion
+
+    engine, tenant = engine_tenant
+    now = datetime(2040, 1, 1, tzinfo=UTC)
+    until = (now + timedelta(seconds=1)).isoformat()
+    fields = [{}, {"metadata": {"expires_at": until}}, {"metadata": {"valid_until": until}},
+              {"access_policy": {"expires_at": until}}, {"metadata": {"valid_until": "malformed"}}]
+    cids = [seed_evidence(engine, tenant, "alice", f"Report {n}: server is blue.", session_id=f"source{n}", **props)
+            for n, props in enumerate(fields)]
+    hit = sample_hit("server", "Server is blue.", 1.0, tenant_id=tenant, kind="assertion", provenance=cids)
+    monkeypatch.setattr(_engine_common, "utc_now", lambda: now)
+
+    def check(n):
+        with trace_sql(engine, tenant) as queries:
+            _, report = next(engine._standing_sources([hit]))
+        assert {row["cid"] for row in report["accepted_corroborators"]} == set(cids[:n])
+        assert [row["reason"] for row in report["rejected_corroborators"]] == ["expired"] * (len(cids) - n)
+        assert len(sql_reads(queries, "evidence")) <= 1
+
+    check(4)
+    now += timedelta(seconds=1)
+    check(1)
+    seed_assertion(engine, tenant, "server", "is", "blue", user_id="alice", source_evidence_cids=cids,
+                   scope={"schema_congruent": True})
+    fact, = engine.assertions_citing(tenant, [cids[0]])
+    assert fact.status == "contested"
+    assert fact.calibration["schema_fast_path"]["corroboration_count"] == 1
+    obs = Observation(tenant, "alice", "server", "color", "Server is blue.", source_evidence_cids=cids)
+    key = engine.observation_upsert(obs)
+    assert engine.observation_get(tenant, key, validate_custody=False).independent_source_count == 1
 
 
 def test_standing_batches_live_citations_per_scope_and_rechecks_at_decision(engine_tenant):

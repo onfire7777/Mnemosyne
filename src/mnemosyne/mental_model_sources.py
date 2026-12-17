@@ -74,6 +74,8 @@ def purge_source_snapshot_caches(engine: Any, tenant_id: str) -> None:
             with getattr(item, "_passage_cache_lock", None) or nullcontext():
                 item._passage_epoch += 1
                 item._passage_bm25_index = None
+                if hasattr(item, "_passage_projections"):
+                    del item._passage_projections
         # Use the same lock as snapshot publication. A cold snapshot may still
         # exist only in a reader's local variable when the source write commits.
         # Wait for its publication, then purge it before erasure returns.

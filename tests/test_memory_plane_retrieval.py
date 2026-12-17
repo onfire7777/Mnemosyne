@@ -237,14 +237,18 @@ def test_prospective_fails_closed_if_redaction_produces_empty_text(
 
 def test_owner_session_due_and_ttl_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
     engine = _engine()
-    future = copy.deepcopy(engine.list_intentions(TENANT)[0])
+    original = engine.list_intentions(TENANT)[0]
+    future = copy.deepcopy(original)
     future.intention_id = "future"
     future.due_at = NOW + timedelta(minutes=1)
     future.trigger_expression = {"at": future.due_at.isoformat()}
-    other_owner = copy.deepcopy(engine.list_intentions(TENANT)[0])
+    other_owner = copy.deepcopy(original)
     other_owner.intention_id = "other-owner"
     other_owner.user_id = "other-user"
-    monkeypatch.setattr(engine, "list_intentions", lambda tenant_id: [future, other_owner])
+    foreign = copy.deepcopy(original)
+    foreign.tenant_id = "different-tenant"
+    rows = [future, other_owner, foreign]
+    monkeypatch.setattr(engine, "list_intentions", lambda tenant_id: rows)
     _install_working(
         monkeypatch,
         engine,
@@ -257,6 +261,8 @@ def test_owner_session_due_and_ttl_isolation(monkeypatch: pytest.MonkeyPatch) ->
     filt = {"tenant_id": TENANT, "branch": "main", **_filter()}
 
     assert prospective_memory_hits(engine, "Helios", 8, filt, as_of=NOW) == []
+    rows.append(original)
+    assert [h.id for h in prospective_memory_hits(engine, "Helios", 8, filt, as_of=NOW)] == ["shared-id"]
     assert _working_hits(engine, "Helios", 8, filt) == []
 
 
@@ -340,6 +346,21 @@ def test_pipeline_uses_one_instant_and_prefers_working_session_selector(
     }
     result = engine.retrieve("Helios", TENANT, filt=conflicting, record_access=False)
     assert result.explain["working_memory"]["evaluated_at"] == NOW.isoformat()
+
+
+def test_implicit_clock_cache_cannot_hide_a_reminder_becoming_due(monkeypatch):
+    monkeypatch.setenv("MNEMOSYNE_RETRIEVAL_RESULT_CACHE_SIZE", "4")
+    engine = _engine()
+    owner = _filter()
+    del owner["as_of"], owner["working_session_id"]
+
+    def due(at):
+        monkeypatch.setattr(pipeline_mod, "utc_now", lambda: at)
+        result = engine.retrieve("Helios", TENANT, filt=owner, record_access=False)
+        return [h.id for h in result.hits if h.kind == "intention"]
+
+    assert due(NOW - timedelta(minutes=2)) == []
+    assert due(NOW - timedelta(minutes=1)) == ["shared-id"]
 
 
 def test_serial_parallel_results_are_byte_identical(monkeypatch: pytest.MonkeyPatch) -> None:

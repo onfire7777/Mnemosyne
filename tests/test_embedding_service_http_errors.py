@@ -6,32 +6,27 @@ import importlib.util
 import json
 import socket
 import sys
-import threading
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 
 
+from tests.http_support import serving
+
+
 @pytest.fixture
-def service_address():
+def service_address(monkeypatch):
     path = Path(__file__).resolve().parents[1] / "services" / "embedding" / "app.py"
     spec = importlib.util.spec_from_file_location("embedding_http_error_test", path)
     service = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = service
+    monkeypatch.setitem(sys.modules, spec.name, service)
     spec.loader.exec_module(service)
     service.FORCE_FALLBACK = True
     service.BACKEND = service.Backend(dims=8)
     server = ThreadingHTTPServer(("127.0.0.1", 0), service._make_stdlib_handler())
-    worker = threading.Thread(target=server.serve_forever, daemon=True)
-    worker.start()
-    try:
+    with serving(server):
         yield server.server_address
-    finally:
-        server.shutdown()
-        server.server_close()
-        worker.join(timeout=2)
-        sys.modules.pop(spec.name, None)
 
 
 def _post(address, body, length):

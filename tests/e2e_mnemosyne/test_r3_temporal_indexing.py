@@ -353,17 +353,16 @@ def test_tier2_f9_negated_temporal_expressions_not_falsely_indexed(
     for backend in ("local", "sqlite"):
         eng = engine_factory(backend)
         filt = {"tenant_id": e2e_tenant_id, "branch": "main"}
-        neg_cid_1 = eng.append_evidence(
-            make_evidence(e2e_tenant_id, "I did not deploy the hotfix yesterday.", created_at=wed_ts)
-        )
-        neg_cid_2 = eng.append_evidence(
-            make_evidence(e2e_tenant_id, "I never visited Lisbon two weeks ago.", created_at=wed_ts)
-        )
-        hits_yest = eng.lexical_search("2026-05-12", 5, filt)
-        assert all(h.id != neg_cid_1 for h in hits_yest)
-
-        hits_2w = eng.lexical_search("2026-04-29", 5, filt)
-        assert all(h.id != neg_cid_2 for h in hits_2w)
+        for day, positive, negative in (
+            ("2026-05-12", "I deployed the hotfix yesterday.", "I did not deploy the hotfix yesterday."),
+            ("2026-04-29", "I visited Lisbon two weeks ago.", "I never visited Lisbon two weeks ago."),
+        ):
+            accepted, excluded = (
+                eng.append_evidence(make_evidence(e2e_tenant_id, text, created_at=wed_ts))
+                for text in (positive, negative)
+            )
+            found = {hit.id for hit in eng.lexical_search(day, 5, filt)}
+            assert accepted in found and excluded not in found
 
 
 def test_tier2_f9_empty_unbounded_and_oversized_content_edges(
@@ -399,36 +398,24 @@ def test_tier2_f9_forget_purges_temporal_anchors_tombstone_and_hard_delete(
         eng = engine_factory(backend)
         filt = {"tenant_id": e2e_tenant_id, "branch": "main"}
 
-        ev_tomb = make_evidence(
-            e2e_tenant_id, "Signed the vendor contract yesterday.", created_at=ts
-        )
-        cid_tomb = eng.append_evidence(ev_tomb)
-        assert any(h.id == cid_tomb for h in eng.lexical_search("2026-06-09", 5, filt))
+        def on_date(day):
+            lexical = eng.lexical_search(day, 5, filt)
+            recall = eng.retrieve(day, tenant_id=e2e_tenant_id, record_access=False)
+            return {hit.id for hit in lexical}, {hit.id for hit in recall.hits}
 
-        eng.forget(e2e_tenant_id, cid_tomb, erasure_mode="tombstone_recompute")
-        assert all(h.id != cid_tomb for h in eng.lexical_search("2026-06-09", 5, filt))
-        assert all(
-            h.id != cid_tomb
-            for h in eng.retrieve("2026-06-09", tenant_id=e2e_tenant_id, record_access=False).hits
-        )
-
-        ev_hard = make_evidence(
-            e2e_tenant_id, "Approved Q3 budget two days ago.", created_at=ts
-        )
-        cid_hard = eng.append_evidence(ev_hard)
-        assert any(h.id == cid_hard for h in eng.lexical_search("2026-06-08", 5, filt))
-
-        eng.forget(
-            e2e_tenant_id,
-            cid_hard,
-            requested_by="legal",
-            erasure_mode="hard_delete_legal",
-        )
-        assert all(h.id != cid_hard for h in eng.lexical_search("2026-06-08", 5, filt))
-        assert all(
-            h.id != cid_hard
-            for h in eng.retrieve("2026-06-08", tenant_id=e2e_tenant_id, record_access=False).hits
-        )
+        for day, when, text, mode, requester in (
+            ("2026-06-09", "yesterday", "Signed the vendor contract", "tombstone_recompute", "user"),
+            ("2026-06-08", "two days ago", "Approved Q3 budget", "hard_delete_legal", "legal"),
+        ):
+            remove, keep = (
+                eng.append_evidence(make_evidence(e2e_tenant_id, f"{event} {when}.", created_at=ts))
+                for event in (text, "Booked a library room")
+            )
+            for found in on_date(day):
+                assert {remove, keep} <= found
+            eng.forget(e2e_tenant_id, remove, requested_by=requester, erasure_mode=mode)
+            for found in on_date(day):
+                assert keep in found and remove not in found
 
 
 def test_tier2_f9_cross_tenant_isolation_and_redacted_access_policy(

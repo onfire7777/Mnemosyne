@@ -152,6 +152,14 @@ def test_scoped_writes_and_lookups_do_not_read_the_rest_of_the_store(tmp_path: P
             assert result and steps
             return steps
 
+        engine.branch("trial", tenant_id=TENANT)
+        engine.append_evidence(Evidence(TENANT, "u1", "assistant", "thought", "café"), branch="trial")
+
+        def branch_budget():
+            usage = engine._self_generation_budget_usage(conn, tenant_id=TENANT, branch="trial")
+            assert usage == (1, 5)
+            return usage
+
         names = engine.upsert_assertion(Assertion(
             TENANT, "user", "entity_alias", "Atlas", user_id="u1", status="active", valid_from=START,
             calibration={"epistemic_class": "direct_user"},
@@ -167,6 +175,11 @@ def test_scoped_writes_and_lookups_do_not_read_the_rest_of_the_store(tmp_path: P
             rows = engine.assertions_citing(TENANT, ids)
             assert [row.object for row in rows] == ["2", "6"]
             return rows
+
+        def cited_by(collection):
+            results = engine.knowledge_source_batch(TENANT, collection=collection, citing=f"{1002:064x}")
+            assert [r["source_evidence_cids"] for r in results] == [[f"{i:064x}" for i in (2, 1002)]]
+            return results
 
         def preference(index):
             return engine.add_preference(Preference(TENANT, "u1", "format", f"Deliver report {index}"))
@@ -192,21 +205,41 @@ def test_scoped_writes_and_lookups_do_not_read_the_rest_of_the_store(tmp_path: P
             assert set(found) == set(references)
             return found
 
-        def measure(start, end):
+        def replace_home(day):
+            cid = references[day]
+            def move(city, offset):
+                engine.upsert_assertion(Assertion(
+                    TENANT, "user", "residence", city, user_id="u1", status="active",
+                    valid_from=START + timedelta(days=2 * day + offset), source_evidence_cids=[cid],
+                ))
+
+            move("Rome", 0)
+            edge = engine.add_relation(Relation(TENANT, " User ", "lives_in", "Rome", valid_from=START,
+                                                source_evidence_cids=[*references[2:], cid]))
+            move("Zurich", 1)
+            [row] = engine.knowledge_source_batch(TENANT, collection="relations", ids=[edge])
+            return parse_dt(row["valid_to"]) == START + timedelta(days=2 * day + 1)
+
+        def measure(start, end, day):
             for i in range(start, end):
                 write(i)
+                engine.add_relation(Relation(TENANT, "Example", "uses", str(i),
+                                             source_evidence_cids=[f"{i:064x}", f"{i + 1000:064x}"]))
                 preference(i)
                 engine.append_evidence(Evidence(TENANT, "u1", "user", "note", f"unrelated {i}"))
                 engine.add_contradiction(Contradiction(TENANT, "one", str(i)))
             return {
                 "fact": cost(lambda: write(end)), "aliases": cost(read_names),
+                "supersession": cost(lambda: replace_home(day)),
+                "projection": cost(lambda: cited_by("assertions")),
+                "related edges": cost(lambda: cited_by("relations")),
                 "citations": cost(read_citations), "preference": cost(lambda: preference(end)),
-                "preference match": cost(find_preference),
+                "preference match": cost(find_preference), "branch budget": cost(branch_budget),
                 "unordered contradiction": cost(find_conflict), "sources": cost(read_sources),
             }
 
-        early = measure(0, 24)
-        for operation, steps_taken in measure(25, 525).items():
+        early = measure(0, 24, day=0)
+        for operation, steps_taken in measure(25, 525, day=1).items():
             assert steps_taken < 3 * early[operation], operation
 
 
@@ -228,8 +261,20 @@ def test_citation_page_is_independent_of_the_sqlite_parameter_limit(tmp_path):
         assert [row["cid"] for row in exported["evidence"]] == [live]
         malformed = [key + "\x00extra" for key in (fact, live)]
         assert not engine._citation_rows(TENANT, "main", malformed)
+        assert not engine.knowledge_source_batch(TENANT, ids=malformed)
         filtered = engine.export_tenant(TENANT, set(malformed))
         assert filtered["assertions"] == filtered["evidence"] == []
+
+        # The indexed slots are a shortcut. Later references still count, once per row.
+        tail = engine.upsert_assertion(Assertion(
+            TENANT, "Vega", "uses", "Redis", user_id="u1", status="active", source_evidence_cids=ids))
+        edge = engine.add_relation(Relation(TENANT, "Vega", "uses", "Redis", source_evidence_cids=ids))
+        for table, key in (("assertions", tail), ("relations", edge)):
+            for citation in (ids[0], ids[1], ids[-1]):
+                rows = engine.knowledge_source_batch(TENANT, collection=table, ids=[*ids, key, key], citing=citation)
+                assert [row["id"] for row in rows] == [key]
+            assert not engine.knowledge_source_batch(TENANT, collection=table, citing=ids[0] + "\x00extra")
+            assert not engine.knowledge_source_batch(TENANT, collection=table, citing="f" + ids[0][1:])
 
 
 def test_reinforcement_needs_neither_relation_scan_nor_vector_payloads(tmp_path):

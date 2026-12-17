@@ -87,7 +87,19 @@ CREATE INDEX IF NOT EXISTS evidence_embedding_none_btree ON evidence (tenant_id,
 CREATE INDEX IF NOT EXISTS evidence_null_embedding_fallback_idx ON evidence (tenant_id, branch, created_at DESC, cid) WHERE embedding IS NULL AND embedding_partition <> 'none' AND erased = false;
 -- Every append probes erased rows to refuse replay; without this it scans the whole tenant.
 CREATE INDEX IF NOT EXISTS evidence_erased_idx ON evidence (tenant_id, branch) WHERE erased;
+-- 73 characters cover the learning turn's address before workspace and restatement suffixes.
+CREATE INDEX IF NOT EXISTS evidence_erased_source ON evidence
+  (tenant_id, branch, source_type, (left(coalesce(document_segment_id, ''), 73))) WHERE erased;
 CREATE INDEX IF NOT EXISTS evidence_owner_lookup ON evidence (tenant_id, user_id, created_at, cid);
+-- The generation budget reads across owners and vector partitions in this exact order.
+CREATE INDEX IF NOT EXISTS evidence_branch_recent ON evidence (tenant_id, branch, created_at DESC, cid) WHERE NOT erased;
+CREATE INDEX IF NOT EXISTS evidence_learning_session ON evidence
+  (tenant_id, user_id, session_id, actor, trust_tier, created_at DESC)
+  WHERE branch = 'main' AND source_type = 'learning_turn' AND NOT erased AND retired_at IS NULL;
+CREATE INDEX IF NOT EXISTS evidence_learning_prefix ON evidence
+  (tenant_id, user_id, (metadata->>'prefix_hash'), session_id)
+  WHERE branch = 'main' AND source_type = 'learning_turn' AND NOT erased AND retired_at IS NULL
+    AND actor = 'user' AND length(metadata->>'prefix_hash') = 64;
 
 CREATE TABLE IF NOT EXISTS assertions (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -1474,7 +1486,7 @@ $$;
 
 DROP TRIGGER IF EXISTS evidence_segment_vectors_drop ON evidence;
 CREATE TRIGGER evidence_segment_vectors_drop
-  AFTER UPDATE OF embedding, content, erased ON evidence
+  AFTER UPDATE OF embedding, content, erased, metadata ON evidence
   FOR EACH ROW
   WHEN (OLD.embedding IS DISTINCT FROM NEW.embedding OR OLD.content IS DISTINCT FROM NEW.content
         OR OLD.metadata->>'embedding_space' IS DISTINCT FROM NEW.metadata->>'embedding_space' OR NEW.erased)

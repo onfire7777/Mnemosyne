@@ -47,6 +47,34 @@ def _answer(engine, question: str, reader: RecordingReader):
     )
 
 
+@pytest.mark.parametrize("kind", ["observation", "knowledge_page"])
+def test_assembly_rechecks_stale_synthesized_hits_after_access_is_withdrawn(kind, monkeypatch):
+    from types import SimpleNamespace
+
+    from mnemosyne.knowledge_pages import KnowledgePage
+
+    engine = LocalMemoryEngine()
+    text = "Atlas moves into the blue warehouse."
+    cid = _observe(engine, text, "atlas")
+    page = KnowledgePage("t", "atlas/move", "Atlas relocation", text, user_id="u", source_evidence_cids=[cid])
+    engine.knowledge_page_create(page)
+    ctx = AnswerReadContext(tenant_id="t", user_id="u")
+    result = engine.lexical_search("Atlas", 10, {**ctx.to_filter(), "include_synthesized": True})
+    hit, = [h for h in result if h.kind == kind]
+    frozen = SimpleNamespace(hits=[hit], abstained=False, explain={})
+    monkeypatch.setattr(engine, "retrieve", lambda *a, **kw: frozen)
+    reader = GroundedAnswerOrchestrator(engine, ExtractiveQueryDecomposer())
+    assert reader._retrieve("Atlas", ctx)[0] == [cid]
+    if kind == "observation":
+        row = engine.observation_get("t", hit.id)
+        row.access_policy = {"allow_principals": ["bob"]}
+        engine.observation_upsert(row)
+    else:
+        page.access_policy = {"allow_principals": ["bob"]}
+        engine.knowledge_page_update(page)
+    assert not reader._retrieve("Atlas", ctx)[0]
+
+
 def test_hierarchy_observation_needs_reader_validation_and_is_capped():
     engine = LocalMemoryEngine()
     passport = _observe(engine, "My passport renewal took six weeks.", "passport")
@@ -73,6 +101,51 @@ def test_hierarchy_observation_needs_reader_validation_and_is_capped():
     result = _answer(engine, "When does my gym membership renewal come up?", reader)
     assert len(reader.reads[0]["evidence"]) <= 5
     assert result.abstained is True
+
+
+def test_hierarchy_fills_the_verified_window_after_denials_without_reading_the_tail(monkeypatch):
+    from mnemosyne.answering import resolve_hierarchical_evidence
+
+    engine = LocalMemoryEngine()
+    texts = [f"Orion deployment number {i} completed." for i in range(40)]
+    cids = [_observe(engine, text, "orion") for text in texts]
+    ctx = AnswerReadContext("t", user_id="u")
+    # Identical scores retain newest-first order. A denied source cannot take one of the five answer slots.
+    denied = cids[-1]
+    original = engine.export_tenant_filtered
+    seen = set()
+
+    def read(tenant, context, ids=None):
+        result = original(tenant, context, ids)
+        if ids:
+            seen.update(ids)
+        result["evidence"] = [ev for ev in result["evidence"] if ev["cid"] != denied]
+        return result
+
+    monkeypatch.setattr(engine, "export_tenant_filtered", read)
+    result = resolve_hierarchical_evidence(engine, "Orion deployment", ctx)
+    assert [row["content"] for row in result["observations"]] == texts[-2:-7:-1]
+    assert set(result["evidence_cids"]) == set(cids[-6:-1])
+    assert len(seen) <= 10 and denied in seen
+
+
+def test_warm_observations_apply_expiry_per_reader_without_changing_storage(monkeypatch):
+    import mnemosyne.access_policy as policy
+    from mnemosyne.answering import cached_active_observations
+
+    engine = LocalMemoryEngine()
+    ctx = AnswerReadContext("t", user_id="u")
+    expiry = "2099-01-15T12:00:00Z"
+    for name, acl in (("permanent", {}), ("first", {"expires_at": expiry}),
+                      ("other", {"allow_principals": ["v"]}), ("second", {"expires_at": expiry})):
+        engine.observation_upsert(Observation("t", "u", name, "test", name, access_policy=acl))
+
+    def available():
+        return [row["subject"] for row, _, _ in cached_active_observations(engine, "t", "main", "u", ctx.to_filter())]
+
+    assert available() == ["second", "first", "permanent"]
+    monkeypatch.setattr(policy, "_expired", lambda value: value == expiry)
+    assert available() == ["permanent"]
 
 
 def _seed(engine, text: str, user: str = "u") -> str:
@@ -157,6 +230,41 @@ class QuoteEveryRowReader:
     def read(self, payload):
         return {"claims": [{"spans": [{"cid": row["cid"], "quote": row["content"]}]}
                            for row in payload["evidence"]], "unresolved": False}
+
+
+def test_same_day_correction_reaches_the_reader_last_and_replaces_saved_answer(engine):
+    from datetime import datetime
+    from uuid import uuid4
+    from mnemosyne.mental_models import MentalModelService
+
+    tenant = "correction-" + uuid4().hex
+    context = AnswerReadContext(tenant_id=tenant, user_id="alice", role="agent")
+    received = []
+
+    class LatestStatement(QuoteEveryRowReader):
+        def read(self, payload):
+            rows = payload["evidence"]
+            received.append([row["cid"] for row in rows])
+            return super().read({"evidence": rows[-1:]})
+
+    def record(day, session, at):
+        return seed_evidence(
+            engine, tenant, "alice", f"Project Zephyr launches {day}.",
+            session_id=session, created_at=datetime.fromisoformat(at),
+            access_policy={"tenant": tenant, "allow_principals": ["alice"]},
+        )
+
+    service = MentalModelService(engine, LatestStatement)
+    original = record("Friday", "z", "2026-02-03T10:00:00+02:00")
+    model = service.create(context, "Zephyr", "When does Project Zephyr launch?")["model_id"]
+    assert service.refresh(context, model)["source_evidence_cids"] == [original]
+    correction = record("Tuesday", "a", "2026-02-03T08:05:00+00:00")
+    assert service.get(context, model)["status"] == "stale"
+    current = service.get(context, model, refresh_if_stale=True)
+    assert current["answer"] == "Project Zephyr launches Tuesday."
+    assert [claim["evidence_cids"] for claim in current["claims"]] == [[correction]]
+    assert set(current["source_evidence_cids"]) == {original, correction}
+    assert received == [[original], [original, correction]]
 
 
 @pytest.mark.parametrize("kind", ["local", "sqlite"])

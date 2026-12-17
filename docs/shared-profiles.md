@@ -4,7 +4,15 @@ A personal profile identifies an absolute SQLite directory, a tenant and its own
 
 ## Start on one computer
 
-Install from this checkout on macOS, Windows or Linux with Python 3.12+ and `uv sync --locked --extra mcp --extra native`. `--extra native` builds the Rust kernels in `rust/mnemosyne-native` with maturin and needs `cargo`. Without a Rust toolchain, drop `--extra native` and Mnemosyne runs the slower pure-Python path; `mneme profile doctor` reports which one is active. `uv sync` is exact: re-running it without an extra you installed earlier (native, postgres, sqlite-vec) removes that extra. In the examples below, run `mneme` from the installed environment or prefix the command with `uv run --locked --extra mcp` in the checkout. All commands below work in PowerShell and POSIX shells.
+From the [repository checkout](../README.md#quick-start), install Python 3.12 or newer
+and run `uv sync --locked --extra mcp --extra native`. The optional `native` extra
+requires Cargo. Omit it to use the Python implementation. Each exact sync can remove
+omitted extras, so include every feature you use in a single command.
+
+Activate the environment with `source .venv/bin/activate` in Bash or Zsh, or
+`.\.venv\Scripts\Activate.ps1` in PowerShell. Alternatively, prefix the commands with
+`uv run --no-sync` after syncing. If you have previous captures, check
+[Existing memories](#existing-memories) before initializing.
 
 ```sh
 mneme profile init
@@ -35,9 +43,30 @@ Shared-profile retrieval computes its text similarities locally so clients can s
 
 `mneme profile serve` and `mneme profile host` run one background maintenance tick after a capture when the last tick is more than ten minutes old. `mneme profile maintain` runs one tick on demand. A tick refreshes knowledge pages and expires working memory under a lock in the store directory, so every maintainer of one store takes turns. It never writes embeddings, and it leaves alone any page that a host with another embedding model published.
 
+### Upgrade a shared store
+
+All launchers, workers and interactive clients using a store must understand its
+schema. Even two checkouts with the same package version can have different
+[SQLite schemas](../src/mnemosyne/sqlite_schema.py).
+
+1. In the existing installation, run `mneme profile show` and note the store, tenant,
+   owner and profile file. Stop captures and maintenance, run `mneme profile backup`
+   and retain the backup path. See [Backups](#backups) for scope and erasure rules.
+2. Quit clients and servers using the directory. Update each installation to the
+   same revision and sync the extras it needs. Verify the interpreter behind each
+   launcher, including any registered with desktop clients.
+3. Use the upgraded installation for the first open. Run `mneme profile doctor`.
+   Reconnect any moved launchers, then reopen the clients. Verify a known source
+   ID from two clients and check that the original tenant and owner are unchanged.
+
+If a process reports a newer schema, stop it and upgrade its environment. Do not
+edit the schema version or initialize an empty replacement. Reverting the code
+alone cannot reverse a migration. Before recovery, review the restore procedure
+and account for writes and erasures since the backup.
+
 ### Semantic recall
 
-By default a profile searches by keyword plus hashing vectors, so a question worded differently from the stored memory can miss it. `mneme profile show` and `mneme profile doctor` report the active mode. To add a local embedding model, install the `semantic` extra in the same environment (`uv sync --locked --extra mcp --extra semantic`; keep `--extra semantic` on later `uv sync` and `uv run` calls, or the exact sync removes it again) and run:
+By default a profile searches by keyword plus hashing vectors, so a question worded differently from the stored memory can miss it. `mneme profile show` and `mneme profile doctor` report the active mode. To add a local embedding model, install the `semantic` extra in the same environment (add `--extra semantic` to your usual `uv sync` command) and run:
 
 ```sh
 mneme profile embeddings enable --yes            # default model: BAAI/bge-small-en-v1.5

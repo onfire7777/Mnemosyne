@@ -339,7 +339,7 @@ def _reminders(engine):
     return sorted(item.status for item in engine.list_intentions(TENANT))
 
 
-def test_memory_repair_does_not_revive_a_commitment_the_person_cancelled(tmp_path):
+def test_memory_repair_does_not_revive_a_commitment_the_person_cancelled(tmp_path, monkeypatch):
     from datetime import UTC, datetime, timedelta
 
     from mnemosyne.experience.runtime import LearningRuntime
@@ -358,11 +358,22 @@ def test_memory_repair_does_not_revive_a_commitment_the_person_cancelled(tmp_pat
     assert ("pending: visit Eldermoor (2031-11-05)", "active") in commitments
     assert reminders == ["cancelled", "scheduled"]
 
-    report = apply_memory_repair(engine, TENANT)
+    read = engine.list_intentions
+    sizes = []
+
+    def measured(tenant_id, *, _identifier=None, **kwargs):
+        rows = read(tenant_id, _identifier=_identifier, **kwargs)
+        sizes.append(len(rows))
+        return rows
+
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, "list_intentions", measured)
+        report = apply_memory_repair(engine, TENANT)
     assert report["ok"] and len(report["rewritten_turns"]) == 2
     # Same beliefs and reminders as before: the cancelled meeting stays cancelled, the visit stays pending.
     assert _commitments(engine) == commitments
     assert _reminders(engine) == reminders
+    assert max(sizes, default=0) <= 1  # Only the reminder belonging to each turn.
 
 
 @pytest.mark.parametrize("typed", ["I live in Eldermoor.", ""], ids=["words-and-paste", "paste-only"])
@@ -426,6 +437,8 @@ def test_memory_repair_keeps_a_belief_a_semantic_provider_formed(tmp_path):
     [turn] = report["rewritten_turns"]
     [kept] = [r for r in _rows(engine, "assertions") if (r["subject"], r["predicate"], r["object"], r["status"]) == belief]
     assert turn["carried_beliefs"] == [kept["id"]] and kept["source_evidence_cids"] == [turn["stored"]]
+    [edge] = [r for r in _rows(engine, "relations") if (r["source"], r["predicate"], r["target"]) == belief[:3]]
+    assert edge["source_evidence_cids"] == [turn["stored"]]
     clean = engine.get_evidence(TENANT, turn["stored"]).content
     for span in kept["calibration"]["source_spans"]:
         assert span["cid"] == turn["stored"] and clean[span["start"]:span["end"]] == span["quote"]

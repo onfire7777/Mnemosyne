@@ -15,7 +15,7 @@ from mnemosyne.mental_models import MentalModelService
 from mnemosyne.models import Evidence
 from mnemosyne.providers.extractive_decomposer import ExtractiveQueryDecomposer
 from mnemosyne.sqlite_engine import SqliteEngine
-from tests.records import seed_evidence
+from tests.records import seed_assertion, seed_evidence
 
 CTX = AnswerReadContext(tenant_id="t", user_id="u", role="agent", max_sensitivity=0)
 
@@ -360,7 +360,7 @@ def test_mental_model_refresh_grounds_assertion_and_preference_provenance_and_fa
     from uuid import uuid4
     from mnemosyne.answering import AnswerRequest, GroundedAnswerOrchestrator
     from mnemosyne.experience.runtime import LearningRuntime
-    from mnemosyne.models import Assertion, Hit
+    from mnemosyne.models import Hit
 
     class _FactProvider:
         disclosure = {"query_decomposer": {"model": "fixture"}, "grounded_reader": {"model": "fixture"}}
@@ -409,16 +409,9 @@ def test_mental_model_refresh_grounds_assertion_and_preference_provenance_and_fa
         local, "t", "u", "Apollo uses PostgreSQL.",
         source_type="learning_turn", access_policy={"tenant": "t", "allow_principals": ["u"]},
     )
-    local.upsert_assertion(
-        Assertion(
-            tenant_id="t",
-            user_id="u",
-            subject="apollo",
-            predicate="uses",
-            object="PostgreSQL",
-            source_evidence_cids=[cid],
-            access_policy={"tenant": "t", "allow_principals": ["u"]},
-        )
+    seed_assertion(
+        local, "t", "apollo", "uses", "PostgreSQL",
+        user_id="u", source_evidence_cids=[cid], access_policy={"tenant": "t", "allow_principals": ["u"]},
     )
     orch = GroundedAnswerOrchestrator(local, _FactProvider())
     ok = orch.answer(AnswerRequest(question="What database does Apollo use?", context=CTX), _FactProvider())

@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 import re
 import time
 
+from mnemosyne._file_lock import write_private_json
 from mnemosyne.experience.receipts import digest
 
 PROJECTION_VERSION = 3
@@ -83,13 +83,7 @@ def _retryable(value):
 
 def _save_checkpoint(path, state):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    temporary = path.with_suffix('.tmp')
-    with temporary.open('w') as stream:
-        temporary.chmod(0o600)
-        json.dump(state, stream)
-        stream.flush()
-        os.fsync(stream.fileno())
-    temporary.replace(path)
+    write_private_json(path, state)
 
 
 def _next_attempt(previous, timestamp):

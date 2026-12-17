@@ -16,6 +16,7 @@ from mnemosyne.experience.schema import assimilate
 from mnemosyne.experience.revalidate import revalidate
 from mnemosyne.experience.signals import tool_signals
 from mnemosyne.experience.sleep import _candidate, _gate, _lifecycle, mine_chunks
+from tests.records import seed_evidence
 
 
 def artifact(**changes):
@@ -242,20 +243,13 @@ def test_unquoted_steps_cannot_pass_gate():
 
 
 def test_import_enters_probation_with_no_fabricated_local_outcome():
-    from mnemosyne.models import Evidence
     from mnemosyne.experience.candidates import register_import
 
     runtime = LearningRuntime(LocalMemoryEngine())
-    cid = runtime.engine.append_evidence(
-        Evidence(
-            tenant_id="t",
-            user_id="u",
-            actor="user",
-            source_type="skill_import",
-            content="inspect\nverify",
-            trust_tier=1,
-            access_policy={"tenant": "t", "allow_principals": ["u"]},
-        )
+    cid = seed_evidence(
+        runtime.engine, "t", "u", "inspect\nverify",
+        source_type="skill_import", trust_tier=1,
+        access_policy={"tenant": "t", "allow_principals": ["u"]},
     )
     result = register_import(
         runtime,
@@ -632,36 +626,24 @@ def test_knowledge_compilation_preserves_content_and_source_proofs():
 
 def test_dreamer_outputs_only_unrewarded_data_hypotheses():
     runtime = LearningRuntime(LocalMemoryEngine())
-    for index in range(2):
+    # Same task, independent tool outputs. Different tasks are intentionally never compared.
+    for index, status in enumerate(("enabled", "disabled")):
         row = runtime.observe_turn(
-            "t",
-            "u",
-            f"dream-{index}",
-            f"The server is healthy in region {index}.",
-            "",
-            tool_events=[
-                {
-                    "name": "benchmark_verifier",
-                    "success": True,
-                    "output": f"The server is healthy and reachable in region {index}.",
-                }
-            ],
+            "t", "u", f"dream-{index}", "Check the deployment.", "",
+            tool_events=[{"name": "benchmark_verifier", "success": True,
+                          "output": f"The archive server is {status}."}],
         )
-        runtime.record_signal(
-            "t", episode_id=row["episode_id"], kind="verifier", value=1, final=True
-        )
+        runtime.record_signal("t", episode_id=row["episode_id"], kind="verifier", value=1, final=True)
     runtime.consolidate("t")
     state = runtime.writer.read("t")
-    hypotheses = list(state["policy"].get("hypotheses", {}).values())
-    # Word-pair associations can never pass review, so only contradictions are queued.
-    assert not any("may relate to" in row["content"] for row in hypotheses)
-    assert all(
-        row["reward_weight"] == 0
-        and row["shadow_only"]
-        and row["reality_class"] == "self_generated"
-        for row in hypotheses
-    )
-    assert all(row["instruction_authority"] == "none" for row in hypotheses)
+    hypothesis, = state["policy"]["hypotheses"].values()
+    assert hypothesis["review_contract"]["kind"] == "contradiction"
+    assert {runtime.engine.get_evidence("t", cid).content for cid in hypothesis["source_cids"]} == {
+        "The archive server is enabled.", "The archive server is disabled.",
+    }
+    assert hypothesis["reward_weight"] == 0 and hypothesis["shadow_only"]
+    assert hypothesis["reality_class"] == "self_generated"
+    assert hypothesis["instruction_authority"] == "none"
     assert not state["artifacts"]
 
 

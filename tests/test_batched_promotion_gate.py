@@ -71,11 +71,12 @@ def test_groups_merge_only_after_a_passing_run_and_rejections_are_per_candidate(
 ) -> None:
     """A protected case that fails on any branch carrying a 'poisoned' candidate.
 
-    Every poisoned candidate must be rejected with the per-candidate verdict, nothing poisoned
+    Every poisoned trial must be rejected with the per-candidate verdict, nothing poisoned
     may reach main, each merge must follow a passing run on that branch, and no trial branch
     may be left behind.
     """
     applied: dict[str, set[str]] = {}
+    tried: set[str] = set()
     last_run_ok: dict[str, bool] = {}
     merges: list[str] = []
     original_apply = consolidation._PreparedFact.apply
@@ -84,6 +85,7 @@ def test_groups_merge_only_after_a_passing_run_and_rejections_are_per_candidate(
     original_merge = LocalMemoryEngine.merge
 
     def apply(self: Any, engine: Any, branch: str) -> None:
+        tried.add(self.candidate.id)
         applied.setdefault(branch, set()).add(self.candidate.id)
         original_apply(self, engine, branch)
 
@@ -111,28 +113,35 @@ def test_groups_merge_only_after_a_passing_run_and_rejections_are_per_candidate(
     store, outputs = _run_growth(tmp_path / "run", ["--consolidation-gate-batch", "4"])
 
     rejected: dict[str, dict[str, Any]] = {}
-    evaluated: list[str] = []
+    poisoned: set[str] = set()
+    waiting: set[str] = set()
     group_runs = 0
     for out in outputs:
         for item in out["consolidation"]["rejected_candidates"]:
             rejected[item["candidate_id"]] = item
         for job in out["consolidation"]["jobs"]:
             for result in job["result"]["candidate_results"]:
-                evaluated.append(result["candidate_id"])
+                name = result["candidate_id"]
+                if _poisoned(name):
+                    assert not result["promoted"] and result["failed_cases"]
+                    poisoned.add(name)
+                    if all(case.startswith("fact_external_corroboration:") for case in result["failed_cases"]):
+                        assert not result["protected_regressions"]
+                        waiting.add(name)
             for item in job["result"]["pass_results"]:
                 if item["name"] == "promotion_gate" and item["status"] == "complete":
                     assert item["details"]["gate_mode"] == "batch" and item["details"]["batch_size"] == 4
                     group_runs += item["details"]["group_evaluations"]
-    poisoned = {candidate for candidate in evaluated if _poisoned(candidate)}
-    assert poisoned and group_runs and any(name.startswith("canary-batch-") for name in merges)
-    # Every poisoned candidate is rejected, a failed case with the per-candidate gate's verdict.
-    case_failures = 0
-    for candidate in poisoned:
-        item = rejected[candidate]
-        if any(str(case).startswith("eval-consolidation-") for case in item["failed_cases"]):
-            assert item["failed_cases"] == item["protected_regressions"]
-            case_failures += 1
-    assert case_failures
+    # Single-source inputs wait before the gate. Every trial we actually
+    # poisoned must appear as a rejection with the precise protected case.
+    trials = {name for name in tried if _poisoned(name)}
+    assert trials and waiting and group_runs and any(name.startswith("canary-batch-") for name in merges)
+    assert trials <= poisoned
+    assert poisoned - waiting <= rejected.keys()
+    for name in trials:
+        item = rejected[name]
+        assert any(case.startswith("eval-consolidation-") for case in item["failed_cases"])
+        assert item["failed_cases"] == item["protected_regressions"]
     engine = LocalMemoryEngine(store_path=store, read_only=True)
     assert not [name for name, meta in engine.branches.items() if (meta or {}).get("kind") == "canary"]
     promoted = {f"candidate-{row.subject} {row.predicate} {row.object}".lower()

@@ -27,6 +27,11 @@ import sysconfig
 from tempfile import TemporaryDirectory
 import time
 
+# The SQLite runner executes this file directly with an isolated interpreter.
+if __package__:
+    from .receipts import digest
+    from .signals import tool_signals
+    from .store import experiment_events
 
 
 def _files(files):
@@ -301,35 +306,43 @@ def _attempts_ready(attempts):
 
 
 def _alternative_key(alternative):
-    from .receipts import digest
     return digest({key: value for key, value in (alternative or {}).items()
                    if key in {"files", "statements"}})
 
 
 def _miss_key(episode, environment):
-    from .receipts import digest
     return digest(["environment-proposal", episode["id"], environment])
 
 
-def _failed_environments(episode):
+def _failed_environments(episodes):
     """Captured environments whose own retained check actually failed."""
-    from .signals import tool_signals
-    if episode.get("status") == "erased":
-        return
-    for event in episode.get("tool_events", []):
-        environment = event.get("experiment_environment")
-        if (event.get("source") == "tool" and valid_environment(environment)
-                and any(item["value"] < 0 for item in tool_signals([event]))):
-            yield event, environment
+    for episode in episodes:
+        if episode.get("status") == "erased":
+            continue
+        for event in experiment_events(episode):
+            environment = event["experiment_environment"]
+            if (event.get("source") == "tool" and valid_environment(environment)
+                    and any(item["value"] < 0 for item in tool_signals([event]))):
+                yield episode, event, environment
 
 
 def _check_env_digest(check):
     """Digest of a check's environment; legacy rows hold the full copy."""
-    from .receipts import digest
     return check.get("environment_sha256") or (digest(check["environment"]) if "environment" in check else None)
 
 
-def environment_retry_at(state):
+def environment_proposer(runtime):
+    configuration = getattr(getattr(runtime, "engine", None), "_learning_configuration", {})
+    return configuration.get("environment_experiment_proposer")
+
+
+def _proposal_miss(recorded, key, available):
+    miss = recorded.get(key, {})
+    # An absent provider has spent none of the actual provider's attempts.
+    return {} if available and miss.get("reason") == "no_proposer" else miss
+
+
+def environment_retry_at(state, *, proposer_available=False):
     """Earliest time bounded proposal work is due, or None when nothing remains.
 
     Waiting for a review or a live outcome is not proposal work. A proposal
@@ -337,22 +350,31 @@ def environment_retry_at(state):
     so an unlearnable failure cannot poll the provider indefinitely.
     """
     policy = state.get("policy", {})
-    hypotheses = list(policy.get("hypotheses", {}).values())
     misses = policy.get("environment_proposal_misses", {})
     due = None
-    from .receipts import digest
-    # Legacy rows hold the full environment: digest each once, not once per episode.
-    checks = [(row, _check_env_digest(row.get("review_contract", {}).get("sandbox_check", {})))
-              for row in hypotheses if row.get("environment_cohort")]
-    for episode in state.get("episodes", {}).values():
-        for _, environment in _failed_environments(episode):
-            env_digest = digest(environment)
-            attempts = [row for row, row_digest in checks
-                        if row.get("user_id") == episode.get("user_id") and row_digest == env_digest
-                        and set(row.get("source_cids", [])) & set(episode.get("source_cids", []))]
-            miss = misses.get(_miss_key(episode, environment), {})
-            if not _attempts_ready(attempts) or miss.get("n", 0) >= MAX_MISSES:
+    checks = None
+    for episode, _, environment in _failed_environments(dict.values(state.get("episodes", {}))):
+        if checks is None:
+            checks = {}
+            for key, row in policy.get("hypotheses", {}).items():
+                if row.get("environment_cohort"):
+                    check = row.get("review_contract", {}).get("sandbox_check", {})
+                    attempt = key, row, _check_env_digest(check)
+                    for cid in row.get("source_cids", ()):
+                        checks.setdefault(cid, []).append(attempt)
+        if checks:
+            # A shared source is necessary but not sufficient. Match owner and
+            # environment too, and count each review once across overlapping sources.
+            env_id = digest(environment)
+            attempts = {key: row for cid in episode.get("source_cids", ())
+                        for key, row, prior in checks.get(cid, ())
+                        if prior == env_id and row.get("user_id") == episode.get("user_id")}
+            if not _attempts_ready(attempts.values()):
                 continue
+        if not misses:
+            return 0
+        miss = _proposal_miss(misses, _miss_key(episode, environment), proposer_available)
+        if miss.get("n", 0) < MAX_MISSES:
             at = miss.get("next_attempt", 0)
             due = at if due is None else min(due, at)
     return due
@@ -369,97 +391,98 @@ def environment_proposals(runtime, tenant, episodes, limit=2, misses=None):
     proposal; the caller persists them with the same consolidation write.
     """
     from .hypotheses import typed_hypothesis
-    from .receipts import digest
+    failures = sorted(_failed_environments(episodes),
+                      key=lambda item: (item[0].get("created_at", ""), item[0]["id"]), reverse=True)
+    if not failures:
+        return []
     result = []
     policy = runtime.writer.read(tenant)["policy"]
-    existing = policy.get("hypotheses", {})
+    existing = {}
+    for row in policy.get("hypotheses", {}).values():
+        if cohort := row.get("environment_cohort"):
+            existing.setdefault(cohort, []).append(row)
     recorded = policy.get("environment_proposal_misses", {})
     misses = {} if misses is None else misses
-    proposer = getattr(runtime.engine, "_learning_configuration", {}).get("environment_experiment_proposer")
+    proposer = environment_proposer(runtime)
     timestamp, calls = time.time(), 0
-    for episode in sorted(episodes, key=lambda row: (row.get("created_at", ""), row["id"]), reverse=True):
-        for event, environment in _failed_environments(episode):
-            miss_key = _miss_key(episode, environment)
-            miss = recorded.get(miss_key, {})
-            if callable(proposer) and miss.get("reason") == "no_proposer":
-                miss = {}  # recorded while no proposer was configured: the provider was never asked
-            if miss.get("n", 0) >= MAX_MISSES or miss.get("next_attempt", 0) > timestamp:
+    for episode, event, environment in failures:
+        miss_key = _miss_key(episode, environment)
+        miss = _proposal_miss(recorded, miss_key, callable(proposer))
+        if miss.get("n", 0) >= MAX_MISSES or miss.get("next_attempt", 0) > timestamp:
+            continue
+        for cid in episode.get("source_cids", []):
+            if not runtime._sources_live(tenant, [cid], episode.get("user_id")):
                 continue
-            for cid in episode.get("source_cids", []):
-                if not runtime._sources_live(tenant, [cid], episode.get("user_id")):
-                    continue
-                source = runtime.engine.get_evidence(tenant, cid)
-                if not source or source.actor != "tool" or source.metadata.get("experiment_environment") != environment:
-                    continue
-                cohort = digest([tenant, episode["user_id"], cid, environment])
-                attempts = [row for row in existing.values() if row.get("environment_cohort") == cohort]
-                if not _attempts_ready(attempts):
-                    continue
-                previous = [{"alternative": row.get("review_contract", {}).get("sandbox_check", {}).get("alternative"),
-                             "result": row.get("environment_result")} for row in attempts]
-                attempted = {_alternative_key(row["alternative"]) for row in previous}
-                alternatives = [row for row in environment.get("alternatives", []) if _alternative_key(row) not in attempted]
-                if not alternatives and callable(proposer):
-                    if calls >= limit:
-                        break  # Provider work per pass is bounded; this stays due.
-                    calls += 1
-                    # Check the failure reproduces here before sending any source to a provider.
-                    reason = None
-                    if environment["kind"] == "python":
-                        if environment.get("runner") == "pytest" and importlib.util.find_spec("pytest") is None:
-                            reason = "runner_unavailable"
-                        else:
-                            baseline = _python_variant(environment, {})
-                            if baseline.get("reason") == "environment_timeout":
-                                reason = "environment_timeout"
-                            elif not _reproduces(environment, baseline):
-                                reason = baseline.get("reason") or "original_failure_not_reproduced"
-                            elif baseline.get("process_denied"):
-                                reason = "process_spawn_unsupported"  # no repair could be judged here
-                    if reason:
-                        # The environment is immutable, so only a timeout is worth retrying.
-                        count = miss.get("n", 0) + 1 if reason == "environment_timeout" else MAX_MISSES
-                        misses[miss_key] = {"n": count, "next_attempt": timestamp + 300 * 3 ** (count - 1),
-                                            "reason": reason}
-                        break
-                    try:
-                        proposed = proposer(environment=deepcopy(environment), failure=event.get("output", ""),
-                                            task=episode.get("user_text", ""), previous_attempts=deepcopy(previous))
-                    except Exception:
-                        proposed = None
-                    alternatives = proposed.get("alternatives", []) if isinstance(proposed, dict) else []
-                alternatives = [row for row in alternatives if valid_alternative(environment, row)
-                                and _alternative_key(row) not in attempted][:min(2, MAX_ATTEMPTS - len(attempts))]
-                if not alternatives and not callable(proposer):
-                    # Waiting cannot add alternatives without a proposer (MNEMOSYNE_ENVIRONMENT_EXPERIMENTS
-                    # off): stop scheduling retries; configuring one later reopens it above.
-                    misses[miss_key] = {"n": MAX_MISSES, "next_attempt": timestamp, "reason": "no_proposer"}
+            source = runtime.engine.get_evidence(tenant, cid)
+            if not source or source.actor != "tool" or source.metadata.get("experiment_environment") != environment:
+                continue
+            cohort = digest([tenant, episode["user_id"], cid, environment])
+            attempts = existing.get(cohort, ())
+            if not _attempts_ready(attempts):
+                continue
+            previous = [{"alternative": row.get("review_contract", {}).get("sandbox_check", {}).get("alternative"),
+                         "result": row.get("environment_result")} for row in attempts]
+            attempted = {_alternative_key(row["alternative"]) for row in previous}
+            alternatives = [row for row in environment.get("alternatives", []) if _alternative_key(row) not in attempted]
+            if not alternatives and callable(proposer):
+                if calls >= limit:
+                    break  # Provider work per pass is bounded; this stays due.
+                calls += 1
+                # Check the failure reproduces here before sending any source to a provider.
+                reason = None
+                if environment["kind"] == "python":
+                    if environment.get("runner") == "pytest" and importlib.util.find_spec("pytest") is None:
+                        reason = "runner_unavailable"
+                    else:
+                        baseline = _python_variant(environment, {})
+                        if baseline.get("reason") == "environment_timeout":
+                            reason = "environment_timeout"
+                        elif not _reproduces(environment, baseline):
+                            reason = baseline.get("reason") or "original_failure_not_reproduced"
+                        elif baseline.get("process_denied"):
+                            reason = "process_spawn_unsupported"  # no repair could be judged here
+                if reason:
+                    # The environment is immutable, so only a timeout is worth retrying.
+                    count = miss.get("n", 0) + 1 if reason == "environment_timeout" else MAX_MISSES
+                    misses[miss_key] = {"n": count, "next_attempt": timestamp + 300 * 3 ** (count - 1),
+                                        "reason": reason}
                     break
-                if not alternatives:
-                    # Nothing new to test is not proof of an unlearnable
-                    # failure, so retry later, but never without bound.
-                    count = miss.get("n", 0) + 1
-                    misses[miss_key] = {"n": count, "next_attempt": timestamp + 300 * 3 ** (count - 1)}
-                    break
-                # The environment stays in the source evidence; the check binds it by digest.
-                env_digest = digest(environment)
-                for alternative in alternatives:
-                    identity = "environment:" + digest([cohort, alternative])
-                    check = {"version": 1, "kind": "isolated_environment", "environment_sha256": env_digest,
-                             "alternative": deepcopy(alternative), "source_cid": cid}
-                    row = {"id": identity, "content": str(alternative.get("rationale") or "Compare a proposed repair with the retained failing environment."),
-                           "steps": [json.dumps(alternative, sort_keys=True)], "sandbox_check": check,
-                           "source_cids": [cid], "source_episode_ids": [episode["id"]],
-                           "task_class": episode["task_class"], "user_id": episode["user_id"], "conditions": [],
-                           "environment_cohort": cohort,
-                           "experiment_scope": "isolated_environment_comparison_not_live_task_outcome",
-                           "capability_tags": ["data-only", "no-write-authority"], "instruction_authority": "none"}
-                    result.append(typed_hypothesis(runtime, tenant, row, kind="procedural"))
-                    if len(result) >= limit:
-                        return result
+                try:
+                    proposed = proposer(environment=deepcopy(environment), failure=event.get("output", ""),
+                                        task=episode.get("user_text", ""), previous_attempts=deepcopy(previous))
+                except Exception:
+                    proposed = None
+                alternatives = proposed.get("alternatives", []) if isinstance(proposed, dict) else []
+            alternatives = [row for row in alternatives if valid_alternative(environment, row)
+                            and _alternative_key(row) not in attempted][:min(2, MAX_ATTEMPTS - len(attempts))]
+            if not alternatives and not callable(proposer):
+                # Waiting cannot add alternatives without a proposer (MNEMOSYNE_ENVIRONMENT_EXPERIMENTS
+                # off): stop scheduling retries; configuring one later reopens it above.
+                misses[miss_key] = {"n": MAX_MISSES, "next_attempt": timestamp, "reason": "no_proposer"}
                 break
-            if len(result) >= limit:
-                return result
+            if not alternatives:
+                # Nothing new to test is not proof of an unlearnable
+                # failure, so retry later, but never without bound.
+                count = miss.get("n", 0) + 1
+                misses[miss_key] = {"n": count, "next_attempt": timestamp + 300 * 3 ** (count - 1)}
+                break
+            # The environment stays in the source evidence; the check binds it by digest.
+            env_digest = digest(environment)
+            for alternative in alternatives:
+                identity = "environment:" + digest([cohort, alternative])
+                check = {"version": 1, "kind": "isolated_environment", "environment_sha256": env_digest,
+                         "alternative": deepcopy(alternative), "source_cid": cid}
+                row = {"id": identity, "content": str(alternative.get("rationale") or "Compare a proposed repair with the retained failing environment."),
+                       "steps": [json.dumps(alternative, sort_keys=True)], "sandbox_check": check,
+                       "source_cids": [cid], "source_episode_ids": [episode["id"]],
+                       "task_class": episode["task_class"], "user_id": episode["user_id"], "conditions": [],
+                       "environment_cohort": cohort,
+                       "experiment_scope": "isolated_environment_comparison_not_live_task_outcome",
+                       "capability_tags": ["data-only", "no-write-authority"], "instruction_authority": "none"}
+                result.append(typed_hypothesis(runtime, tenant, row, kind="procedural"))
+                if len(result) >= limit:
+                    return result
+            break
     return result
 
 

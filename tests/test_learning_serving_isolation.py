@@ -14,6 +14,7 @@ from mnemosyne.mcp_tools import MemoryTools
 from mnemosyne.learning import LearningSystem, Lesson, Procedure
 from mnemosyne.models import Evidence
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.records import seed_evidence
 
 
 @pytest.mark.parametrize("source_access", [
@@ -25,10 +26,7 @@ def test_readable_source_does_not_share_owned_skill(source_access):
     engine.policy.learning_exploration_rate = 1.0
     runtime = LearningRuntime(engine)
     content = "Check the deployment logs"
-    cid = engine.append_evidence(Evidence(
-        tenant_id="t", user_id="alice", actor="user", source_type="skill",
-        content=content, access_policy=source_access,
-    ))
+    cid = seed_evidence(engine, "t", "alice", content, source_type="skill", access_policy=source_access)
     artifact = register_import(runtime, "t", {
         "id": "deployment-skill", "revision": 1, "task_class": "deploy",
         "content": content, "steps": [content], "source_cids": [cid],
@@ -41,10 +39,12 @@ def test_readable_source_does_not_share_owned_skill(source_access):
     assert [item["id"] for item in owner["skills"]] == [artifact["id"]]
     other = runtime.prepare_context("t", "bob", "other-session", "deploy", task_type="deploy")
     assert other["skills"] == []
-    receipt = runtime.writer.read("t")["receipts"][other["receipt_id"]]
-    assert all(item["item_id"] != artifact["id"] for item in receipt["items"])
-    assert all(item["item_id"] != artifact["id"] for item in receipt["eligible_targets"])
-    assert receipt["source_cids"] == []
+    receipts = runtime.writer.read("t")["receipts"]
+    own, foreign = (receipts[ctx["receipt_id"]] for ctx in (owner, other))
+    for field in ("items", "eligible_targets"):
+        assert [item["item_id"] for item in own[field]] == [artifact["id"]]
+        assert foreign[field] == []
+    assert own["source_cids"] == [cid] and foreign["source_cids"] == []
 
 
 def test_same_import_revision_has_independent_user_owners():

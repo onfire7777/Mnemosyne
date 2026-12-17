@@ -18,6 +18,10 @@ plus ``stale_labelled`` (the stale hit carries ``superseded_by`` or
 earlier-statement tag), history questions (the old value must still be served)
 and a strict two-hop subset (an equal-score tie is not a win).
 
+The separate decision counts check the first result (first two for a pair),
+whether search abstained, and how often both the lead and the decision were
+usable. These counts assess evidence delivery. They do not grade generated prose.
+
 Dev / held-out are split by sha256 of the case id. Run held-out once, at the end.
 
     uv run --locked python -m eval.state_tracking --split dev --seed 0 --backend local
@@ -195,10 +199,21 @@ def generate_cases(seed: int = 0, per_attribute: int = 4) -> list[Case]:
     return cases
 
 
+def _source_ids(hit):
+    return {str(hit.get("id")), *map(str, hit.get("provenance") or ())}
+
+
+def leading_evidence(case: Case, hits: list[dict[str, Any]], cids: dict[str, set[str]]) -> bool:
+    """Require every requested source role at the front, with no conflicting role."""
+    needed = {"current", "current2"} if case.kind in {"coexist", "two_hop"} else {"current"}
+    sources = set().union(*(_source_ids(hit) for hit in hits[:len(needed)]))
+    return {role for role, ids in cids.items() if not ids.isdisjoint(sources)} == needed
+
+
 def score_case(case: Case, hits: list[dict[str, Any]], cids: dict[str, set[str]]) -> dict[str, Any]:
     """Closed outcome for one case from the returned ids (hit id plus provenance)."""
     def role_of(hit: dict[str, Any]) -> str | None:
-        ids = {str(hit.get("id"))} | {str(x) for x in hit.get("provenance") or []}
+        ids = _source_ids(hit)
         return next((role for role in ("current", "current2", "stale", "stale2") if ids & cids.get(role, set())), None)
 
     roles = [role_of(h) for h in hits]
@@ -276,7 +291,9 @@ def run_case(tools: Any, case: Case, tenant: str) -> dict[str, Any]:
             cids.setdefault(st.role, set()).add(cid)
     res = tools.search(tenant, case.query, user_id=OWNER, lean=True,
                        evaluated_at=(_BASE + timedelta(days=case.query_day)).isoformat(), query_timezone="UTC")
-    return {"case_id": case.case_id, "kind": case.kind, **score_case(case, res.get("hits") or [], cids)}
+    hits = res["hits"]
+    return {"case_id": case.case_id, "kind": case.kind, **score_case(case, hits, cids),
+            "abstained": res["abstained"], "leading_evidence": leading_evidence(case, hits, cids)}
 
 
 def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -285,20 +302,30 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
     state = [r for r in rows if r["kind"] in {"state", "revert"}]
     stale_shown = [r for r in state if r["stale_labelled"] is not None]
-    by_kind = lambda k: [r for r in rows if r["kind"] == k]  # noqa: E731
+    by_kind = {}
+    for row in rows:
+        by_kind.setdefault(row["kind"], []).append(row)
     return {
         "n_cases": len(rows),
+        "decisions": {
+            kind: {
+                "n": len(group),
+                "leading": sum(r["leading_evidence"] for r in group),
+                "abstained": sum(r["abstained"] for r in group),
+                "answered_with_leading": sum(r["leading_evidence"] and not r["abstained"] for r in group),
+            } for kind, group in by_kind.items() if "leading_evidence" in group[0]
+        },
         "state": {
             "n": len(state),
             **{o: rate(state, lambda r, o=o: r["outcome"] == o) for o in
                ("current_only", "current_above_stale", "stale_above_current", "stale_only_or_missing")},
             "stale_labelled_rate": rate(stale_shown, lambda r: r["stale_labelled"]),
         },
-        "history_old_value_served": rate(by_kind("history"), lambda r: r["outcome"] == "present"),
-        "restate_served": rate(by_kind("restate"), lambda r: r["outcome"] == "present"),
-        "coexist_both_served": rate(by_kind("coexist"), lambda r: r["outcome"] == "both_present"),
-        "coexist_wrongly_tagged": rate(by_kind("coexist"), lambda r: r["tagged"]),
-        "two_hop_strict": rate(by_kind("two_hop"), lambda r: r["outcome"] == "strict_win"),
+        "history_old_value_served": rate(by_kind.get("history", []), lambda r: r["outcome"] == "present"),
+        "restate_served": rate(by_kind.get("restate", []), lambda r: r["outcome"] == "present"),
+        "coexist_both_served": rate(by_kind.get("coexist", []), lambda r: r["outcome"] == "both_present"),
+        "coexist_wrongly_tagged": rate(by_kind.get("coexist", []), lambda r: r["tagged"]),
+        "two_hop_strict": rate(by_kind.get("two_hop", []), lambda r: r["outcome"] == "strict_win"),
     }
 
 
@@ -307,10 +334,8 @@ def run_suite(backend: str = "local", split: str = "dev", seed: int = 0,
     cases = [c for c in generate_cases(seed) if split == "all" or c.split == split]
     with tempfile.TemporaryDirectory(prefix="mnemo_state_tracking_") as tmp:
         tools = _make_tools(backend, Path(tmp), postgres_dsn)
-        rows = [run_case(tools, c, f"st-{seed}-{n}") for n, c in enumerate(cases)]
-        close = getattr(tools.engine, "close", None)
-        if callable(close):
-            close()
+        with tools.engine:
+            rows = [run_case(tools, c, f"st-{seed}-{n}") for n, c in enumerate(cases)]
     return {"backend": backend, "split": split, "seed": seed, "summary": summarize(rows), "cases": rows}
 
 

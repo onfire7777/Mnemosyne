@@ -28,26 +28,26 @@ _ACTION_FORMS = (
 )
 
 
-def _request_contract(query: str) -> tuple[str, str] | None:
-    """Normalize bounded request forms while preserving the complete subject.
+_POLITE = re.compile(r"^(?:(?:please|(?:can|could|would) you)\s+){1,2}", re.I)
+_ACTION = re.compile("(?:" + "|".join(f"(?P<{name}>{pattern})" for name, pattern in _ACTION_FORMS)
+                     + r")\s+(?=.)", re.I | re.S)
+_PROSE = re.compile(r"(?:the )?([A-Za-z][A-Za-z0-9 ]*\b(?:report|reports|bug|bugs|check|checks|test|tests|file|files|summary|summaries))[.!?]?")
 
-    Similarity alone does not establish interchangeable work. These forms only
-    remove polite wrappers and replace an explicitly equivalent action phrase.
-    Subject case, entities, quoted code, negation and constraints remain literal.
-    """
-    request = unicodedata.normalize("NFC", query).strip()
-    request = re.sub(r"^(?:(?:please|(?:can|could|would) you)\s+){1,2}", "", request,
-                     flags=re.IGNORECASE)
-    for action, pattern in _ACTION_FORMS:
-        match = re.match(pattern + r"\s+(.+)$", request, flags=re.IGNORECASE | re.DOTALL)
-        if match:
-            subject = match.group(1)
-            # Only grammatical prose gets article/terminal punctuation folding.
-            # Code, paths, quoted strings, flags and decimal literals stay exact.
-            prose = re.fullmatch(r"(?:the )?([A-Za-z][A-Za-z0-9 ]*\b(?:report|reports|bug|bugs|check|checks|test|tests|file|files|summary|summaries))[.!?]?", subject)
-            if prose:
-                subject = prose.group(1)
-            return action, subject
+
+def _request(query):
+    return _POLITE.sub("", unicodedata.normalize("NFC", query).strip())
+
+
+def _request_contract(query: str) -> tuple[str, str] | None:
+    """Match the action while preserving the complete subject and its constraints."""
+    request = _request(query)
+    match = _ACTION.match(request)
+    if match:
+        # Only prose gets article and punctuation folding. Keep paths, flags,
+        # quoted strings, decimal literals and code intact.
+        subject = request[match.end():]
+        prose = _PROSE.fullmatch(subject)
+        return match.lastgroup, prose.group(1) if prose else subject
     return None
 
 
@@ -59,9 +59,17 @@ def semantic_contract(query: str, tools=(), risk_level=None) -> dict | None:
     exact; unknown language declines transfer rather than guessing similarity.
     Available tools are recorded separately from demonstrated required tools.
     """
-    text = unicodedata.normalize("NFC", query).strip()
-    text = re.sub(r"^(?:(?:please|(?:can|could|would) you)\s+){1,2}", "", text, flags=re.I)
-    text = re.sub(r"^help me\s+(?:to\s+)?", "", text, flags=re.I)
+    parts = _semantic_parts(query)
+    if not parts:
+        return None
+    action, entity, constraints = parts
+    return {"version": CONTRACT_VERSION, "intent": action, "entity": entity,
+            "inputs": [entity], "outputs": [action], "constraints": constraints,
+            "risk": risk_level or "normal", "available_tools": sorted(set(tools))}
+
+
+def _semantic_parts(query):
+    text = re.sub(r"^help me\s+(?:to\s+)?", "", _request(query), flags=re.I)
     text = re.sub(r"^resolve\s+", "fix ", text, flags=re.I)
     parsed = _request_contract(text)
     if parsed is None:
@@ -80,9 +88,7 @@ def semantic_contract(query: str, tools=(), risk_level=None) -> dict | None:
         if action in {"fix", "diagnose"}:
             entity = re.sub(r"\bcaching\b", "cache", entity)
             entity = re.sub(r"\b(?:issue|problem|bug)\b$", "defect", entity)
-    return {"version": CONTRACT_VERSION, "intent": action, "entity": entity,
-            "inputs": [entity], "outputs": [action], "constraints": constraints,
-            "risk": risk_level or "normal", "available_tools": sorted(set(tools))}
+    return action, entity, constraints
 
 
 def _semantic_equal(left, right):
@@ -97,16 +103,21 @@ def _matching_tools(episode, receipts, available, risk, *, legacy=False) -> set[
     fallback = None
     eligible = False
     for key in episode.get("receipt_ids", []):
-        receipt = receipts.get(key)
+        # Receipts are immutable. Check the manifest without copying hundreds
+        # of tools into a writable view or keeping a set for an unused fallback.
+        receipt = dict.get(receipts, key)
         if receipt is None or receipt.get("risk_level", "normal") != risk:
             continue
         eligible = True
-        declared = set(receipt.get("available_tools", []))
-        if declared <= available and (not legacy or declared == available):
+        declared = receipt.get("available_tools", ())
+        if legacy:
+            if set(declared) == available:
+                return available
+        elif available.issuperset(declared):
             fallback = declared
             break
     if legacy or not eligible:
-        return fallback
+        return None
 
     # One valid completed action proves a tool was used. Never count a
     # self-report or an unfinished step, even if it is the first occurrence.
@@ -118,7 +129,7 @@ def _matching_tools(episode, receipts, available, risk, *, legacy=False) -> set[
             if name not in available:
                 return None
             observed.add(name)
-    return observed or fallback
+    return observed or (set(fallback) if fallback is not None else None)
 
 
 def scope_query(episode: dict) -> str:
@@ -136,12 +147,18 @@ def resolve_task(query, tools, task_type, *, tenant_id, user_id, risk_level,
     if task_type:
         return task, query, None
     contract = _request_contract(query)
-    semantic = semantic_contract(query, tools, risk_level)
+    semantic = _semantic_parts(query)
     can_propose = callable(proposer)
     if not (contract or semantic or can_propose):
         return task, query, None
     available = set(tools)
-    candidates = []
+
+    def eligible(episode):
+        required = _matching_tools(episode, state["receipts"], available, risk_level or "normal")
+        if required is not None and source_is_live(episode.get("source_cids", [])):
+            return required
+
+    winner = best_rank = None
     proposal_candidates = []
     for episode in dict.values(state["episodes"]):  # read-only: skip copy-on-write wrapping
         if (
@@ -154,44 +171,39 @@ def resolve_task(query, tools, task_type, *, tenant_id, user_id, risk_level,
         text, scope = episode.get("user_text", ""), scope_query(episode)
         literal_match = bool(contract and _request_contract(text) == contract
                              and (text == scope or _request_contract(scope) == contract))
-        verified = episode["status"] == "resolved" and any(
-            s.get("kind") in {"tests", "verifier"} for s in episode.get("signals", [])
-        )
-        matches = literal_match or (
-            verified and semantic
-            and _semantic_equal(semantic, semantic_contract(text, tools, risk_level))
-            and (text == scope or _semantic_equal(semantic, semantic_contract(scope, tools, risk_level)))
-        )
-        # Only possible matches need custody checks. A configured proposer can
-        # also use verified examples that do not match the bounded grammar.
-        if not matches and not (can_propose and verified):
-            continue
-        required = _matching_tools(episode, state["receipts"], available, risk_level or "normal")
-        if required is None or not source_is_live(episode.get("source_cids", [])):
-            continue
-        if matches:
-            candidates.append((episode, literal_match, required))
-        else:
-            proposal_candidates.append(episode)
-    if not candidates:
+        if not literal_match:
+            # A bounded match outranks any semantic or proposed interpretation.
+            if winner and winner[1]:
+                continue
+            if episode["status"] != "resolved" or not any(
+                s.get("kind") in {"tests", "verifier"} for s in episode.get("signals", [])
+            ):
+                continue
+            if not semantic or _semantic_parts(text) != semantic or (text != scope and _semantic_parts(scope) != semantic):
+                if can_propose and winner is None:
+                    proposal_candidates.append(episode)
+                continue
+        rank = not literal_match, text != scope, text != query, episode["created_at"], episode["id"]
+        if (best_rank is None or rank < best_rank) and (needed := eligible(episode)) is not None:
+            best_rank = rank
+            winner = episode, literal_match, needed
+    if winner is None:
         from .task_contracts import proposed_match
-        proposed = proposed_match(query, tools, risk_level, proposal_candidates, proposer)
+        proposed = proposed_match(query, tools, risk_level, proposal_candidates, proposer, eligible=eligible)
         if proposed:
             prior, proof = proposed
             return prior["task_class"], scope_query(prior), proof
         return task, query, None
-    prior, literal_match, required = min(candidates, key=lambda pair: (
-        not pair[1],
-        (row := pair[0])["user_text"] != scope_query(row), row["user_text"] != query,
-        row["created_at"], row["id"],
-    ))
+    prior, literal_match, required = winner
     if prior["user_text"] == query and scope_query(prior) == query and prior["task_class"] == task:
         return prior["task_class"], query, None
     return prior["task_class"], scope_query(prior), {
         "method": "bounded_request_equivalence:v2" if literal_match else "semantic_applicability:v1",
         "matched_episode_id": prior["id"],
         "source_cids": list(prior["source_cids"]),
-        **({} if literal_match else {"contract": semantic, "required_tools": sorted(required)}),
+        **({} if literal_match else {
+            "contract": semantic_contract(query, tools, risk_level), "required_tools": sorted(required),
+        }),
     }
 
 
@@ -202,7 +214,7 @@ def validated_scope_query(receipt: dict, state: dict) -> str | None:
     proof = receipt.get("task_match")
     if not proof:
         return query if canonical == query else None
-    prior = state["episodes"].get(proof.get("matched_episode_id"), {})
+    prior = dict.get(state["episodes"], proof.get("matched_episode_id"), {})
     contract = _request_contract(query)
     grounded_match = proof.get("method") == "grounded_semantic_applicability:v1"
     semantic_match = proof.get("method") == "semantic_applicability:v1" or grounded_match

@@ -1,53 +1,10 @@
 #!/usr/bin/env python3
-"""Long-lived-server fast-path P95 latency bench (Wave-3).
+"""Measure warm local search and a separate uncached HTTP embedding request.
 
-Fixes the Wave-2 measurement artifact. Wave-2's `fast_path_latency` suite spawned
-a fresh `python -m mnemosyne.cli` subprocess **per call** (paying interpreter +
-import cold-start, ~200-300 ms each) and, on the wired Postgres+HTTP path, paid a
-**model-inference HTTP round-trip per call** with no warm-up. Both confounds were
-documented honestly in `eval/reports/KEYSTONE_PROOF.md` ("Latency caveat") — the
-~2.5 s "engine-only" P95 it reported is dominated by per-process startup, NOT by
-the engine. That number cannot be compared to the §15/§16 fast-path NFR.
-
-This bench measures the thing the SLO is actually about: **a warm, long-lived
-server's per-request fast-path latency**, with startup paid ONCE.
-
-What is paid once (warm), not per call:
-  * The real embedding service (`services/embedding/app.py`) is started ONE time in
-    `.venv-eval` (torch + sentence-transformers); models load once. We confirm via
-    `GET /health` that the REAL backend is live (`sentence-transformers` /
-    `cross-encoder`), not the deterministic fallback. If the real models are
-    unavailable the bench still runs and labels the backend `fallback`.
-  * The Mnemosyne engine is built ONCE in-process via the exact public seam the CLI
-    uses (`mnemosyne.cli.load_tools` -> `MemoryTools`), and the curated corpus is
-    captured ONCE.
-
-What is measured per call, under concurrent load (N clients x M queries):
-  * ``embed_ms``  — a warm HTTP round-trip to the real embedding service for the
-    query, via the production ``HttpEmbeddingProvider`` adapter from
-    ``src/mnemosyne/retrieval.py``. This is the *isolated embed-call latency* — the
-    model-inference cost the §15 fast path must absorb.
-  * ``engine_ms`` — one in-process ``MemoryTools.search()`` call: the pure engine
-    fast-path latency (hybrid dense+lexical retrieve, fuse, MMR, calibrate, budget).
-    No subprocess, no per-call model round-trip.
-  * ``total_ms``  — ``embed_ms + engine_ms``: the intended long-lived fast-path
-    (embed the query, then retrieve), the number to compare to the §15/§16 budget.
-
-Current seam note. With ``--backend local`` the CLI now passes the configured
-retrieval adapters into ``LocalMemoryEngine`` and vector search embeds through
-``self.adapters.embedding``. This bench still reports ``embed_ms`` separately so a
-provider-backed run can distinguish model/provider latency from pure engine
-latency. If ``fast_path_total`` is over budget, the remaining gap is provider
-latency mitigation (cache, colocate, batch, or reduce rerank scope), not a missing
-local-engine adapter seam.
-
-Reuses: the Wave-1 metrics module (percentiles + bootstrap CIs), the Wave-1
-embedding service, the curated retrieval dataset, and the production HTTP adapter.
-
-Run:
-    .venv-eval/bin/python eval/latency/bench.py            # full bench
-    .venv-eval/bin/python eval/latency/bench.py --clients 8 --queries 25
-    .venv-eval/bin/python eval/latency/bench.py --force-fallback   # CI / offline
+Each client has its own warm engine and store. The CLI now passes the configured
+retrieval adapters into ``LocalMemoryEngine``, so search can make provider calls.
+The standalone vector is not passed into search. Their sum is a diagnostic
+and can include two embedding operations. See eval/latency/README.md.
 """
 
 from __future__ import annotations
@@ -746,8 +703,8 @@ class WarmEmbeddingService:
                 stderr=subprocess.DEVNULL,
             )
             self.started_here = True
-            deadline = time.time() + model_load_timeout
-            while time.time() < deadline:
+            deadline = time.monotonic() + model_load_timeout
+            while time.monotonic() < deadline:
                 if self.proc.poll() is not None:
                     last_err = f"{launcher.name} exited early (rc={self.proc.returncode})"
                     if index + 1 < len(launchers):
@@ -776,8 +733,8 @@ class WarmEmbeddingService:
             except (urllib.error.URLError, OSError, TimeoutError):
                 pass
 
-    def note_request(self, key: str) -> None:
-        self._local_counters[key] = int(self._local_counters.get(key, 0)) + 1
+    def note_request(self, key: str, count: int = 1) -> None:
+        self._local_counters[key] = self._local_counters.get(key, 0) + count
 
     def backend_kind(self) -> str:
         emb = (self.health or {}).get("embedding", {})
@@ -803,6 +760,7 @@ class WarmEmbeddingService:
                 self.proc.wait(timeout=10.0)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
+                self.proc.wait()
         try:
             self.counter_file.unlink(missing_ok=True)
         except OSError:
@@ -824,36 +782,15 @@ def build_warm_tools(store_path: Path):
 
     parser = mnemo_cli.build_parser()
     args = parser.parse_args(["--backend", "local", "--store", str(store_path), "search", "--tenant", "x", "--query", "x"])
-    tools = mnemo_cli.load_tools(args)
-    return tools
+    return mnemo_cli.load_tools(args)
 
 
-def build_engine_pool(n: int, dataset: dict[str, Any]) -> list[Any]:
-    """Build N warm, corpus-loaded ``MemoryTools`` — one per concurrent client.
-
-    Why one per client, not one shared engine: on the local single-file backend
-    every ``search()`` persists runtime metrics via atomic-replace to
-    ``<store>.runtime.json`` (``_record_retrieval`` -> ``_save_metrics`` ->
-    ``RuntimeState.save``). Concurrent threads sharing one store race on that
-    rename — a single-writer property of the local backend, NOT a fast-path
-    latency cost. A production server avoids it with the concurrent-safe Postgres
-    runtime state (or per-tenant serialization). To measure the engine fast-path
-    faithfully WITHOUT manufacturing single-file write contention, each client
-    gets its own warm engine + store + pre-loaded corpus (the same isolation the
-    Wave-1 latency suite uses). The embedding SERVICE is shared (it is a real,
-    concurrent-safe server). This mirrors a sharded long-lived deployment.
-    """
-    pool: list[Any] = []
-    base = Path(tempfile.gettempdir())
-    run_token = f"{os.getpid()}_{time.time_ns()}"
+def build_engine_pool(n: int, dataset: dict[str, Any], directory: Path | None = None) -> list[Any]:
+    """One store per client. Callers supplying a directory own its lifetime."""
+    pool = []
+    base = directory or Path(tempfile.mkdtemp(prefix="mnemo_latency_"))
     for i in range(n):
-        store = base / f"mnemo_latency_{run_token}_w{i}.json"
-        # Clean any stale state so each engine is fresh.
-        for suffix in ("", ".runtime.json", ".runtime.json.tmp"):
-            try:
-                (base / f"{store.name}{suffix}").unlink(missing_ok=True)
-            except OSError:
-                pass
+        store = base / f"client-{i}.json"
         tools = build_warm_tools(store)
         capture_corpus(tools, dataset)
         pool.append(tools)
@@ -882,6 +819,18 @@ def capture_corpus(tools, dataset: dict[str, Any]) -> None:
 # The bench
 # --------------------------------------------------------------------------- #
 def run_bench(args: argparse.Namespace) -> dict[str, Any]:
+    if args.clients < 1 or args.queries < 1:
+        raise ValueError("clients and queries must both be positive")
+    with tempfile.TemporaryDirectory(prefix="mnemo_latency_") as directory:
+        service = WarmEmbeddingService(force_fallback=args.force_fallback, reuse_url=args.reuse_service)
+        service.counter_file = Path(directory) / "requests.json"
+        try:
+            return _measure(args, service, Path(directory))
+        finally:
+            service.stop()
+
+
+def _measure(args: argparse.Namespace, svc: WarmEmbeddingService, directory: Path) -> dict[str, Any]:
     from mnemosyne.retrieval import HttpEmbeddingProvider
 
     dataset = load_dataset()
@@ -892,12 +841,10 @@ def run_bench(args: argparse.Namespace) -> dict[str, Any]:
 
     # --- warm the engine pool (once): one warm engine per concurrent client ---
     t0 = time.perf_counter()
-    engine_pool = build_engine_pool(args.clients, dataset)
+    engine_pool = build_engine_pool(args.clients, dataset, directory)
     engine_warm_ms = (time.perf_counter() - t0) * 1000.0
 
     # --- warm the embedding service (once) ---
-    svc = WarmEmbeddingService(force_fallback=args.force_fallback, reuse_url=args.reuse_service)
-    svc_start_ms = 0.0
     s0 = time.perf_counter()
     svc.start(model_load_timeout=args.model_load_timeout)
     svc.warm(queries + [doc["content"] for doc in dataset["corpus"]])
@@ -909,66 +856,59 @@ def run_bench(args: argparse.Namespace) -> dict[str, Any]:
         model=args.embedding_model,
         dims=int(args.embedding_dims),
         timeout_seconds=float(args.retrieval_timeout),
+        cache_size=0,  # Repeat queries still have to reach the service.
     )
-
-    # --- warm-up rounds (JIT / page cache / connection reuse) ---
-    for idx, q in enumerate(queries[: max(1, args.clients)]):
+    user = dataset.get("user", "eval-user")
+    n_clients, m_queries = args.clients, args.queries
+    for index, client in enumerate(engine_pool):
+        query = queries[index % len(queries)]
         try:
-            embedder.embed(q)
+            embedder.embed_query(query)
             svc.note_request("POST /embed")
-        except Exception:  # noqa: BLE001 - warm-up is best-effort
+        except Exception:  # Warm-up failures cannot count toward a measured success.
             pass
-        engine_pool[idx % len(engine_pool)].search(tenant_id=tenant, query=q, user_id=dataset.get("user", "eval-user"))
+        client.search(tenant_id=tenant, query=query, user_id=user)
 
-    # --- the measured concurrent load: N clients x M queries ---
-    n_clients = args.clients
-    m_queries = args.queries
-    # task = (client_index, query); client_index selects that client's own warm engine.
-    tasks = [(i % n_clients, queries[i % len(queries)]) for i in range(n_clients * m_queries)]
+    def measure_client(index: int) -> list[tuple[float, float, bool, str]]:
+        # A local metrics store has a single writer. Keep this client's calls
+        # sequential even if a different worker finishes its first call early.
+        samples = []
+        client = engine_pool[index]
+        for i in range(index, n_clients * m_queries, n_clients):
+            query = queries[i % len(queries)]
+            failures = []
+            start = time.perf_counter()
+            try:
+                embedder.embed_query(query)
+            except Exception as exc:
+                failures.append(f"embed: {type(exc).__name__}: {exc}")
+            split = time.perf_counter()
+            embedded = not failures
+            try:
+                result = client.search(tenant_id=tenant, query=query, user_id=user)
+                if not result["hits"]:
+                    failures.append("engine: no evidence returned")
+            except Exception as exc:
+                failures.append(f"engine: {type(exc).__name__}: {exc}")
+            end = time.perf_counter()
+            samples.append(((split - start) * 1000, (end - split) * 1000, embedded, " | ".join(failures)))
+        return samples
 
-    embed_ms: list[float] = []
-    engine_ms: list[float] = []
-    total_ms: list[float] = []
-    errors: list[str] = []
-
-    def _one(item: tuple[int, str]) -> tuple[float, float, float, str | None]:
-        client_idx, query = item
-        client_tools = engine_pool[client_idx]
-        err: str | None = None
-        # Isolated embed-call latency (warm model-inference HTTP round-trip).
-        e0 = time.perf_counter()
-        try:
-            embedder.embed(query)
-            e_ms = (time.perf_counter() - e0) * 1000.0
-            svc.note_request("POST /embed")
-        except Exception as exc:  # noqa: BLE001
-            e_ms = (time.perf_counter() - e0) * 1000.0
-            err = f"embed: {type(exc).__name__}: {exc}"
-        # Pure engine fast-path latency (in-process, no subprocess/model round-trip).
-        g0 = time.perf_counter()
-        try:
-            # Captures are owner-scoped: read as the corpus owner, or the search times an empty result.
-            client_tools.search(tenant_id=tenant, query=query, user_id=dataset.get("user", "eval-user"))
-            g_ms = (time.perf_counter() - g0) * 1000.0
-        except Exception as exc:  # noqa: BLE001
-            g_ms = (time.perf_counter() - g0) * 1000.0
-            err = (err + " | " if err else "") + f"engine: {type(exc).__name__}: {exc}"
-        return e_ms, g_ms, e_ms + g_ms, err
-
+    embed_ms, engine_ms, total_ms, errors = [], [], [], []
+    measured_successes = 0
     wall0 = time.perf_counter()
     with concurrent.futures.ThreadPoolExecutor(max_workers=n_clients) as pool:
-        for e_ms, g_ms, t_ms, err in pool.map(_one, tasks):
-            embed_ms.append(e_ms)
-            engine_ms.append(g_ms)
-            total_ms.append(t_ms)
-            if err:
-                errors.append(err)
+        for batch in pool.map(measure_client, range(n_clients)):
+            for embed, engine, embedded, error in batch:
+                embed_ms.append(embed)
+                engine_ms.append(engine)
+                total_ms.append(embed + engine)
+                measured_successes += embedded
+                if error:
+                    errors.append(error)
     wall_ms = (time.perf_counter() - wall0) * 1000.0
-
-    counters = svc.counters()
+    svc.note_request("POST /embed", measured_successes)
     backend_kind = svc.backend_kind()
-    health = svc.health
-    svc.stop()
 
     def _component(label: str, samples: list[float]) -> dict[str, Any]:
         summ = metrics.latency_summary(samples)
@@ -999,8 +939,8 @@ def run_bench(args: argparse.Namespace) -> dict[str, Any]:
             "target_ms_loose": BUDGET_P95_MS_LOOSE,
             "target_ms_tight": BUDGET_P95_MS_TIGHT,
             "op": "<=",
-            "pass_loose": bool(p95 <= BUDGET_P95_MS_LOOSE),
-            "pass_tight": bool(p95 <= BUDGET_P95_MS_TIGHT),
+            "pass_loose": not errors and p95 <= BUDGET_P95_MS_LOOSE,
+            "pass_tight": not errors and p95 <= BUDGET_P95_MS_TIGHT,
             "p95_ci": ci,
         }
 
@@ -1042,9 +982,10 @@ def run_bench(args: argparse.Namespace) -> dict[str, Any]:
         "embedding_service": {
             "backend": backend_kind,
             "is_real_model": backend_kind in ("sentence-transformers", "cross-encoder"),
-            "health": health,
-            "request_counters": counters,
-            "proved_wired": bool(counters.get("POST /embed", 0) > 0),
+            "health": svc.health,
+            "request_counters": svc.counters(),
+            "measured_successes": measured_successes,
+            "proved_wired": measured_successes == len(total_ms),
         },
         "wall_clock_ms": round(wall_ms, 2),
         "throughput_qps": round(throughput_qps, 2),
@@ -1097,6 +1038,9 @@ def render_markdown(r: dict[str, Any]) -> str:
         "PASS (<=400 ms)" if pass_loose else "FAIL (> 400 ms budget)"
     ) + (" / PASS (<=300 ms)" if pass_tight else " / FAIL (>300 ms)")
 
+    if r["n_errors"]:
+        verdict_line = "INVALID (failed requests)"
+
     lines = [
         "# Wave-3 Long-Lived-Server Fast-Path P95 Latency Bench",
         "",
@@ -1119,7 +1063,7 @@ def render_markdown(r: dict[str, Any]) -> str:
         f"- Embedding service start + model load: **{warm['embedding_service_start_and_model_load']} ms** (once)",
         f"- Embedding backend: **{svc['backend']}** "
         f"({'REAL model' if svc['is_real_model'] else 'deterministic fallback'})",
-        f"- Wired path proved (POST /embed counted): **{svc['proved_wired']}** "
+        f"- All measured standalone embeddings succeeded: **{svc['proved_wired']}** "
         f"(counters: {json.dumps(svc['request_counters'])})",
         "",
         "## Load",
@@ -1139,13 +1083,9 @@ def render_markdown(r: dict[str, Any]) -> str:
         row(comp["engine_only"]),
         row(comp["fast_path_total"]),
         "",
-        "Component meaning:",
-        "- **embed_call_only** — isolated warm HTTP round-trip to the real embedding "
-        "service (model-inference cost), via the production `HttpEmbeddingProvider`.",
-        "- **engine_only** — one warm in-process `MemoryTools.search()` (pure engine "
-        "fast path: hybrid retrieve + fuse + MMR + calibrate + budget). No subprocess, "
-        "no per-call model round-trip.",
-        "- **fast_path_total** — `embed + engine`: the intended long-lived fast path.",
+        "- **embed_call_only** measures a separate uncached HTTP query embedding.",
+        "- **engine_only** measures in-process search including any configured providers.",
+        "- **fast_path_total** adds the two times. The standalone vector is not reused by search.",
         "",
         f"## Verdict vs §15/§16 budget (P95 <= {int(BUDGET_P95_MS_TIGHT)}-{int(BUDGET_P95_MS_LOOSE)} ms)",
         "",
@@ -1165,70 +1105,12 @@ def render_markdown(r: dict[str, Any]) -> str:
 
 
 def _honest_narrative(r: dict[str, Any]) -> str:
-    comp = r["components"]
-    svc = r["embedding_service"]
-    engine_p95 = comp["engine_only"]["p95_ms"]
-    embed_p95 = comp["embed_call_only"]["p95_ms"]
-    total_p95 = comp["fast_path_total"]["p95_ms"]
-    real = svc["is_real_model"]
-
-    parts: list[str] = []
-    # Engine verdict.
-    if engine_p95 <= BUDGET_P95_MS_LOOSE:
-        parts.append(
-            f"The **engine fast path alone is within budget** (P95 {engine_p95} ms <= 400 ms) once "
-            f"warm and in-process — this is the real Wave-2 correction: the multi-second Wave-2 "
-            f"'engine-only' number was per-process Python startup, not the engine."
-        )
-    else:
-        parts.append(
-            f"Even warm and in-process the **engine fast path P95 is {engine_p95} ms** (> 400 ms) — "
-            f"a genuine engine-side cost, not a measurement artifact."
-        )
-    # Embed verdict.
-    backend = "real BGE/cross-encoder model" if real else "deterministic fallback (no torch path active)"
-    if embed_p95 <= BUDGET_P95_MS_LOOSE:
-        parts.append(
-            f"The **warm embed call** ({backend}) adds P95 {embed_p95} ms — within budget on its own."
-        )
-    else:
-        parts.append(
-            f"The **warm embed call** ({backend}) is the dominant cost at P95 {embed_p95} ms (> 400 ms) "
-            f"even warm: each query still pays a full model-inference HTTP round-trip per request."
-        )
-    # Total verdict + gap-closers.
-    if total_p95 <= BUDGET_P95_MS_LOOSE:
-        parts.append(
-            f"**fast_path_total P95 {total_p95} ms meets the §15/§16 budget.** The Wave-2 'fail' was "
-            f"a measurement artifact; the warm long-lived server meets the NFR."
-        )
-    else:
-        parts.append(
-            f"**fast_path_total P95 {total_p95} ms still exceeds the 300-400 ms budget** even warm. "
-            f"This is reported honestly: a per-request synchronous model-inference round-trip does not "
-            f"fit a 300-400 ms fast-path budget on this hardware. Gap-closers, in priority order:"
-            f"\n  1. **Provider latency mitigation.** The local backend now receives configured "
-            f"retrieval adapters through `load_engine(..., adapters=...)`, and vector search embeds "
-            f"through `self.adapters.embedding`. The remaining gap is provider cost: use a "
-            f"low-latency or colocated provider so the hot path does not pay a slow HTTP/CPU round-trip."
-            f"\n  2. **Embedding cache.** Cache query->vector (and persist doc vectors at capture) so "
-            f"repeat/near-repeat queries skip the model entirely — turns the embed P95 into a cache-hit "
-            f"P95 of single-digit ms."
-            f"\n  3. **Batching / in-process model.** Co-locate the embedder in the server process "
-            f"(no HTTP/JSON serialization hop) and batch concurrent queries into one forward pass; for "
-            f"a server with a GPU, BGE-small query embedding is sub-10 ms in-process vs the HTTP round-"
-            f"trip measured here."
-            f"\n  4. **ANN prefilter, rerank only top-N.** Keep the cross-encoder off the hot path: ANN "
-            f"dense recall + lexical, rerank only a small candidate set, so model cost scales with N not "
-            f"corpus size."
-        )
-    if not real:
-        parts.append(
-            "NOTE: this run used the **deterministic fallback** encoder (real torch path not active). "
-            "Re-run under `.venv-eval` without `--force-fallback` (real BGE + cross-encoder are cached "
-            "in `~/.cache/huggingface`) for the production embed-cost numbers."
-        )
-    return "\n\n".join(parts)
+    if r["n_errors"]:
+        return "This run includes failed samples. Resolve the reported errors before comparing latency."
+    note = "Compare runs with the same corpus, adapters, client count and service backend."
+    if not r["embedding_service"]["is_real_model"]:
+        note += " The fallback encoder does not measure model inference time."
+    return note
 
 
 def main() -> int:
@@ -1254,7 +1136,7 @@ def main() -> int:
         print(f"\n[bench] JSON  -> {json_path}")
         print(f"[bench] MD    -> {md_path}")
         print(f"[bench] latest -> {md_path.parent / 'latency_bench_latest.md'}")
-    return 0
+    return int(bool(report["n_errors"]))
 
 
 if __name__ == "__main__":

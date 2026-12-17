@@ -125,29 +125,49 @@ def test_recovered_episode_still_generates_experiment_and_retries_failed_alterna
     assert len(state["episodes"]) == 1 and not state["credit"]
 
 
-def test_without_a_proposer_a_spent_failure_stops_retrying_until_one_is_configured():
+def test_without_a_proposer_a_spent_failure_stops_retrying_until_one_is_configured(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from mnemosyne.hosts import codex_learning
+    from mnemosyne.hosts.codex_learning import advance
+    from mnemosyne.mcp_tools import MemoryTools
+
     env = {"version": 1, "kind": "sqlite", "setup": ["CREATE TABLE counters (n INTEGER)", "INSERT INTO counters VALUES (-1)"],
            "baseline": ["UPDATE counters SET n=n"], "checks": [{"query": "SELECT n FROM counters", "expected_rows": [[0]]}]}
     engine = LocalMemoryEngine()
     runtime = LearningRuntime(engine)
-    receipt = runtime.prepare_context("t", "u", "s", "fix counter", ["checker"])
-    runtime.observe_turn("t", "u", "s", "fix counter", "", receipt_ids=[receipt["receipt_id"]],
-        tool_events=[{"name": "checker", "source": "tool", "verdict": False, "output": "negative counter",
-                      "check_id": "counter", "experiment_environment": env}])
+    # Three independent failures span two passes under the two-call budget.
+    for i in range(1, 4):
+        session = f"s{i}"
+        env["setup"][1] = f"INSERT INTO counters VALUES (-{i})"
+        receipt = runtime.prepare_context("t", "u", session, "fix counter", ["checker"])
+        runtime.observe_turn("t", "u", session, "fix counter", "", receipt_ids=[receipt["receipt_id"]],
+            tool_events=[{"name": "checker", "source": "tool", "verdict": False, "output": f"negative counter {-i}",
+                          "check_id": "counter", "experiment_environment": deepcopy(env)}])
     assert environment_retry_pending(runtime.writer.read("t"))
-    runtime.consolidate("t")
+    facade = SimpleNamespace(tools=MemoryTools(engine), runtime_state=SimpleNamespace(load_gate_cases=lambda: []))
+    checkpoint = tmp_path / "automatic-learning.json"
+    first = advance(facade, "t", checkpoint)
+    assert advance(facade, "t", checkpoint) == first
     state = runtime.writer.read("t")
-    (miss,) = state["policy"]["environment_proposal_misses"].values()
-    assert miss["reason"] == "no_proposer" and not environment_retry_pending(state)
+    misses = state["policy"]["environment_proposal_misses"].values()
+    assert len(misses) == 3 and all(miss["reason"] == "no_proposer" for miss in misses)
+    assert not environment_retry_pending(state)
     calls = []
 
     def propose(**payload):
         calls.append(payload)
         return {"alternatives": [{"id": "fixed", "statements": ["UPDATE counters SET n=MAX(0,n)"]}]}
 
-    engine._learning_configuration = {"environment_experiment_proposer": propose}
-    runtime.consolidate("t")
-    assert len(calls) == 1
+    engine._learning_configuration["environment_experiment_proposer"] = propose
+    second = advance(facade, "t", checkpoint)
+    assert len(calls) == 2
+    assert advance(facade, "t", checkpoint) == second
+    monkeypatch.setattr(codex_learning, "time", SimpleNamespace(time=lambda: second["retry_after"] + 1))
+    advance(facade, "t", checkpoint)
+    assert len(calls) == 3
+    assert {c["environment"]["setup"][1] for c in calls} == {
+        f"INSERT INTO counters VALUES (-{i})" for i in range(1, 4)
+    }
 
 
 def test_open_episode_from_an_older_runtime_is_repaired_before_it_earns_credit():

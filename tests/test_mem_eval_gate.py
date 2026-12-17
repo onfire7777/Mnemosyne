@@ -6,7 +6,7 @@ import pytest
 
 from eval import run_quality_gate as gate
 from mnemosyne.policy import OperatingPolicy
-from tests.test_quality_gate_provenance import source_repo, synthetic_gate  # noqa: F401
+from tests.test_quality_gate_provenance import committed_source, freeze_inputs, source_repo, synthetic_gate  # noqa: F401
 
 SESSION_ITEM = {
     "qid": "synthetic-1", "category": "multi_session_aggregation", "split": "dev",
@@ -71,6 +71,7 @@ def test_dev_run_never_parses_held_out_and_reports_both_lanes(source_repo, synth
     dataset_dir = synthetic_gate.DATASET_DIR
     (dataset_dir / "quality_gate_dev.json").write_text(json.dumps({"queries": [SESSION_ITEM]}))
     (dataset_dir / "quality_gate_heldout.json").write_text("held-out must not be parsed on dev")
+    freeze_inputs(dataset_dir)
     output, markdown = tmp_path / "dev.json", tmp_path / "dev.md"
     assert synthetic_gate.main(["--split", "dev", "--report", str(output), "--summary-md", str(markdown)]) == 0
     report = json.loads(output.read_text())
@@ -91,11 +92,33 @@ def test_dev_run_never_parses_held_out_and_reports_both_lanes(source_repo, synth
     text = markdown.read_text()
     assert "Policy Lanes and Delivery" in text and "Production-shaped store" in text
     assert set(report["answer_surface"]) == {"dev"} and "Answer Surfaces" in text
+    assert report["answer_surface"]["dev"]["offset"]["gold_in_hits"] is not None
     assert "interleave_fusion" not in text and "cap neutral recency" not in text
     assert "Failure Mode Observed" not in text and "without synthetic fabrication" not in text
     ceiling = "ceiling reached (composite >= 0.90 or recall = 1.0)"
     below = "below ceiling (composite < 0.90 and recall < 1.0)"
     assert (below if report["summary"]["non_saturation_verified"] else ceiling) in text
+
+
+def test_gate_cannot_score_unverified_data(synthetic_gate):  # noqa: F811
+    manifest = json.loads(synthetic_gate.MANIFEST_FILE.read_text())
+    del manifest["files"]["quality_gate_dev.json"]
+    synthetic_gate.MANIFEST_FILE.write_text(json.dumps(manifest))
+    with pytest.raises(SystemExit, match="quality_gate_dev.json"):
+        synthetic_gate.main(["--split", "dev"])
+
+
+def test_held_out_does_not_parse_development_data(synthetic_gate):  # noqa: F811
+    folder = synthetic_gate.DATASET_DIR
+    dev = folder / "quality_gate_dev.json"
+    dev.write_text("must be hashed but not parsed")
+    (folder / "quality_gate_heldout.json").write_text(json.dumps({"queries": [SESSION_ITEM]}))
+    freeze_inputs(folder)
+    _, _, questions, _, _ = synthetic_gate._verify_dataset_manifest("held-out")
+    assert questions == [SESSION_ITEM]
+    dev.write_text("changed")
+    with pytest.raises(SystemExit, match="checksum mismatch"):
+        synthetic_gate._verify_dataset_manifest("held-out")
 
 
 def _row(**changes):
@@ -168,7 +191,8 @@ def test_real_use_track_scores_both_surfaces_and_flags_stale_updates():
 
 def test_real_use_files_are_registered_in_the_manifest():
     manifest = json.loads(gate.MANIFEST_FILE.read_text())
-    verified = gate._verify_dataset_manifest("real_use_files")
+    _, verified, _, _, cases = gate._verify_dataset_manifest("dev")
+    assert [part for part, _ in cases] == ["dev"]
     for _, name in gate.REAL_USE_FILES:
         assert verified[name] == manifest["real_use_files"][name]
         assert name not in manifest["files"]  # the legacy floor's manifest is unchanged

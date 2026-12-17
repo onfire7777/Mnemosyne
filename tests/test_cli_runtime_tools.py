@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import base64
 import io
 import json
 import shutil
@@ -12,7 +11,7 @@ import sys
 import threading
 import time
 from contextlib import redirect_stdout
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from functools import cache
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,12 +20,13 @@ from typing import Callable, Literal
 from urllib import request as urlrequest
 
 import mnemosyne.cli as cli
-from cryptography import x509
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
-from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 import pytest
+from tests.http_support import serving
+from tests.identity_fixtures import (
+    IDP_AUDIENCE, IDP_ISSUER, MFA_ACR, MFA_RULE, idp_claims, write_tls_fixture, signed_oidc_token as make_oidc_token,
+)
+from tests.runtime_providers import fake_kms_command, fake_parametric_command, fake_session_secret_command
+
 from mnemosyne.parametric import ParametricArtifactStore
 from mnemosyne.pipeline import OWNER_SCOPE_READ_NOTE
 
@@ -64,14 +64,6 @@ TENANT = "tenant-cli"
 USER = "user-cli"
 SESSION_SECRET = "mnemosyne-test-session-secret"
 PARAMETRIC_AUTH = ("--role", "operator", "--source-trust-tier", "0")
-IDP_ISSUER = "https://idp.example.test/"
-IDP_AUDIENCE = "mnemosyne-production"
-MFA_ACR = "urn:mnemosyne:mfa"
-MFA_RULE = {
-    "required_acr": MFA_ACR,
-    "required_amr": "mfa",
-    "max_auth_age_seconds": 300,
-}
 
 
 def make_session_token(
@@ -95,124 +87,17 @@ def make_session_token(
     )
 
 
-def b64url(data: bytes) -> str:
-    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
-
-
-def write_tls_fixture(tmp_path: Path, *, server_days_valid: int = 45) -> tuple[Path, Path, Path]:
-    now = datetime.now(UTC)
-    ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Mnemosyne Test CA")])
-    ca_cert = (
-        x509.CertificateBuilder()
-        .subject_name(ca_name)
-        .issuer_name(ca_name)
-        .public_key(ca_key.public_key())
-        .serial_number(x509.random_serial_number())
-        .not_valid_before(now - timedelta(days=1))
-        .not_valid_after(now + timedelta(days=365))
-        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
-        .add_extension(
-            x509.KeyUsage(
-                digital_signature=True,
-                content_commitment=False,
-                key_encipherment=False,
-                data_encipherment=False,
-                key_agreement=False,
-                key_cert_sign=True,
-                crl_sign=True,
-                encipher_only=False,
-                decipher_only=False,
-            ),
-            critical=True,
-        )
-        .add_extension(x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()), critical=False)
-        .sign(ca_key, hashes.SHA256())
-    )
-    server_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    server_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
-    server_cert = (
-        x509.CertificateBuilder()
-        .subject_name(server_name)
-        .issuer_name(ca_name)
-        .public_key(server_key.public_key())
-        .serial_number(x509.random_serial_number())
-        .not_valid_before(now - timedelta(days=1))
-        .not_valid_after(now + timedelta(days=server_days_valid))
-        .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost")]), critical=False)
-        .add_extension(
-            x509.KeyUsage(
-                digital_signature=True,
-                content_commitment=False,
-                key_encipherment=True,
-                data_encipherment=False,
-                key_agreement=False,
-                key_cert_sign=False,
-                crl_sign=False,
-                encipher_only=False,
-                decipher_only=False,
-            ),
-            critical=True,
-        )
-        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
-        .add_extension(x509.SubjectKeyIdentifier.from_public_key(server_key.public_key()), critical=False)
-        .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()), critical=False)
-        .sign(ca_key, hashes.SHA256())
-    )
-    ca_path = tmp_path / "ca.pem"
-    cert_path = tmp_path / "server.pem"
-    key_path = tmp_path / "server-key.pem"
-    ca_path.write_bytes(ca_cert.public_bytes(serialization.Encoding.PEM))
-    cert_path.write_bytes(server_cert.public_bytes(serialization.Encoding.PEM))
-    key_path.write_bytes(
-        server_key.private_bytes(
-            serialization.Encoding.PEM,
-            serialization.PrivateFormat.PKCS8,
-            serialization.NoEncryption(),
-        )
-    )
-    return ca_path, cert_path, key_path
-
-
-def make_oidc_token(payload: dict[str, object], *, kid: str = "idp-key-1") -> tuple[dict[str, object], str]:
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    public_numbers = key.public_key().public_numbers()
-    jwks = {
-        "keys": [
-            {
-                "kty": "RSA",
-                "kid": kid,
-                "alg": "RS256",
-                "use": "sig",
-                "n": b64url(public_numbers.n.to_bytes((public_numbers.n.bit_length() + 7) // 8, "big")),
-                "e": b64url(public_numbers.e.to_bytes((public_numbers.e.bit_length() + 7) // 8, "big")),
-            }
-        ]
-    }
-    header = {"alg": "RS256", "kid": kid, "typ": "JWT"}
-    header_b64 = b64url(json.dumps(header, sort_keys=True, separators=(",", ":")).encode("utf-8"))
-    payload_b64 = b64url(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8"))
-    signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
-    signature = key.sign(signing_input, padding.PKCS1v15(), hashes.SHA256())
-    return jwks, f"{header_b64}.{payload_b64}.{b64url(signature)}"
-
-
 def oidc_payload(**overrides: object) -> dict[str, object]:
-    payload: dict[str, object] = {
-        "iss": IDP_ISSUER,
-        "aud": IDP_AUDIENCE,
-        "sub": USER,
-        "tenant_id": TENANT,
-        "mnemosyne_role": "operator",
-        "mnemosyne_source_trust_tier": 0,
-        "exp": 2_000_000_000,
-        "auth_time": int(time.time()) - 30,
-        "acr": MFA_ACR,
-        "amr": ["pwd", "mfa"],
-        "jti": "cli-idp-session",
-    }
-    payload.update(overrides)
-    return payload
+    return idp_claims(TENANT, USER, "cli-idp-session", **overrides)
+
+
+def write_json(path: Path, payload: object) -> None:
+    path.write_text(json.dumps(payload), encoding="utf-8", newline="\n")
+
+
+def write_report(path: Path, payload: object) -> None:
+    """Match the exact bytes and line endings used for evidence fingerprints."""
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
 
 
 def _cli_flags(options: dict[str, str | Literal[True]]) -> list[str]:
@@ -230,6 +115,28 @@ def run_cli(store: Path, *args: str, **options: str | Literal[True]) -> dict:
     # what the command said, so a failure names its cause instead of only its exit status
     assert result.returncode == 0, f"exit {result.returncode}\n{result.stderr[-3000:]}\n{result.stdout[:20000]}"
     return json.loads(result.stdout)
+
+
+def run_confirmed_cli(store: Path, *args: str, **options: str | Literal[True]) -> dict:
+    """Re-run the same checks with the fingerprint the first run produced."""
+    report = run_cli(store, *args, **options)
+    assert report["ok"] is True
+    assert len(report["fingerprint"]) == 64
+    confirmed = run_cli(store, *args, **options, expected_fingerprint=report["fingerprint"])
+    assert confirmed["ok"] is True
+    assert confirmed["expected_fingerprint_present"] is True
+    assert confirmed["fingerprint"] == report["fingerprint"]
+    return report
+
+
+def run_rejected_cli(store: Path, *args: str, **options: str | Literal[True]) -> dict:
+    """A policy rejection must return an explicit negative report, even when the CLI exits nonzero."""
+    result = run_raw_cli(store, *args, **options)
+    assert result.returncode == 1, f"exit {result.returncode}\n{result.stderr[-3000:]}"
+    assert "Traceback" not in result.stderr
+    report = json.loads(result.stdout)
+    assert report["ok"] is False
+    return report
 
 
 def dual_source_consolidate(
@@ -423,7 +330,7 @@ def test_cli_session_exchange_validates_oidc_jwks_and_mints_session_token(tmp_pa
     store = tmp_path / "mnemosyne.json"
     jwks, idp_token = make_oidc_token(oidc_payload())
     jwks_file = tmp_path / "jwks.json"
-    jwks_file.write_text(json.dumps(jwks), encoding="utf-8", newline="\n")
+    write_json(jwks_file, jwks)
 
     exchanged = run_cli(
         store, "--session-secret", SESSION_SECRET, "session-exchange", idp_token=idp_token,
@@ -462,18 +369,12 @@ def test_cli_idp_jwks_live_check_validates_url_jwks_and_redacts_token(tmp_path: 
             self.wfile.write(encoded)
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
+    with serving(server):
         report = run_cli(
             store, "idp-jwks-live-check", idp_token=idp_token,
             idp_jwks_url=f"http://127.0.0.1:{server.server_port}/jwks.json",
             idp_allow_insecure_jwks_url=True, idp_issuer=IDP_ISSUER, idp_audience=IDP_AUDIENCE,
         )
-    finally:
-        server.shutdown()
-        thread.join(timeout=5)
-        server.server_close()
 
     serialized = json.dumps(report, sort_keys=True)
     assert report["ok"] is True
@@ -498,7 +399,7 @@ def test_cli_idp_jwks_live_check_fails_closed_on_invalid_token(tmp_path: Path) -
     store = tmp_path / "mnemosyne.json"
     jwks, idp_token = make_oidc_token(oidc_payload(aud="wrong-audience"))
     jwks_file = tmp_path / "jwks.json"
-    jwks_file.write_text(json.dumps(jwks), encoding="utf-8", newline="\n")
+    write_json(jwks_file, jwks)
 
     result = run_raw_cli(
         store, "idp-jwks-live-check", idp_token=idp_token, idp_jwks_file=str(jwks_file),
@@ -534,19 +435,13 @@ def test_cli_session_exchange_refreshes_rotated_jwks_url_on_unknown_kid(tmp_path
             self.wfile.write(encoded)
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
+    with serving(server):
         exchanged = run_cli(
             store, "--session-secret", SESSION_SECRET, "session-exchange", idp_token=idp_token,
             idp_jwks_url=f"http://127.0.0.1:{server.server_port}/jwks.json",
             idp_allow_insecure_jwks_url=True, idp_issuer=IDP_ISSUER, idp_audience=IDP_AUDIENCE,
             idp_jwks_cache_ttl_seconds="300",
         )
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
 
     verified = SessionTokenVerifier(SESSION_SECRET).verify(exchanged["session_token"])
     assert verified.tenant_id == TENANT
@@ -561,28 +456,26 @@ def test_cli_session_exchange_maps_idp_claims_through_authz_policy(tmp_path: Pat
     payload.pop("mnemosyne_source_trust_tier")
     jwks, idp_token = make_oidc_token(payload)
     jwks_file = tmp_path / "jwks.json"
-    jwks_file.write_text(json.dumps(jwks), encoding="utf-8", newline="\n")
+    write_json(jwks_file, jwks)
     policy_file = tmp_path / "authz-policy.json"
-    policy_file.write_text(
-        json.dumps(
-            {
-                "allowed_client_ids": ["cli-client"],
-                "rules": [
-                    {
-                        "tenant_ids": [TENANT],
-                        "claim_contains": {
-                            "groups": "mnemosyne-operators",
-                            "scope": "mnemosyne.write",
-                        },
-                        "role": "operator",
-                        "source_trust_tier": 0,
-                        **MFA_RULE,
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-     newline="\n")
+    write_json(
+        policy_file,
+        {
+            "allowed_client_ids": ["cli-client"],
+            "rules": [
+                {
+                    "tenant_ids": [TENANT],
+                    "claim_contains": {
+                        "groups": "mnemosyne-operators",
+                        "scope": "mnemosyne.write",
+                    },
+                    "role": "operator",
+                    "source_trust_tier": 0,
+                    **MFA_RULE,
+                }
+            ],
+        },
+    )
 
     exchanged = run_cli(
         store, "--session-secret", SESSION_SECRET, "session-exchange", idp_token=idp_token,
@@ -603,25 +496,23 @@ def test_cli_session_exchange_authz_policy_miss_fails_closed(tmp_path: Path) -> 
     payload = oidc_payload(groups=["mnemosyne-readers"], scope="openid", azp="cli-client")
     jwks, idp_token = make_oidc_token(payload)
     jwks_file = tmp_path / "jwks.json"
-    jwks_file.write_text(json.dumps(jwks), encoding="utf-8", newline="\n")
+    write_json(jwks_file, jwks)
     policy_file = tmp_path / "authz-policy.json"
-    policy_file.write_text(
-        json.dumps(
-            {
-                "allowed_client_ids": ["cli-client"],
-                "rules": [
-                    {
-                        "tenant_ids": [TENANT],
-                        "claim_contains": {"groups": "mnemosyne-operators"},
-                        "role": "operator",
-                        "source_trust_tier": 0,
-                        **MFA_RULE,
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-     newline="\n")
+    write_json(
+        policy_file,
+        {
+            "allowed_client_ids": ["cli-client"],
+            "rules": [
+                {
+                    "tenant_ids": [TENANT],
+                    "claim_contains": {"groups": "mnemosyne-operators"},
+                    "role": "operator",
+                    "source_trust_tier": 0,
+                    **MFA_RULE,
+                }
+            ],
+        },
+    )
 
     result = run_raw_cli(
         store, "--session-secret", SESSION_SECRET, "session-exchange", idp_token=idp_token,
@@ -636,24 +527,22 @@ def test_cli_session_exchange_authz_policy_miss_fails_closed(tmp_path: Path) -> 
 
 def test_cli_idp_authz_policy_check_reports_fingerprint_without_claim_values(tmp_path: Path) -> None:
     policy_file = tmp_path / "authz-policy.json"
-    policy_file.write_text(
-        json.dumps(
-            {
-                "allowed_client_ids": ["cli-client"],
-                "rules": [
-                    {
-                        "name": "operator-access",
-                        "tenant_ids": [TENANT],
-                        "claim_contains": {"groups": "mnemosyne-operators"},
-                        "role": "operator",
-                        "source_trust_tier": 0,
-                        **MFA_RULE,
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-     newline="\n")
+    write_json(
+        policy_file,
+        {
+            "allowed_client_ids": ["cli-client"],
+            "rules": [
+                {
+                    "name": "operator-access",
+                    "tenant_ids": [TENANT],
+                    "claim_contains": {"groups": "mnemosyne-operators"},
+                    "role": "operator",
+                    "source_trust_tier": 0,
+                    **MFA_RULE,
+                }
+            ],
+        },
+    )
 
     report = run_cli(tmp_path / "mnemosyne.json", "idp-authz-policy-check", "--idp-authz-policy-file", str(policy_file))
 
@@ -672,70 +561,64 @@ def test_cli_idp_authz_policy_rollout_requires_fingerprints_and_gates_simulation
     current_policy_file = tmp_path / "current-authz-policy.json"
     candidate_policy_file = tmp_path / "candidate-authz-policy.json"
     simulation_file = tmp_path / "simulations.json"
-    current_policy_file.write_text(
-        json.dumps(
-            {
-                "allowed_client_ids": ["cli-client"],
-                "rules": [
-                    {
-                        "name": "operator-access",
-                        "tenant_ids": [TENANT],
-                        "claim_contains": {"groups": "mnemosyne-operators"},
-                        "role": "operator",
-                        "source_trust_tier": 0,
-                        **MFA_RULE,
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-     newline="\n")
-    candidate_policy_file.write_text(
-        json.dumps(
-            {
-                "allowed_client_ids": ["cli-client", "cli-rollout-client"],
-                "rules": [
-                    {
-                        "name": "operator-access",
-                        "tenant_ids": [TENANT],
-                        "claim_contains": {"groups": "mnemosyne-operators"},
-                        "role": "operator",
-                        "source_trust_tier": 0,
-                        **MFA_RULE,
-                    },
-                    {
-                        "name": "auditor-access",
-                        "tenant_ids": [TENANT],
-                        "claim_contains": {"groups": "mnemosyne-auditors"},
-                        "role": "agent",
-                        "source_trust_tier": 1,
-                        **MFA_RULE,
-                    },
-                ],
-            }
-        ),
-        encoding="utf-8",
-     newline="\n")
-    simulation_file.write_text(
-        json.dumps(
-            [
+    write_json(
+        current_policy_file,
+        {
+            "allowed_client_ids": ["cli-client"],
+            "rules": [
                 {
-                    "tenant_id": TENANT,
-                    "user_id": USER,
-                    "payload": {
-                        "azp": "cli-client",
-                        "groups": ["mnemosyne-auditors"],
-                        "scope": "mnemosyne.admin",
-                        "auth_time": 1_899_999_900,
-                        "acr": MFA_ACR,
-                        "amr": ["pwd", "mfa"],
-                    },
-                    "now": 1_900_000_000,
+                    "name": "operator-access",
+                    "tenant_ids": [TENANT],
+                    "claim_contains": {"groups": "mnemosyne-operators"},
+                    "role": "operator",
+                    "source_trust_tier": 0,
+                    **MFA_RULE,
                 }
-            ]
-        ),
-        encoding="utf-8",
-     newline="\n")
+            ],
+        },
+    )
+    write_json(
+        candidate_policy_file,
+        {
+            "allowed_client_ids": ["cli-client", "cli-rollout-client"],
+            "rules": [
+                {
+                    "name": "operator-access",
+                    "tenant_ids": [TENANT],
+                    "claim_contains": {"groups": "mnemosyne-operators"},
+                    "role": "operator",
+                    "source_trust_tier": 0,
+                    **MFA_RULE,
+                },
+                {
+                    "name": "auditor-access",
+                    "tenant_ids": [TENANT],
+                    "claim_contains": {"groups": "mnemosyne-auditors"},
+                    "role": "agent",
+                    "source_trust_tier": 1,
+                    **MFA_RULE,
+                },
+            ],
+        },
+    )
+    write_json(
+        simulation_file,
+        [
+            {
+                "tenant_id": TENANT,
+                "user_id": USER,
+                "payload": {
+                    "azp": "cli-client",
+                    "groups": ["mnemosyne-auditors"],
+                    "scope": "mnemosyne.admin",
+                    "auth_time": 1_899_999_900,
+                    "acr": MFA_ACR,
+                    "amr": ["pwd", "mfa"],
+                },
+                "now": 1_900_000_000,
+            }
+        ],
+    )
     current_fingerprint = run_cli(
         store, "idp-authz-policy-check", idp_authz_policy_file=str(current_policy_file),
     )["policy"]["fingerprint"]
@@ -751,15 +634,12 @@ def test_cli_idp_authz_policy_rollout_requires_fingerprints_and_gates_simulation
     assert missing_ack.returncode == 1
     assert "candidate expected fingerprint is required" in missing_ack.stderr
 
-    denied = run_raw_cli(
+    denied_payload = run_rejected_cli(
         store, "idp-authz-policy-rollout-check", current_idp_authz_policy_file=str(current_policy_file),
         candidate_idp_authz_policy_file=str(candidate_policy_file),
         expected_current_fingerprint=current_fingerprint,
         expected_candidate_fingerprint=candidate_fingerprint, simulation_file=str(simulation_file),
     )
-    denied_payload = json.loads(denied.stdout)
-    assert denied.returncode == 1
-    assert denied_payload["ok"] is False
     assert denied_payload["rollout"]["simulation_change_count"] == 1
 
     allowed = run_cli(
@@ -784,7 +664,7 @@ def test_cli_session_exchange_fails_closed_on_invalid_idp_claims(tmp_path: Path)
     store = tmp_path / "mnemosyne.json"
     jwks, idp_token = make_oidc_token(oidc_payload(aud="wrong-audience"))
     jwks_file = tmp_path / "jwks.json"
-    jwks_file.write_text(json.dumps(jwks), encoding="utf-8", newline="\n")
+    write_json(jwks_file, jwks)
 
     result = run_raw_cli(
         store, "--session-secret", SESSION_SECRET, "session-exchange", idp_token=idp_token,
@@ -800,7 +680,7 @@ def test_cli_session_exchange_fails_closed_on_oversized_jwks_file(tmp_path: Path
     store = tmp_path / "mnemosyne.json"
     _, idp_token = make_oidc_token(oidc_payload())
     jwks_file = tmp_path / "oversized-jwks.json"
-    jwks_file.write_text(json.dumps({"keys": []}), encoding="utf-8", newline="\n")
+    write_json(jwks_file, {"keys": []})
 
     result = run_raw_cli(
         store, "--session-secret", SESSION_SECRET, "session-exchange", idp_token=idp_token,
@@ -818,7 +698,7 @@ def test_cli_session_exchange_uses_session_secret_command(tmp_path: Path) -> Non
     payload = oidc_payload()
     jwks, idp_token = make_oidc_token(payload)
     jwks_file = tmp_path / "jwks.json"
-    jwks_file.write_text(json.dumps(jwks), encoding="utf-8", newline="\n")
+    write_json(jwks_file, jwks)
     command = fake_session_secret_command(
         tmp_path,
         {"keyring": {"cmd-key": "command-session-secret"}, "active_key_id": "cmd-key"},
@@ -855,7 +735,7 @@ def test_cli_session_secret_command_fails_closed_on_bad_response(tmp_path: Path)
     command = join_command((sys.executable, str(script)))
     jwks, idp_token = make_oidc_token(oidc_payload())
     jwks_file = tmp_path / "jwks.json"
-    jwks_file.write_text(json.dumps(jwks), encoding="utf-8", newline="\n")
+    write_json(jwks_file, jwks)
 
     result = run_raw_cli(
         tmp_path / "mnemosyne.json", "--session-secret-command", command, "session-exchange",
@@ -865,118 +745,6 @@ def test_cli_session_secret_command_fails_closed_on_bad_response(tmp_path: Path)
     assert result.returncode != 0
     assert "session secret command response must be valid JSON" in result.stderr
     assert idp_token not in result.stderr
-
-
-def fake_kms_command(tmp_path: Path) -> tuple[str, Path]:
-    state = tmp_path / "kms-state.json"
-    script = tmp_path / "fake-kms.py"
-    script.write_text(
-        "\n".join(
-            [
-                "from __future__ import annotations",
-                "import base64, hashlib, json, sys",
-                "from pathlib import Path",
-                "state = Path(sys.argv[1])",
-                "action = sys.argv[2]",
-                "request = json.load(sys.stdin)",
-                "data = json.loads(state.read_text()) if state.exists() else {'keys': {}}",
-                "keys = data.setdefault('keys', {})",
-                "key_id = request['key_id']",
-                "def save(): state.write_text(json.dumps(data, sort_keys=True), encoding='utf-8')",
-                "if action == 'get_or_create_key':",
-                "    keys.setdefault(key_id, base64.urlsafe_b64encode(hashlib.sha256(key_id.encode()).digest()).decode('ascii'))",
-                "    save()",
-                "    print(json.dumps({'key': keys[key_id]}))",
-                "elif action == 'get_key':",
-                "    if key_id not in keys:",
-                "        print('missing key', file=sys.stderr)",
-                "        raise SystemExit(4)",
-                "    print(json.dumps({'key': keys[key_id]}))",
-                "elif action == 'has_key':",
-                "    print(json.dumps({'exists': key_id in keys}))",
-                "elif action == 'shred_key':",
-                "    shredded = keys.pop(key_id, None) is not None",
-                "    save()",
-                "    print(json.dumps({'shredded': shredded}))",
-                "else:",
-                "    print('bad action', file=sys.stderr)",
-                "    raise SystemExit(2)",
-            ]
-        ),
-        encoding="utf-8",
-     newline="\n")
-    command = join_command((sys.executable, str(script), str(state)))
-    return command, state
-
-
-def fake_session_secret_command(tmp_path: Path, response: dict[str, object], *, name: str = "fake-session-secret") -> str:
-    response_file = tmp_path / f"{name}.json"
-    response_file.write_text(json.dumps(response, sort_keys=True), encoding="utf-8", newline="\n")
-    script = tmp_path / f"{name}.py"
-    script.write_text(
-        "\n".join(
-            [
-                "from __future__ import annotations",
-                "import json, sys",
-                "from pathlib import Path",
-                "response = Path(sys.argv[1])",
-                "action = sys.argv[2]",
-                "request = json.load(sys.stdin)",
-                "if action != 'get_session_secret' or request.get('action') != 'get_session_secret':",
-                "    print('bad action', file=sys.stderr)",
-                "    raise SystemExit(2)",
-                "print(response.read_text(encoding='utf-8'))",
-            ]
-        ),
-        encoding="utf-8",
-     newline="\n")
-    return join_command((sys.executable, str(script), str(response_file)))
-
-
-def fake_parametric_command(tmp_path: Path) -> tuple[str, Path]:
-    state = tmp_path / "parametric-state.json"
-    script = tmp_path / "fake-parametric.py"
-    script.write_text(
-        "\n".join(
-            [
-                "from __future__ import annotations",
-                "import json, sys",
-                "from pathlib import Path",
-                "state = Path(sys.argv[1])",
-                "action = sys.argv[2]",
-                "request = json.load(sys.stdin)",
-                "data = json.loads(state.read_text()) if state.exists() else {'calls': []}",
-                "data.setdefault('calls', []).append({'action': action, 'tenant_id': request.get('tenant_id'), 'source_ids': request.get('source_ids'), 'protected_suite': request.get('protected_suite'), 'protected_cases': [case.get('id') for case in request.get('protected_cases', [])]})",
-                "state.write_text(json.dumps(data, sort_keys=True), encoding='utf-8')",
-                "if action == 'propose':",
-                "    print(json.dumps({'adapter_kind': 'lora-command-adapter', 'artifact_ref': 'provider://' + request['tenant_id'] + '/adapter', 'metrics': {'source_count': len(request['source_ids']), 'rail_count': len(request['immutable_rails'])}, 'metadata': {'lesson_count': len(request['lessons']), 'procedure_count': len(request['procedures'])}}))",
-                "elif action == 'rollback':",
-                "    print(json.dumps({'rollback_ref': 'provider-rollback-' + request['artifact']['id'], 'metrics': {'provider_rolled_back': 1}}))",
-                "else:",
-                "    print('bad action', file=sys.stderr)",
-                "    raise SystemExit(2)",
-            ]
-        ),
-        encoding="utf-8",
-     newline="\n")
-    command = join_command((sys.executable, str(script), str(state)))
-    return command, state
-
-
-def fake_broken_parametric_command(tmp_path: Path, output: str) -> str:
-    script = tmp_path / "broken-parametric.py"
-    script.write_text(
-        "\n".join(
-            [
-                "from __future__ import annotations",
-                "import sys",
-                "print(sys.argv[2], file=sys.stderr)",
-                f"print({output!r})",
-            ]
-        ),
-        encoding="utf-8",
-     newline="\n")
-    return join_command((sys.executable, str(script), str(tmp_path / "broken-state.json")))
 
 
 def test_cli_backend_selection_requires_postgres_dsn(tmp_path: Path, monkeypatch) -> None:
@@ -1036,16 +804,14 @@ def test_cli_eval_explicit_seed_suite_preserves_legacy_contract(tmp_path: Path) 
 def test_cli_eval_g0_runs_benchmark_report_with_explicit_telemetry(tmp_path: Path) -> None:
     telemetry = tmp_path / "controller-telemetry.json"
     out_dir = tmp_path / "g0-report"
-    telemetry.write_text(
-        json.dumps(
-            {
-                "controller_avg_watts": 12.5,
-                "controller_cost_usd_per_hour": 0.25,
-                "controller_cost_window_hours": 1.0,
-            }
-        ),
-        encoding="utf-8",
-     newline="\n")
+    write_json(
+        telemetry,
+        {
+            "controller_avg_watts": 12.5,
+            "controller_cost_usd_per_hour": 0.25,
+            "controller_cost_window_hours": 1.0,
+        },
+    )
 
     result = run_raw_cli(
         tmp_path / "mnemosyne.json", "--backend", "postgres", "--postgres-dsn", "", "eval", "g0",
@@ -1067,10 +833,7 @@ def test_cli_eval_g0_runs_benchmark_report_with_explicit_telemetry(tmp_path: Pat
 
 def test_packaged_cli_eval_g0_uses_repo_root_harness(tmp_path: Path) -> None:
     telemetry = tmp_path / "controller-telemetry.json"
-    telemetry.write_text(
-        json.dumps({"controller_avg_watts": 10.0, "controller_cost_usd_per_hour": 0.5}),
-        encoding="utf-8",
-     newline="\n")
+    write_json(telemetry, {"controller_avg_watts": 10.0, "controller_cost_usd_per_hour": 0.5})
 
     report = run_packaged_cli(
         tmp_path / "mnemosyne.json", "eval", "g0", repo_root=str(Path.cwd()),
@@ -1355,28 +1118,26 @@ def test_cli_session_exchange_exposes_jwks_rotation_flags() -> None:
 
 def test_cli_idp_authz_policy_check_summarizes_without_sensitive_values(tmp_path: Path) -> None:
     policy_file = tmp_path / "authz-policy.json"
-    policy_file.write_text(
-        json.dumps(
-            {
-                "allowed_client_ids": ["mnemosyne-prod-client"],
-                "client_id_claims": ["azp", "client_id"],
-                "rules": [
-                    {
-                        "tenant_ids": ["tenant-secret"],
-                        "claim_equals": {"department": "memory-platform"},
-                        "claim_contains": {
-                            "groups": ["mnemosyne-operators"],
-                            "scope": ["mnemosyne.write"],
-                        },
-                        "role": "operator",
-                        "source_trust_tier": 0,
-                        **MFA_RULE,
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-     newline="\n")
+    write_json(
+        policy_file,
+        {
+            "allowed_client_ids": ["mnemosyne-prod-client"],
+            "client_id_claims": ["azp", "client_id"],
+            "rules": [
+                {
+                    "tenant_ids": ["tenant-secret"],
+                    "claim_equals": {"department": "memory-platform"},
+                    "claim_contains": {
+                        "groups": ["mnemosyne-operators"],
+                        "scope": ["mnemosyne.write"],
+                    },
+                    "role": "operator",
+                    "source_trust_tier": 0,
+                    **MFA_RULE,
+                }
+            ],
+        },
+    )
 
     report = run_cli(tmp_path / "mnemosyne.json", "idp-authz-policy-check", "--idp-authz-policy-file", str(policy_file))
 
@@ -1410,20 +1171,18 @@ def test_cli_idp_authz_policy_check_summarizes_without_sensitive_values(tmp_path
 
 def test_cli_idp_authz_policy_check_fails_closed_on_invalid_policy(tmp_path: Path) -> None:
     policy_file = tmp_path / "authz-policy.json"
-    policy_file.write_text(
-        json.dumps(
-            {
-                "rules": [
-                    {
-                        "claim_contains": {"groups": "mnemosyne-operators"},
-                        "role": "operator",
-                        "source_trust_tier": 0,
-                    }
-                ]
-            }
-        ),
-        encoding="utf-8",
-     newline="\n")
+    write_json(
+        policy_file,
+        {
+            "rules": [
+                {
+                    "claim_contains": {"groups": "mnemosyne-operators"},
+                    "role": "operator",
+                    "source_trust_tier": 0,
+                }
+            ]
+        },
+    )
 
     result = run_raw_cli(tmp_path / "mnemosyne.json", "idp-authz-policy-check", "--idp-authz-policy-file", str(policy_file))
 
@@ -1455,8 +1214,6 @@ def test_cli_provider_check_exercises_http_and_media_contracts(tmp_path: Path) -
             return
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
     extractor = tmp_path / "extractor.py"
     extractor.write_text(
         "\n".join(
@@ -1485,7 +1242,7 @@ def test_cli_provider_check_exercises_http_and_media_contracts(tmp_path: Path) -
      newline="\n")
     embedder.chmod(0o755)
     base = f"http://127.0.0.1:{server.server_port}"
-    try:
+    with serving(server):
         report = run_cli(
             tmp_path / "mnemosyne.json", "--embedding-provider", "http", "--embedding-url", f"{base}/embed",
             "--embedding-model", "embed-health", "--embedding-api-key", "embed-secret", "--embedding-dims",
@@ -1496,8 +1253,6 @@ def test_cli_provider_check_exercises_http_and_media_contracts(tmp_path: Path) -
             "--media-embedding-dims", "3", "provider-check", provider_latency_samples="3",
             max_provider_p95_latency_ms="10000",
         )
-    finally:
-        server.shutdown()
 
     assert report["ok"] is True
     assert report["checks"]["embedding"]["dimensions"] == 3
@@ -1570,7 +1325,7 @@ def test_cli_provider_check_fails_closed_on_bad_command_retrieval_adapter(tmp_pa
     script.chmod(0o755)
     command = join_command((sys.executable, str(script)))
 
-    result = run_raw_cli(
+    payload = run_rejected_cli(
         tmp_path / "mnemosyne.json",
         "--lexical-provider",
         "command",
@@ -1580,10 +1335,7 @@ def test_cli_provider_check_fails_closed_on_bad_command_retrieval_adapter(tmp_pa
         "paradedb-bm25",
         "provider-check",
     )
-    payload = json.loads(result.stdout)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["retrieval_backends"]["ok"] is False
     assert "lexical provider failed" in payload["checks"]["retrieval_backends"]["error"]
     assert "requires text" in payload["checks"]["retrieval_backends"]["error"]
@@ -1597,16 +1349,13 @@ def test_cli_provider_check_reports_missing_parametric_command_as_subcheck(tmp_p
     has no command configured — aborting the whole provider-check before any
     JSON was emitted and masking every other subcheck's status.
     """
-    result = run_raw_cli(
+    payload = run_rejected_cli(
         tmp_path / "mnemosyne.json",
         "--parametric-provider",
         "command",
         "provider-check",
     )
-    payload = json.loads(result.stdout)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["parametric"]["ok"] is False
     assert "requires --parametric-command" in payload["checks"]["parametric"]["error"]
     assert payload["checks"]["residency_policy"]["ok"] is True
@@ -1670,10 +1419,8 @@ def test_cli_provider_check_returns_nonzero_for_malformed_http_provider(tmp_path
             return
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
     base = f"http://127.0.0.1:{server.server_port}"
-    try:
+    with serving(server):
         result = run_raw_cli(
             tmp_path / "mnemosyne.json",
             "--embedding-provider",
@@ -1688,10 +1435,6 @@ def test_cli_provider_check_returns_nonzero_for_malformed_http_provider(tmp_path
             f"{base}/rerank",
             "provider-check",
         )
-    finally:
-        server.shutdown()
-        thread.join(timeout=5)
-        server.server_close()
 
     report = json.loads(result.stdout)
     assert result.returncode == 1
@@ -1702,6 +1445,28 @@ def test_cli_provider_check_returns_nonzero_for_malformed_http_provider(tmp_path
     assert report["checks"]["media_extractor"]["ok"] is True
 
 
+@pytest.mark.parametrize("command", ["mcp-http-soak", "mcp-streamable-http-soak"])
+def test_soak_preserves_server_certificate_policy(command, monkeypatch, capsys):
+    args = build_parser().parse_args([
+        command, "--base-url", "https://127.0.0.1", "--iterations", "1", "--client-cert", "cert", "--client-key", "key",
+    ])
+    monkeypatch.setattr(cli, "_build_client_mtls_context", lambda cert, key: object())
+    monkeypatch.setattr(cli, "_http_json_probe", lambda **kw: {
+        "ok": True, "json": {"ok": True, "transport": args.expected_transport, "tls_client_cert_required": False},
+    })
+
+    async def failed_call(**kw):
+        return {"ok": False}
+
+    monkeypatch.setattr(cli, "_streamable_http_iteration", failed_call)
+    monkeypatch.setattr(cli, "_json_rpc_probe", lambda **kw: {"ok": False})
+    with pytest.raises(SystemExit):
+        args.func(args)
+    report = json.loads(capsys.readouterr().out)
+    assert report["summary"]["failures"] == 1
+    assert report["health"]["tls_client_cert_required"] is False
+
+
 def test_cli_mcp_http_soak_validates_stateless_hosted_server(tmp_path: Path) -> None:
     server = build_http_server(
         host="127.0.0.1",
@@ -1710,17 +1475,11 @@ def test_cli_mcp_http_soak_validates_stateless_hosted_server(tmp_path: Path) -> 
         auth_token="soak-secret",
         stateless=True,
     )
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
+    with serving(server):
         report = run_cli(
             tmp_path / "mnemosyne.json", "mcp-http-soak", base_url=f"http://127.0.0.1:{server.server_port}",
             auth_token="soak-secret", iterations="2", require_stateless=True,
         )
-    finally:
-        server.shutdown()
-        thread.join(timeout=5)
-        server.server_close()
 
     serialized = json.dumps(report)
     assert report["ok"] is True
@@ -1749,17 +1508,11 @@ def test_cli_mcp_http_soak_fails_closed_without_required_auth(tmp_path: Path) ->
         auth_token="soak-secret",
         stateless=True,
     )
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
+    with serving(server):
         result = run_raw_cli(
             tmp_path / "mnemosyne.json", "mcp-http-soak", base_url=f"http://127.0.0.1:{server.server_port}",
             iterations="1", require_stateless=True,
         )
-    finally:
-        server.shutdown()
-        thread.join(timeout=5)
-        server.server_close()
 
     report = json.loads(result.stdout)
     assert result.returncode == 1
@@ -1821,17 +1574,11 @@ def test_cli_mcp_http_soak_fails_closed_on_invalid_tool_schema(tmp_path: Path) -
             return
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
+    with serving(server):
         result = run_raw_cli(
             tmp_path / "mnemosyne.json", "mcp-http-soak", base_url=f"http://127.0.0.1:{server.server_port}",
             iterations="1", require_stateless=True,
         )
-    finally:
-        server.shutdown()
-        thread.join(timeout=5)
-        server.server_close()
 
     report = json.loads(result.stdout)
 
@@ -1937,25 +1684,22 @@ def test_cli_mcp_sse_soak_validates_legacy_sse_handshake(tmp_path: Path) -> None
             return
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        report = run_cli(
-            tmp_path / "mnemosyne.json", "mcp-sse-soak", base_url=f"http://127.0.0.1:{server.server_port}",
-            auth_token="sse-secret", mcp_session_token="signed-session", iterations="2",
-        )
-    finally:
-        server.shutdown()
-        thread.join(timeout=5)
-        server.server_close()
+    with serving(server):
+        args = (tmp_path / "mnemosyne.json", "mcp-sse-soak", "--base-url", f"http://127.0.0.1:{server.server_port}",
+                "--auth-token", "sse-secret", "--mcp-session-token", "signed-session")
+        report = run_cli(*args, iterations="2")
+        short = run_rejected_cli(*args, iterations="1", min_events="2")
 
+    assert short["summary"]["failures"] == 1
+    assert short["iterations"][0]["min_events_mismatch"] == {"expected": 2, "actual": 1}
+    assert short["iterations"][0]["ok"] is False
     serialized = json.dumps(report)
     assert report["ok"] is True
     assert report["summary"]["requests"] == 2
     assert report["summary"]["failures"] == 0
     assert report["target"]["auth_token_configured"] is True
     assert report["target"]["session_token_configured"] is True
-    assert [request["path"] for request in requests] == ["/sse", "/sse"]
+    assert [request["path"] for request in requests] == ["/sse"] * 3
     assert all(request["accept"] == "text/event-stream" for request in requests)
     assert all(request["session"] == "signed-session" for request in requests)
     assert all(item["content_type_ok"] for item in report["iterations"])
@@ -1973,17 +1717,11 @@ def test_cli_mcp_sse_soak_fails_closed_on_non_sse_endpoint(tmp_path: Path) -> No
         store_path=tmp_path / "mcp-store.json",
         stateless=True,
     )
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
+    with serving(server):
         result = run_raw_cli(
             tmp_path / "mnemosyne.json", "mcp-sse-soak", base_url=f"http://127.0.0.1:{server.server_port}",
             iterations="1",
         )
-    finally:
-        server.shutdown()
-        thread.join(timeout=5)
-        server.server_close()
 
     report = json.loads(result.stdout)
     assert result.returncode == 1
@@ -2023,53 +1761,40 @@ def test_cli_deployment_soak_runs_allowed_manifest_checks_without_leaking_tokens
             return
 
     sse_server = ThreadingHTTPServer(("127.0.0.1", 0), SseHandler)
-    http_thread = threading.Thread(target=http_server.serve_forever, daemon=True)
-    sse_thread = threading.Thread(target=sse_server.serve_forever, daemon=True)
-    http_thread.start()
-    sse_thread.start()
-    try:
+    with serving(http_server), serving(sse_server):
         manifest_path = tmp_path / "deployment-soak.json"
-        manifest_path.write_text(
-            json.dumps(
-                {
-                    "checks": [
-                        {
-                            "name": "hosted-http",
-                            "command": "mcp-http-soak",
-                            "args": [
-                                "--base-url",
-                                f"http://127.0.0.1:{http_server.server_port}",
-                                "--iterations",
-                                "1",
-                                "--require-stateless",
-                            ],
-                        },
-                        {
-                            "name": "legacy-sse",
-                            "command": "mcp-sse-soak",
-                            "args": [
-                                "--base-url",
-                                f"http://127.0.0.1:{sse_server.server_port}",
-                                "--iterations",
-                                "1",
-                            ],
-                        },
-                    ]
-                }
-            ),
-            encoding="utf-8",
-         newline="\n")
+        write_json(
+            manifest_path,
+            {
+                "checks": [
+                    {
+                        "name": "hosted-http",
+                        "command": "mcp-http-soak",
+                        "args": [
+                            "--base-url",
+                            f"http://127.0.0.1:{http_server.server_port}",
+                            "--iterations",
+                            "1",
+                            "--require-stateless",
+                        ],
+                    },
+                    {
+                        "name": "legacy-sse",
+                        "command": "mcp-sse-soak",
+                        "args": [
+                            "--base-url",
+                            f"http://127.0.0.1:{sse_server.server_port}",
+                            "--iterations",
+                            "1",
+                        ],
+                    },
+                ]
+            },
+        )
         report = run_cli(
             tmp_path / "mnemosyne.json", "deployment-soak", soak_manifest=str(manifest_path),
             check_timeout="10",
         )
-    finally:
-        http_server.shutdown()
-        sse_server.shutdown()
-        http_thread.join(timeout=5)
-        sse_thread.join(timeout=5)
-        http_server.server_close()
-        sse_server.server_close()
 
     serialized = json.dumps(report, sort_keys=True)
     assert report["ok"] is True
@@ -2092,27 +1817,25 @@ def test_cli_deployment_soak_runs_streamable_http_check_without_leaking_tokens(t
     server, thread, base_url = start_streamable_http_server(tmp_path)
     try:
         manifest_path = tmp_path / "deployment-soak.json"
-        manifest_path.write_text(
-            json.dumps(
-                {
-                    "checks": [
-                        {
-                            "name": "streamable-http",
-                            "command": "mcp-streamable-http-soak",
-                            "args": [
-                                "--base-url",
-                                base_url,
-                                "--auth-token",
-                                "stream-secret",
-                                "--iterations",
-                                "1",
-                            ],
-                        }
-                    ]
-                }
-            ),
-            encoding="utf-8",
-         newline="\n")
+        write_json(
+            manifest_path,
+            {
+                "checks": [
+                    {
+                        "name": "streamable-http",
+                        "command": "mcp-streamable-http-soak",
+                        "args": [
+                            "--base-url",
+                            base_url,
+                            "--auth-token",
+                            "stream-secret",
+                            "--iterations",
+                            "1",
+                        ],
+                    }
+                ]
+            },
+        )
         report = run_cli(
             tmp_path / "mnemosyne.json", "deployment-soak", soak_manifest=str(manifest_path),
             check_timeout="10",
@@ -2133,16 +1856,10 @@ def test_cli_deployment_soak_runs_streamable_http_check_without_leaking_tokens(t
 
 def test_cli_deployment_soak_fails_closed_on_disallowed_command(tmp_path: Path) -> None:
     manifest_path = tmp_path / "deployment-soak.json"
-    manifest_path.write_text(
-        json.dumps({"checks": [{"name": "bad", "command": "session-exchange", "args": []}]}),
-        encoding="utf-8",
-     newline="\n")
+    write_json(manifest_path, {"checks": [{"name": "bad", "command": "session-exchange", "args": []}]})
 
-    result = run_raw_cli(tmp_path / "mnemosyne.json", "deployment-soak", soak_manifest=str(manifest_path))
+    report = run_rejected_cli(tmp_path / "mnemosyne.json", "deployment-soak", soak_manifest=str(manifest_path))
 
-    report = json.loads(result.stdout)
-    assert result.returncode == 1
-    assert report["ok"] is False
     assert report["summary"]["required_failures"] == 1
     assert report["checks"][0]["command"] == "session-exchange"
     assert "not allowed" in report["checks"][0]["error"]
@@ -2150,33 +1867,31 @@ def test_cli_deployment_soak_fails_closed_on_disallowed_command(tmp_path: Path) 
 
 def test_cli_deployment_soak_places_allowed_global_args_before_child_command(tmp_path: Path) -> None:
     manifest_path = tmp_path / "deployment-soak.json"
-    manifest_path.write_text(
-        json.dumps(
-            {
-                "checks": [
-                    {
-                        "name": "local-worker",
-                        "command": "worker-run",
-                        "global_args": [
-                            "--queue-backend",
-                            "local",
-                            "--queue-tenant",
-                            "deployment-tenant",
-                        ],
-                        "args": [
-                            "--max-cycles",
-                            "1",
-                            "--idle-exit-after",
-                            "1",
-                            "--poll-interval",
-                            "0",
-                        ],
-                    }
-                ]
-            }
-        ),
-        encoding="utf-8",
-     newline="\n")
+    write_json(
+        manifest_path,
+        {
+            "checks": [
+                {
+                    "name": "local-worker",
+                    "command": "worker-run",
+                    "global_args": [
+                        "--queue-backend",
+                        "local",
+                        "--queue-tenant",
+                        "deployment-tenant",
+                    ],
+                    "args": [
+                        "--max-cycles",
+                        "1",
+                        "--idle-exit-after",
+                        "1",
+                        "--poll-interval",
+                        "0",
+                    ],
+                }
+            ]
+        },
+    )
 
     report = run_cli(tmp_path / "mnemosyne.json", "deployment-soak", "--soak-manifest", str(manifest_path))
 
@@ -2189,27 +1904,22 @@ def test_cli_deployment_soak_places_allowed_global_args_before_child_command(tmp
 
 def test_cli_deployment_soak_rejects_unallowed_global_args(tmp_path: Path) -> None:
     manifest_path = tmp_path / "deployment-soak.json"
-    manifest_path.write_text(
-        json.dumps(
-            {
-                "checks": [
-                    {
-                        "name": "bad-global",
-                        "command": "worker-run",
-                        "global_args": ["--session-secret", "inline-secret"],
-                        "args": ["--max-cycles", "1"],
-                    }
-                ]
-            }
-        ),
-        encoding="utf-8",
-     newline="\n")
+    write_json(
+        manifest_path,
+        {
+            "checks": [
+                {
+                    "name": "bad-global",
+                    "command": "worker-run",
+                    "global_args": ["--session-secret", "inline-secret"],
+                    "args": ["--max-cycles", "1"],
+                }
+            ]
+        },
+    )
 
-    result = run_raw_cli(tmp_path / "mnemosyne.json", "deployment-soak", "--soak-manifest", str(manifest_path))
-    report = json.loads(result.stdout)
+    report = run_rejected_cli(tmp_path / "mnemosyne.json", "deployment-soak", "--soak-manifest", str(manifest_path))
 
-    assert result.returncode == 1
-    assert report["ok"] is False
     assert "global arg '--session-secret' is not allowed" in report["checks"][0]["error"]
     assert "inline-secret" not in json.dumps(report, sort_keys=True)
 
@@ -2231,8 +1941,8 @@ def test_cli_deployment_soak_allows_idp_authz_rollout_check(tmp_path: Path) -> N
             }
         ],
     }
-    current_policy_file.write_text(json.dumps(policy), encoding="utf-8", newline="\n")
-    candidate_policy_file.write_text(json.dumps(policy), encoding="utf-8", newline="\n")
+    write_json(current_policy_file, policy)
+    write_json(candidate_policy_file, policy)
     current_fingerprint = run_cli(
         store, "idp-authz-policy-check", idp_authz_policy_file=str(current_policy_file),
     )["policy"]["fingerprint"]
@@ -2240,29 +1950,27 @@ def test_cli_deployment_soak_allows_idp_authz_rollout_check(tmp_path: Path) -> N
         store, "idp-authz-policy-check", idp_authz_policy_file=str(candidate_policy_file),
     )["policy"]["fingerprint"]
     manifest_path = tmp_path / "deployment-soak.json"
-    manifest_path.write_text(
-        json.dumps(
-            {
-                "checks": [
-                    {
-                        "name": "authz-rollout",
-                        "command": "idp-authz-policy-rollout-check",
-                        "args": [
-                            "--current-idp-authz-policy-file",
-                            str(current_policy_file),
-                            "--candidate-idp-authz-policy-file",
-                            str(candidate_policy_file),
-                            "--expected-current-fingerprint",
-                            current_fingerprint,
-                            "--expected-candidate-fingerprint",
-                            candidate_fingerprint,
-                        ],
-                    }
-                ]
-            }
-        ),
-        encoding="utf-8",
-     newline="\n")
+    write_json(
+        manifest_path,
+        {
+            "checks": [
+                {
+                    "name": "authz-rollout",
+                    "command": "idp-authz-policy-rollout-check",
+                    "args": [
+                        "--current-idp-authz-policy-file",
+                        str(current_policy_file),
+                        "--candidate-idp-authz-policy-file",
+                        str(candidate_policy_file),
+                        "--expected-current-fingerprint",
+                        current_fingerprint,
+                        "--expected-candidate-fingerprint",
+                        candidate_fingerprint,
+                    ],
+                }
+            ]
+        },
+    )
 
     report = run_cli(store, "deployment-soak", "--soak-manifest", str(manifest_path))
 
@@ -2285,9 +1993,7 @@ def test_cli_tls_cert_check_validates_chain_hostname_and_expiry(tmp_path: Path) 
         tls_cert_file=cert_path,
         tls_key_file=key_path,
     )
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
+    with serving(server):
         report = run_cli(
             tmp_path / "mnemosyne.json", "tls-cert-check", host="127.0.0.1", port=str(server.server_port),
             server_name="localhost", ca_file=str(ca_path), min_days_valid="10",
@@ -2296,10 +2002,6 @@ def test_cli_tls_cert_check_validates_chain_hostname_and_expiry(tmp_path: Path) 
             tmp_path / "mnemosyne.json", "tls-cert-check", host="127.0.0.1", port=str(server.server_port),
             server_name="localhost", ca_file=str(ca_path), min_days_valid="400",
         )
-    finally:
-        server.shutdown()
-        thread.join(timeout=5)
-        server.server_close()
 
     failed_report = json.loads(failed.stdout)
     assert report["ok"] is True
@@ -2330,13 +2032,12 @@ def test_cli_tls_rotation_plan_check_validates_overlap_hostnames_and_thresholds(
         candidate_cert_file=str(candidate_cert), hostname="localhost", min_current_days_valid="10",
         min_candidate_days_valid="60", min_overlap_days="10",
     )
-    failed = run_raw_cli(
+    failed_report = run_rejected_cli(
         tmp_path / "mnemosyne.json", "tls-rotation-plan-check", current_cert_file=str(current_cert),
         candidate_cert_file=str(candidate_cert), hostname="localhost", min_current_days_valid="10",
         min_candidate_days_valid="400", min_overlap_days="10",
     )
 
-    failed_report = json.loads(failed.stdout)
     assert report["ok"] is True
     assert report["checks"]["current_min_days_valid"] is True
     assert report["checks"]["candidate_min_days_valid"] is True
@@ -2346,8 +2047,6 @@ def test_cli_tls_rotation_plan_check_validates_overlap_hostnames_and_thresholds(
     assert report["rotation"]["candidate_hostname_checks"] == {"localhost": True}
     assert report["rotation"]["overlap_days"] > 40
     assert "serial_sha256" in report["current"]
-    assert failed.returncode == 1
-    assert failed_report["ok"] is False
     assert failed_report["checks"]["candidate_min_days_valid"] is False
     assert failed_report["checks"]["hostnames_valid"] is True
 
@@ -2423,17 +2122,11 @@ def tls_lifecycle_ops_bundle(*, weak: bool = False, raw_secret: bool = False) ->
 
 def test_cli_tls_lifecycle_ops_check_validates_production_evidence_bundle(tmp_path: Path) -> None:
     bundle = tmp_path / "tls-lifecycle.json"
-    bundle.write_text(json.dumps(tls_lifecycle_ops_bundle()), encoding="utf-8", newline="\n")
+    write_json(bundle, tls_lifecycle_ops_bundle())
 
-    report = run_cli(tmp_path / "mnemosyne.json", "tls-lifecycle-ops-check", "--bundle", str(bundle))
-    acknowledged = run_cli(
-        tmp_path / "mnemosyne.json", "tls-lifecycle-ops-check", bundle=str(bundle),
-        expected_fingerprint=report["fingerprint"],
-    )
+    report = run_confirmed_cli(tmp_path / "mnemosyne.json", "tls-lifecycle-ops-check", "--bundle", str(bundle))
 
     serialized = json.dumps(report)
-    assert report["ok"] is True
-    assert len(report["fingerprint"]) == 64
     assert {item["name"] for item in report["checks"]} == {
         "validation_scope",
         "issuance",
@@ -2449,20 +2142,15 @@ def test_cli_tls_lifecycle_ops_check_validates_production_evidence_bundle(tmp_pa
     assert report["checks"][4]["private_key_source"] == "vault"
     assert report["redaction"]["forbidden_raw_fields_present"] is False
     assert "raw-secret" not in serialized
-    assert acknowledged["ok"] is True
-    assert acknowledged["expected_fingerprint_present"] is True
 
 
 def test_cli_tls_lifecycle_ops_check_fails_closed_on_weak_evidence(tmp_path: Path) -> None:
     bundle = tmp_path / "bad-tls-lifecycle.json"
-    bundle.write_text(json.dumps(tls_lifecycle_ops_bundle(weak=True, raw_secret=True)), encoding="utf-8", newline="\n")
+    write_json(bundle, tls_lifecycle_ops_bundle(weak=True, raw_secret=True))
 
-    result = run_raw_cli(tmp_path / "mnemosyne.json", "tls-lifecycle-ops-check", "--bundle", str(bundle))
-    report = json.loads(result.stdout)
+    report = run_rejected_cli(tmp_path / "mnemosyne.json", "tls-lifecycle-ops-check", "--bundle", str(bundle))
     codes = {finding["code"] for finding in report["findings"]}
 
-    assert result.returncode == 1
-    assert report["ok"] is False
     assert "production_validation_missing" in codes
     assert "tls_issuer_local" not in codes
     assert "tls_self_signed" in codes
@@ -2481,7 +2169,7 @@ def test_cli_tls_lifecycle_ops_check_env_thresholds_cover_short_lived_acme(tmp_p
     payload["renewal"]["current_days_remaining"] = 0.9
     payload["renewal"]["candidate_days_remaining"] = 1.9
     payload["renewal"]["overlap_days"] = 0.85
-    bundle.write_text(json.dumps(payload), encoding="utf-8", newline="\n")
+    write_json(bundle, payload)
 
     rejected = run_raw_cli(tmp_path / "mnemosyne.json", "tls-lifecycle-ops-check", "--bundle", str(bundle))
     rejected_codes = {finding["code"] for finding in json.loads(rejected.stdout)["findings"]}
@@ -2507,33 +2195,31 @@ def test_cli_deployment_soak_allows_tls_rotation_plan_check(tmp_path: Path) -> N
     _, current_cert, _ = write_tls_fixture(current_dir, server_days_valid=45)
     _, candidate_cert, _ = write_tls_fixture(candidate_dir, server_days_valid=120)
     manifest_path = tmp_path / "deployment-soak.json"
-    manifest_path.write_text(
-        json.dumps(
-            {
-                "checks": [
-                    {
-                        "name": "tls-rotation",
-                        "command": "tls-rotation-plan-check",
-                        "args": [
-                            "--current-cert-file",
-                            str(current_cert),
-                            "--candidate-cert-file",
-                            str(candidate_cert),
-                            "--hostname",
-                            "localhost",
-                            "--min-current-days-valid",
-                            "10",
-                            "--min-candidate-days-valid",
-                            "60",
-                            "--min-overlap-days",
-                            "10",
-                        ],
-                    }
-                ]
-            }
-        ),
-        encoding="utf-8",
-     newline="\n")
+    write_json(
+        manifest_path,
+        {
+            "checks": [
+                {
+                    "name": "tls-rotation",
+                    "command": "tls-rotation-plan-check",
+                    "args": [
+                        "--current-cert-file",
+                        str(current_cert),
+                        "--candidate-cert-file",
+                        str(candidate_cert),
+                        "--hostname",
+                        "localhost",
+                        "--min-current-days-valid",
+                        "10",
+                        "--min-candidate-days-valid",
+                        "60",
+                        "--min-overlap-days",
+                        "10",
+                    ],
+                }
+            ]
+        },
+    )
 
     report = run_cli(tmp_path / "mnemosyne.json", "deployment-soak", "--soak-manifest", str(manifest_path))
 
@@ -2547,22 +2233,20 @@ def test_cli_deployment_soak_allows_tls_rotation_plan_check(tmp_path: Path) -> N
 
 def test_cli_deployment_soak_allows_tls_lifecycle_ops_check(tmp_path: Path) -> None:
     bundle = tmp_path / "tls-lifecycle.json"
-    bundle.write_text(json.dumps(tls_lifecycle_ops_bundle()), encoding="utf-8", newline="\n")
+    write_json(bundle, tls_lifecycle_ops_bundle())
     manifest_path = tmp_path / "deployment-soak.json"
-    manifest_path.write_text(
-        json.dumps(
-            {
-                "checks": [
-                    {
-                        "name": "tls-lifecycle",
-                        "command": "tls-lifecycle-ops-check",
-                        "args": ["--bundle", str(bundle)],
-                    }
-                ]
-            }
-        ),
-        encoding="utf-8",
-     newline="\n")
+    write_json(
+        manifest_path,
+        {
+            "checks": [
+                {
+                    "name": "tls-lifecycle",
+                    "command": "tls-lifecycle-ops-check",
+                    "args": ["--bundle", str(bundle)],
+                }
+            ]
+        },
+    )
 
     report = run_cli(tmp_path / "mnemosyne.json", "deployment-soak", "--soak-manifest", str(manifest_path))
 
@@ -2597,8 +2281,6 @@ def test_cli_provider_check_uses_deployment_manifest(tmp_path: Path, monkeypatch
             return
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
     extractor = tmp_path / "extractor.py"
     extractor.write_text(
         "\n".join(
@@ -2708,91 +2390,85 @@ def test_cli_provider_check_uses_deployment_manifest(tmp_path: Path, monkeypatch
     monkeypatch.setenv("MNEMOSYNE_TEST_RERANK_KEY", "rank-manifest-secret")
     base = f"http://127.0.0.1:{server.server_port}"
     manifest = tmp_path / "providers.json"
-    manifest.write_text(
-        json.dumps(
-            {
-                "name": "test-production-providers",
-                "required_checks": [
-                    "embedding",
-                    "reranker",
-                    "retrieval_backends",
-                    "media_extractor",
-                    "media_embedding",
-                    "object_key_manager",
-                    "parametric",
-                    "candidate_extractor",
-                    "summarizer",
-                    "entity_resolver",
-                    "lesson_distiller",
-                    "skill_inducer",
-                    "residency_policy",
-                ],
-                "forbid_local": True,
-                "providers": {
-                    "retrieval": {
-                        "embedding": {
-                            "provider": "http",
-                            "url": f"{base}/embed",
-                            "model": "embed-manifest",
-                            "api_key": {"env": "MNEMOSYNE_TEST_EMBED_KEY"},
-                            "dims": 3,
-                        },
-                        "reranker": {
-                            "provider": "http",
-                            "url": f"{base}/rerank",
-                            "model": "rerank-manifest",
-                            "api_key": {"env": "MNEMOSYNE_TEST_RERANK_KEY"},
-                        },
-                        "lexical_backend": "paradedb-bm25",
-                        "graph_backend": "apache-age",
+    write_json(
+        manifest,
+        {
+            "name": "test-production-providers",
+            "required_checks": [
+                "embedding",
+                "reranker",
+                "retrieval_backends",
+                "media_extractor",
+                "media_embedding",
+                "object_key_manager",
+                "parametric",
+                "candidate_extractor",
+                "summarizer",
+                "entity_resolver",
+                "lesson_distiller",
+                "skill_inducer",
+                "residency_policy",
+            ],
+            "forbid_local": True,
+            "providers": {
+                "retrieval": {
+                    "embedding": {
+                        "provider": "http",
+                        "url": f"{base}/embed",
+                        "model": "embed-manifest",
+                        "api_key": {"env": "MNEMOSYNE_TEST_EMBED_KEY"},
+                        "dims": 3,
                     },
-                    "media": {
-                        "extractor": {"command": join_command((sys.executable, str(extractor)))},
-                        "embedding": {"provider": "command", "command": join_command((sys.executable, str(embedder))), "dims": 3},
+                    "reranker": {
+                        "provider": "http",
+                        "url": f"{base}/rerank",
+                        "model": "rerank-manifest",
+                        "api_key": {"env": "MNEMOSYNE_TEST_RERANK_KEY"},
                     },
-                    "object_key": {
-                        "required": True,
-                        "provider": "command",
-                        "command": kms_command,
-                        "store": str(tmp_path / "object-keys"),
-                    },
-                    "parametric": {
-                        "provider": "command",
-                        "command": parametric_command,
-                        "adapter_kind": "lora-command-adapter",
-                    },
-                    "candidate_extractor": {
-                        "provider": "command",
-                        "command": join_command((sys.executable, str(candidate_extractor))),
-                    },
-                    "summarizer": {
-                        "provider": "command",
-                        "command": join_command((sys.executable, str(summarizer))),
-                    },
-                    "entity_resolver": {
-                        "provider": "command",
-                        "command": join_command((sys.executable, str(resolver))),
-                    },
-                    "lesson_distiller": {
-                        "provider": "command",
-                        "command": join_command((sys.executable, str(lesson_distiller))),
-                    },
-                    "skill_inducer": {
-                        "provider": "command",
-                        "command": join_command((sys.executable, str(skill_inducer))),
-                    },
+                    "lexical_backend": "paradedb-bm25",
+                    "graph_backend": "apache-age",
                 },
-            }
-        ),
-        encoding="utf-8",
-     newline="\n")
+                "media": {
+                    "extractor": {"command": join_command((sys.executable, str(extractor)))},
+                    "embedding": {"provider": "command", "command": join_command((sys.executable, str(embedder))), "dims": 3},
+                },
+                "object_key": {
+                    "required": True,
+                    "provider": "command",
+                    "command": kms_command,
+                    "store": str(tmp_path / "object-keys"),
+                },
+                "parametric": {
+                    "provider": "command",
+                    "command": parametric_command,
+                    "adapter_kind": "lora-command-adapter",
+                },
+                "candidate_extractor": {
+                    "provider": "command",
+                    "command": join_command((sys.executable, str(candidate_extractor))),
+                },
+                "summarizer": {
+                    "provider": "command",
+                    "command": join_command((sys.executable, str(summarizer))),
+                },
+                "entity_resolver": {
+                    "provider": "command",
+                    "command": join_command((sys.executable, str(resolver))),
+                },
+                "lesson_distiller": {
+                    "provider": "command",
+                    "command": join_command((sys.executable, str(lesson_distiller))),
+                },
+                "skill_inducer": {
+                    "provider": "command",
+                    "command": join_command((sys.executable, str(skill_inducer))),
+                },
+            },
+        },
+    )
 
-    try:
+    with serving(server):
         report = run_cli(tmp_path / "mnemosyne.json", "provider-check", "--provider-manifest", str(manifest))
-    finally:
-        server.shutdown()
-        thread.join(timeout=5)
-        server.server_close()
 
     assert report["ok"] is True
     assert report["manifest"] == {
@@ -2923,61 +2599,57 @@ def test_cli_hosted_llm_check_validates_role_endpoints_without_leaking_auth(
             return
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
     monkeypatch.setenv("MNEMOSYNE_HOSTED_LLM_TEST_KEY", "hosted-secret-value")
     base = f"http://127.0.0.1:{server.server_port}"
     manifest = tmp_path / "hosted-llm.json"
-    manifest.write_text(
-        json.dumps(
-            {
-                "name": "hosted-role-providers",
-                "required_roles": [
-                    "candidate_extractor",
-                    "summarizer",
-                    "entity_resolver",
-                    "lesson_distiller",
-                    "skill_inducer",
-                ],
-                "providers": [
-                    {
-                        "name": "extractor",
-                        "role": "candidate_extractor",
-                        "url": f"{base}/extract",
-                        "api_key_env": "MNEMOSYNE_HOSTED_LLM_TEST_KEY",
-                    },
-                    {
-                        "name": "summarizer",
-                        "role": "summarizer",
-                        "protocol": "openai-chat-json",
-                        "url": f"{base}/summarize",
-                        "api_key_env": "MNEMOSYNE_HOSTED_LLM_TEST_KEY",
-                    },
-                    {
-                        "name": "resolver",
-                        "role": "entity_resolver",
-                        "url": f"{base}/resolve",
-                        "api_key_env": "MNEMOSYNE_HOSTED_LLM_TEST_KEY",
-                    },
-                    {
-                        "name": "lesson-distiller",
-                        "role": "lesson_distiller",
-                        "url": f"{base}/lessons",
-                        "api_key_env": "MNEMOSYNE_HOSTED_LLM_TEST_KEY",
-                    },
-                    {
-                        "name": "skill-inducer",
-                        "role": "skill_inducer",
-                        "url": f"{base}/skills",
-                        "api_key_env": "MNEMOSYNE_HOSTED_LLM_TEST_KEY",
-                    },
-                ],
-            }
-        ),
-        encoding="utf-8",
-     newline="\n")
+    write_json(
+        manifest,
+        {
+            "name": "hosted-role-providers",
+            "required_roles": [
+                "candidate_extractor",
+                "summarizer",
+                "entity_resolver",
+                "lesson_distiller",
+                "skill_inducer",
+            ],
+            "providers": [
+                {
+                    "name": "extractor",
+                    "role": "candidate_extractor",
+                    "url": f"{base}/extract",
+                    "api_key_env": "MNEMOSYNE_HOSTED_LLM_TEST_KEY",
+                },
+                {
+                    "name": "summarizer",
+                    "role": "summarizer",
+                    "protocol": "openai-chat-json",
+                    "url": f"{base}/summarize",
+                    "api_key_env": "MNEMOSYNE_HOSTED_LLM_TEST_KEY",
+                },
+                {
+                    "name": "resolver",
+                    "role": "entity_resolver",
+                    "url": f"{base}/resolve",
+                    "api_key_env": "MNEMOSYNE_HOSTED_LLM_TEST_KEY",
+                },
+                {
+                    "name": "lesson-distiller",
+                    "role": "lesson_distiller",
+                    "url": f"{base}/lessons",
+                    "api_key_env": "MNEMOSYNE_HOSTED_LLM_TEST_KEY",
+                },
+                {
+                    "name": "skill-inducer",
+                    "role": "skill_inducer",
+                    "url": f"{base}/skills",
+                    "api_key_env": "MNEMOSYNE_HOSTED_LLM_TEST_KEY",
+                },
+            ],
+        },
+    )
 
-    try:
+    with serving(server):
         report = run_cli(
             tmp_path / "mnemosyne.json", "hosted-llm-check", hosted_llm_manifest=str(manifest),
             allow_insecure_localhost=True,
@@ -2986,10 +2658,6 @@ def test_cli_hosted_llm_check_validates_role_endpoints_without_leaking_auth(
             tmp_path / "mnemosyne.json", "hosted-llm-check", hosted_llm_manifest=str(manifest),
             allow_insecure_localhost=True, expected_fingerprint=report["fingerprint"],
         )
-    finally:
-        server.shutdown()
-        thread.join(timeout=5)
-        server.server_close()
 
     serialized = json.dumps(report)
     assert report["ok"] is True
@@ -3016,22 +2684,20 @@ def test_cli_hosted_llm_check_validates_role_endpoints_without_leaking_auth(
 
 def test_cli_hosted_llm_check_rejects_insecure_non_acknowledged_http(tmp_path: Path) -> None:
     manifest = tmp_path / "hosted-llm-http.json"
-    manifest.write_text(
-        json.dumps(
-            {
-                "name": "bad-hosted-provider",
-                "required_roles": ["summarizer"],
-                "providers": [
-                    {
-                        "name": "bad-summarizer",
-                        "role": "summarizer",
-                        "url": "http://127.0.0.1:1/summarize",
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-     newline="\n")
+    write_json(
+        manifest,
+        {
+            "name": "bad-hosted-provider",
+            "required_roles": ["summarizer"],
+            "providers": [
+                {
+                    "name": "bad-summarizer",
+                    "role": "summarizer",
+                    "url": "http://127.0.0.1:1/summarize",
+                }
+            ],
+        },
+    )
 
     result = run_raw_cli(tmp_path / "mnemosyne.json", "hosted-llm-check", "--hosted-llm-manifest", str(manifest))
     payload = json.loads(result.stdout)
@@ -3044,23 +2710,21 @@ def test_cli_hosted_llm_check_rejects_insecure_non_acknowledged_http(tmp_path: P
 
 def test_cli_hosted_llm_check_rejects_inline_api_key(tmp_path: Path) -> None:
     manifest = tmp_path / "hosted-llm-inline-key.json"
-    manifest.write_text(
-        json.dumps(
-            {
-                "name": "bad-hosted-provider",
-                "required_roles": ["summarizer"],
-                "providers": [
-                    {
-                        "name": "bad-summarizer",
-                        "role": "summarizer",
-                        "url": "https://provider.example.test/summarize",
-                        "api_key": "short-prod-token",
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-     newline="\n")
+    write_json(
+        manifest,
+        {
+            "name": "bad-hosted-provider",
+            "required_roles": ["summarizer"],
+            "providers": [
+                {
+                    "name": "bad-summarizer",
+                    "role": "summarizer",
+                    "url": "https://provider.example.test/summarize",
+                    "api_key": "short-prod-token",
+                }
+            ],
+        },
+    )
 
     result = run_raw_cli(tmp_path / "mnemosyne.json", "hosted-llm-check", "--hosted-llm-manifest", str(manifest))
     payload = json.loads(result.stdout)
@@ -3082,35 +2746,27 @@ def test_cli_hosted_llm_check_rejects_redirects(tmp_path: Path) -> None:
             return
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
     manifest = tmp_path / "hosted-llm-redirect.json"
-    manifest.write_text(
-        json.dumps(
-            {
-                "name": "redirecting-hosted-provider",
-                "required_roles": ["summarizer"],
-                "providers": [
-                    {
-                        "name": "redirecting-summarizer",
-                        "role": "summarizer",
-                        "url": f"http://127.0.0.1:{server.server_port}/summarize",
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-     newline="\n")
+    write_json(
+        manifest,
+        {
+            "name": "redirecting-hosted-provider",
+            "required_roles": ["summarizer"],
+            "providers": [
+                {
+                    "name": "redirecting-summarizer",
+                    "role": "summarizer",
+                    "url": f"http://127.0.0.1:{server.server_port}/summarize",
+                }
+            ],
+        },
+    )
 
-    try:
+    with serving(server):
         result = run_raw_cli(
             tmp_path / "mnemosyne.json", "hosted-llm-check", hosted_llm_manifest=str(manifest),
             allow_insecure_localhost=True,
         )
-    finally:
-        server.shutdown()
-        thread.join(timeout=5)
-        server.server_close()
     payload = json.loads(result.stdout)
 
     assert result.returncode == 1
@@ -3290,17 +2946,11 @@ def multimodal_ops_bundle(
 
 def test_cli_multimodal_ops_check_validates_production_bundle(tmp_path: Path) -> None:
     bundle = tmp_path / "multimodal-ops.json"
-    bundle.write_text(json.dumps(multimodal_ops_bundle()), encoding="utf-8", newline="\n")
+    write_json(bundle, multimodal_ops_bundle())
 
-    report = run_cli(tmp_path / "mnemosyne.json", "multimodal-ops-check", "--bundle", str(bundle))
-    acknowledged = run_cli(
-        tmp_path / "mnemosyne.json", "multimodal-ops-check", bundle=str(bundle),
-        expected_fingerprint=report["fingerprint"],
-    )
+    report = run_confirmed_cli(tmp_path / "mnemosyne.json", "multimodal-ops-check", "--bundle", str(bundle))
 
     serialized = json.dumps(report)
-    assert report["ok"] is True
-    assert len(report["fingerprint"]) == 64
     assert {item["name"] for item in report["checks"]} == {
         "validation_scope",
         "provider_check",
@@ -3320,34 +2970,30 @@ def test_cli_multimodal_ops_check_validates_production_bundle(tmp_path: Path) ->
     assert report["redaction"]["forbidden_raw_fields_present"] is False
     assert "binary camera bytes" not in serialized
     assert "raw-secret-token" not in serialized
-    assert acknowledged["ok"] is True
-    assert acknowledged["expected_fingerprint_present"] is True
 
 
 def test_cli_deployment_soak_allows_multimodal_ops_check(tmp_path: Path) -> None:
     bundle = tmp_path / "multimodal-ops.json"
-    bundle.write_text(json.dumps(multimodal_ops_bundle()), encoding="utf-8", newline="\n")
+    write_json(bundle, multimodal_ops_bundle())
     manifest_path = tmp_path / "deployment-soak.json"
     evidence_dir = tmp_path / "evidence"
-    manifest_path.write_text(
-        json.dumps(
-            {
-                "validation_scope": {
-                    "production_validated": True,
-                    "target_environment": "production",
-                    "operator_asserted": True,
-                },
-                "checks": [
-                    {
-                        "name": "multimodal-production-ops",
-                        "command": "multimodal-ops-check",
-                        "args": ["--bundle", str(bundle)],
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-     newline="\n")
+    write_json(
+        manifest_path,
+        {
+            "validation_scope": {
+                "production_validated": True,
+                "target_environment": "production",
+                "operator_asserted": True,
+            },
+            "checks": [
+                {
+                    "name": "multimodal-production-ops",
+                    "command": "multimodal-ops-check",
+                    "args": ["--bundle", str(bundle)],
+                }
+            ],
+        },
+    )
 
     report = run_cli(
         tmp_path / "mnemosyne.json", "deployment-soak", soak_manifest=str(manifest_path),
@@ -3367,28 +3013,23 @@ def test_cli_deployment_soak_allows_multimodal_ops_check(tmp_path: Path) -> None
 
 def test_cli_multimodal_ops_check_fails_closed_on_bad_bundle(tmp_path: Path) -> None:
     bundle = tmp_path / "bad-multimodal-ops.json"
-    bundle.write_text(
-        json.dumps(
-            multimodal_ops_bundle(
-                local_providers=True,
-                bad_object_store=True,
-                bad_extraction=True,
-                bad_embedding=True,
-                bad_retrieval=True,
-                bad_jobs=True,
-                bad_deployment=True,
-                raw_secret=True,
-            )
+    write_json(
+        bundle,
+        multimodal_ops_bundle(
+            local_providers=True,
+            bad_object_store=True,
+            bad_extraction=True,
+            bad_embedding=True,
+            bad_retrieval=True,
+            bad_jobs=True,
+            bad_deployment=True,
+            raw_secret=True,
         ),
-        encoding="utf-8",
-     newline="\n")
+    )
 
-    result = run_raw_cli(tmp_path / "mnemosyne.json", "multimodal-ops-check", "--bundle", str(bundle))
-    payload = json.loads(result.stdout)
+    payload = run_rejected_cli(tmp_path / "mnemosyne.json", "multimodal-ops-check", "--bundle", str(bundle))
     codes = {finding["code"] for finding in payload["findings"]}
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "production_validation_missing" in codes
     assert "provider_manifest_forbid_local_missing" in codes
     assert "provider_check_local_provider" in codes
@@ -3416,43 +3057,39 @@ def test_cli_multimodal_ops_check_fails_closed_on_bad_bundle(tmp_path: Path) -> 
 def test_cli_provider_check_validates_oidc_manifest_without_sensitive_values(tmp_path: Path) -> None:
     jwks, _ = make_oidc_token(oidc_payload())
     jwks_file = tmp_path / "jwks.json"
-    jwks_file.write_text(json.dumps(jwks), encoding="utf-8", newline="\n")
+    write_json(jwks_file, jwks)
     policy_file = tmp_path / "authz-policy.json"
-    policy_file.write_text(
-        json.dumps(
-            {
-                "allowed_client_ids": ["prod-client-secret"],
-                "rules": [
-                    {
-                        "tenant_ids": ["tenant-secret"],
-                        "claim_contains": {"groups": "mnemosyne-operators"},
-                        "role": "operator",
-                        "source_trust_tier": 0,
-                        **MFA_RULE,
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-     newline="\n")
+    write_json(
+        policy_file,
+        {
+            "allowed_client_ids": ["prod-client-secret"],
+            "rules": [
+                {
+                    "tenant_ids": ["tenant-secret"],
+                    "claim_contains": {"groups": "mnemosyne-operators"},
+                    "role": "operator",
+                    "source_trust_tier": 0,
+                    **MFA_RULE,
+                }
+            ],
+        },
+    )
     manifest = tmp_path / "providers.json"
-    manifest.write_text(
-        json.dumps(
-            {
-                "name": "oidc-provider-check",
-                "required_checks": ["oidc"],
-                "providers": {
-                    "oidc": {
-                        "jwks_file": str(jwks_file),
-                        "issuer": IDP_ISSUER,
-                        "audience": IDP_AUDIENCE,
-                        "authz_policy_file": str(policy_file),
-                    }
-                },
-            }
-        ),
-        encoding="utf-8",
-     newline="\n")
+    write_json(
+        manifest,
+        {
+            "name": "oidc-provider-check",
+            "required_checks": ["oidc"],
+            "providers": {
+                "oidc": {
+                    "jwks_file": str(jwks_file),
+                    "issuer": IDP_ISSUER,
+                    "audience": IDP_AUDIENCE,
+                    "authz_policy_file": str(policy_file),
+                }
+            },
+        },
+    )
 
     report = run_cli(tmp_path / "mnemosyne.json", "provider-check", "--provider-manifest", str(manifest))
 
@@ -3504,9 +3141,7 @@ def test_load_oidc_jwks_rejects_redirects_to_private_targets(tmp_path: Path) -> 
             return
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
+    with serving(server):
         with pytest.raises(SessionAuthError, match="could not be loaded"):
             load_oidc_jwks(
                 jwks=None,
@@ -3516,36 +3151,27 @@ def test_load_oidc_jwks_rejects_redirects_to_private_targets(tmp_path: Path) -> 
                 timeout=1.0,
                 max_bytes=1024,
             )
-    finally:
-        server.shutdown()
-        thread.join(timeout=5)
-        server.server_close()
 
 
 def test_cli_provider_check_rejects_unsafe_oidc_jwks_url(tmp_path: Path) -> None:
     manifest = tmp_path / "providers.json"
-    manifest.write_text(
-        json.dumps(
-            {
-                "name": "bad-oidc-provider-check",
-                "required_checks": ["oidc"],
-                "providers": {
-                    "oidc": {
-                        "jwks_url": "https://token@example.test/jwks.json",
-                        "issuer": IDP_ISSUER,
-                        "audience": IDP_AUDIENCE,
-                    }
-                },
-            }
-        ),
-        encoding="utf-8",
-     newline="\n")
+    write_json(
+        manifest,
+        {
+            "name": "bad-oidc-provider-check",
+            "required_checks": ["oidc"],
+            "providers": {
+                "oidc": {
+                    "jwks_url": "https://token@example.test/jwks.json",
+                    "issuer": IDP_ISSUER,
+                    "audience": IDP_AUDIENCE,
+                }
+            },
+        },
+    )
 
-    result = run_raw_cli(tmp_path / "mnemosyne.json", "provider-check", "--provider-manifest", str(manifest))
-    payload = json.loads(result.stdout)
+    payload = run_rejected_cli(tmp_path / "mnemosyne.json", "provider-check", "--provider-manifest", str(manifest))
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["oidc"]["ok"] is False
     assert "must not contain userinfo" in payload["checks"]["oidc"]["error"]
 
@@ -3559,23 +3185,21 @@ def test_cli_provider_check_oidc_allows_configured_internal_jwks_host(tmp_path: 
     Keycloak behind a private-network ingress could never pass provider-check.
     """
     manifest = tmp_path / "providers.json"
-    manifest.write_text(
-        json.dumps(
-            {
-                "name": "internal-oidc-provider-check",
-                "required_checks": ["oidc"],
-                "providers": {
-                    "oidc": {
-                        "jwks_url": "https://10.255.255.1/realms/mnemosyne/jwks.json",
-                        "issuer": IDP_ISSUER,
-                        "audience": IDP_AUDIENCE,
-                        "timeout_seconds": 1,
-                    }
-                },
-            }
-        ),
-        encoding="utf-8",
-     newline="\n")
+    write_json(
+        manifest,
+        {
+            "name": "internal-oidc-provider-check",
+            "required_checks": ["oidc"],
+            "providers": {
+                "oidc": {
+                    "jwks_url": "https://10.255.255.1/realms/mnemosyne/jwks.json",
+                    "issuer": IDP_ISSUER,
+                    "audience": IDP_AUDIENCE,
+                    "timeout_seconds": 1,
+                }
+            },
+        },
+    )
 
     rejected = run_raw_cli(tmp_path / "mnemosyne.json", "provider-check", "--provider-manifest", str(manifest))
     rejected_payload = json.loads(rejected.stdout)
@@ -3605,16 +3229,14 @@ def test_cli_provider_check_validates_session_secret_command_without_sensitive_v
         },
     )
     manifest = tmp_path / "providers.json"
-    manifest.write_text(
-        json.dumps(
-            {
-                "name": "session-secret-provider-check",
-                "required_checks": ["session_secret"],
-                "providers": {"session_secret": {"command": command}},
-            }
-        ),
-        encoding="utf-8",
-     newline="\n")
+    write_json(
+        manifest,
+        {
+            "name": "session-secret-provider-check",
+            "required_checks": ["session_secret"],
+            "providers": {"session_secret": {"command": command}},
+        },
+    )
 
     report = run_cli(tmp_path / "mnemosyne.json", "provider-check", "--provider-manifest", str(manifest))
 
@@ -3639,22 +3261,17 @@ def test_cli_provider_check_required_session_secret_fails_closed_on_bad_rotation
         name="bad-rotation-secret",
     )
     manifest = tmp_path / "providers.json"
-    manifest.write_text(
-        json.dumps(
-            {
-                "name": "bad-session-secret-provider-check",
-                "required_checks": ["session_secret"],
-                "providers": {"session_secret": {"command": command}},
-            }
-        ),
-        encoding="utf-8",
-     newline="\n")
+    write_json(
+        manifest,
+        {
+            "name": "bad-session-secret-provider-check",
+            "required_checks": ["session_secret"],
+            "providers": {"session_secret": {"command": command}},
+        },
+    )
 
-    result = run_raw_cli(tmp_path / "mnemosyne.json", "provider-check", "--provider-manifest", str(manifest))
-    payload = json.loads(result.stdout)
+    payload = run_rejected_cli(tmp_path / "mnemosyne.json", "provider-check", "--provider-manifest", str(manifest))
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["session_secret"]["ok"] is False
     assert "active session key id is unknown" in payload["checks"]["session_secret"]["error"]
     assert "current-session-secret" not in json.dumps(payload, sort_keys=True)
@@ -3663,68 +3280,55 @@ def test_cli_provider_check_required_session_secret_fails_closed_on_bad_rotation
 def test_cli_provider_check_required_oidc_fails_closed_without_issuer(tmp_path: Path) -> None:
     jwks, _ = make_oidc_token(oidc_payload())
     jwks_file = tmp_path / "jwks.json"
-    jwks_file.write_text(json.dumps(jwks), encoding="utf-8", newline="\n")
+    write_json(jwks_file, jwks)
     manifest = tmp_path / "providers.json"
-    manifest.write_text(
-        json.dumps(
-            {
-                "name": "oidc-provider-check",
-                "required_checks": ["oidc"],
-                "providers": {"oidc": {"jwks_file": str(jwks_file)}},
-            }
-        ),
-        encoding="utf-8",
-     newline="\n")
+    write_json(
+        manifest,
+        {
+            "name": "oidc-provider-check",
+            "required_checks": ["oidc"],
+            "providers": {"oidc": {"jwks_file": str(jwks_file)}},
+        },
+    )
 
-    result = run_raw_cli(tmp_path / "mnemosyne.json", "provider-check", "--provider-manifest", str(manifest))
-    payload = json.loads(result.stdout)
+    payload = run_rejected_cli(tmp_path / "mnemosyne.json", "provider-check", "--provider-manifest", str(manifest))
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["oidc"]["ok"] is False
     assert "issuer and audience" in payload["checks"]["oidc"]["error"]
 
 
 def test_cli_provider_check_manifest_requires_selected_checks(tmp_path: Path) -> None:
     manifest = tmp_path / "providers.json"
-    manifest.write_text(
-        json.dumps({"name": "requires-media-embedding", "required_checks": ["media_embedding"], "providers": {}}),
-        encoding="utf-8",
-     newline="\n")
+    write_json(
+        manifest,
+        {"name": "requires-media-embedding", "required_checks": ["media_embedding"], "providers": {}},
+    )
 
-    result = run_raw_cli(tmp_path / "mnemosyne.json", "provider-check", "--provider-manifest", str(manifest))
-    payload = json.loads(result.stdout)
+    payload = run_rejected_cli(tmp_path / "mnemosyne.json", "provider-check", "--provider-manifest", str(manifest))
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["media_embedding"]["ok"] is False
     assert payload["checks"]["media_embedding"]["error"] == "required check was skipped"
 
 
 def test_cli_provider_check_manifest_can_forbid_local_retrieval(tmp_path: Path) -> None:
     manifest = tmp_path / "providers.json"
-    manifest.write_text(
-        json.dumps(
-            {
-                "name": "remote-retrieval-required",
-                "required_checks": ["embedding", "reranker", "retrieval_backends"],
-                "forbid_local": True,
-                "providers": {
-                    "retrieval": {
-                        "lexical_backend": "local-bm25-lite",
-                        "graph_backend": "local-ppr",
-                    }
-                },
-            }
-        ),
-        encoding="utf-8",
-     newline="\n")
+    write_json(
+        manifest,
+        {
+            "name": "remote-retrieval-required",
+            "required_checks": ["embedding", "reranker", "retrieval_backends"],
+            "forbid_local": True,
+            "providers": {
+                "retrieval": {
+                    "lexical_backend": "local-bm25-lite",
+                    "graph_backend": "local-ppr",
+                }
+            },
+        },
+    )
 
-    result = run_raw_cli(tmp_path / "mnemosyne.json", "provider-check", "--provider-manifest", str(manifest))
-    payload = json.loads(result.stdout)
+    payload = run_rejected_cli(tmp_path / "mnemosyne.json", "provider-check", "--provider-manifest", str(manifest))
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["embedding"]["ok"] is False
     assert payload["checks"]["reranker"]["ok"] is False
     assert payload["checks"]["retrieval_backends"]["ok"] is False
@@ -3736,29 +3340,27 @@ def test_cli_provider_check_manifest_can_forbid_local_retrieval(tmp_path: Path) 
 def test_cli_provider_check_manifest_configures_command_retrieval_adapters(tmp_path: Path) -> None:
     retrieval_command, state = fake_retrieval_command(tmp_path, name="manifest-retrieval-adapter")
     manifest = tmp_path / "providers.json"
-    manifest.write_text(
-        json.dumps(
-            {
-                "name": "specialist-retrieval",
-                "required_checks": ["retrieval_backends"],
-                "providers": {
-                    "retrieval": {
-                        "lexical": {
-                            "provider": "command",
-                            "command": retrieval_command,
-                            "backend": "paradedb-bm25",
-                        },
-                        "graph": {
-                            "provider": "command",
-                            "command": retrieval_command,
-                            "backend": "apache-age",
-                        },
-                    }
-                },
-            }
-        ),
-        encoding="utf-8",
-     newline="\n")
+    write_json(
+        manifest,
+        {
+            "name": "specialist-retrieval",
+            "required_checks": ["retrieval_backends"],
+            "providers": {
+                "retrieval": {
+                    "lexical": {
+                        "provider": "command",
+                        "command": retrieval_command,
+                        "backend": "paradedb-bm25",
+                    },
+                    "graph": {
+                        "provider": "command",
+                        "command": retrieval_command,
+                        "backend": "apache-age",
+                    },
+                }
+            },
+        },
+    )
 
     report = run_cli(tmp_path / "mnemosyne.json", "provider-check", "--provider-manifest", str(manifest))
     requests = [json.loads(line) for line in state.read_text(encoding="utf-8").splitlines()]
@@ -3965,19 +3567,17 @@ def test_cli_ingest_c2pa_trust_policy_quarantines_untrusted_signer(tmp_path: Pat
      newline="\n")
     verifier_stub.chmod(0o755)
     trust_policy = tmp_path / "trust-policy.json"
-    trust_policy.write_text(
-        json.dumps(
-            {
-                "rules": [
-                    {
-                        "scope": {"tenant_id": TENANT, "source_type": "camera", "modality": "binary"},
-                        "trusted_issuers": ["issuer-a"],
-                    }
-                ]
-            }
-        ),
-        encoding="utf-8",
-     newline="\n")
+    write_json(
+        trust_policy,
+        {
+            "rules": [
+                {
+                    "scope": {"tenant_id": TENANT, "source_type": "camera", "modality": "binary"},
+                    "trusted_issuers": ["issuer-a"],
+                }
+            ]
+        },
+    )
 
     ingested = run_cli(
         store, "--c2pa-tool", join_command((sys.executable, str(verifier_stub))),
@@ -4059,7 +3659,7 @@ def test_cli_c2pa_verifier_uses_actual_file_over_manifest_asset_path(tmp_path: P
      newline="\n")
     verifier_stub.chmod(0o755)
     malicious_manifest = tmp_path / "provenance.json"
-    malicious_manifest.write_text(json.dumps({"asset_path": str(decoy)}), encoding="utf-8", newline="\n")
+    write_json(malicious_manifest, {"asset_path": str(decoy)})
 
     ingested = run_cli(
         store, "--c2pa-tool", join_command((sys.executable, str(verifier_stub))),
@@ -4105,42 +3705,33 @@ def test_cli_provenance_trust_check_validates_c2pa_roots(tmp_path: Path) -> None
      newline="\n")
     verifier_stub.chmod(0o755)
     suite = tmp_path / "provenance-suite.json"
-    suite.write_text(
-        json.dumps(
-            {
-                "name": "production-c2pa",
-                "tool": join_command((sys.executable, str(verifier_stub))),
-                "trusted_issuers": ["issuer-a"],
-                "trusted_roots": [trusted_root],
-                "trust_policy": {
-                    "require_trusted_issuer": True,
-                    "require_trusted_root": True,
-                },
-                "required_cases": ["asset-bound"],
-                "cases": [
-                    {
-                        "id": "asset-bound",
-                        "asset_path": str(asset),
-                        "manifest": {"asset_path": str(asset), "sha256": asset_hash},
-                        "expect_signer": "issuer-a",
-                        "expect_root": trusted_root,
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-     newline="\n")
-
-    report = run_cli(store, "provenance-trust-check", "--suite", str(suite))
-    acknowledged = run_cli(
-        store, "provenance-trust-check", suite=str(suite), expected_fingerprint=report["fingerprint"],
+    write_json(
+        suite,
+        {
+            "name": "production-c2pa",
+            "tool": join_command((sys.executable, str(verifier_stub))),
+            "trusted_issuers": ["issuer-a"],
+            "trusted_roots": [trusted_root],
+            "trust_policy": {
+                "require_trusted_issuer": True,
+                "require_trusted_root": True,
+            },
+            "required_cases": ["asset-bound"],
+            "cases": [
+                {
+                    "id": "asset-bound",
+                    "asset_path": str(asset),
+                    "manifest": {"asset_path": str(asset), "sha256": asset_hash},
+                    "expect_signer": "issuer-a",
+                    "expect_root": trusted_root,
+                }
+            ],
+        },
     )
 
+    report = run_confirmed_cli(store, "provenance-trust-check", "--suite", str(suite))
+
     serialized = json.dumps(report)
-    assert report["ok"] is True
-    assert acknowledged["ok"] is True
-    assert acknowledged["expected_fingerprint_present"] is True
-    assert len(report["fingerprint"]) == 64
     assert report["suite"]["trusted_issuer_count"] == 1
     assert report["suite"]["trusted_root_count"] == 1
     assert report["redaction"]["asset_bytes_omitted"] is True
@@ -4180,35 +3771,30 @@ def test_cli_provenance_trust_check_rejects_untrusted_root(tmp_path: Path) -> No
      newline="\n")
     verifier_stub.chmod(0o755)
     suite = tmp_path / "provenance-suite.json"
-    suite.write_text(
-        json.dumps(
-            {
-                "name": "production-c2pa",
-                "tool": join_command((sys.executable, str(verifier_stub))),
-                "trusted_issuers": ["issuer-a"],
-                "trusted_roots": [trusted_root],
-                "trust_policy": {
-                    "require_trusted_issuer": True,
-                    "require_trusted_root": True,
-                },
-                "cases": [
-                    {
-                        "id": "asset-bound",
-                        "asset_path": str(asset),
-                        "manifest": {"asset_path": str(asset), "sha256": asset_hash},
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-     newline="\n")
+    write_json(
+        suite,
+        {
+            "name": "production-c2pa",
+            "tool": join_command((sys.executable, str(verifier_stub))),
+            "trusted_issuers": ["issuer-a"],
+            "trusted_roots": [trusted_root],
+            "trust_policy": {
+                "require_trusted_issuer": True,
+                "require_trusted_root": True,
+            },
+            "cases": [
+                {
+                    "id": "asset-bound",
+                    "asset_path": str(asset),
+                    "manifest": {"asset_path": str(asset), "sha256": asset_hash},
+                }
+            ],
+        },
+    )
 
-    result = run_raw_cli(store, "provenance-trust-check", "--suite", str(suite))
-    payload_json = json.loads(result.stdout)
+    payload_json = run_rejected_cli(store, "provenance-trust-check", "--suite", str(suite))
     finding_codes = {item["code"] for item in payload_json["findings"]}
 
-    assert result.returncode == 1
-    assert payload_json["ok"] is False
     assert payload_json["checks"][0]["decision"]["trusted"] is False
     assert payload_json["checks"][0]["diagnostics"]["trusted_root_matched"] is False
     assert "trust_mismatch" in finding_codes
@@ -4359,17 +3945,11 @@ def provenance_ops_bundle(
 
 def test_cli_provenance_ops_check_validates_production_bundle(tmp_path: Path) -> None:
     bundle = tmp_path / "provenance-ops.json"
-    bundle.write_text(json.dumps(provenance_ops_bundle()), encoding="utf-8", newline="\n")
+    write_json(bundle, provenance_ops_bundle())
 
-    report = run_cli(tmp_path / "mnemosyne.json", "provenance-ops-check", "--bundle", str(bundle))
-    acknowledged = run_cli(
-        tmp_path / "mnemosyne.json", "provenance-ops-check", bundle=str(bundle),
-        expected_fingerprint=report["fingerprint"],
-    )
+    report = run_confirmed_cli(tmp_path / "mnemosyne.json", "provenance-ops-check", "--bundle", str(bundle))
 
     serialized = json.dumps(report)
-    assert report["ok"] is True
-    assert len(report["fingerprint"]) == 64
     assert {item["name"] for item in report["checks"]} == {
         "validation_scope",
         "c2pa_verifier",
@@ -4390,34 +3970,27 @@ def test_cli_provenance_ops_check_validates_production_bundle(tmp_path: Path) ->
     assert report["redaction"]["forbidden_raw_fields_present"] is False
     assert "raw-secret-token" not in serialized
     assert "raw certificate data" not in serialized
-    assert acknowledged["ok"] is True
-    assert acknowledged["expected_fingerprint_present"] is True
 
 
 def test_cli_provenance_ops_check_fails_closed_on_bad_bundle(tmp_path: Path) -> None:
     bundle = tmp_path / "bad-provenance-ops.json"
-    bundle.write_text(
-        json.dumps(
-            provenance_ops_bundle(
-                local_verifier=True,
-                bad_trust_roots=True,
-                bad_trust_suite=True,
-                bad_asset_cases=True,
-                bad_quarantine=True,
-                bad_ingestion=True,
-                bad_deployment=True,
-                raw_secret=True,
-            )
+    write_json(
+        bundle,
+        provenance_ops_bundle(
+            local_verifier=True,
+            bad_trust_roots=True,
+            bad_trust_suite=True,
+            bad_asset_cases=True,
+            bad_quarantine=True,
+            bad_ingestion=True,
+            bad_deployment=True,
+            raw_secret=True,
         ),
-        encoding="utf-8",
-     newline="\n")
+    )
 
-    result = run_raw_cli(tmp_path / "mnemosyne.json", "provenance-ops-check", "--bundle", str(bundle))
-    payload = json.loads(result.stdout)
+    payload = run_rejected_cli(tmp_path / "mnemosyne.json", "provenance-ops-check", "--bundle", str(bundle))
     codes = {finding["code"] for finding in payload["findings"]}
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "production_validation_missing" in codes
     assert "verifier_provider_local" in codes
     assert "trust_roots_not_ok" in codes
@@ -4540,30 +4113,26 @@ def test_cli_provider_manifest_configures_residency_policy(
     monkeypatch.setenv("MNEMOSYNE_ALLOWED_RESIDENCY_TRANSFERS", "eu->us")
     monkeypatch.setenv("MNEMOSYNE_REQUIRE_RUNTIME_RESIDENCY", "true")
     manifest = tmp_path / "provider-manifest.json"
-    manifest.write_text(
-        json.dumps(
-            {
-                "schema": "mnemosyne.provider-manifest.production.v1",
-                "name": "test-provider-manifest",
-                "required_checks": ["residency_policy"],
-                "providers": {
-                    "residency_policy": {
-                        "allowed_residencies": ["eu", "us"],
-                        "runtime_residency": {"env": "MNEMOSYNE_RUNTIME_RESIDENCY"},
-                        "allowed_residency_transfers": {
-                            "env": "MNEMOSYNE_ALLOWED_RESIDENCY_TRANSFERS"
-                        },
-                        "require_runtime_residency": {
-                            "env": "MNEMOSYNE_REQUIRE_RUNTIME_RESIDENCY"
-                        },
-                    }
-                },
+    write_report(
+        manifest,
+        {
+            "schema": "mnemosyne.provider-manifest.production.v1",
+            "name": "test-provider-manifest",
+            "required_checks": ["residency_policy"],
+            "providers": {
+                "residency_policy": {
+                    "allowed_residencies": ["eu", "us"],
+                    "runtime_residency": {"env": "MNEMOSYNE_RUNTIME_RESIDENCY"},
+                    "allowed_residency_transfers": {
+                        "env": "MNEMOSYNE_ALLOWED_RESIDENCY_TRANSFERS"
+                    },
+                    "require_runtime_residency": {
+                        "env": "MNEMOSYNE_REQUIRE_RUNTIME_RESIDENCY"
+                    },
+                }
             },
-            indent=2,
-            sort_keys=True,
-        ),
-        encoding="utf-8",
-     newline="\n")
+        },
+    )
 
     check = run_cli(store, "provider-check", provider_manifest=str(manifest))
     residency = check["checks"]["residency_policy"]
@@ -4963,10 +4532,9 @@ def test_cli_gate_suite_check_reports_fingerprint_and_fails_closed(tmp_path: Pat
         store, "gate-case-add", id="unprotected-suite-case", signature="unprotected suite runtime target",
         query="unprotected suite runtime target", expected_substring="local CLI",
     )
-    missing_archive = run_raw_cli(
+    missing_archive_payload = run_rejected_cli(
         store, "gate-suite-check", min_cases="3", min_protected="2", require_tier="archive",
     )
-    missing_archive_payload = json.loads(missing_archive.stdout)
     run_cli(
         store, "gate-case-add", id="archive-suite-case", signature="archive suite runtime target",
         query="archive suite runtime target", expected_substring="local CLI", tier="archive", protected=True,
@@ -4982,11 +4550,8 @@ def test_cli_gate_suite_check_reports_fingerprint_and_fails_closed(tmp_path: Pat
         "--require-tier", "core", require_tier="archive", expected_fingerprint=fingerprint,
         include_cases=True,
     )
-    failed = run_raw_cli(store, "gate-suite-check", min_protected="2", expected_fingerprint="0" * 64)
-    failed_payload = json.loads(failed.stdout)
+    failed_payload = run_rejected_cli(store, "gate-suite-check", min_protected="2", expected_fingerprint="0" * 64)
 
-    assert missing_archive.returncode == 1
-    assert missing_archive_payload["ok"] is False
     assert missing_archive_payload["suite"]["missing_required_tiers"] == ["archive"]
     assert missing_archive_payload["failures"] == [
         "case count 2 is below required minimum 3",
@@ -5008,8 +4573,6 @@ def test_cli_gate_suite_check_reports_fingerprint_and_fails_closed(tmp_path: Pat
         "protected-suite-case",
         "unprotected-suite-case",
     ]
-    assert failed.returncode == 1
-    assert failed_payload["ok"] is False
     assert failed_payload["failures"] == ["protected suite fingerprint mismatch"]
 
 
@@ -5087,10 +4650,12 @@ def test_cli_worker_run_supervises_bounded_queue_cycles(tmp_path: Path) -> None:
     )
     run_cli(store, "queue-enqueue", "--kind", "observability_snapshot", "--payload", "{}")
 
-    supervised = run_cli(store, "worker-run", "--limit", "1", "--max-cycles", "3")
+    supervised = run_cli(store, "worker-run", limit="1", max_cycles="3", poll_interval="0.001",
+                         idle_exit_after="1", fail_on_dead=True)
     after = run_cli(store, "queue-snapshot")
 
     assert supervised["ok"] is True
+    assert _deployment_findings("worker-run", supervised) == []
     assert supervised["summary"]["processed"] == 2
     assert supervised["summary"]["cycles"] == 3
     assert supervised["summary"]["stopped_reason"] == "idle_exit"
@@ -5112,28 +4677,56 @@ def test_cli_worker_run_idle_cycles_report_no_shadow_heartbeat(tmp_path: Path) -
     assert not [name for name in supervised["metrics"]["counters"] if name.startswith("workspace.heartbeat")]
 
 
-def test_worker_run_release_evidence_does_not_require_shadow_heartbeat() -> None:
-    from mnemosyne.cli import _release_worker_run_evidence_findings
-
-    evidence = production_release_stdout("worker-run", production_provider_stdout())
+@pytest.mark.parametrize("section, key, value", [
+    ("report", "metrics", 42), ("report", "queue", "finished"), ("queue", "dead", 1),
+    ("summary", "cycles", 1), ("summary", "processed", 37),
+    ("cycle", "processed", True), ("cycle", "cycle", 4), ("cycle", "jobs", []),
+    ("job", "kind", True), ("job", "status", "dead"), ("report", "ok", False),
+    ("summary", "idle_cycles", 0), ("worker", "idle_exit_after", 2),
+    ("cycle", "idle", 0), ("summary", "stopped_reason", "max_cycles"),
+])
+def test_worker_release_reconciles_reported_and_observed_jobs(section, key, value):
+    evidence = production_release_stdout("worker-run", {})
     assert "workspace_heartbeat" not in evidence
-    assert _release_worker_run_evidence_findings(evidence) == []
+    assert _deployment_findings("worker-run", evidence) == []
+    parts = {"report": evidence, "job": evidence["jobs"][0], "cycle": evidence["cycles"][0]}
+    target = parts.get(section, evidence.get(section))
+    target[key] = value
+    assert any(f["code"] == "required_worker_runtime_evidence_incomplete"
+               for f in _deployment_findings("worker-run", evidence))
+
+
+def test_cli_worker_run_rejects_nonfinite_poll_before_opening_store(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    result = run_raw_cli(store, "worker-run", poll_interval="nan", max_cycles="1")
+    assert result.returncode and "--poll-interval" in result.stderr and "Traceback" not in result.stderr
+    assert not store.exists()
+
+
+@pytest.mark.parametrize("p95", [-1, float("nan"), float("inf"), True, "8", None])
+def test_release_provider_latency_rejects_invalid_measurements(p95):
+    name = next(iter(cli.PRODUCTION_RELEASE_LATENCY_PROVIDER_CHECKS))
+    latency = {"samples": cli.PRODUCTION_RELEASE_MIN_LATENCY_SAMPLES, "p95_latency_ms": 0}
+    report = {"checks": {name: {"latency": latency}}}
+    assert cli._release_provider_latency_findings(report, [name]) == []
+    latency["p95_latency_ms"] = p95
+    findings = cli._release_provider_latency_findings(report, [name])
+    assert [f["code"] for f in findings] == ["provider_check_latency_evidence_incomplete"]
 
 
 def test_cli_worker_run_fail_on_dead_returns_nonzero(tmp_path: Path) -> None:
     store = tmp_path / "mnemosyne.json"
-    run_cli(store, "queue-enqueue", "--kind", "unknown_job", "--payload", "{}", "--max-attempts", "1")
+    run_cli(store, "queue-enqueue", kind="unknown_job", payload="{}", max_attempts="2")
 
-    result = run_raw_cli(store, "worker-run", "--limit", "1", "--max-cycles", "1", "--fail-on-dead")
-    report = json.loads(result.stdout)
+    report = run_rejected_cli(store, "worker-run", limit="2", max_cycles="1", fail_on_dead=True)
 
-    assert result.returncode == 1
-    assert report["ok"] is False
-    assert report["summary"]["processed"] == 1
+    assert report["summary"]["processed"] == 2
     assert report["queue"]["dead"] == 1
-    assert report["jobs"][0]["kind"] == "unknown_job"
-    assert report["jobs"][0]["status"] == "dead"
-    assert "no handler for job kind unknown_job" in report["jobs"][0]["last_error"]
+    first, last = report["jobs"]
+    assert first["id"] == last["id"] and last["kind"] == "unknown_job"
+    assert [(j["attempts"], j["status"]) for j in report["jobs"]] == [(1, "retry"), (2, "dead")]
+    assert "no handler for job kind unknown_job" in last["last_error"]
+    assert report["cycles"][0]["jobs"] == report["jobs"]
 
 
 def test_cli_ops_report_exports_dashboard_snapshot(tmp_path: Path) -> None:
@@ -5205,19 +4798,11 @@ def test_cli_ops_dashboard_check_validates_dashboard_package(tmp_path: Path) -> 
     package_dir = tmp_path / "dashboard-package"
     run_cli(store, "ops-report", tenant=TENANT, dashboard_package_dir=str(package_dir))
 
-    report = run_cli(
+    report = run_confirmed_cli(
         store, "ops-dashboard-check", dashboard_package_dir=str(package_dir), expected_tenant=TENANT,
-    )
-    acknowledged = run_cli(
-        store, "ops-dashboard-check", dashboard_package_dir=str(package_dir), expected_tenant=TENANT,
-        expected_fingerprint=report["fingerprint"],
     )
 
     serialized = json.dumps(report)
-    assert report["ok"] is True
-    assert acknowledged["ok"] is True
-    assert acknowledged["expected_fingerprint_present"] is True
-    assert len(report["fingerprint"]) == 64
     report_checks = {item["name"]: item for item in report["checks"]}
     assert set(report_checks) == {
         "manifest",
@@ -5245,15 +4830,12 @@ def test_cli_ops_dashboard_check_rejects_metric_incomplete_package(tmp_path: Pat
     del snapshot["report"]["tripwires"]["proxy_true_gap"]
     snapshot_path.write_text(json.dumps(snapshot, sort_keys=True), encoding="utf-8", newline="\n")
 
-    result = run_raw_cli(
+    payload = run_rejected_cli(
         store, "ops-dashboard-check", dashboard_package_dir=str(package_dir), expected_tenant=TENANT,
     )
-    payload = json.loads(result.stdout)
     codes = {finding["code"] for finding in payload["findings"]}
     taxonomy = next(item for item in payload["checks"] if item["name"] == "metric_taxonomy")
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "metric_taxonomy_incomplete" in codes
     assert taxonomy["ok"] is False
     assert {"counts.audit_events", "tripwires.proxy_true_gap"} <= set(taxonomy["missing"])
@@ -5307,7 +4889,7 @@ def test_cli_ops_dashboard_check_validates_operations_bundle(tmp_path: Path) -> 
     package_dir = tmp_path / "dashboard-package"
     ops_bundle = tmp_path / "dashboard-ops.json"
     run_cli(store, "ops-report", "--tenant", TENANT, "--dashboard-package-dir", str(package_dir))
-    ops_bundle.write_text(json.dumps(dashboard_operations_bundle()), encoding="utf-8", newline="\n")
+    write_json(ops_bundle, dashboard_operations_bundle())
 
     report = run_cli(
         store, "ops-dashboard-check", dashboard_package_dir=str(package_dir), expected_tenant=TENANT,
@@ -5329,17 +4911,14 @@ def test_cli_ops_dashboard_check_rejects_weak_operations_bundle(tmp_path: Path) 
     package_dir = tmp_path / "dashboard-package"
     ops_bundle = tmp_path / "bad-dashboard-ops.json"
     run_cli(store, "ops-report", "--tenant", TENANT, "--dashboard-package-dir", str(package_dir))
-    ops_bundle.write_text(json.dumps(dashboard_operations_bundle(weak=True, raw_payload=True)), encoding="utf-8", newline="\n")
+    write_json(ops_bundle, dashboard_operations_bundle(weak=True, raw_payload=True))
 
-    result = run_raw_cli(
+    payload = run_rejected_cli(
         store, "ops-dashboard-check", dashboard_package_dir=str(package_dir), expected_tenant=TENANT,
         ops_bundle=str(ops_bundle),
     )
-    payload = json.loads(result.stdout)
     codes = {finding["code"] for finding in payload["findings"]}
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "dashboard_production_validation_missing" in codes
     assert "dashboard_refresh_stale" in codes
     assert "dashboard_access_control_missing" in codes
@@ -5352,13 +4931,10 @@ def test_cli_ops_dashboard_check_rejects_wrong_tenant(tmp_path: Path) -> None:
     package_dir = tmp_path / "dashboard-package"
     run_cli(store, "ops-report", tenant=TENANT, dashboard_package_dir=str(package_dir))
 
-    result = run_raw_cli(
+    payload_json = run_rejected_cli(
         store, "ops-dashboard-check", dashboard_package_dir=str(package_dir), expected_tenant="other-tenant",
     )
-    payload_json = json.loads(result.stdout)
 
-    assert result.returncode == 1
-    assert payload_json["ok"] is False
     assert any(item["code"] == "tenant_mismatch" for item in payload_json["findings"])
 
 
@@ -5371,27 +4947,25 @@ def test_cli_deployment_soak_allows_ops_report_dashboard(tmp_path: Path) -> None
     manifest_path = tmp_path / "deployment-soak.json"
     dashboard_path = tmp_path / "dashboards" / "ops-dashboard.html"
     package_dir = tmp_path / "dashboard-package"
-    manifest_path.write_text(
-        json.dumps(
-            {
-                "checks": [
-                    {
-                        "name": "ops-dashboard",
-                        "command": "ops-report",
-                        "args": [
-                            "--tenant",
-                            TENANT,
-                            "--dashboard-html",
-                            str(dashboard_path),
-                            "--dashboard-package-dir",
-                            str(package_dir),
-                        ],
-                    }
-                ]
-            }
-        ),
-        encoding="utf-8",
-     newline="\n")
+    write_json(
+        manifest_path,
+        {
+            "checks": [
+                {
+                    "name": "ops-dashboard",
+                    "command": "ops-report",
+                    "args": [
+                        "--tenant",
+                        TENANT,
+                        "--dashboard-html",
+                        str(dashboard_path),
+                        "--dashboard-package-dir",
+                        str(package_dir),
+                    ],
+                }
+            ]
+        },
+    )
 
     evidence_dir = tmp_path / "soak-evidence"
     report = run_cli(store, "deployment-soak", "--soak-manifest", str(manifest_path), "--evidence-dir", str(evidence_dir))
@@ -5426,33 +5000,31 @@ def test_cli_deployment_soak_allows_ops_report_dashboard(tmp_path: Path) -> None
 
 def test_cli_deployment_soak_preserves_operator_production_scope(tmp_path: Path) -> None:
     manifest_path = tmp_path / "deployment-soak.json"
-    manifest_path.write_text(
-        json.dumps(
-            {
-                "validation_scope": {
-                    "production_validated": True,
-                    "target_environment": "production",
-                    "operator_asserted": True,
-                    "note": "operator verified production endpoints",
-                },
-                "checks": [
-                    {
-                        "name": "local-worker",
-                        "command": "worker-run",
-                        "args": [
-                            "--max-cycles",
-                            "1",
-                            "--idle-exit-after",
-                            "1",
-                            "--poll-interval",
-                            "0",
-                        ],
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-     newline="\n")
+    write_json(
+        manifest_path,
+        {
+            "validation_scope": {
+                "production_validated": True,
+                "target_environment": "production",
+                "operator_asserted": True,
+                "note": "operator verified production endpoints",
+            },
+            "checks": [
+                {
+                    "name": "local-worker",
+                    "command": "worker-run",
+                    "args": [
+                        "--max-cycles",
+                        "1",
+                        "--idle-exit-after",
+                        "1",
+                        "--poll-interval",
+                        "0",
+                    ],
+                }
+            ],
+        },
+    )
 
     report = run_cli(tmp_path / "mnemosyne.json", "deployment-soak", "--soak-manifest", str(manifest_path))
 
@@ -5466,32 +5038,30 @@ def test_cli_deployment_soak_preserves_operator_production_scope(tmp_path: Path)
 
 def test_cli_deployment_soak_preserves_false_operator_attestation(tmp_path: Path) -> None:
     manifest_path = tmp_path / "deployment-soak.json"
-    manifest_path.write_text(
-        json.dumps(
-            {
-                "validation_scope": {
-                    "production_validated": True,
-                    "target_environment": "production",
-                    "operator_asserted": False,
-                },
-                "checks": [
-                    {
-                        "name": "local-worker",
-                        "command": "worker-run",
-                        "args": [
-                            "--max-cycles",
-                            "1",
-                            "--idle-exit-after",
-                            "1",
-                            "--poll-interval",
-                            "0",
-                        ],
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
-     newline="\n")
+    write_json(
+        manifest_path,
+        {
+            "validation_scope": {
+                "production_validated": True,
+                "target_environment": "production",
+                "operator_asserted": False,
+            },
+            "checks": [
+                {
+                    "name": "local-worker",
+                    "command": "worker-run",
+                    "args": [
+                        "--max-cycles",
+                        "1",
+                        "--idle-exit-after",
+                        "1",
+                        "--poll-interval",
+                        "0",
+                    ],
+                }
+            ],
+        },
+    )
 
     report = run_cli(tmp_path / "mnemosyne.json", "deployment-soak", soak_manifest=str(manifest_path))
 
@@ -5819,7 +5389,7 @@ def production_release_stdout(command: str, provider_stdout: dict) -> dict:
                 "kind": "any",
                 "limit": 1,
                 "max_cycles": 3,
-                "idle_exit_after": 2,
+            "idle_exit_after": 1,
                 "poll_interval": 0.25,
                 "fail_on_dead": True,
             },
@@ -5915,6 +5485,17 @@ def production_release_stdout(command: str, provider_stdout: dict) -> dict:
     return {"ok": True}
 
 
+def reject_release_manifest(store: Path, manifest: Path) -> dict:
+    return run_rejected_cli(
+        store, "release-audit", evidence_manifest=str(manifest),
+        require_production_validated=True, require_provider_forbid_local=True,
+    )
+
+
+def reject_release_soak(store: Path, report: Path) -> dict:
+    return run_rejected_cli(store, "release-audit", soak_report=str(report), require_production_validated=True)
+
+
 def write_release_report(
     tmp_path: Path,
     *,
@@ -5961,7 +5542,7 @@ def write_release_report(
     check_files = []
     for check in checks:
         check_path = checks_dir / f"{int(check['index']):03d}-{check['command']}.json"
-        check_path.write_text(json.dumps(check, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+        write_report(check_path, check)
         check_files.append(
             {
                 "index": check["index"],
@@ -5974,27 +5555,25 @@ def write_release_report(
                 "sha256": "sha256:" + sha256(check_path.read_bytes()).hexdigest(),
             }
         )
-    report_path.write_text(json.dumps(report, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
-    manifest_path.write_text(
-        json.dumps(
-            {
-                "kind": "mnemosyne.deployment_soak_evidence",
-                "version": 1,
-                "created_at": datetime.now(UTC).isoformat(),
-                "ok": True,
-                "files": {
-                    "report": report_path.name,
-                    "report_sha256": "sha256:" + sha256(report_path.read_bytes()).hexdigest(),
-                    "checks_dir": "checks",
-                },
-                "summary": report["summary"],
-                "validation_scope": report["validation_scope"],
-                "redaction": report["redaction"],
-                "checks": check_files,
-            }
-        ),
-        encoding="utf-8",
-     newline="\n")
+    write_report(report_path, report)
+    write_json(
+        manifest_path,
+        {
+            "kind": "mnemosyne.deployment_soak_evidence",
+            "version": 1,
+            "created_at": datetime.now(UTC).isoformat(),
+            "ok": True,
+            "files": {
+                "report": report_path.name,
+                "report_sha256": "sha256:" + sha256(report_path.read_bytes()).hexdigest(),
+                "checks_dir": "checks",
+            },
+            "summary": report["summary"],
+            "validation_scope": report["validation_scope"],
+            "redaction": report["redaction"],
+            "checks": check_files,
+        },
+    )
     return report_path, manifest_path
 
 
@@ -6008,16 +5587,16 @@ def rewrite_release_check_stdout(
     report = json.loads(report_path.read_text(encoding="utf-8"))
     check = next(item for item in report["checks"] if item["command"] == command)
     check["stdout_json"] = stdout_json
-    report_path.write_text(json.dumps(report, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(report_path, report)
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     checks_dir = manifest_path.parent / manifest["files"]["checks_dir"]
     check_path = checks_dir / f"{int(check['index']):03d}-{check['command']}.json"
-    check_path.write_text(json.dumps(check, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(check_path, check)
     manifest_check = next(item for item in manifest["checks"] if item["command"] == command)
     manifest_check["sha256"] = "sha256:" + sha256(check_path.read_bytes()).hexdigest()
     manifest["files"]["report_sha256"] = "sha256:" + sha256(report_path.read_bytes()).hexdigest()
-    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(manifest_path, manifest)
 
 
 def production_preflight_row_readiness(
@@ -6086,10 +5665,10 @@ def update_provider_manifest_snapshot(
     snapshot = Path(str(provider_artifact["snapshot_path"]))
     payload = json.loads(snapshot.read_text(encoding="utf-8"))
     mutate(payload)
-    snapshot.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(snapshot, payload)
     provider_artifact["files"][0]["size_bytes"] = snapshot.stat().st_size
     provider_artifact["files"][0]["sha256"] = "sha256:" + sha256(snapshot.read_bytes()).hexdigest()
-    preflight_path.write_text(json.dumps(preflight, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(preflight_path, preflight)
     return preflight
 
 
@@ -6109,23 +5688,19 @@ def write_production_evidence_bundle(tmp_path: Path) -> tuple[Path, str]:
     input_root.mkdir(parents=True)
     provider_manifest_source = tmp_path / "operator-inputs" / "provider-manifest.production.json"
     provider_manifest_source.parent.mkdir(parents=True)
-    provider_manifest_source.write_text(
-        json.dumps(
-            {
-                "forbid_local": True,
-                "providers": {
-                    "embedding": {
-                        "kind": "hosted",
-                        "url": "https://providers.example.test/embedding",
-                    }
-                },
-                "required_checks": sorted(PRODUCTION_RELEASE_REQUIRED_PROVIDER_CHECKS),
+    write_report(
+        provider_manifest_source,
+        {
+            "forbid_local": True,
+            "providers": {
+                "embedding": {
+                    "kind": "hosted",
+                    "url": "https://providers.example.test/embedding",
+                }
             },
-            indent=2,
-            sort_keys=True,
-        ),
-        encoding="utf-8",
-     newline="\n")
+            "required_checks": sorted(PRODUCTION_RELEASE_REQUIRED_PROVIDER_CHECKS),
+        },
+    )
     provider_manifest_snapshot = input_root / "0001-provider-manifest.production.json"
     shutil.copy2(provider_manifest_source, provider_manifest_snapshot)
     provider_manifest_lanes = ["B1", "B2", "B4", "B6", "B7", "B9", "B10"]
@@ -6159,31 +5734,27 @@ def write_production_evidence_bundle(tmp_path: Path) -> tuple[Path, str]:
     parity_row_readiness = production_preflight_row_readiness(bundle_dir, required_input_artifacts)
 
     operator_manifest_path = bundle_dir / "operator-soak-manifest.json"
-    operator_manifest_path.write_text(
-        json.dumps(
-            {
-                "validation_scope": {
-                    "production_validated": True,
-                    "target_environment": "production",
-                    "operator_asserted": True,
-                },
-                "checks": [
-                    {
-                        "command": command,
-                        "args": (
-                            ["--provider-manifest", str(provider_manifest_snapshot)]
-                            if command == "provider-check"
-                            else []
-                        ),
-                    }
-                    for command in PRODUCTION_RELEASE_REQUIRED_COMMANDS
-                ],
+    write_report(
+        operator_manifest_path,
+        {
+            "validation_scope": {
+                "production_validated": True,
+                "target_environment": "production",
+                "operator_asserted": True,
             },
-            indent=2,
-            sort_keys=True,
-        ),
-        encoding="utf-8",
-     newline="\n")
+            "checks": [
+                {
+                    "command": command,
+                    "args": (
+                        ["--provider-manifest", str(provider_manifest_snapshot)]
+                        if command == "provider-check"
+                        else []
+                    ),
+                }
+                for command in PRODUCTION_RELEASE_REQUIRED_COMMANDS
+            ],
+        },
+    )
     source_manifest_path = bundle_dir / "source-soak-manifest.json"
     source_manifest_path.write_text(operator_manifest_path.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
     deployment_soak_path = evidence_dir / "deployment-soak-report.json"
@@ -6193,156 +5764,92 @@ def write_production_evidence_bundle(tmp_path: Path) -> tuple[Path, str]:
         "path": str(operator_manifest_path),
         "check_count": len(PRODUCTION_RELEASE_REQUIRED_COMMANDS),
     }
-    deployment_soak_path.write_text(
-        json.dumps(deployment_soak, indent=2, sort_keys=True),
-        encoding="utf-8",
-     newline="\n")
+    write_report(deployment_soak_path, deployment_soak)
     evidence_manifest_path = evidence_dir / "manifest.json"
     evidence_manifest = json.loads(evidence_manifest_path.read_text(encoding="utf-8"))
     evidence_manifest["source_manifest"] = str(operator_manifest_path)
     evidence_manifest["files"]["report_sha256"] = (
         "sha256:" + sha256(deployment_soak_path.read_bytes()).hexdigest()
     )
-    evidence_manifest_path.write_text(
-        json.dumps(evidence_manifest, indent=2, sort_keys=True),
-        encoding="utf-8",
-     newline="\n")
+    write_report(evidence_manifest_path, evidence_manifest)
 
     release_audit = run_cli(
         store, "release-audit", evidence_manifest=str(evidence_manifest_path),
         require_production_validated=True, require_provider_forbid_local=True,
     )
-    (bundle_dir / "preflight.json").write_text(
-        json.dumps(
-            {
-                "ok": True,
-                "preflight_only": False,
-                "source_manifest": str(source_manifest_path),
-                "source_manifest_copy": str(source_manifest_path),
-                "copied_manifest": str(bundle_dir / "operator-soak-manifest.json"),
-                "redaction_scan": str(bundle_dir / "redaction-scan.json"),
-                "required_commands": list(PRODUCTION_RELEASE_REQUIRED_COMMANDS),
-                "provided_commands": sorted(PRODUCTION_RELEASE_REQUIRED_COMMANDS),
-                "required_input_artifacts": required_input_artifacts,
-                "parity_row_readiness": parity_row_readiness,
-                "executable_tool_references": [
-                    {
-                        "option": "--c2pa-tool",
-                        "path": str(c2pa_tool),
-                        "size_bytes": len(c2pa_tool_payload),
-                        "sha256": "sha256:" + sha256(c2pa_tool_payload).hexdigest(),
-                        "labels": ["checks[9].args"],
-                        **retained_executable_snapshot(
-                            bundle_dir,
-                            c2pa_tool,
-                            option="--c2pa-tool",
-                        ),
-                    }
-                ],
-            },
-            indent=2,
-            sort_keys=True,
-        ),
-        encoding="utf-8",
-     newline="\n")
-    (bundle_dir / "redaction-scan.json").write_text(
-        json.dumps(
-            {
-                "ok": True,
-                "scope": "generated-evidence",
-                "findings": [],
-                "skipped_files": [],
-            },
-            indent=2,
-            sort_keys=True,
-        ),
-        encoding="utf-8",
-     newline="\n")
-    (bundle_dir / "deployment-soak.stdout.json").write_text(
-        json.dumps(deployment_soak, indent=2, sort_keys=True),
-        encoding="utf-8",
-     newline="\n")
-    (bundle_dir / "release-audit.json").write_text(
-        json.dumps(release_audit, indent=2, sort_keys=True),
-        encoding="utf-8",
-     newline="\n")
+    write_report(
+        bundle_dir / "preflight.json",
+        {
+            "ok": True,
+            "preflight_only": False,
+            "source_manifest": str(source_manifest_path),
+            "source_manifest_copy": str(source_manifest_path),
+            "copied_manifest": str(bundle_dir / "operator-soak-manifest.json"),
+            "redaction_scan": str(bundle_dir / "redaction-scan.json"),
+            "required_commands": list(PRODUCTION_RELEASE_REQUIRED_COMMANDS),
+            "provided_commands": sorted(PRODUCTION_RELEASE_REQUIRED_COMMANDS),
+            "required_input_artifacts": required_input_artifacts,
+            "parity_row_readiness": parity_row_readiness,
+            "executable_tool_references": [
+                {
+                    "option": "--c2pa-tool",
+                    "path": str(c2pa_tool),
+                    "size_bytes": len(c2pa_tool_payload),
+                    "sha256": "sha256:" + sha256(c2pa_tool_payload).hexdigest(),
+                    "labels": ["checks[9].args"],
+                    **retained_executable_snapshot(
+                        bundle_dir,
+                        c2pa_tool,
+                        option="--c2pa-tool",
+                    ),
+                }
+            ],
+        },
+    )
+    write_report(bundle_dir / "deployment-soak.stdout.json", deployment_soak)
+    write_report(bundle_dir / "release-audit.json", release_audit)
     (bundle_dir / "store.json").write_text("{}", encoding="utf-8", newline="\n")
     rewrite_production_redaction_scan(bundle_dir)
 
-    files = []
-    for file_path in sorted(path for path in bundle_dir.rglob("*") if path.is_file()):
-        rel_path = file_path.relative_to(bundle_dir).as_posix()
-        if rel_path in {"bundle-manifest.json", "summary.json"}:
-            continue
-        payload = file_path.read_bytes()
-        files.append(
-            {
-                "path": rel_path,
-                "size_bytes": len(payload),
-                "sha256": "sha256:" + sha256(payload).hexdigest(),
-            }
-        )
-    bundle_manifest_payload = {
-        "schema": "mnemosyne.production-evidence-bundle.v1",
-        "files": files,
-    }
-    bundle_fingerprint = "sha256:" + sha256(
-        json.dumps(bundle_manifest_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-    (bundle_dir / "bundle-manifest.json").write_text(
-        json.dumps(
-            {
-                **bundle_manifest_payload,
-                "artifact_count": len(files),
-                "fingerprint": bundle_fingerprint,
+    bundle_fingerprint = write_production_bundle_manifest(bundle_dir)
+    write_report(
+        bundle_dir / "summary.json",
+        {
+            "out_root": str(bundle_dir),
+            "operator_manifest": str(bundle_dir / "operator-soak-manifest.json"),
+            "evidence_manifest": str(evidence_dir / "manifest.json"),
+            "redaction_scan": str(bundle_dir / "redaction-scan.json"),
+            "bundle_manifest": str(bundle_dir / "bundle-manifest.json"),
+            "bundle_fingerprint": bundle_fingerprint,
+            "parity_row_readiness": parity_row_readiness,
+            "row_review_source": "preflight.json.parity_row_readiness",
+            "redaction_scan_ok": True,
+            "deployment_soak_ok": True,
+            "release_audit_ok": True,
+            "release_audit_fingerprint": release_audit["fingerprint"],
+            "release_audit_findings": [],
+            "completed_at": datetime.now(UTC).isoformat(),
+            "offline_verify": {
+                "bundle_dir": str(bundle_dir),
+                "expected_bundle_fingerprint_source": "out-of-band-capture-record",
+                "argv": [
+                    "python",
+                    "-m",
+                    "mnemosyne.cli",
+                    "production-evidence-verify",
+                    str(bundle_dir),
+                    "--expected-bundle-fingerprint",
+                    "<out-of-band-bundle-fingerprint>",
+                    "--report-output",
+                    "<external-review-report-json>",
+                ],
+                "note": (
+                    "Custody review only; does not rerun production checks or flip audit rows. "
+                    "Expected fingerprint must come from an independently retained out-of-band capture record."
+                ),
             },
-            indent=2,
-            sort_keys=True,
-        ),
-        encoding="utf-8",
-     newline="\n")
-    (bundle_dir / "summary.json").write_text(
-        json.dumps(
-            {
-                "out_root": str(bundle_dir),
-                "operator_manifest": str(bundle_dir / "operator-soak-manifest.json"),
-                "evidence_manifest": str(evidence_dir / "manifest.json"),
-                "redaction_scan": str(bundle_dir / "redaction-scan.json"),
-                "bundle_manifest": str(bundle_dir / "bundle-manifest.json"),
-                "bundle_fingerprint": bundle_fingerprint,
-                "parity_row_readiness": parity_row_readiness,
-                "row_review_source": "preflight.json.parity_row_readiness",
-                "redaction_scan_ok": True,
-                "deployment_soak_ok": True,
-                "release_audit_ok": True,
-                "release_audit_fingerprint": release_audit["fingerprint"],
-                "release_audit_findings": [],
-                "completed_at": datetime.now(UTC).isoformat(),
-                "offline_verify": {
-                    "bundle_dir": str(bundle_dir),
-                    "expected_bundle_fingerprint_source": "out-of-band-capture-record",
-                    "argv": [
-                        "python",
-                        "-m",
-                        "mnemosyne.cli",
-                        "production-evidence-verify",
-                        str(bundle_dir),
-                        "--expected-bundle-fingerprint",
-                        "<out-of-band-bundle-fingerprint>",
-                        "--report-output",
-                        "<external-review-report-json>",
-                    ],
-                    "note": (
-                        "Custody review only; does not rerun production checks or flip audit rows. "
-                        "Expected fingerprint must come from an independently retained out-of-band capture record."
-                    ),
-                },
-            },
-            indent=2,
-            sort_keys=True,
-        ),
-        encoding="utf-8",
-     newline="\n")
+        },
+    )
     return bundle_dir, bundle_fingerprint
 
 
@@ -6367,7 +5874,7 @@ def write_production_fingerprint_record(
     }
     if overrides:
         record.update(overrides)
-    path.write_text(json.dumps(record, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(path, record)
     return path
 
 
@@ -6391,25 +5898,21 @@ def rewrite_production_redaction_scan(bundle_dir: Path) -> None:
         not in {"bundle-manifest.json", "summary.json", "redaction-scan.json"}
         and not path.relative_to(bundle_dir).as_posix().startswith("tool-artifacts/")
     ]
-    (bundle_dir / "redaction-scan.json").write_text(
-        json.dumps(
-            {
-                "ok": True,
-                "scope": "generated-evidence",
-                "patterns": [],
-                "scanned_files": scanned_files,
-                "binary_custody_files": sorted(binary_custody_files),
-                "findings": [],
-                "skipped_files": [],
-            },
-            indent=2,
-            sort_keys=True,
-        ),
-        encoding="utf-8",
-     newline="\n")
+    write_report(
+        bundle_dir / "redaction-scan.json",
+        {
+            "ok": True,
+            "scope": "generated-evidence",
+            "patterns": [],
+            "scanned_files": scanned_files,
+            "binary_custody_files": sorted(binary_custody_files),
+            "findings": [],
+            "skipped_files": [],
+        },
+    )
 
 
-def rewrite_production_bundle_manifest(bundle_dir: Path) -> str:
+def write_production_bundle_manifest(bundle_dir: Path) -> str:
     files = []
     for file_path in sorted(path for path in bundle_dir.rglob("*") if path.is_file()):
         rel_path = file_path.relative_to(bundle_dir).as_posix()
@@ -6430,28 +5933,46 @@ def rewrite_production_bundle_manifest(bundle_dir: Path) -> str:
     bundle_fingerprint = "sha256:" + sha256(
         json.dumps(bundle_manifest_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
-    (bundle_dir / "bundle-manifest.json").write_text(
-        json.dumps(
-            {
-                **bundle_manifest_payload,
-                "artifact_count": len(files),
-                "fingerprint": bundle_fingerprint,
-            },
-            indent=2,
-            sort_keys=True,
-        ),
-        encoding="utf-8",
-     newline="\n")
+    write_report(
+        bundle_dir / "bundle-manifest.json",
+        {
+            **bundle_manifest_payload,
+            "artifact_count": len(files),
+            "fingerprint": bundle_fingerprint,
+        },
+    )
+    return bundle_fingerprint
+
+
+def reject_production_bundle(tmp_path: Path, bundle_dir: Path, fingerprint: str) -> tuple[dict, set[str]]:
+    """Supply all reviewer inputs and check the retained rejection matches the CLI."""
+    output = tmp_path / "review.json"
+    report = run_rejected_cli(
+        tmp_path / "verify-store.json", "production-evidence-verify", str(bundle_dir),
+        expected_bundle_fingerprint=fingerprint, report_output=str(output),
+    )
+    assert json.loads(output.read_text(encoding="utf-8")) == report
+    assert report["expected_bundle_fingerprint"] == fingerprint
+    codes = {finding["code"] for finding in report["findings"]}
+    assert codes.isdisjoint({"expected_bundle_fingerprint_missing", "report_output_missing"})
+    return report, codes
+
+
+def rewrite_production_bundle_manifest(bundle_dir: Path) -> str:
+    bundle_fingerprint = write_production_bundle_manifest(bundle_dir)
     summary_path = bundle_dir / "summary.json"
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
     summary["bundle_fingerprint"] = bundle_fingerprint
-    summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(summary_path, summary)
     return bundle_fingerprint
 
 
 def test_release_audit_output_key_contract_covers_frozen_production_profile() -> None:
-    assert set(RELEASE_AUDIT_REQUIRED_OUTPUT_KEYS) == set(PRODUCTION_RELEASE_REQUIRED_COMMANDS)
-    assert all(RELEASE_AUDIT_REQUIRED_OUTPUT_KEYS[command] for command in PRODUCTION_RELEASE_REQUIRED_COMMANDS)
+    template = Path(__file__).parents[1] / "infra/templates/production-soak-manifest.template.json"
+    commands = [check["command"] for check in json.loads(template.read_bytes())["checks"]]
+    assert sorted(commands) == sorted(PRODUCTION_RELEASE_REQUIRED_COMMANDS)
+    assert all(RELEASE_AUDIT_REQUIRED_OUTPUT_KEYS[command] for command in commands)
+    assert cli.DEPLOYMENT_SOAK_COMMANDS == {*commands, "mcp-sse-soak"}
 
 
 def test_release_audit_policy_ops_requires_self_optimization_output() -> None:
@@ -6501,6 +6022,11 @@ def test_release_provider_coverage_is_by_name_and_cannot_reuse_one_success(group
 @pytest.mark.parametrize(("group", "name", "field", "value"), [
     ("worker-ops", "queue", "dead_jobs", -1),
     ("mcp-ops", "streamable_http", "p95_latency_ms", -0.01),
+    ("retrieval-ops", "adapter_probes", "required_adapters", ["graph"]),
+    ("retrieval-ops", "retrieval", "lexical_cases", 999),
+    ("retrieval-ops", "adapter_probes", "ok_probe_count", 999),
+    ("retrieval-ops", "adapter_probes", "probe_count", 0),
+    ("retrieval-ops", "calibration", "correct_count", 99),
     ("retrieval-ops", "calibration", "empirical_coverage", 1.1),
     ("parametric-trainer", "metrics", "mutation_rate", -1),
     ("multimodal-ops", "media_jobs", "complete_jobs", 0),
@@ -6574,18 +6100,10 @@ def test_cli_release_audit_verifies_production_deployment_evidence(tmp_path: Pat
     store = tmp_path / "mnemosyne.json"
     _report_path, manifest_path = write_release_report(tmp_path)
 
-    report = run_cli(
+    report = run_confirmed_cli(
         store, "release-audit", evidence_manifest=str(manifest_path), require_production_validated=True,
-    )
-    acknowledged = run_cli(
-        store, "release-audit", evidence_manifest=str(manifest_path), require_production_validated=True,
-        expected_fingerprint=report["fingerprint"],
     )
 
-    assert report["ok"] is True
-    assert len(report["fingerprint"]) == 64
-    assert acknowledged["ok"] is True
-    assert acknowledged["expected_fingerprint_present"] is True
     assert set(item["command"] for item in report["commands"]) == set(PRODUCTION_RELEASE_REQUIRED_COMMANDS)
     assert all(item["ok"] for item in report["commands"])
     assert set(item["check"] for item in report["provider"]["checks"]) == set(PRODUCTION_RELEASE_REQUIRED_PROVIDER_CHECKS)
@@ -6673,15 +6191,9 @@ def test_cli_release_audit_rejects_missing_provider_latency_evidence(tmp_path: P
     provider_stdout["checks"]["reranker"]["latency"] = {"samples": 1, "p95_latency_ms": 180.0}
     _report_path, manifest_path = write_release_report(tmp_path, provider_stdout=provider_stdout)
 
-    result = run_raw_cli(
-        tmp_path / "mnemosyne.json", "release-audit", evidence_manifest=str(manifest_path),
-        require_production_validated=True, require_provider_forbid_local=True,
-    )
-    payload = json.loads(result.stdout)
+    payload = reject_release_manifest(tmp_path / "mnemosyne.json", manifest_path)
     codes = {finding["code"] for finding in payload["findings"]}
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "provider_check_latency_evidence_incomplete" in codes
 
 
@@ -6708,15 +6220,9 @@ def test_cli_release_audit_rejects_package_only_ops_dashboard_evidence(tmp_path:
         },
     )
 
-    result = run_raw_cli(
-        store, "release-audit", evidence_manifest=str(manifest_path), require_production_validated=True,
-        require_provider_forbid_local=True,
-    )
-    payload = json.loads(result.stdout)
+    payload = reject_release_manifest(store, manifest_path)
     codes = {finding["code"] for finding in payload["findings"]}
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "required_ops_dashboard_evidence_incomplete" in codes
 
 
@@ -6740,15 +6246,9 @@ def test_cli_release_audit_rejects_package_mode_ops_dashboard_with_operations_pr
         stdout_json=stdout_json,
     )
 
-    result = run_raw_cli(
-        store, "release-audit", evidence_manifest=str(manifest_path), require_production_validated=True,
-        require_provider_forbid_local=True,
-    )
-    payload = json.loads(result.stdout)
+    payload = reject_release_manifest(store, manifest_path)
     messages = [finding["message"] for finding in payload["findings"]]
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "required_ops_dashboard_evidence_incomplete" in {
         finding["code"] for finding in payload["findings"]
     }
@@ -6759,13 +6259,8 @@ def test_cli_release_audit_requires_manifest_bound_production_evidence(tmp_path:
     store = tmp_path / "mnemosyne.json"
     report_path, _manifest_path = write_release_report(tmp_path)
 
-    result = run_raw_cli(
-        store, "release-audit", soak_report=str(report_path), require_production_validated=True,
-    )
-    payload = json.loads(result.stdout)
+    payload = reject_release_soak(store, report_path)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert {finding["code"] for finding in payload["findings"]} == {
         "production_evidence_manifest_required",
     }
@@ -6837,7 +6332,7 @@ def test_cli_production_evidence_verify_accepts_summary_fingerprint_record_sourc
     summary_path = bundle_dir / "summary.json"
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
     summary["offline_verify"]["expected_bundle_fingerprint_source"] = "out-of-band-fingerprint-record"
-    summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(summary_path, summary)
     bundle_fingerprint = rewrite_production_bundle_manifest(bundle_dir)
 
     report = run_cli(
@@ -6887,16 +6382,13 @@ def test_cli_production_evidence_verify_rejects_conflicting_fingerprint_sources(
         bundle_fingerprint=bundle_fingerprint,
     )
 
-    result = run_raw_cli(
+    report = run_rejected_cli(
         tmp_path / "verify-store.json", "production-evidence-verify", str(bundle_dir),
         fingerprint_record=str(fingerprint_record), expected_bundle_fingerprint=bundle_fingerprint,
         report_output=str(tmp_path / "conflicting-fingerprint-source-verify.json"),
     )
-    report = json.loads(result.stdout)
     codes = {finding["code"] for finding in report["findings"]}
 
-    assert result.returncode == 1
-    assert report["ok"] is False
     assert report["expected_bundle_fingerprint"] == bundle_fingerprint
     assert report["expected_bundle_fingerprint_present"] is True
     assert report["expected_bundle_fingerprint_source"] == "conflicting-sources"
@@ -6915,16 +6407,13 @@ def test_cli_production_evidence_verify_rejects_bundle_local_fingerprint_record(
         bundle_fingerprint=bundle_fingerprint,
     )
 
-    result = run_raw_cli(
+    report = run_rejected_cli(
         tmp_path / "verify-store.json", "production-evidence-verify", str(bundle_dir),
         fingerprint_record=str(fingerprint_record),
         report_output=str(tmp_path / "bundle-local-fingerprint-record-verify.json"),
     )
-    report = json.loads(result.stdout)
     codes = {finding["code"] for finding in report["findings"]}
 
-    assert result.returncode == 1
-    assert report["ok"] is False
     assert report["expected_bundle_fingerprint"] is None
     assert report["expected_bundle_fingerprint_present"] is False
     assert report["reviewer_guidance"]["blocked_reason"] == "missing_expected_fingerprint"
@@ -6943,16 +6432,13 @@ def test_cli_production_evidence_verify_rejects_fingerprint_record_bundle_mismat
         overrides={"bundle_dir": str(tmp_path / "other-production-evidence")},
     )
 
-    result = run_raw_cli(
+    report = run_rejected_cli(
         tmp_path / "verify-store.json", "production-evidence-verify", str(bundle_dir),
         fingerprint_record=str(fingerprint_record),
         report_output=str(tmp_path / "fingerprint-record-mismatch-verify.json"),
     )
-    report = json.loads(result.stdout)
     codes = {finding["code"] for finding in report["findings"]}
 
-    assert result.returncode == 1
-    assert report["ok"] is False
     assert report["expected_bundle_fingerprint"] == bundle_fingerprint
     assert report["expected_bundle_fingerprint_present"] is True
     assert report["expected_bundle_fingerprint_source"] == "out-of-band-fingerprint-record"
@@ -6965,15 +6451,12 @@ def test_cli_production_evidence_verify_requires_report_output_for_custody(
 ) -> None:
     bundle_dir, bundle_fingerprint = write_production_evidence_bundle(tmp_path)
 
-    result = run_raw_cli(
+    payload = run_rejected_cli(
         tmp_path / "verify-store.json", "production-evidence-verify", str(bundle_dir),
         expected_bundle_fingerprint=bundle_fingerprint,
     )
-    payload = json.loads(result.stdout)
     codes = {finding["code"] for finding in payload["findings"]}
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "report_output_missing" in codes
 
 
@@ -7062,8 +6545,8 @@ def test_cli_production_evidence_verify_accepts_symlink_parent_source_value(tmp_
     source_manifest = json.loads(source_manifest_path.read_text(encoding="utf-8"))
     operator_manifest["checks"][0]["args"] = ["--cases", str(snapshot)]
     source_manifest["checks"][0]["args"] = ["--cases", str(source_value)]
-    operator_manifest_path.write_text(json.dumps(operator_manifest, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
-    source_manifest_path.write_text(json.dumps(source_manifest, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(operator_manifest_path, operator_manifest)
+    write_report(source_manifest_path, source_manifest)
 
     preflight_path = bundle_dir / "preflight.json"
     preflight = json.loads(preflight_path.read_text(encoding="utf-8"))
@@ -7091,7 +6574,7 @@ def test_cli_production_evidence_verify_accepts_symlink_parent_source_value(tmp_
         bundle_dir,
         input_artifacts,
     )
-    preflight_path.write_text(json.dumps(preflight, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(preflight_path, preflight)
     rewrite_production_redaction_scan(bundle_dir)
     bundle_fingerprint = rewrite_production_bundle_manifest(bundle_dir)
 
@@ -7112,16 +6595,13 @@ def test_cli_production_evidence_verify_requires_expected_bundle_fingerprint(
 ) -> None:
     bundle_dir, bundle_fingerprint = write_production_evidence_bundle(tmp_path)
 
-    result = run_raw_cli(
+    report = run_rejected_cli(
         tmp_path / "verify-store.json",
         "production-evidence-verify",
         str(bundle_dir),
     )
-    report = json.loads(result.stdout)
     codes = {finding["code"] for finding in report["findings"]}
 
-    assert result.returncode == 1
-    assert report["ok"] is False
     assert report["bundle_fingerprint"] == bundle_fingerprint
     assert report["expected_bundle_fingerprint"] is None
     assert report["expected_bundle_fingerprint_present"] is False
@@ -7143,17 +6623,14 @@ def test_cli_production_evidence_verify_reports_expected_fingerprint_mismatch(
     bundle_dir, bundle_fingerprint = write_production_evidence_bundle(tmp_path)
     wrong_fingerprint = "sha256:" + ("0" * 64)
 
-    result = run_raw_cli(
+    report = run_rejected_cli(
         tmp_path / "verify-store.json", "production-evidence-verify", str(bundle_dir),
         expected_bundle_fingerprint=wrong_fingerprint,
         report_output=str(tmp_path / "fingerprint-mismatch-verify.json"),
     )
-    report = json.loads(result.stdout)
     codes = {finding["code"] for finding in report["findings"]}
 
     assert wrong_fingerprint != bundle_fingerprint
-    assert result.returncode == 1
-    assert report["ok"] is False
     assert report["bundle_fingerprint"] == bundle_fingerprint
     assert report["expected_bundle_fingerprint"] == wrong_fingerprint
     assert report["expected_bundle_fingerprint_present"] is True
@@ -7172,16 +6649,13 @@ def test_cli_production_evidence_verify_reports_fingerprint_mode_conflict(
 ) -> None:
     bundle_dir, bundle_fingerprint = write_production_evidence_bundle(tmp_path)
 
-    result = run_raw_cli(
+    report = run_rejected_cli(
         tmp_path / "verify-store.json", "production-evidence-verify", str(bundle_dir),
         expected_bundle_fingerprint=bundle_fingerprint,
         report_output=str(tmp_path / "missing-tool-metadata-verify.json"), internal_consistency_only=True,
     )
-    report = json.loads(result.stdout)
     codes = {finding["code"] for finding in report["findings"]}
 
-    assert result.returncode == 1
-    assert report["ok"] is False
     assert report["expected_bundle_fingerprint"] == bundle_fingerprint
     assert report["expected_bundle_fingerprint_present"] is True
     assert report["internal_consistency_only"] is True
@@ -7227,19 +6701,11 @@ def test_cli_production_evidence_verify_rejects_tampered_offline_verify_command(
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
     summary["offline_verify"]["expected_bundle_fingerprint"] = bundle_fingerprint
     summary["offline_verify"]["argv"][-1] = bundle_fingerprint
-    summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
-    rewrite_production_bundle_manifest(bundle_dir)
+    write_report(summary_path, summary)
+    expected = rewrite_production_bundle_manifest(bundle_dir)
 
-    result = run_raw_cli(
-        tmp_path / "verify-store.json",
-        "production-evidence-verify",
-        str(bundle_dir),
-    )
-    payload = json.loads(result.stdout)
-    codes = {finding["code"] for finding in payload["findings"]}
+    payload, codes = reject_production_bundle(tmp_path, bundle_dir, expected)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["summary"] is False
     assert "summary_offline_verify_invalid" in codes
 
@@ -7251,19 +6717,11 @@ def test_cli_production_evidence_verify_rejects_tampered_offline_verify_interpre
     summary_path = bundle_dir / "summary.json"
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
     summary["offline_verify"]["argv"][0] = "/usr/local/bin/mnemosyne"
-    summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
-    rewrite_production_bundle_manifest(bundle_dir)
+    write_report(summary_path, summary)
+    expected = rewrite_production_bundle_manifest(bundle_dir)
 
-    result = run_raw_cli(
-        tmp_path / "verify-store.json",
-        "production-evidence-verify",
-        str(bundle_dir),
-    )
-    payload = json.loads(result.stdout)
-    codes = {finding["code"] for finding in payload["findings"]}
+    payload, codes = reject_production_bundle(tmp_path, bundle_dir, expected)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["summary"] is False
     assert "summary_offline_verify_invalid" in codes
 
@@ -7299,15 +6757,12 @@ def test_cli_production_evidence_verify_rejects_symlinked_required_json_before_r
     except OSError as exc:
         pytest.skip(f"symlink setup unavailable: {exc}")
 
-    result = run_raw_cli(
+    payload = run_rejected_cli(
         tmp_path / "verify-store.json", "production-evidence-verify", str(bundle_dir),
         internal_consistency_only=True,
     )
-    payload = json.loads(result.stdout)
     codes = {finding["code"] for finding in payload["findings"]}
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["summary"] is False
     assert "summary_symlink" in codes
     assert "summary_invalid" not in codes
@@ -7320,22 +6775,11 @@ def test_cli_production_evidence_verify_rejects_tampered_operator_manifest(tmp_p
     operator_manifest["validation_scope"]["operator_asserted"] = False
     operator_manifest["checks"][0]["args"] = ["MNEMOSYNE_PROD_UNRESOLVED_ARTIFACT"]
     operator_manifest["checks"].append({"command": "provider-check", "args": []})
-    operator_manifest_path.write_text(
-        json.dumps(operator_manifest, indent=2, sort_keys=True),
-        encoding="utf-8",
-     newline="\n")
-    rewrite_production_bundle_manifest(bundle_dir)
+    write_report(operator_manifest_path, operator_manifest)
+    expected = rewrite_production_bundle_manifest(bundle_dir)
 
-    result = run_raw_cli(
-        tmp_path / "verify-store.json",
-        "production-evidence-verify",
-        str(bundle_dir),
-    )
-    payload = json.loads(result.stdout)
-    codes = {finding["code"] for finding in payload["findings"]}
+    payload, codes = reject_production_bundle(tmp_path, bundle_dir, expected)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["operator_manifest"] is False
     assert "operator_manifest_attestation_missing" in codes
     assert "operator_manifest_unresolved_placeholder" in codes
@@ -7350,22 +6794,11 @@ def test_cli_production_evidence_verify_rejects_tampered_source_soak_manifest(tm
     source_manifest = json.loads(source_manifest_path.read_text(encoding="utf-8"))
     source_manifest["validation_scope"]["operator_asserted"] = False
     source_manifest["checks"] = source_manifest["checks"][:-1]
-    source_manifest_path.write_text(
-        json.dumps(source_manifest, indent=2, sort_keys=True),
-        encoding="utf-8",
-     newline="\n")
-    rewrite_production_bundle_manifest(bundle_dir)
+    write_report(source_manifest_path, source_manifest)
+    expected = rewrite_production_bundle_manifest(bundle_dir)
 
-    result = run_raw_cli(
-        tmp_path / "verify-store.json",
-        "production-evidence-verify",
-        str(bundle_dir),
-    )
-    payload = json.loads(result.stdout)
-    codes = {finding["code"] for finding in payload["findings"]}
+    payload, codes = reject_production_bundle(tmp_path, bundle_dir, expected)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["source_soak_manifest"] is False
     assert "source_soak_manifest_attestation_missing" in codes
     assert "source_soak_manifest_required_commands_missing" in codes
@@ -7381,22 +6814,11 @@ def test_cli_production_evidence_verify_rejects_source_soak_arg_drift(
     source_manifest_path = bundle_dir / "source-soak-manifest.json"
     source_manifest = json.loads(source_manifest_path.read_text(encoding="utf-8"))
     source_manifest["checks"][0]["args"] = ["--same-command-different-source-target"]
-    source_manifest_path.write_text(
-        json.dumps(source_manifest, indent=2, sort_keys=True),
-        encoding="utf-8",
-     newline="\n")
-    rewrite_production_bundle_manifest(bundle_dir)
+    write_report(source_manifest_path, source_manifest)
+    expected = rewrite_production_bundle_manifest(bundle_dir)
 
-    result = run_raw_cli(
-        tmp_path / "verify-store.json",
-        "production-evidence-verify",
-        str(bundle_dir),
-    )
-    payload = json.loads(result.stdout)
-    codes = {finding["code"] for finding in payload["findings"]}
+    payload, codes = reject_production_bundle(tmp_path, bundle_dir, expected)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["source_soak_manifest"] is False
     assert "source_manifest_command_profile_mismatch" in codes
     assert "bundle_file_sha256_mismatch" not in codes
@@ -7410,22 +6832,11 @@ def test_cli_production_evidence_verify_rejects_source_soak_top_level_drift(
     source_manifest_path = bundle_dir / "source-soak-manifest.json"
     source_manifest = json.loads(source_manifest_path.read_text(encoding="utf-8"))
     source_manifest["operator"] = {"ticket": "changed-after-capture"}
-    source_manifest_path.write_text(
-        json.dumps(source_manifest, indent=2, sort_keys=True),
-        encoding="utf-8",
-     newline="\n")
-    rewrite_production_bundle_manifest(bundle_dir)
+    write_report(source_manifest_path, source_manifest)
+    expected = rewrite_production_bundle_manifest(bundle_dir)
 
-    result = run_raw_cli(
-        tmp_path / "verify-store.json",
-        "production-evidence-verify",
-        str(bundle_dir),
-    )
-    payload = json.loads(result.stdout)
-    codes = {finding["code"] for finding in payload["findings"]}
+    payload, codes = reject_production_bundle(tmp_path, bundle_dir, expected)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["source_soak_manifest"] is False
     assert "source_manifest_payload_mismatch" in codes
     assert "source_manifest_command_profile_mismatch" not in codes
@@ -7442,22 +6853,11 @@ def test_cli_production_evidence_verify_rejects_tampered_deployment_soak_manifes
     deployment_soak = json.loads(deployment_soak_path.read_text(encoding="utf-8"))
     deployment_soak["manifest"]["path"] = str(wrong_manifest_path)
     deployment_soak["manifest"]["check_count"] = 0
-    deployment_soak_path.write_text(
-        json.dumps(deployment_soak, indent=2, sort_keys=True),
-        encoding="utf-8",
-     newline="\n")
-    rewrite_production_bundle_manifest(bundle_dir)
+    write_report(deployment_soak_path, deployment_soak)
+    expected = rewrite_production_bundle_manifest(bundle_dir)
 
-    result = run_raw_cli(
-        tmp_path / "verify-store.json",
-        "production-evidence-verify",
-        str(bundle_dir),
-    )
-    payload = json.loads(result.stdout)
-    codes = {finding["code"] for finding in payload["findings"]}
+    payload, codes = reject_production_bundle(tmp_path, bundle_dir, expected)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["deployment_soak_manifest"] is False
     assert "deployment_soak_manifest_path_invalid" in codes
     assert "deployment_soak_manifest_check_count_mismatch" in codes
@@ -7470,23 +6870,12 @@ def test_cli_production_evidence_verify_rejects_divergent_deployment_stdout(tmp_
     deployment_soak_path = bundle_dir / "deployment-soak.stdout.json"
     deployment_soak = json.loads(deployment_soak_path.read_text(encoding="utf-8"))
     deployment_soak["checks"] = []
-    deployment_soak_path.write_text(
-        json.dumps(deployment_soak, indent=2, sort_keys=True),
-        encoding="utf-8",
-     newline="\n")
+    write_report(deployment_soak_path, deployment_soak)
     rewrite_production_redaction_scan(bundle_dir)
-    rewrite_production_bundle_manifest(bundle_dir)
+    expected = rewrite_production_bundle_manifest(bundle_dir)
 
-    result = run_raw_cli(
-        tmp_path / "verify-store.json",
-        "production-evidence-verify",
-        str(bundle_dir),
-    )
-    payload = json.loads(result.stdout)
-    codes = {finding["code"] for finding in payload["findings"]}
+    payload, codes = reject_production_bundle(tmp_path, bundle_dir, expected)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "deployment_soak_stdout_report_mismatch" in codes
     assert "bundle_file_sha256_mismatch" not in codes
     assert "bundle_fingerprint_mismatch" not in codes
@@ -7499,19 +6888,11 @@ def test_cli_production_evidence_verify_rejects_tampered_preflight(tmp_path: Pat
     preflight["ok"] = False
     preflight["copied_manifest"] = str(bundle_dir / "wrong-manifest.json")
     preflight["provided_commands"] = preflight["provided_commands"][:-1]
-    preflight_path.write_text(json.dumps(preflight, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
-    rewrite_production_bundle_manifest(bundle_dir)
+    write_report(preflight_path, preflight)
+    expected = rewrite_production_bundle_manifest(bundle_dir)
 
-    result = run_raw_cli(
-        tmp_path / "verify-store.json",
-        "production-evidence-verify",
-        str(bundle_dir),
-    )
-    payload = json.loads(result.stdout)
-    codes = {finding["code"] for finding in payload["findings"]}
+    payload, codes = reject_production_bundle(tmp_path, bundle_dir, expected)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["preflight"] is False
     assert "preflight_not_ok" in codes
     assert "preflight_copied_manifest_invalid" in codes
@@ -7527,20 +6908,17 @@ def test_cli_production_evidence_verify_rejects_missing_executable_tool_metadata
     preflight_path = bundle_dir / "preflight.json"
     preflight = json.loads(preflight_path.read_text(encoding="utf-8"))
     preflight.pop("executable_tool_references")
-    preflight_path.write_text(json.dumps(preflight, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(preflight_path, preflight)
     rewrite_production_redaction_scan(bundle_dir)
     bundle_fingerprint = rewrite_production_bundle_manifest(bundle_dir)
 
-    result = run_raw_cli(
+    payload = run_rejected_cli(
         tmp_path / "verify-store.json", "production-evidence-verify", str(bundle_dir),
         expected_bundle_fingerprint=bundle_fingerprint,
         report_output=str(tmp_path / "malformed-tool-digest-verify.json"),
     )
-    payload = json.loads(result.stdout)
     codes = {finding["code"] for finding in payload["findings"]}
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["preflight"] is False
     assert "preflight_executable_tool_references_missing" in codes
 
@@ -7552,20 +6930,17 @@ def test_cli_production_evidence_verify_rejects_malformed_executable_tool_digest
     preflight_path = bundle_dir / "preflight.json"
     preflight = json.loads(preflight_path.read_text(encoding="utf-8"))
     preflight["executable_tool_references"][0]["sha256"] = "sha256:not-a-digest"
-    preflight_path.write_text(json.dumps(preflight, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(preflight_path, preflight)
     rewrite_production_redaction_scan(bundle_dir)
     bundle_fingerprint = rewrite_production_bundle_manifest(bundle_dir)
 
-    result = run_raw_cli(
+    payload = run_rejected_cli(
         tmp_path / "verify-store.json", "production-evidence-verify", str(bundle_dir),
         expected_bundle_fingerprint=bundle_fingerprint,
         report_output=str(tmp_path / "changed-tool-bytes-verify.json"),
     )
-    payload = json.loads(result.stdout)
     codes = {finding["code"] for finding in payload["findings"]}
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["preflight"] is False
     assert "preflight_executable_tool_reference_invalid" in codes
     assert "preflight_c2pa_executable_reference_missing" in codes
@@ -7580,20 +6955,17 @@ def test_cli_production_evidence_verify_rejects_changed_executable_tool_bytes(
     tool_path = Path(preflight["executable_tool_references"][0]["snapshot_path"])
     tool_path.chmod(0o700)
     tool_path.write_text("#!/bin/sh\necho changed\n", encoding="utf-8", newline="\n")
-    preflight_path.write_text(json.dumps(preflight, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(preflight_path, preflight)
     rewrite_production_redaction_scan(bundle_dir)
     bundle_fingerprint = rewrite_production_bundle_manifest(bundle_dir)
 
-    result = run_raw_cli(
+    payload = run_rejected_cli(
         tmp_path / "verify-store.json", "production-evidence-verify", str(bundle_dir),
         expected_bundle_fingerprint=bundle_fingerprint,
         report_output=str(tmp_path / "provider-command-argument-verify.json"),
     )
-    payload = json.loads(result.stdout)
     codes = {finding["code"] for finding in payload["findings"]}
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["preflight"] is False
     assert {
         "preflight_executable_tool_snapshot_size_mismatch",
@@ -7627,10 +6999,7 @@ def test_cli_production_evidence_verify_accepts_provider_command_executable_refe
             ),
         }
     )
-    (bundle_dir / "preflight.json").write_text(
-        json.dumps(preflight, indent=2, sort_keys=True),
-        encoding="utf-8",
-     newline="\n")
+    write_report(bundle_dir / "preflight.json", preflight)
     rewrite_production_redaction_scan(bundle_dir)
     bundle_fingerprint = rewrite_production_bundle_manifest(bundle_dir)
     report_path = tmp_path / "provider-command-verify.json"
@@ -7671,10 +7040,7 @@ def test_cli_production_evidence_verify_rejects_provider_command_argument(
             ),
         }
     )
-    (bundle_dir / "preflight.json").write_text(
-        json.dumps(preflight, indent=2, sort_keys=True),
-        encoding="utf-8",
-     newline="\n")
+    write_report(bundle_dir / "preflight.json", preflight)
     rewrite_production_redaction_scan(bundle_dir)
     bundle_fingerprint = rewrite_production_bundle_manifest(bundle_dir)
 
@@ -7704,16 +7070,13 @@ def test_cli_production_evidence_verify_rejects_provider_manifest_without_forbid
     rewrite_production_redaction_scan(bundle_dir)
     bundle_fingerprint = rewrite_production_bundle_manifest(bundle_dir)
 
-    result = run_raw_cli(
+    payload = run_rejected_cli(
         tmp_path / "verify-store.json", "production-evidence-verify", str(bundle_dir),
         expected_bundle_fingerprint=bundle_fingerprint,
         report_output=str(tmp_path / "missing-provider-command-reference-verify.json"),
     )
-    payload = json.loads(result.stdout)
     codes = {finding["code"] for finding in payload["findings"]}
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["preflight"] is False
     assert "preflight_provider_manifest_forbid_local_missing" in codes
     assert "bundle_file_sha256_mismatch" not in codes
@@ -7737,16 +7100,13 @@ def test_cli_production_evidence_verify_rejects_provider_manifest_check_drift(
     rewrite_production_redaction_scan(bundle_dir)
     bundle_fingerprint = rewrite_production_bundle_manifest(bundle_dir)
 
-    result = run_raw_cli(
+    payload = run_rejected_cli(
         tmp_path / "verify-store.json", "production-evidence-verify", str(bundle_dir),
         expected_bundle_fingerprint=bundle_fingerprint,
         report_output=str(tmp_path / "missing-tool-snapshot-verify.json"),
     )
-    payload = json.loads(result.stdout)
     codes = {finding["code"] for finding in payload["findings"]}
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["preflight"] is False
     assert "preflight_provider_manifest_required_checks_missing" in codes
     assert "preflight_provider_manifest_required_checks_unknown" in codes
@@ -7768,16 +7128,13 @@ def test_cli_production_evidence_verify_rejects_missing_provider_command_referen
     rewrite_production_redaction_scan(bundle_dir)
     bundle_fingerprint = rewrite_production_bundle_manifest(bundle_dir)
 
-    result = run_raw_cli(
+    payload = run_rejected_cli(
         tmp_path / "verify-store.json", "production-evidence-verify", str(bundle_dir),
         expected_bundle_fingerprint=bundle_fingerprint,
         report_output=str(tmp_path / "missing-input-artifacts-verify.json"),
     )
-    payload = json.loads(result.stdout)
     codes = {finding["code"] for finding in payload["findings"]}
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["preflight"] is False
     assert "preflight_provider_command_executable_reference_missing" in codes
     assert "bundle_file_sha256_mismatch" not in codes
@@ -7793,20 +7150,17 @@ def test_cli_production_evidence_verify_rejects_missing_referenced_executable_to
     tool = Path(preflight["executable_tool_references"][0]["snapshot_path"])
     tool.chmod(stat.S_IWRITE)  # the snapshot is read-only, which Windows will not delete
     tool.unlink()
-    preflight_path.write_text(json.dumps(preflight, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(preflight_path, preflight)
     rewrite_production_redaction_scan(bundle_dir)
     bundle_fingerprint = rewrite_production_bundle_manifest(bundle_dir)
 
-    result = run_raw_cli(
+    payload = run_rejected_cli(
         tmp_path / "verify-store.json", "production-evidence-verify", str(bundle_dir),
         expected_bundle_fingerprint=bundle_fingerprint,
         report_output=str(tmp_path / "missing-executable-tool-snapshot-verify.json"),
     )
-    payload = json.loads(result.stdout)
     codes = {finding["code"] for finding in payload["findings"]}
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["preflight"] is False
     assert "preflight_executable_tool_snapshot_missing" in codes
     assert "bundle_file_sha256_mismatch" not in codes
@@ -7830,19 +7184,11 @@ def test_cli_production_evidence_verify_rejects_external_preflight_paths(
     preflight["source_manifest_copy"] = str(external_source_manifest)
     preflight["copied_manifest"] = str(external_manifest)
     preflight["redaction_scan"] = str(external_redaction)
-    preflight_path.write_text(json.dumps(preflight, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
-    rewrite_production_bundle_manifest(bundle_dir)
+    write_report(preflight_path, preflight)
+    expected = rewrite_production_bundle_manifest(bundle_dir)
 
-    result = run_raw_cli(
-        tmp_path / "verify-store.json",
-        "production-evidence-verify",
-        str(bundle_dir),
-    )
-    payload = json.loads(result.stdout)
-    codes = {finding["code"] for finding in payload["findings"]}
+    payload, codes = reject_production_bundle(tmp_path, bundle_dir, expected)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["preflight"] is False
     assert "preflight_source_manifest_copy_invalid" in codes
     assert "preflight_copied_manifest_invalid" in codes
@@ -7858,23 +7204,12 @@ def test_cli_production_evidence_verify_rejects_secret_args_in_retained_manifest
         manifest_path = bundle_dir / manifest_name
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         manifest["checks"][0]["args"] = ["--token", "redacted-placeholder"]
-        manifest_path.write_text(
-            json.dumps(manifest, indent=2, sort_keys=True),
-            encoding="utf-8",
-         newline="\n")
+        write_report(manifest_path, manifest)
     rewrite_production_redaction_scan(bundle_dir)
-    rewrite_production_bundle_manifest(bundle_dir)
+    expected = rewrite_production_bundle_manifest(bundle_dir)
 
-    result = run_raw_cli(
-        tmp_path / "verify-store.json",
-        "production-evidence-verify",
-        str(bundle_dir),
-    )
-    payload = json.loads(result.stdout)
-    codes = {finding["code"] for finding in payload["findings"]}
+    payload, codes = reject_production_bundle(tmp_path, bundle_dir, expected)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["operator_manifest"] is False
     assert payload["checks"]["source_soak_manifest"] is False
     assert "operator_manifest_secret_argument" in codes
@@ -7893,20 +7228,17 @@ def test_cli_production_evidence_verify_rejects_missing_input_artifact_contract(
     preflight = json.loads(preflight_path.read_text(encoding="utf-8"))
     preflight["required_input_artifacts"] = []
     preflight.pop("parity_row_readiness", None)
-    preflight_path.write_text(json.dumps(preflight, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(preflight_path, preflight)
     rewrite_production_redaction_scan(bundle_dir)
     bundle_fingerprint = rewrite_production_bundle_manifest(bundle_dir)
 
-    result = run_raw_cli(
+    payload = run_rejected_cli(
         tmp_path / "verify-store.json", "production-evidence-verify", str(bundle_dir),
         expected_bundle_fingerprint=bundle_fingerprint,
         report_output=str(tmp_path / "empty-input-artifact-custody-verify.json"),
     )
-    payload = json.loads(result.stdout)
     codes = {finding["code"] for finding in payload["findings"]}
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["preflight"] is False
     assert payload["checks"]["input_artifact_custody"] is False
     assert payload["row_review"] == {
@@ -7955,19 +7287,11 @@ def test_cli_production_evidence_verify_rejects_tampered_input_artifact_metadata
         input_artifacts,
     )
     preflight["required_input_artifacts"][0]["files"][0]["sha256"] = "sha256:" + ("0" * 64)
-    preflight_path.write_text(json.dumps(preflight, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
-    rewrite_production_bundle_manifest(bundle_dir)
+    write_report(preflight_path, preflight)
+    expected = rewrite_production_bundle_manifest(bundle_dir)
 
-    result = run_raw_cli(
-        tmp_path / "verify-store.json",
-        "production-evidence-verify",
-        str(bundle_dir),
-    )
-    payload = json.loads(result.stdout)
-    codes = {finding["code"] for finding in payload["findings"]}
+    payload, codes = reject_production_bundle(tmp_path, bundle_dir, expected)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["preflight"] is False
     assert "preflight_input_artifact_file_sha256_mismatch" in codes
     assert "bundle_file_sha256_mismatch" not in codes
@@ -8004,20 +7328,12 @@ def test_cli_production_evidence_verify_rejects_unreferenced_input_artifact_snap
         bundle_dir,
         input_artifacts,
     )
-    preflight_path.write_text(json.dumps(preflight, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(preflight_path, preflight)
     rewrite_production_redaction_scan(bundle_dir)
-    rewrite_production_bundle_manifest(bundle_dir)
+    expected = rewrite_production_bundle_manifest(bundle_dir)
 
-    result = run_raw_cli(
-        tmp_path / "verify-store.json",
-        "production-evidence-verify",
-        str(bundle_dir),
-    )
-    payload = json.loads(result.stdout)
-    codes = {finding["code"] for finding in payload["findings"]}
+    payload, codes = reject_production_bundle(tmp_path, bundle_dir, expected)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["input_artifact_custody"] is False
     assert "operator_manifest_input_artifact_reference_missing" in codes
     assert "bundle_file_sha256_mismatch" not in codes
@@ -8033,23 +7349,12 @@ def test_cli_production_evidence_verify_rejects_unrecorded_operator_input_artifa
     operator_manifest_path = bundle_dir / "operator-soak-manifest.json"
     operator_manifest = json.loads(operator_manifest_path.read_text(encoding="utf-8"))
     operator_manifest["checks"][0]["args"] = ["--cases", str(snapshot)]
-    operator_manifest_path.write_text(
-        json.dumps(operator_manifest, indent=2, sort_keys=True),
-        encoding="utf-8",
-     newline="\n")
+    write_report(operator_manifest_path, operator_manifest)
     rewrite_production_redaction_scan(bundle_dir)
-    rewrite_production_bundle_manifest(bundle_dir)
+    expected = rewrite_production_bundle_manifest(bundle_dir)
 
-    result = run_raw_cli(
-        tmp_path / "verify-store.json",
-        "production-evidence-verify",
-        str(bundle_dir),
-    )
-    payload = json.loads(result.stdout)
-    codes = {finding["code"] for finding in payload["findings"]}
+    payload, codes = reject_production_bundle(tmp_path, bundle_dir, expected)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["input_artifact_custody"] is False
     assert "operator_manifest_input_artifact_reference_unrecorded" in codes
     assert "preflight_input_artifact_unrecorded_snapshot_file" in codes
@@ -8062,26 +7367,18 @@ def test_cli_production_evidence_verify_rejects_symlinked_input_artifact(
     bundle_dir, _bundle_fingerprint = write_production_evidence_bundle(tmp_path)
     snapshot = bundle_dir / "input-artifacts" / "linked-cases.json"
     snapshot.parent.mkdir(exist_ok=True)
+    target = tmp_path / "external.json"
+    write_json(target, {"outside": True})
     try:
-        snapshot.symlink_to(Path("/etc/hosts"))
+        snapshot.symlink_to(target)
     except OSError as exc:
         pytest.skip(f"symlink setup unavailable: {exc}")
     rewrite_production_redaction_scan(bundle_dir)
-    rewrite_production_bundle_manifest(bundle_dir)
+    fingerprint = rewrite_production_bundle_manifest(bundle_dir)
 
-    result = run_raw_cli(
-        tmp_path / "verify-store.json",
-        "production-evidence-verify",
-        str(bundle_dir),
-    )
-    payload = json.loads(result.stdout)
-    codes = {finding["code"] for finding in payload["findings"]}
-
-    assert result.returncode == 1
-    assert payload["ok"] is False
+    payload, codes = reject_production_bundle(tmp_path, bundle_dir, fingerprint)
     assert payload["checks"]["input_artifact_custody"] is False
     assert "preflight_input_artifact_symlink" in codes
-    assert "Traceback" not in result.stderr
 
 
 def test_cli_production_evidence_verify_rejects_input_artifact_parent_mismatch(
@@ -8118,20 +7415,12 @@ def test_cli_production_evidence_verify_rejects_input_artifact_parent_mismatch(
         bundle_dir,
         input_artifacts,
     )
-    preflight_path.write_text(json.dumps(preflight, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(preflight_path, preflight)
     rewrite_production_redaction_scan(bundle_dir)
-    rewrite_production_bundle_manifest(bundle_dir)
+    expected = rewrite_production_bundle_manifest(bundle_dir)
 
-    result = run_raw_cli(
-        tmp_path / "verify-store.json",
-        "production-evidence-verify",
-        str(bundle_dir),
-    )
-    payload = json.loads(result.stdout)
-    codes = {finding["code"] for finding in payload["findings"]}
+    payload, codes = reject_production_bundle(tmp_path, bundle_dir, expected)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["preflight"] is False
     assert "preflight_input_artifact_file_parent_mismatch" in codes
     assert "bundle_file_sha256_mismatch" not in codes
@@ -8142,18 +7431,10 @@ def test_cli_production_evidence_verify_rejects_tampered_bundle(tmp_path: Path) 
     release_audit_path = bundle_dir / "release-audit.json"
     release_audit = json.loads(release_audit_path.read_text(encoding="utf-8"))
     release_audit["ok"] = False
-    release_audit_path.write_text(json.dumps(release_audit, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(release_audit_path, release_audit)
 
-    result = run_raw_cli(
-        tmp_path / "verify-store.json",
-        "production-evidence-verify",
-        str(bundle_dir),
-    )
-    payload = json.loads(result.stdout)
-    codes = {finding["code"] for finding in payload["findings"]}
+    payload, codes = reject_production_bundle(tmp_path, bundle_dir, bundle_fingerprint)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["bundle_fingerprint"] == bundle_fingerprint
     assert payload["actual_bundle_fingerprint"] != bundle_fingerprint
     assert "bundle_file_sha256_mismatch" in codes
@@ -8162,77 +7443,49 @@ def test_cli_production_evidence_verify_rejects_tampered_bundle(tmp_path: Path) 
 
 
 def test_cli_production_evidence_verify_summary_check_requires_full_summary_contract(tmp_path: Path) -> None:
-    bundle_dir, _bundle_fingerprint = write_production_evidence_bundle(tmp_path)
+    bundle_dir, bundle_fingerprint = write_production_evidence_bundle(tmp_path)
     summary_path = bundle_dir / "summary.json"
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
     summary["deployment_soak_ok"] = False
-    summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(summary_path, summary)
 
-    result = run_raw_cli(
-        tmp_path / "verify-store.json",
-        "production-evidence-verify",
-        str(bundle_dir),
-    )
-    payload = json.loads(result.stdout)
-    codes = {finding["code"] for finding in payload["findings"]}
+    payload, codes = reject_production_bundle(tmp_path, bundle_dir, bundle_fingerprint)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["summary"] is False
     assert "summary_deployment_soak_ok_missing" in codes
 
 
 def test_cli_production_evidence_verify_rejects_summary_row_readiness_drift(tmp_path: Path) -> None:
-    bundle_dir, _bundle_fingerprint = write_production_evidence_bundle(tmp_path)
+    bundle_dir, bundle_fingerprint = write_production_evidence_bundle(tmp_path)
     summary_path = bundle_dir / "summary.json"
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
     summary["parity_row_readiness"] = []
-    summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(summary_path, summary)
 
-    result = run_raw_cli(
-        tmp_path / "verify-store.json",
-        "production-evidence-verify",
-        str(bundle_dir),
-    )
-    payload = json.loads(result.stdout)
-    codes = {finding["code"] for finding in payload["findings"]}
+    payload, codes = reject_production_bundle(tmp_path, bundle_dir, bundle_fingerprint)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["summary"] is False
     assert "summary_parity_row_readiness_mismatch" in codes
 
 
 def test_cli_production_evidence_verify_rejects_skeletal_summary_contract(tmp_path: Path) -> None:
-    bundle_dir, _bundle_fingerprint = write_production_evidence_bundle(tmp_path)
+    bundle_dir, bundle_fingerprint = write_production_evidence_bundle(tmp_path)
     summary_path = bundle_dir / "summary.json"
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
-    summary_path.write_text(
-        json.dumps(
-            {
-                "bundle_fingerprint": summary["bundle_fingerprint"],
-                "redaction_scan_ok": True,
-                "deployment_soak_ok": True,
-                "release_audit_ok": True,
-                "release_audit_fingerprint": summary["release_audit_fingerprint"],
-                "release_audit_findings": [],
-            },
-            indent=2,
-            sort_keys=True,
-        ),
-        encoding="utf-8",
-     newline="\n")
-
-    result = run_raw_cli(
-        tmp_path / "verify-store.json",
-        "production-evidence-verify",
-        str(bundle_dir),
+    write_report(
+        summary_path,
+        {
+            "bundle_fingerprint": summary["bundle_fingerprint"],
+            "redaction_scan_ok": True,
+            "deployment_soak_ok": True,
+            "release_audit_ok": True,
+            "release_audit_fingerprint": summary["release_audit_fingerprint"],
+            "release_audit_findings": [],
+        },
     )
-    payload = json.loads(result.stdout)
-    codes = {finding["code"] for finding in payload["findings"]}
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
+    payload, codes = reject_production_bundle(tmp_path, bundle_dir, bundle_fingerprint)
+
     assert payload["checks"]["summary"] is False
     assert "summary_out_root_invalid" in codes
     assert "summary_operator_manifest_invalid" in codes
@@ -8245,33 +7498,21 @@ def test_cli_production_evidence_verify_rejects_skeletal_release_audit(tmp_path:
     bundle_dir, _bundle_fingerprint = write_production_evidence_bundle(tmp_path)
     release_audit_path = bundle_dir / "release-audit.json"
     release_audit = json.loads(release_audit_path.read_text(encoding="utf-8"))
-    release_audit_path.write_text(
-        json.dumps(
-            {
-                "ok": True,
-                "fingerprint": release_audit["fingerprint"],
-                "findings": [],
-                "requirements": release_audit["requirements"],
-                "validation_scope": release_audit["validation_scope"],
-            },
-            indent=2,
-            sort_keys=True,
-        ),
-        encoding="utf-8",
-     newline="\n")
-    rewrite_production_redaction_scan(bundle_dir)
-    rewrite_production_bundle_manifest(bundle_dir)
-
-    result = run_raw_cli(
-        tmp_path / "verify-store.json",
-        "production-evidence-verify",
-        str(bundle_dir),
+    write_report(
+        release_audit_path,
+        {
+            "ok": True,
+            "fingerprint": release_audit["fingerprint"],
+            "findings": [],
+            "requirements": release_audit["requirements"],
+            "validation_scope": release_audit["validation_scope"],
+        },
     )
-    payload = json.loads(result.stdout)
-    codes = {finding["code"] for finding in payload["findings"]}
+    rewrite_production_redaction_scan(bundle_dir)
+    expected = rewrite_production_bundle_manifest(bundle_dir)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
+    payload, codes = reject_production_bundle(tmp_path, bundle_dir, expected)
+
     assert "release_audit_source_missing" in codes
     assert "release_audit_summary_missing" in codes
     assert "release_audit_commands_missing" in codes
@@ -8285,32 +7526,20 @@ def test_cli_production_evidence_verify_rejects_skeletal_evidence_manifest(tmp_p
     bundle_dir, _bundle_fingerprint = write_production_evidence_bundle(tmp_path)
     evidence_manifest_path = bundle_dir / "evidence" / "manifest.json"
     evidence_manifest = json.loads(evidence_manifest_path.read_text(encoding="utf-8"))
-    evidence_manifest_path.write_text(
-        json.dumps(
-            {
-                "kind": evidence_manifest["kind"],
-                "source_manifest": evidence_manifest["source_manifest"],
-                "files": evidence_manifest["files"],
-                "checks": evidence_manifest["checks"],
-            },
-            indent=2,
-            sort_keys=True,
-        ),
-        encoding="utf-8",
-     newline="\n")
-    rewrite_production_redaction_scan(bundle_dir)
-    rewrite_production_bundle_manifest(bundle_dir)
-
-    result = run_raw_cli(
-        tmp_path / "verify-store.json",
-        "production-evidence-verify",
-        str(bundle_dir),
+    write_report(
+        evidence_manifest_path,
+        {
+            "kind": evidence_manifest["kind"],
+            "source_manifest": evidence_manifest["source_manifest"],
+            "files": evidence_manifest["files"],
+            "checks": evidence_manifest["checks"],
+        },
     )
-    payload = json.loads(result.stdout)
-    codes = {finding["code"] for finding in payload["findings"]}
+    rewrite_production_redaction_scan(bundle_dir)
+    expected = rewrite_production_bundle_manifest(bundle_dir)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
+    payload, codes = reject_production_bundle(tmp_path, bundle_dir, expected)
+
     assert payload["checks"]["evidence_manifest"] is False
     assert "evidence_manifest_version_invalid" in codes
     assert "evidence_manifest_not_ok" in codes
@@ -8390,19 +7619,11 @@ def test_production_verifier_streams_binary_artifacts(tmp_path, monkeypatch):
 
 
 def test_cli_production_evidence_verify_rejects_unmanifested_artifacts(tmp_path: Path) -> None:
-    bundle_dir, _bundle_fingerprint = write_production_evidence_bundle(tmp_path)
+    bundle_dir, bundle_fingerprint = write_production_evidence_bundle(tmp_path)
     (bundle_dir / "unmanifested.txt").write_text("not captured by bundle-manifest\n", encoding="utf-8", newline="\n")
 
-    result = run_raw_cli(
-        tmp_path / "verify-store.json",
-        "production-evidence-verify",
-        str(bundle_dir),
-    )
-    payload = json.loads(result.stdout)
-    codes = {finding["code"] for finding in payload["findings"]}
+    payload, codes = reject_production_bundle(tmp_path, bundle_dir, bundle_fingerprint)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["bundle_manifest"] is False
     assert "bundle_manifest_missing_actual_files" in codes
     assert "bundle_fingerprint_mismatch" in codes
@@ -8415,18 +7636,10 @@ def test_cli_production_evidence_verify_rescans_bundle_for_secret_material(tmp_p
         "jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJvcGVyYXRvciJ9.signature123\n",
         encoding="utf-8",
      newline="\n")
-    rewrite_production_bundle_manifest(bundle_dir)
+    expected = rewrite_production_bundle_manifest(bundle_dir)
 
-    result = run_raw_cli(
-        tmp_path / "verify-store.json",
-        "production-evidence-verify",
-        str(bundle_dir),
-    )
-    payload = json.loads(result.stdout)
-    codes = {finding["code"] for finding in payload["findings"]}
+    payload, codes = reject_production_bundle(tmp_path, bundle_dir, expected)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["redaction_scan"] is False
     assert "redaction_scan_recompute_not_ok" in codes
     assert "redaction_scan_recompute_findings_present" in codes
@@ -8437,22 +7650,14 @@ def test_cli_production_evidence_verify_rescans_retained_metadata_for_secret_mat
     tmp_path: Path,
     relative_path: str,
 ) -> None:
-    bundle_dir, _bundle_fingerprint = write_production_evidence_bundle(tmp_path)
+    bundle_dir, bundle_fingerprint = write_production_evidence_bundle(tmp_path)
     metadata_path = bundle_dir / relative_path
     payload = json.loads(metadata_path.read_text(encoding="utf-8"))
     payload["operator_note"] = "jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJvcGVyYXRvciJ9.signature123"
-    metadata_path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(metadata_path, payload)
 
-    result = run_raw_cli(
-        tmp_path / "verify-store.json",
-        "production-evidence-verify",
-        str(bundle_dir),
-    )
-    report = json.loads(result.stdout)
-    codes = {finding["code"] for finding in report["findings"]}
+    report, codes = reject_production_bundle(tmp_path, bundle_dir, bundle_fingerprint)
 
-    assert result.returncode == 1
-    assert report["ok"] is False
     assert report["checks"]["redaction_scan"] is False
     assert "redaction_scan_recompute_not_ok" in codes
     assert "redaction_scan_recompute_findings_present" in codes
@@ -8465,22 +7670,11 @@ def test_cli_production_evidence_verify_rejects_stale_redaction_scan_coverage(
     redaction_scan_path = bundle_dir / "redaction-scan.json"
     redaction_scan = json.loads(redaction_scan_path.read_text(encoding="utf-8"))
     redaction_scan["scanned_files"] = redaction_scan["scanned_files"][:-1]
-    redaction_scan_path.write_text(
-        json.dumps(redaction_scan, indent=2, sort_keys=True),
-        encoding="utf-8",
-     newline="\n")
-    rewrite_production_bundle_manifest(bundle_dir)
+    write_report(redaction_scan_path, redaction_scan)
+    expected = rewrite_production_bundle_manifest(bundle_dir)
 
-    result = run_raw_cli(
-        tmp_path / "verify-store.json",
-        "production-evidence-verify",
-        str(bundle_dir),
-    )
-    payload = json.loads(result.stdout)
-    codes = {finding["code"] for finding in payload["findings"]}
+    payload, codes = reject_production_bundle(tmp_path, bundle_dir, expected)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["redaction_scan"] is False
     assert "redaction_scan_scanned_files_mismatch" in codes
 
@@ -8494,22 +7688,11 @@ def test_cli_production_evidence_verify_rejects_unscannable_retained_artifact(
     redaction_scan_path = bundle_dir / "redaction-scan.json"
     redaction_scan = json.loads(redaction_scan_path.read_text(encoding="utf-8"))
     redaction_scan["scanned_files"].append(str(binary_artifact))
-    redaction_scan_path.write_text(
-        json.dumps(redaction_scan, indent=2, sort_keys=True),
-        encoding="utf-8",
-     newline="\n")
-    rewrite_production_bundle_manifest(bundle_dir)
+    write_report(redaction_scan_path, redaction_scan)
+    expected = rewrite_production_bundle_manifest(bundle_dir)
 
-    result = run_raw_cli(
-        tmp_path / "verify-store.json",
-        "production-evidence-verify",
-        str(bundle_dir),
-    )
-    payload = json.loads(result.stdout)
-    codes = {finding["code"] for finding in payload["findings"]}
+    payload, codes = reject_production_bundle(tmp_path, bundle_dir, expected)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["redaction_scan"] is False
     assert "redaction_scan_recompute_not_ok" in codes
     assert "redaction_scan_recompute_skipped_files_present" in codes
@@ -8530,27 +7713,21 @@ def test_cli_release_audit_rejects_placeholder_production_evidence(tmp_path: Pat
     }
     for check in report["checks"]:
         check["stdout_json"] = placeholder_stdout_by_command[check["command"]]
-    report_path.write_text(json.dumps(report, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(report_path, report)
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     checks_dir = manifest_path.parent / manifest["files"]["checks_dir"]
     for check in report["checks"]:
         check_path = checks_dir / f"{int(check['index']):03d}-{check['command']}.json"
-        check_path.write_text(json.dumps(check, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+        write_report(check_path, check)
         manifest_check = next(item for item in manifest["checks"] if item["command"] == check["command"])
         manifest_check["sha256"] = "sha256:" + sha256(check_path.read_bytes()).hexdigest()
     manifest["files"]["report_sha256"] = "sha256:" + sha256(report_path.read_bytes()).hexdigest()
-    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(manifest_path, manifest)
 
-    result = run_raw_cli(
-        tmp_path / "mnemosyne.json", "release-audit", evidence_manifest=str(manifest_path),
-        require_production_validated=True, require_provider_forbid_local=True,
-    )
-    payload = json.loads(result.stdout)
+    payload = reject_release_manifest(tmp_path / "mnemosyne.json", manifest_path)
     codes = {finding["code"] for finding in payload["findings"]}
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "required_command_output_placeholder" in codes
 
 
@@ -8564,26 +7741,20 @@ def test_cli_release_audit_rejects_placeholder_ops_report_evidence(tmp_path: Pat
         "tripwires": {"passed": True},
         "audit": production_ops_report_audit(),
     }
-    report_path.write_text(json.dumps(report, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(report_path, report)
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     checks_dir = manifest_path.parent / manifest["files"]["checks_dir"]
     check_path = checks_dir / f"{int(ops_report_check['index']):03d}-{ops_report_check['command']}.json"
-    check_path.write_text(json.dumps(ops_report_check, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(check_path, ops_report_check)
     manifest_check = next(item for item in manifest["checks"] if item["command"] == "ops-report")
     manifest_check["sha256"] = "sha256:" + sha256(check_path.read_bytes()).hexdigest()
     manifest["files"]["report_sha256"] = "sha256:" + sha256(report_path.read_bytes()).hexdigest()
-    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(manifest_path, manifest)
 
-    result = run_raw_cli(
-        tmp_path / "mnemosyne.json", "release-audit", evidence_manifest=str(manifest_path),
-        require_production_validated=True, require_provider_forbid_local=True,
-    )
-    payload = json.loads(result.stdout)
+    payload = reject_release_manifest(tmp_path / "mnemosyne.json", manifest_path)
     codes = {finding["code"] for finding in payload["findings"]}
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "required_command_output_placeholder" in codes
 
 
@@ -8597,26 +7768,20 @@ def test_cli_release_audit_rejects_hollow_ops_report_evidence(tmp_path: Path) ->
         "tripwires": {},
         "audit": production_ops_report_audit(),
     }
-    report_path.write_text(json.dumps(report, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(report_path, report)
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     checks_dir = manifest_path.parent / manifest["files"]["checks_dir"]
     check_path = checks_dir / f"{int(ops_report_check['index']):03d}-{ops_report_check['command']}.json"
-    check_path.write_text(json.dumps(ops_report_check, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(check_path, ops_report_check)
     manifest_check = next(item for item in manifest["checks"] if item["command"] == "ops-report")
     manifest_check["sha256"] = "sha256:" + sha256(check_path.read_bytes()).hexdigest()
     manifest["files"]["report_sha256"] = "sha256:" + sha256(report_path.read_bytes()).hexdigest()
-    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(manifest_path, manifest)
 
-    result = run_raw_cli(
-        tmp_path / "mnemosyne.json", "release-audit", evidence_manifest=str(manifest_path),
-        require_production_validated=True, require_provider_forbid_local=True,
-    )
-    payload = json.loads(result.stdout)
+    payload = reject_release_manifest(tmp_path / "mnemosyne.json", manifest_path)
     codes = {finding["code"] for finding in payload["findings"]}
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "required_command_output_hollow" in codes
 
 
@@ -8636,15 +7801,9 @@ def test_cli_release_audit_rejects_unpinned_idp_jwks_evidence(tmp_path: Path) ->
         },
     )
 
-    result = run_raw_cli(
-        tmp_path / "mnemosyne.json", "release-audit", evidence_manifest=str(manifest_path),
-        require_production_validated=True, require_provider_forbid_local=True,
-    )
-    payload = json.loads(result.stdout)
+    payload = reject_release_manifest(tmp_path / "mnemosyne.json", manifest_path)
     codes = {finding["code"] for finding in payload["findings"]}
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "idp_jwks_kid_pin_weak" in codes
 
 
@@ -8668,15 +7827,9 @@ def test_cli_release_audit_rejects_disabled_idp_jwks_kid_pin_evidence(tmp_path: 
         },
     )
 
-    result = run_raw_cli(
-        tmp_path / "mnemosyne.json", "release-audit", evidence_manifest=str(manifest_path),
-        require_production_validated=True, require_provider_forbid_local=True,
-    )
-    payload = json.loads(result.stdout)
+    payload = reject_release_manifest(tmp_path / "mnemosyne.json", manifest_path)
     codes = {finding["code"] for finding in payload["findings"]}
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "idp_jwks_kid_pin_weak" in codes
 
 
@@ -8705,15 +7858,9 @@ def test_cli_release_audit_rejects_weak_postgres_role_evidence(tmp_path: Path) -
         },
     )
 
-    result = run_raw_cli(
-        tmp_path / "mnemosyne.json", "release-audit", evidence_manifest=str(manifest_path),
-        require_production_validated=True, require_provider_forbid_local=True,
-    )
-    payload = json.loads(result.stdout)
+    payload = reject_release_manifest(tmp_path / "mnemosyne.json", manifest_path)
     codes = {finding["code"] for finding in payload["findings"]}
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "postgres_role_evidence_weak" in codes
 
 
@@ -8735,15 +7882,9 @@ def test_cli_release_audit_rejects_weak_ops_report_audit_evidence(tmp_path: Path
         },
     )
 
-    result = run_raw_cli(
-        tmp_path / "mnemosyne.json", "release-audit", evidence_manifest=str(manifest_path),
-        require_production_validated=True, require_provider_forbid_local=True,
-    )
-    payload = json.loads(result.stdout)
+    payload = reject_release_manifest(tmp_path / "mnemosyne.json", manifest_path)
     codes = {finding["code"] for finding in payload["findings"]}
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "required_ops_report_audit_evidence_incomplete" in codes
 
 
@@ -8751,7 +7892,7 @@ def test_cli_release_audit_requires_manifest_file_digests(tmp_path: Path) -> Non
     _report_path, manifest_path = write_release_report(tmp_path)
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     manifest["files"].pop("report_sha256")
-    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(manifest_path, manifest)
 
     result = run_raw_cli(
         tmp_path / "mnemosyne.json", "release-audit", evidence_manifest=str(manifest_path),
@@ -8764,7 +7905,7 @@ def test_cli_release_audit_requires_manifest_file_digests(tmp_path: Path) -> Non
     _count_report_path, count_manifest_path = write_release_report(tmp_path / "count")
     manifest = json.loads(count_manifest_path.read_text(encoding="utf-8"))
     manifest["checks"].pop()
-    count_manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(count_manifest_path, manifest)
 
     count_result = run_raw_cli(
         tmp_path / "count" / "mnemosyne.json", "release-audit", evidence_manifest=str(count_manifest_path),
@@ -8779,7 +7920,7 @@ def test_cli_release_audit_rejects_tampered_manifest_bound_artifacts(tmp_path: P
     report_path, manifest_path = write_release_report(tmp_path / "report")
     report = json.loads(report_path.read_text(encoding="utf-8"))
     report["summary"]["checks"] = 0
-    report_path.write_text(json.dumps(report, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(report_path, report)
 
     report_result = run_raw_cli(
         tmp_path / "report" / "mnemosyne.json", "release-audit", evidence_manifest=str(manifest_path),
@@ -8794,7 +7935,7 @@ def test_cli_release_audit_rejects_tampered_manifest_bound_artifacts(tmp_path: P
     check_path = check_manifest_path.parent / manifest["checks"][0]["path"]
     check_record = json.loads(check_path.read_text(encoding="utf-8"))
     check_record["ok"] = False
-    check_path.write_text(json.dumps(check_record, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(check_path, check_record)
 
     check_result = run_raw_cli(
         tmp_path / "check" / "mnemosyne.json", "release-audit", evidence_manifest=str(check_manifest_path),
@@ -8811,9 +7952,9 @@ def test_cli_release_audit_rejects_manifest_check_content_mismatch(tmp_path: Pat
     check_path = manifest_path.parent / manifest["checks"][0]["path"]
     check_record = json.loads(check_path.read_text(encoding="utf-8"))
     check_record["stdout_json"] = {"ok": True, "mutated": True}
-    check_path.write_text(json.dumps(check_record, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(check_path, check_record)
     manifest["checks"][0]["sha256"] = "sha256:" + sha256(check_path.read_bytes()).hexdigest()
-    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(manifest_path, manifest)
 
     result = run_raw_cli(
         tmp_path / "mnemosyne.json", "release-audit", evidence_manifest=str(manifest_path),
@@ -8839,7 +7980,7 @@ def test_cli_release_audit_rejects_manifest_artifact_symlink_escape(tmp_path: Pa
         pytest.skip(f"symlinks are not permitted here: {exc}")
     manifest["checks"][0]["path"] = "checks/escaped.json"
     manifest["checks"][0]["sha256"] = "sha256:" + sha256(outside.read_bytes()).hexdigest()
-    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(manifest_path, manifest)
 
     result = run_raw_cli(
         tmp_path / "mnemosyne.json", "release-audit", evidence_manifest=str(manifest_path),
@@ -8858,15 +7999,9 @@ def test_cli_release_audit_fails_closed_on_missing_and_local_evidence(tmp_path: 
         production_validated=False,
     )
 
-    result = run_raw_cli(
-        tmp_path / "mnemosyne.json", "release-audit", soak_report=str(report_path),
-        require_production_validated=True,
-    )
-    payload = json.loads(result.stdout)
+    payload = reject_release_soak(tmp_path / "mnemosyne.json", report_path)
     codes = {finding["code"] for finding in payload["findings"]}
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "production_validation_missing" in codes
     assert "missing_required_command" in codes
     assert "provider_manifest_forbid_local_missing" in codes
@@ -8880,16 +8015,10 @@ def test_cli_release_audit_rejects_duplicate_production_commands(tmp_path: Path)
         commands=tuple(PRODUCTION_RELEASE_REQUIRED_COMMANDS) + ("provider-check",),
     )
 
-    result = run_raw_cli(
-        tmp_path / "mnemosyne.json", "release-audit", soak_report=str(report_path),
-        require_production_validated=True,
-    )
-    payload = json.loads(result.stdout)
+    payload = reject_release_soak(tmp_path / "mnemosyne.json", report_path)
     codes = {finding["code"] for finding in payload["findings"]}
     provider_summary = next(item for item in payload["commands"] if item["command"] == "provider-check")
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "duplicate_required_command" in codes
     assert provider_summary["count"] == 2
 
@@ -8909,17 +8038,11 @@ def test_cli_release_audit_rejects_unexpected_production_commands(tmp_path: Path
     report["checks"][-1]["index"] = len(report["checks"])
     report["manifest"]["check_count"] = len(report["checks"])
     report["summary"]["checks"] = len(report["checks"])
-    report_path.write_text(json.dumps(report, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(report_path, report)
 
-    result = run_raw_cli(
-        tmp_path / "mnemosyne.json", "release-audit", soak_report=str(report_path),
-        require_production_validated=True,
-    )
-    payload = json.loads(result.stdout)
+    payload = reject_release_soak(tmp_path / "mnemosyne.json", report_path)
     findings = [finding for finding in payload["findings"] if finding["code"] == "unexpected_production_command"]
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert len(findings) == 1
     assert "custom-ops-check" in findings[0]["message"]
 
@@ -8929,19 +8052,13 @@ def test_cli_release_audit_rejects_placeholder_required_command_output(tmp_path:
     report = json.loads(report_path.read_text(encoding="utf-8"))
     auth_check = next(check for check in report["checks"] if check["command"] == "auth-ops-check")
     auth_check["stdout_json"] = {"ok": True}
-    report_path.write_text(json.dumps(report, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(report_path, report)
 
-    result = run_raw_cli(
-        tmp_path / "mnemosyne.json", "release-audit", soak_report=str(report_path),
-        require_production_validated=True,
-    )
-    payload = json.loads(result.stdout)
+    payload = reject_release_soak(tmp_path / "mnemosyne.json", report_path)
     output_findings = [
         finding for finding in payload["findings"] if finding["code"] == "required_command_output_incomplete"
     ]
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert len(output_findings) == 1
     assert "auth-ops-check" in output_findings[0]["message"]
     assert "bundle" in output_findings[0]["message"]
@@ -8958,13 +8075,9 @@ def test_cli_release_audit_rejects_hollow_bundle_ops_evidence(tmp_path: Path) ->
         "checks": [],
         "findings": [],
     }
-    report_path.write_text(json.dumps(report, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(report_path, report)
 
-    result = run_raw_cli(
-        tmp_path / "mnemosyne.json", "release-audit", soak_report=str(report_path),
-        require_production_validated=True,
-    )
-    payload = json.loads(result.stdout)
+    payload = reject_release_soak(tmp_path / "mnemosyne.json", report_path)
     output_findings = [
         finding
         for finding in payload["findings"]
@@ -8972,8 +8085,6 @@ def test_cli_release_audit_rejects_hollow_bundle_ops_evidence(tmp_path: Path) ->
     ]
     messages = "\n".join(finding["message"] for finding in output_findings)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "mcp-ops-check evidence has empty or malformed sections" in messages
     assert "requirements" in messages
     assert "checks" in messages
@@ -9004,11 +8115,7 @@ def test_cli_release_audit_rejects_weak_mcp_ops_evidence(tmp_path: Path) -> None
         stdout_json=stdout_json,
     )
 
-    result = run_raw_cli(
-        tmp_path / "mnemosyne.json", "release-audit", evidence_manifest=str(manifest_path),
-        require_production_validated=True, require_provider_forbid_local=True,
-    )
-    payload = json.loads(result.stdout)
+    payload = reject_release_manifest(tmp_path / "mnemosyne.json", manifest_path)
     output_findings = [
         finding
         for finding in payload["findings"]
@@ -9016,8 +8123,6 @@ def test_cli_release_audit_rejects_weak_mcp_ops_evidence(tmp_path: Path) -> None
     ]
     messages = "\n".join(finding["message"] for finding in output_findings)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "mcp-ops-check must prove localhost transports are disallowed" in messages
     assert "mcp-ops-check must prove client certificates are required" in messages
     assert "mcp-ops-check http_json_rpc must prove bearer-token enforcement" in messages
@@ -9056,11 +8161,7 @@ def test_cli_release_audit_rejects_weak_privacy_ops_evidence(tmp_path: Path) -> 
         stdout_json=stdout_json,
     )
 
-    result = run_raw_cli(
-        tmp_path / "mnemosyne.json", "release-audit", evidence_manifest=str(manifest_path),
-        require_production_validated=True, require_provider_forbid_local=True,
-    )
-    payload = json.loads(result.stdout)
+    payload = reject_release_manifest(tmp_path / "mnemosyne.json", manifest_path)
     output_findings = [
         finding
         for finding in payload["findings"]
@@ -9068,8 +8169,6 @@ def test_cli_release_audit_rejects_weak_privacy_ops_evidence(tmp_path: Path) -> 
     ]
     messages = "\n".join(finding["message"] for finding in output_findings)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "privacy-ops-check requirement non_local_kms is not proven" in messages
     assert "privacy-ops-check kms provider must be non-local" in messages
     assert "privacy-ops-check residency evidence requires enforced allow and deny cases" in messages
@@ -9123,11 +8222,7 @@ def test_cli_release_audit_rejects_weak_tls_lifecycle_evidence(tmp_path: Path) -
         stdout_json=stdout_json,
     )
 
-    result = run_raw_cli(
-        tmp_path / "mnemosyne.json", "release-audit", evidence_manifest=str(manifest_path),
-        require_production_validated=True, require_provider_forbid_local=True,
-    )
-    payload = json.loads(result.stdout)
+    payload = reject_release_manifest(tmp_path / "mnemosyne.json", manifest_path)
     output_findings = [
         finding
         for finding in payload["findings"]
@@ -9135,8 +8230,6 @@ def test_cli_release_audit_rejects_weak_tls_lifecycle_evidence(tmp_path: Path) -
     ]
     messages = "\n".join(finding["message"] for finding in output_findings)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "tls-lifecycle-ops-check must prove non-production evidence is disallowed" in messages
     assert "tls-lifecycle-ops-check bundle flag deployment_present is not proven" in messages
     assert "tls-lifecycle-ops-check issuer must be non-local" in messages
@@ -9198,11 +8291,7 @@ def test_cli_release_audit_rejects_weak_retrieval_ops_evidence(tmp_path: Path) -
         stdout_json=stdout_json,
     )
 
-    result = run_raw_cli(
-        tmp_path / "mnemosyne.json", "release-audit", evidence_manifest=str(manifest_path),
-        require_production_validated=True, require_provider_forbid_local=True,
-    )
-    payload = json.loads(result.stdout)
+    payload = reject_release_manifest(tmp_path / "mnemosyne.json", manifest_path)
     output_findings = [
         finding
         for finding in payload["findings"]
@@ -9210,8 +8299,6 @@ def test_cli_release_audit_rejects_weak_retrieval_ops_evidence(tmp_path: Path) -
     ]
     messages = "\n".join(finding["message"] for finding in output_findings)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "retrieval-ops-check must prove local providers are forbidden" in messages
     assert "retrieval-ops-check lexical backend must be non-local" in messages
     assert "retrieval-ops-check retrieval backend must be postgres" in messages
@@ -9275,11 +8362,7 @@ def test_cli_release_audit_rejects_weak_parametric_trainer_evidence(tmp_path: Pa
         stdout_json=stdout_json,
     )
 
-    result = run_raw_cli(
-        tmp_path / "mnemosyne.json", "release-audit", evidence_manifest=str(manifest_path),
-        require_production_validated=True, require_provider_forbid_local=True,
-    )
-    payload = json.loads(result.stdout)
+    payload = reject_release_manifest(tmp_path / "mnemosyne.json", manifest_path)
     output_findings = [
         finding
         for finding in payload["findings"]
@@ -9287,8 +8370,6 @@ def test_cli_release_audit_rejects_weak_parametric_trainer_evidence(tmp_path: Pa
     ]
     messages = "\n".join(finding["message"] for finding in output_findings)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "parametric-trainer-check trainer provider must be non-local" in messages
     assert "parametric-trainer-check protected suite source must be non-synthetic" in messages
     assert "parametric-trainer-check deployment endpoint must be HTTPS" in messages
@@ -9296,102 +8377,39 @@ def test_cli_release_audit_rejects_weak_parametric_trainer_evidence(tmp_path: Pa
     assert "parametric-trainer-check redaction flag raw_training_data_omitted is not proven" in messages
 
 
-def test_cli_release_audit_rejects_empty_worker_runtime_evidence(tmp_path: Path) -> None:
-    report_path, _manifest_path = write_release_report(tmp_path)
-    report = json.loads(report_path.read_text(encoding="utf-8"))
-    worker_check = next(check for check in report["checks"] if check["command"] == "worker-run")
-    worker_check["stdout_json"] = {
-        "ok": True,
-        "worker": {},
-        "summary": {},
-        "queue": {},
-        "cycles": [],
-        "jobs": [],
-        "metrics": {},
-    }
-    report_path.write_text(json.dumps(report, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
-
-    result = run_raw_cli(
-        tmp_path / "mnemosyne.json", "release-audit", soak_report=str(report_path),
-        require_production_validated=True,
-    )
-    payload = json.loads(result.stdout)
-    output_findings = [
-        finding
-        for finding in payload["findings"]
-        if finding["code"] == "required_worker_runtime_evidence_incomplete"
-    ]
-
-    assert result.returncode == 1
-    assert payload["ok"] is False
-    assert len(output_findings) == 1
-    assert "worker-run evidence has empty runtime sections" in output_findings[0]["message"]
-    assert "cycles" in output_findings[0]["message"]
-    assert "jobs" in output_findings[0]["message"]
-
-
-def test_cli_release_audit_rejects_placeholder_worker_cadence(tmp_path: Path) -> None:
-    report_path, _manifest_path = write_release_report(tmp_path)
-    report = json.loads(report_path.read_text(encoding="utf-8"))
-    worker_check = next(check for check in report["checks"] if check["command"] == "worker-run")
-    worker_check["stdout_json"]["worker"]["max_cycles"] = 1
-    worker_check["stdout_json"]["worker"]["idle_exit_after"] = 0
-    worker_check["stdout_json"]["worker"]["poll_interval"] = 0
-    worker_check["stdout_json"]["worker"]["fail_on_dead"] = False
-    report_path.write_text(json.dumps(report, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
-
-    result = run_raw_cli(
-        tmp_path / "mnemosyne.json", "release-audit", soak_report=str(report_path),
-        require_production_validated=True,
-    )
-    payload = json.loads(result.stdout)
-    output_findings = [
-        finding
-        for finding in payload["findings"]
-        if finding["code"] == "required_worker_runtime_evidence_incomplete"
-    ]
-    messages = "\n".join(finding["message"] for finding in output_findings)
-
-    assert result.returncode == 1
-    assert payload["ok"] is False
-    assert "worker-run cadence must prove supervised multi-cycle operation" in messages
-    assert "worker-run cadence must include an idle-exit threshold" in messages
-    assert "worker-run cadence must include a nonzero poll interval" in messages
-    assert "worker-run cadence must fail closed on dead jobs" in messages
-
-
-def test_cli_release_audit_rejects_malformed_worker_runtime_counts(tmp_path: Path) -> None:
-    report_path, _manifest_path = write_release_report(tmp_path)
-    report = json.loads(report_path.read_text(encoding="utf-8"))
-    worker_check = next(check for check in report["checks"] if check["command"] == "worker-run")
-    worker_check["stdout_json"] = {
-        "ok": True,
+@pytest.mark.parametrize("section, changes, reasons", [
+    ("empty", {"worker": {}, "summary": {}, "queue": {}, "cycles": [], "jobs": [], "metrics": {}},
+     ("worker-run evidence has empty runtime sections", "cycles", "jobs")),
+    ("worker", {"max_cycles": 1, "idle_exit_after": 0, "poll_interval": 0, "fail_on_dead": False}, (
+        "worker-run cadence must prove supervised multi-cycle operation",
+        "worker-run cadence must include an idle-exit threshold",
+        "worker-run cadence must include a nonzero poll interval",
+        "worker-run cadence must fail closed on dead jobs",
+    )),
+    ("counts", {
         "worker": {"backend": "postgres", "tenant": "tenant-a", "fail_on_dead": True},
         "summary": {"cycles": "many", "processed": "one"},
-        "queue": {"queued": 0, "running": 0, "complete": 1, "dead": 0},
         "cycles": [{"cycle": 1, "processed": "one", "idle": False}],
         "jobs": [{"kind": "consolidate_evidence", "status": "complete"}],
         "metrics": {"worker": {"processed_jobs": 1}},
-    }
-    report_path.write_text(json.dumps(report, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    }, ("summary must prove at least one worker cycle", "summary must prove at least one processed job",
+        "cycles must include a processed-job cycle")),
+], ids=["empty-sections", "placeholder-cadence", "malformed-counts"])
+def test_cli_release_audit_rejects_invalid_worker_runtime(tmp_path, section, changes, reasons):
+    report_path, _ = write_release_report(tmp_path)
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    output = next(c["stdout_json"] for c in report["checks"] if c["command"] == "worker-run")
+    target = output["worker"] if section == "worker" else output
+    target.update(changes)
+    write_report(report_path, report)
 
-    result = run_raw_cli(
-        tmp_path / "mnemosyne.json", "release-audit", soak_report=str(report_path),
-        require_production_validated=True,
-    )
-    payload = json.loads(result.stdout)
-    output_findings = [
-        finding
-        for finding in payload["findings"]
-        if finding["code"] == "required_worker_runtime_evidence_incomplete"
-    ]
-    messages = "\n".join(finding["message"] for finding in output_findings)
-
-    assert result.returncode == 1
-    assert payload["ok"] is False
-    assert "summary must prove at least one worker cycle" in messages
-    assert "summary must prove at least one processed job" in messages
-    assert "cycles must include a processed-job cycle" in messages
+    payload = reject_release_soak(tmp_path / "mnemosyne.json", report_path)
+    messages = [f["message"] for f in payload["findings"]
+                if f["code"] == "required_worker_runtime_evidence_incomplete"]
+    if section == "empty":
+        assert len(messages) == 1
+    for reason in reasons:
+        assert any(reason in message for message in messages), (reason, messages)
 
 
 def test_cli_release_audit_rejects_placeholder_worker_ops_evidence(tmp_path: Path) -> None:
@@ -9405,13 +8423,9 @@ def test_cli_release_audit_rejects_placeholder_worker_ops_evidence(tmp_path: Pat
         "checks": [],
         "findings": [],
     }
-    report_path.write_text(json.dumps(report, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(report_path, report)
 
-    result = run_raw_cli(
-        tmp_path / "mnemosyne.json", "release-audit", soak_report=str(report_path),
-        require_production_validated=True,
-    )
-    payload = json.loads(result.stdout)
+    payload = reject_release_soak(tmp_path / "mnemosyne.json", report_path)
     output_findings = [
         finding
         for finding in payload["findings"]
@@ -9419,8 +8433,6 @@ def test_cli_release_audit_rejects_placeholder_worker_ops_evidence(tmp_path: Pat
     ]
     messages = "\n".join(finding["message"] for finding in output_findings)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "worker-ops-check evidence has empty or malformed sections" in messages
     assert "requirements" in messages
     assert "checks" in messages
@@ -9433,17 +8445,11 @@ def test_cli_release_audit_requires_production_scope_attestation(tmp_path: Path)
     report = json.loads(report_path.read_text(encoding="utf-8"))
     report["validation_scope"]["target_environment"] = "local"
     report["validation_scope"]["operator_asserted"] = False
-    report_path.write_text(json.dumps(report, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
+    write_report(report_path, report)
 
-    result = run_raw_cli(
-        tmp_path / "mnemosyne.json", "release-audit", soak_report=str(report_path),
-        require_production_validated=True,
-    )
-    payload = json.loads(result.stdout)
+    payload = reject_release_soak(tmp_path / "mnemosyne.json", report_path)
     codes = {finding["code"] for finding in payload["findings"]}
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "production_validation_missing" not in codes
     assert "production_target_missing" in codes
     assert "operator_attestation_missing" in codes
@@ -9578,19 +8584,13 @@ def auth_ops_bundle(
 
 def test_cli_auth_ops_check_validates_production_evidence_bundle(tmp_path: Path) -> None:
     bundle = tmp_path / "auth-ops.json"
-    bundle.write_text(json.dumps(auth_ops_bundle()), encoding="utf-8", newline="\n")
+    write_json(bundle, auth_ops_bundle())
 
-    report = run_cli(
+    report = run_confirmed_cli(
         tmp_path / "mnemosyne.json", "auth-ops-check", bundle=str(bundle), min_token_ttl_seconds="300",
-    )
-    acknowledged = run_cli(
-        tmp_path / "mnemosyne.json", "auth-ops-check", bundle=str(bundle), min_token_ttl_seconds="300",
-        expected_fingerprint=report["fingerprint"],
     )
 
     serialized = json.dumps(report)
-    assert report["ok"] is True
-    assert len(report["fingerprint"]) == 64
     assert {item["name"] for item in report["checks"]} == {
         "idp_jwks",
         "authz_rollout",
@@ -9605,32 +8605,25 @@ def test_cli_auth_ops_check_validates_production_evidence_bundle(tmp_path: Path)
     assert report["redaction"]["raw_tokens_omitted"] is True
     assert report["redaction"]["forbidden_raw_fields_present"] is False
     assert "raw-secret-token" not in serialized
-    assert acknowledged["ok"] is True
-    assert acknowledged["expected_fingerprint_present"] is True
 
 
 def test_cli_auth_ops_check_fails_closed_on_weak_auth_bundle(tmp_path: Path) -> None:
     bundle = tmp_path / "bad-auth-ops.json"
-    bundle.write_text(
-        json.dumps(
-            auth_ops_bundle(
-                insecure_jwks=True,
-                bad_rollout=True,
-                local_secret=True,
-                bad_tls=True,
-                bad_tenant=True,
-                raw_secret=True,
-            )
+    write_json(
+        bundle,
+        auth_ops_bundle(
+            insecure_jwks=True,
+            bad_rollout=True,
+            local_secret=True,
+            bad_tls=True,
+            bad_tenant=True,
+            raw_secret=True,
         ),
-        encoding="utf-8",
-     newline="\n")
+    )
 
-    result = run_raw_cli(tmp_path / "mnemosyne.json", "auth-ops-check", "--bundle", str(bundle))
-    payload = json.loads(result.stdout)
+    payload = run_rejected_cli(tmp_path / "mnemosyne.json", "auth-ops-check", "--bundle", str(bundle))
     codes = {finding["code"] for finding in payload["findings"]}
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "jwks_insecure_url_allowed" in codes
     assert "jwks_refresh_disabled" in codes
     assert "token_ttl_too_low" in codes
@@ -9654,7 +8647,7 @@ def test_cli_auth_ops_check_cert_thresholds_env_seams(
     payload["tls"]["certificate"]["days_remaining"] = 0.9
     payload["tls"]["rotation"]["overlap_days"] = 0.6
     bundle = tmp_path / "acme-auth-ops.json"
-    bundle.write_text(json.dumps(payload), encoding="utf-8", newline="\n")
+    write_json(bundle, payload)
 
     monkeypatch.delenv("MNEMOSYNE_AUTH_OPS_MIN_CERT_DAYS", raising=False)
     monkeypatch.delenv("MNEMOSYNE_AUTH_OPS_MIN_CERT_OVERLAP_DAYS", raising=False)
@@ -9737,20 +8730,14 @@ def mcp_ops_bundle(*, bad_transport: bool = False, weak_tls: bool = False, raw_p
 
 def test_cli_mcp_ops_check_validates_hosted_transport_bundle(tmp_path: Path) -> None:
     bundle = tmp_path / "mcp-ops.json"
-    bundle.write_text(json.dumps(mcp_ops_bundle()), encoding="utf-8", newline="\n")
+    write_json(bundle, mcp_ops_bundle())
 
-    report = run_cli(
+    report = run_confirmed_cli(
         tmp_path / "mnemosyne.json", "mcp-ops-check", bundle=str(bundle), require_legacy_sse=True,
         require_client_cert=True,
     )
-    acknowledged = run_cli(
-        tmp_path / "mnemosyne.json", "mcp-ops-check", bundle=str(bundle), require_legacy_sse=True,
-        require_client_cert=True, expected_fingerprint=report["fingerprint"],
-    )
 
     serialized = json.dumps(report)
-    assert report["ok"] is True
-    assert len(report["fingerprint"]) == 64
     assert {item["name"] for item in report["checks"]} == {
         "http_json_rpc",
         "streamable_http",
@@ -9768,23 +8755,18 @@ def test_cli_mcp_ops_check_validates_hosted_transport_bundle(tmp_path: Path) -> 
     assert checks_by_name["legacy_sse"]["auth_token_configured"] is True
     assert checks_by_name["legacy_sse"]["session_token_configured"] is True
     assert "raw-secret-token" not in serialized
-    assert acknowledged["ok"] is True
-    assert acknowledged["expected_fingerprint_present"] is True
 
 
 def test_cli_mcp_ops_check_fails_closed_on_weak_transport_bundle(tmp_path: Path) -> None:
     bundle = tmp_path / "bad-mcp-ops.json"
-    bundle.write_text(json.dumps(mcp_ops_bundle(bad_transport=True, weak_tls=True, raw_payload=True)), encoding="utf-8", newline="\n")
+    write_json(bundle, mcp_ops_bundle(bad_transport=True, weak_tls=True, raw_payload=True))
 
-    result = run_raw_cli(
+    payload = run_rejected_cli(
         tmp_path / "mnemosyne.json", "mcp-ops-check", bundle=str(bundle), require_legacy_sse=True,
         require_client_cert=True,
     )
-    payload = json.loads(result.stdout)
     codes = {finding["code"] for finding in payload["findings"]}
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "mcp_transport_not_ok" in codes
     assert "mcp_transport_mismatch" in codes
     assert "mcp_url_not_production_https" in codes
@@ -9868,17 +8850,11 @@ def worker_ops_bundle(*, weak_supervision: bool = False, raw_payload: bool = Fal
 
 def test_cli_worker_ops_check_validates_production_supervision_bundle(tmp_path: Path) -> None:
     bundle = tmp_path / "worker-ops.json"
-    bundle.write_text(json.dumps(worker_ops_bundle()), encoding="utf-8", newline="\n")
+    write_json(bundle, worker_ops_bundle())
 
-    report = run_cli(tmp_path / "mnemosyne.json", "worker-ops-check", "--bundle", str(bundle))
-    acknowledged = run_cli(
-        tmp_path / "mnemosyne.json", "worker-ops-check", bundle=str(bundle),
-        expected_fingerprint=report["fingerprint"],
-    )
+    report = run_confirmed_cli(tmp_path / "mnemosyne.json", "worker-ops-check", "--bundle", str(bundle))
 
     serialized = json.dumps(report)
-    assert report["ok"] is True
-    assert len(report["fingerprint"]) == 64
     assert {item["name"] for item in report["checks"]} == {
         "deployment_scope",
         "supervisor",
@@ -9894,20 +8870,15 @@ def test_cli_worker_ops_check_validates_production_supervision_bundle(tmp_path: 
     assert report["checks"][4]["missing_kinds"] == []
     assert report["redaction"]["forbidden_raw_fields_present"] is False
     assert "raw-worker-secret" not in serialized
-    assert acknowledged["ok"] is True
-    assert acknowledged["expected_fingerprint_present"] is True
 
 
 def test_cli_worker_ops_check_fails_closed_on_weak_supervision_bundle(tmp_path: Path) -> None:
     bundle = tmp_path / "bad-worker-ops.json"
-    bundle.write_text(json.dumps(worker_ops_bundle(weak_supervision=True, raw_payload=True)), encoding="utf-8", newline="\n")
+    write_json(bundle, worker_ops_bundle(weak_supervision=True, raw_payload=True))
 
-    result = run_raw_cli(tmp_path / "mnemosyne.json", "worker-ops-check", "--bundle", str(bundle))
-    payload = json.loads(result.stdout)
+    payload = run_rejected_cli(tmp_path / "mnemosyne.json", "worker-ops-check", "--bundle", str(bundle))
     codes = {finding["code"] for finding in payload["findings"]}
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "target_environment_not_production" in codes
     assert "worker_supervisor_invalid" in codes
     assert "worker_restart_policy_missing" in codes
@@ -9924,7 +8895,7 @@ def test_cli_worker_ops_check_rejects_malformed_job_kind_lists(tmp_path: Path) -
     payload["jobs"]["handled_kinds"] = "calibrate"
     payload["jobs"]["required_kinds"] = {"kind": "calibrate"}
     bundle = tmp_path / "malformed-worker-ops.json"
-    bundle.write_text(json.dumps(payload), encoding="utf-8", newline="\n")
+    write_json(bundle, payload)
 
     result = run_raw_cli(tmp_path / "mnemosyne.json", "worker-ops-check", "--bundle", str(bundle))
     report = json.loads(result.stdout)
@@ -10165,20 +9136,14 @@ def consolidation_ops_bundle(
 
 def test_cli_consolidation_ops_check_validates_production_bundle(tmp_path: Path) -> None:
     bundle = tmp_path / "consolidation-ops.json"
-    bundle.write_text(json.dumps(consolidation_ops_bundle()), encoding="utf-8", newline="\n")
+    write_json(bundle, consolidation_ops_bundle())
 
-    report = run_cli(
+    report = run_confirmed_cli(
         tmp_path / "mnemosyne.json", "consolidation-ops-check", bundle=str(bundle), min_processed_jobs="5",
         min_gate_cases="4", min_protected="2",
     )
-    acknowledged = run_cli(
-        tmp_path / "mnemosyne.json", "consolidation-ops-check", bundle=str(bundle), min_processed_jobs="5",
-        min_gate_cases="4", min_protected="2", expected_fingerprint=report["fingerprint"],
-    )
 
     serialized = json.dumps(report)
-    assert report["ok"] is True
-    assert len(report["fingerprint"]) == 64
     assert {item["name"] for item in report["checks"]} == {
         "validation_scope",
         "worker",
@@ -10204,36 +9169,29 @@ def test_cli_consolidation_ops_check_validates_production_bundle(tmp_path: Path)
     assert report["redaction"]["forbidden_raw_fields_present"] is False
     assert "tenant-cli" not in serialized
     assert "raw-secret-token" not in serialized
-    assert acknowledged["ok"] is True
-    assert acknowledged["expected_fingerprint_present"] is True
 
 
 def test_cli_consolidation_ops_check_fails_closed_on_bad_bundle(tmp_path: Path) -> None:
     bundle = tmp_path / "bad-consolidation-ops.json"
-    bundle.write_text(
-        json.dumps(
-            consolidation_ops_bundle(
-                local_worker=True,
-                local_providers=True,
-                bad_projection=True,
-                bad_gate_suite=True,
-                bad_role_pipeline=True,
-                bad_calibration=True,
-                bad_lifecycle=True,
-                bad_ops=True,
-                bad_deployment=True,
-                raw_secret=True,
-            )
+    write_json(
+        bundle,
+        consolidation_ops_bundle(
+            local_worker=True,
+            local_providers=True,
+            bad_projection=True,
+            bad_gate_suite=True,
+            bad_role_pipeline=True,
+            bad_calibration=True,
+            bad_lifecycle=True,
+            bad_ops=True,
+            bad_deployment=True,
+            raw_secret=True,
         ),
-        encoding="utf-8",
-     newline="\n")
+    )
 
-    result = run_raw_cli(tmp_path / "mnemosyne.json", "consolidation-ops-check", "--bundle", str(bundle))
-    payload = json.loads(result.stdout)
+    payload = run_rejected_cli(tmp_path / "mnemosyne.json", "consolidation-ops-check", "--bundle", str(bundle))
     codes = {finding["code"] for finding in payload["findings"]}
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "production_validation_missing" in codes
     assert "worker_backend_not_postgres" in codes
     assert "worker_job_kind_missing" in codes
@@ -10268,7 +9226,7 @@ def test_cli_consolidation_ops_check_rejects_invalid_deployment_latency(tmp_path
         else:
             deployment["latency_ms"] = latency
         bundle = tmp_path / f"bad-consolidation-deployment-latency-{name}.json"
-        bundle.write_text(json.dumps(bundle_payload), encoding="utf-8", newline="\n")
+        write_json(bundle, bundle_payload)
 
         result = run_raw_cli(tmp_path / f"mnemosyne-{name}.json", "consolidation-ops-check", "--bundle", str(bundle))
         payload = json.loads(result.stdout)
@@ -10285,14 +9243,11 @@ def test_cli_consolidation_ops_check_requires_alert_delivery_verification(tmp_pa
     deployment.pop("alert_route", None)
     deployment["alert_route_configured"] = True
     bundle = tmp_path / "bad-consolidation-alert-route.json"
-    bundle.write_text(json.dumps(bundle_payload), encoding="utf-8", newline="\n")
+    write_json(bundle, bundle_payload)
 
-    result = run_raw_cli(tmp_path / "mnemosyne.json", "consolidation-ops-check", "--bundle", str(bundle))
-    payload = json.loads(result.stdout)
+    payload = run_rejected_cli(tmp_path / "mnemosyne.json", "consolidation-ops-check", "--bundle", str(bundle))
     codes = {finding["code"] for finding in payload["findings"]}
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "deployment_alert_route_missing" in codes
 
 
@@ -10301,14 +9256,11 @@ def test_cli_consolidation_ops_check_rejects_fractional_deployment_bindings(tmp_
     bundle_payload["deployment"]["bindings"]["worker_processed_jobs"] = 5.9
     bundle_payload["deployment"]["bindings"]["provider_check_count"] = "4.0"
     bundle = tmp_path / "bad-consolidation-fractional-bindings.json"
-    bundle.write_text(json.dumps(bundle_payload), encoding="utf-8", newline="\n")
+    write_json(bundle, bundle_payload)
 
-    result = run_raw_cli(tmp_path / "mnemosyne.json", "consolidation-ops-check", "--bundle", str(bundle))
-    payload = json.loads(result.stdout)
+    payload = run_rejected_cli(tmp_path / "mnemosyne.json", "consolidation-ops-check", "--bundle", str(bundle))
     codes = {finding["code"] for finding in payload["findings"]}
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "deployment_worker_processed_jobs_invalid" in codes
     assert "deployment_provider_check_count_invalid" in codes
     assert "deployment_count_binding_mismatch" in codes
@@ -10327,97 +9279,31 @@ def retrieval_ops_bundle(
 ) -> dict:
     cases = [
         {
-            "id": "lexical-vector-graph-case",
-            "tenant_hash": "tenant-sha256:aaa111",
-            "query_hash": "query-sha256:bbb222",
-            "lexical_hit_count": 4,
-            "vector_hit_count": 3,
-            "graph_hit_count": 2 if not missing_graph else 0,
-            "reranked_hit_count": 3 if not missing_graph else 0,
-            "calibrated": True,
-        },
-        {
-            "id": "vector-calibration-case",
-            "tenant_hash": "tenant-sha256:ccc333",
-            "query_hash": "query-sha256:ddd444",
-            "lexical_hit_count": 2,
-            "vector_hit_count": 5,
-            "graph_hit_count": 1 if not missing_graph else 0,
-            "reranked_hit_count": 4 if not missing_graph else 0,
-            "calibrated": True,
-        },
-        {
-            "id": "graph-neighbor-case",
-            "tenant_hash": "tenant-sha256:eee555",
-            "query_hash": "query-sha256:fff666",
-            "lexical_hit_count": 1,
-            "vector_hit_count": 2,
-            "graph_hit_count": 3 if not missing_graph else 0,
-            "reranked_hit_count": 2 if not missing_graph else 0,
-            "calibrated": True,
-        },
+            "id": name, "tenant_hash": f"tenant-sha256:{tenant}", "query_hash": f"query-sha256:{query}",
+            "lexical_hit_count": lexical, "vector_hit_count": vector,
+            "graph_hit_count": 0 if missing_graph else graph,
+            "reranked_hit_count": 0 if missing_graph else reranked, "calibrated": True,
+        }
+        for name, tenant, query, lexical, vector, graph, reranked in (
+            ("lexical-vector-graph-case", "aaa111", "bbb222", 4, 3, 2, 3),
+            ("vector-calibration-case", "ccc333", "ddd444", 2, 5, 1, 4),
+            ("graph-neighbor-case", "eee555", "fff666", 1, 2, 3, 2),
+        )
     ]
     adapter_probes = [
         {
-            "id": "lexical-paradedb-smoke",
-            "adapter": "lexical",
-            "backend": "paradedb-bm25",
-            "provider": "command",
-            "production_validated": True,
-            "command_fingerprint": "sha256:cmd111",
-            "source_snapshot_fingerprint": "sha256:snapshot111",
-            "tenant_hash": "sha256:tenant111",
-            "query_hash": "sha256:query111",
-            "result_fingerprint": "sha256:result111",
-            "top_id_hash": "sha256:top111",
-            "hit_count": 4,
-            "latency_ms": 41.0,
-        },
-        {
-            "id": "vector-pgvector-smoke",
-            "adapter": "vector",
-            "backend": "pgvector",
-            "provider": "postgres",
-            "production_validated": True,
-            "command_fingerprint": "sha256:cmd222",
-            "source_snapshot_fingerprint": "sha256:snapshot222",
-            "tenant_hash": "sha256:tenant222",
-            "query_hash": "sha256:query222",
-            "result_fingerprint": "sha256:result222",
-            "top_id_hash": "sha256:top222",
-            "hit_count": 5,
-            "latency_ms": 33.0,
-        },
-        {
-            "id": "graph-age-smoke",
-            "adapter": "graph",
-            "backend": "apache-age",
-            "provider": "command",
-            "production_validated": True,
-            "command_fingerprint": "sha256:cmd333",
-            "source_snapshot_fingerprint": "sha256:snapshot333",
-            "tenant_hash": "sha256:tenant333",
-            "query_hash": "sha256:query333",
-            "result_fingerprint": "sha256:result333",
-            "top_id_hash": "sha256:top333",
-            "hit_count": 3,
-            "latency_ms": 58.0,
-        },
-        {
-            "id": "reranker-http-smoke",
-            "adapter": "reranker",
-            "backend": "prod-reranker-v1",
-            "provider": "http",
-            "production_validated": True,
-            "command_fingerprint": "sha256:cmd444",
-            "source_snapshot_fingerprint": "sha256:snapshot444",
-            "tenant_hash": "sha256:tenant444",
-            "query_hash": "sha256:query444",
-            "result_fingerprint": "sha256:result444",
-            "top_id_hash": "sha256:top444",
-            "hit_count": 2,
-            "latency_ms": 47.0,
-        },
+            "id": name, "adapter": adapter, "backend": backend, "provider": provider,
+            "production_validated": True, "command_fingerprint": f"sha256:cmd{tag}",
+            "source_snapshot_fingerprint": f"sha256:snapshot{tag}", "tenant_hash": f"sha256:tenant{tag}",
+            "query_hash": f"sha256:query{tag}", "result_fingerprint": f"sha256:result{tag}",
+            "top_id_hash": f"sha256:top{tag}", "hit_count": hits, "latency_ms": latency,
+        }
+        for name, adapter, backend, provider, tag, hits, latency in (
+            ("lexical-paradedb-smoke", "lexical", "paradedb-bm25", "command", "111", 4, 41.0),
+            ("vector-pgvector-smoke", "vector", "pgvector", "postgres", "222", 5, 33.0),
+            ("graph-age-smoke", "graph", "apache-age", "command", "333", 3, 58.0),
+            ("reranker-http-smoke", "reranker", "prod-reranker-v1", "http", "444", 2, 47.0),
+        )
     ]
     if bad_adapter_probe:
         adapter_probes[0].update(
@@ -10500,22 +9386,75 @@ def production_retrieval_ops_stdout() -> dict:
     return json.loads(_checked_ops_json("retrieval-ops-check"))
 
 
+def test_release_rejects_a_provider_backend_different_from_the_bundle():
+    report = production_retrieval_ops_stdout()
+    check = next(row for row in report["checks"] if row["name"] == "provider_check")
+    check["retrieval_backends"]["lexical_backend"] = "local-bm25-lite"
+    report["fingerprint"] = cli._ops_fingerprint(report)
+    assert any("lexical backend" in f["message"] for f in _deployment_findings("retrieval-ops-check", report))
+
+
+@pytest.mark.parametrize("group, section, key, code", [
+    ("auth", "tenant_isolation", "cases", "tenant_cases_invalid"),
+    ("retrieval", "retrieval", "cases", "retrieval_cases_invalid"),
+    ("retrieval", "adapter_probes", None, "adapter_probes_invalid"),
+    ("provenance", "asset_bound_cases", "cases", "asset_cases_invalid"),
+    ("multimodal", "extraction", "cases", "extraction_cases_invalid"),
+    ("multimodal", "retrieval", "cases", "retrieval_cases_invalid"),
+    ("consolidation", "consolidation_run", "pass_results", "pass_results_invalid"),
+])
+def test_evidence_does_not_ignore_malformed_rows(tmp_path, group, section, key, code):
+    factories = {
+        "auth": auth_ops_bundle, "provenance": provenance_ops_bundle, "retrieval": retrieval_ops_bundle,
+        "multimodal": multimodal_ops_bundle, "consolidation": consolidation_ops_bundle,
+    }
+    bundle = factories[group]()
+    rows = bundle[section] if key is None else bundle[section][key]
+    rows.append("bad row")
+    report = run_rejected_cli(tmp_path / "config.json", f"{group}-ops-check", bundle_json=json.dumps(bundle))
+    assert code in {f["code"] for f in report["findings"]}
+
+
+@pytest.mark.parametrize("section, rows, field, value", [
+    ("retrieval", "cases", "calibrated", False),
+    ("retrieval", "cases", "vector_hit_count", -1),
+    ("adapter_probes", "probes", "adapter", "unrelated"),
+    ("adapter_probes", "probes", "backend", "local-bm25-lite"),
+    ("adapter_probes", "probes", "provider", "local"),
+])
+def test_release_recomputes_retrieval_coverage_from_rows(section, rows, field, value):
+    report = production_retrieval_ops_stdout()
+    command = "retrieval-ops-check"
+    assert not _deployment_findings(command, report)
+    check = next(row for row in report["checks"] if row["name"] == section)
+    check[rows][0][field] = value
+    report["fingerprint"] = cli._ops_fingerprint(report)
+    assert any(f["code"] == "required_retrieval_ops_evidence_incomplete"
+               for f in _deployment_findings(command, report))
+
+
+@pytest.mark.parametrize("section, field, value, code", [
+    ("provider_check", "ok", False, "provider_check_not_ok"),
+    ("calibration", "threshold", False, "calibration_metric_invalid"),
+    ("calibration", "correct_count", 95, "calibration_count_invalid"),
+])
+def test_retrieval_evidence_rejects_inconsistent_rows(tmp_path, section, field, value, code):
+    bundle = retrieval_ops_bundle()
+    bundle[section][field] = value
+    report = run_rejected_cli(tmp_path / "config.json", "retrieval-ops-check", bundle_json=json.dumps(bundle))
+    assert code in {f["code"] for f in report["findings"]}
+
+
 def test_cli_retrieval_ops_check_validates_production_evidence_bundle(tmp_path: Path) -> None:
     bundle = tmp_path / "retrieval-ops.json"
-    bundle.write_text(json.dumps(retrieval_ops_bundle()), encoding="utf-8", newline="\n")
+    write_json(bundle, retrieval_ops_bundle())
 
-    report = run_cli(
+    report = run_confirmed_cli(
         tmp_path / "mnemosyne.json", "retrieval-ops-check", bundle=str(bundle), min_cases="3",
         min_calibration_examples="50",
     )
-    acknowledged = run_cli(
-        tmp_path / "mnemosyne.json", "retrieval-ops-check", bundle=str(bundle), min_cases="3",
-        min_calibration_examples="50", expected_fingerprint=report["fingerprint"],
-    )
 
     serialized = json.dumps(report)
-    assert report["ok"] is True
-    assert len(report["fingerprint"]) == 64
     assert report["bundle"]["lexical_backend"] == "paradedb-bm25"
     assert report["bundle"]["graph_backend"] == "apache-age"
     assert report["bundle"]["adapter_probe_count"] == 4
@@ -10529,31 +9468,24 @@ def test_cli_retrieval_ops_check_validates_production_evidence_bundle(tmp_path: 
     assert report["redaction"]["raw_documents_omitted"] is True
     assert report["redaction"]["forbidden_raw_fields_present"] is False
     assert "raw-secret-token" not in serialized
-    assert acknowledged["ok"] is True
-    assert acknowledged["expected_fingerprint_present"] is True
 
 
 def test_cli_retrieval_ops_check_fails_closed_on_local_and_bad_calibration(tmp_path: Path) -> None:
     bundle = tmp_path / "bad-retrieval-ops.json"
-    bundle.write_text(
-        json.dumps(
-            retrieval_ops_bundle(
-                local_provider=True,
-                local_backends=True,
-                missing_graph=True,
-                bad_calibration=True,
-                raw_secret=True,
-            )
+    write_json(
+        bundle,
+        retrieval_ops_bundle(
+            local_provider=True,
+            local_backends=True,
+            missing_graph=True,
+            bad_calibration=True,
+            raw_secret=True,
         ),
-        encoding="utf-8",
-     newline="\n")
+    )
 
-    result = run_raw_cli(tmp_path / "mnemosyne.json", "retrieval-ops-check", "--bundle", str(bundle))
-    payload = json.loads(result.stdout)
+    payload = run_rejected_cli(tmp_path / "mnemosyne.json", "retrieval-ops-check", "--bundle", str(bundle))
     codes = {finding["code"] for finding in payload["findings"]}
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "provider_manifest_forbid_local_missing" in codes
     assert "provider_check_local_provider" in codes
     assert "local_retrieval_backend" in codes
@@ -10568,14 +9500,11 @@ def test_cli_retrieval_ops_check_fails_closed_on_local_and_bad_calibration(tmp_p
 
 def test_cli_retrieval_ops_check_requires_nonlocal_backend_probes(tmp_path: Path) -> None:
     bundle = tmp_path / "missing-probe-retrieval-ops.json"
-    bundle.write_text(json.dumps(retrieval_ops_bundle(missing_probes=True)), encoding="utf-8", newline="\n")
+    write_json(bundle, retrieval_ops_bundle(missing_probes=True))
 
-    result = run_raw_cli(tmp_path / "mnemosyne.json", "retrieval-ops-check", "--bundle", str(bundle))
-    payload = json.loads(result.stdout)
+    payload = run_rejected_cli(tmp_path / "mnemosyne.json", "retrieval-ops-check", "--bundle", str(bundle))
     codes = {finding["code"] for finding in payload["findings"]}
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "lexical_probe_missing" in codes
     assert "graph_probe_missing" in codes
     assert payload["checks"][0]["retrieval_backends"]["lexical_probe_required"] is True
@@ -10584,15 +9513,12 @@ def test_cli_retrieval_ops_check_requires_nonlocal_backend_probes(tmp_path: Path
 
 def test_cli_retrieval_ops_check_requires_specialist_adapter_probes(tmp_path: Path) -> None:
     bundle = tmp_path / "missing-adapter-probes-retrieval-ops.json"
-    bundle.write_text(json.dumps(retrieval_ops_bundle(missing_adapter_probes=True)), encoding="utf-8", newline="\n")
+    write_json(bundle, retrieval_ops_bundle(missing_adapter_probes=True))
 
-    result = run_raw_cli(tmp_path / "mnemosyne.json", "retrieval-ops-check", "--bundle", str(bundle))
-    payload = json.loads(result.stdout)
+    payload = run_rejected_cli(tmp_path / "mnemosyne.json", "retrieval-ops-check", "--bundle", str(bundle))
     codes = {finding["code"] for finding in payload["findings"]}
     adapter_check = next(item for item in payload["checks"] if item["name"] == "adapter_probes")
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "adapter_probe_missing" in codes
     assert adapter_check["ok"] is False
     assert adapter_check["missing_adapters"] == ["graph", "lexical", "reranker", "vector"]
@@ -10600,15 +9526,12 @@ def test_cli_retrieval_ops_check_requires_specialist_adapter_probes(tmp_path: Pa
 
 def test_cli_retrieval_ops_check_rejects_weak_adapter_probe(tmp_path: Path) -> None:
     bundle = tmp_path / "bad-adapter-probe-retrieval-ops.json"
-    bundle.write_text(json.dumps(retrieval_ops_bundle(bad_adapter_probe=True)), encoding="utf-8", newline="\n")
+    write_json(bundle, retrieval_ops_bundle(bad_adapter_probe=True))
 
-    result = run_raw_cli(tmp_path / "mnemosyne.json", "retrieval-ops-check", "--bundle", str(bundle))
-    payload = json.loads(result.stdout)
+    payload = run_rejected_cli(tmp_path / "mnemosyne.json", "retrieval-ops-check", "--bundle", str(bundle))
     codes = {finding["code"] for finding in payload["findings"]}
     adapter_check = next(item for item in payload["checks"] if item["name"] == "adapter_probes")
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "adapter_probe_local_backend" in codes
     assert "adapter_probe_local_provider" in codes
     assert "adapter_probe_production_validation_missing" in codes
@@ -10624,19 +9547,17 @@ def test_cli_retrieval_ops_check_rejects_weak_adapter_probe(tmp_path: Path) -> N
 def test_cli_calibration_tune_applies_labeled_dataset(tmp_path: Path) -> None:
     store = tmp_path / "mnemosyne.json"
     dataset = tmp_path / "calibration.json"
-    dataset.write_text(
-        json.dumps(
-            [
-                {"confidence": 0.82, "correct": True},
-                {"confidence": 0.85, "correct": True},
-                {"confidence": 0.9, "correct": True},
-                {"confidence": 0.97, "correct": True},
-                {"confidence": 0.2, "correct": False},
-                {"confidence": 0.3, "correct": False},
-            ]
-        ),
-        encoding="utf-8",
-     newline="\n")
+    write_json(
+        dataset,
+        [
+            {"confidence": 0.82, "correct": True},
+            {"confidence": 0.85, "correct": True},
+            {"confidence": 0.9, "correct": True},
+            {"confidence": 0.97, "correct": True},
+            {"confidence": 0.2, "correct": False},
+            {"confidence": 0.3, "correct": False},
+        ],
+    )
 
     report = run_cli(
         store, "calibration-tune", tenant=TENANT, dataset=str(dataset), target_coverage="0.75",
@@ -10656,27 +9577,22 @@ def test_cli_calibration_tune_applies_labeled_dataset(tmp_path: Path) -> None:
 def test_cli_calibration_tune_fails_closed_on_high_confidence_errors(tmp_path: Path) -> None:
     store = tmp_path / "mnemosyne.json"
     dataset = tmp_path / "bad-calibration.json"
-    dataset.write_text(
-        json.dumps(
-            [
-                {"confidence": 0.7, "correct": True},
-                {"confidence": 0.8, "correct": True},
-                {"confidence": 0.95, "correct": False},
-                {"confidence": 0.99, "correct": False},
-            ]
-        ),
-        encoding="utf-8",
-     newline="\n")
+    write_json(
+        dataset,
+        [
+            {"confidence": 0.7, "correct": True},
+            {"confidence": 0.8, "correct": True},
+            {"confidence": 0.95, "correct": False},
+            {"confidence": 0.99, "correct": False},
+        ],
+    )
 
-    result = run_raw_cli(
+    payload = run_rejected_cli(
         store, "calibration-tune", tenant=TENANT, dataset=str(dataset), target_coverage="0.5",
         min_examples="4", min_correct="2", min_incorrect="2", max_false_accept_rate="0",
     )
-    payload = json.loads(result.stdout)
     exported = run_cli(store, "export", "--tenant", TENANT)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["applied"] is False
     assert payload["metrics"]["false_accept_rate"] == 1.0
     assert payload["failures"] == ["false accept rate 1.000000 exceeds allowed maximum 0.000000"]
@@ -10686,7 +9602,7 @@ def test_cli_calibration_tune_fails_closed_on_high_confidence_errors(tmp_path: P
 def test_cli_calibration_tune_rejects_string_boolean_labels(tmp_path: Path) -> None:
     store = tmp_path / "mnemosyne.json"
     dataset = tmp_path / "bad-calibration-labels.json"
-    dataset.write_text(json.dumps([{"confidence": 0.99, "correct": "false"}]), encoding="utf-8", newline="\n")
+    write_json(dataset, [{"confidence": 0.99, "correct": "false"}])
 
     result = run_raw_cli(store, "calibration-tune", tenant=TENANT, dataset=str(dataset))
     exported = run_cli(store, "export", "--tenant", TENANT)
@@ -10804,7 +9720,7 @@ def belief_revision_cases(*, wrong_supersession_expectation: bool = False) -> li
 
 def test_cli_belief_revision_check_validates_revision_suite(tmp_path: Path) -> None:
     cases = tmp_path / "belief-revision.json"
-    cases.write_text(json.dumps(belief_revision_cases()), encoding="utf-8", newline="\n")
+    write_json(cases, belief_revision_cases())
 
     report = run_cli(
         tmp_path / "mnemosyne.json", "belief-revision-check", "--cases", str(cases), "--require-case",
@@ -10830,14 +9746,11 @@ def test_cli_belief_revision_check_validates_revision_suite(tmp_path: Path) -> N
 
 def test_cli_belief_revision_check_fails_closed_on_expectation_mismatch(tmp_path: Path) -> None:
     cases = tmp_path / "bad-belief-revision.json"
-    cases.write_text(json.dumps(belief_revision_cases(wrong_supersession_expectation=True)), encoding="utf-8", newline="\n")
+    write_json(cases, belief_revision_cases(wrong_supersession_expectation=True))
 
-    result = run_raw_cli(tmp_path / "mnemosyne.json", "belief-revision-check", "--cases", str(cases))
-    payload = json.loads(result.stdout)
+    payload = run_rejected_cli(tmp_path / "mnemosyne.json", "belief-revision-check", "--cases", str(cases))
     findings = [finding for finding in payload["findings"] if finding["code"] == "expectation_mismatch"]
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert findings
     assert findings[0]["case_id"] == "supersession-contradiction"
     assert findings[0]["field"] == "statuses.draft"
@@ -10900,7 +9813,7 @@ def forgetting_policy_cases(*, wrong_demotion_expectation: bool = False) -> list
 
 def test_cli_forgetting_policy_check_validates_policy_suite(tmp_path: Path) -> None:
     cases = tmp_path / "forgetting-policy.json"
-    cases.write_text(json.dumps(forgetting_policy_cases()), encoding="utf-8", newline="\n")
+    write_json(cases, forgetting_policy_cases())
 
     report = run_cli(
         tmp_path / "mnemosyne.json", "forgetting-policy-check", "--cases", str(cases), "--now",
@@ -10926,19 +9839,13 @@ def test_cli_forgetting_policy_check_validates_policy_suite(tmp_path: Path) -> N
 
 def test_cli_forgetting_policy_check_fails_closed_on_expectation_mismatch(tmp_path: Path) -> None:
     cases = tmp_path / "bad-forgetting-policy.json"
-    cases.write_text(
-        json.dumps(forgetting_policy_cases(wrong_demotion_expectation=True)),
-        encoding="utf-8",
-     newline="\n")
+    write_json(cases, forgetting_policy_cases(wrong_demotion_expectation=True))
 
-    result = run_raw_cli(
+    payload = run_rejected_cli(
         tmp_path / "mnemosyne.json", "forgetting-policy-check", cases=str(cases), now="2026-01-01T00:00:00Z",
     )
-    payload = json.loads(result.stdout)
     findings = [finding for finding in payload["findings"] if finding["code"] == "expectation_mismatch"]
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert findings
     assert findings[0]["case_id"] == "demote-low-utility"
     assert findings[0]["field"] == "demoted"
@@ -11024,7 +9931,7 @@ def policy_ops_bundle(
 
 def test_cli_policy_ops_check_validates_shadow_bundle(tmp_path: Path) -> None:
     bundle = tmp_path / "policy-ops.json"
-    bundle.write_text(json.dumps(policy_ops_bundle()), encoding="utf-8", newline="\n")
+    write_json(bundle, policy_ops_bundle())
 
     report = run_cli(
         tmp_path / "mnemosyne.json", "policy-ops-check", "--bundle", str(bundle), "--require-variant",
@@ -11047,23 +9954,18 @@ def test_cli_policy_ops_check_validates_shadow_bundle(tmp_path: Path) -> None:
 
 def test_cli_policy_ops_check_fails_closed_on_bad_shadow_bundle(tmp_path: Path) -> None:
     bundle = tmp_path / "bad-policy-ops.json"
-    bundle.write_text(
-        json.dumps(
-            policy_ops_bundle(
-                wrong_recommended_variant=True,
-                failing_tripwire=True,
-                production_mutation=True,
-            )
+    write_json(
+        bundle,
+        policy_ops_bundle(
+            wrong_recommended_variant=True,
+            failing_tripwire=True,
+            production_mutation=True,
         ),
-        encoding="utf-8",
-     newline="\n")
+    )
 
-    result = run_raw_cli(tmp_path / "mnemosyne.json", "policy-ops-check", "--bundle", str(bundle))
-    payload = json.loads(result.stdout)
+    payload = run_rejected_cli(tmp_path / "mnemosyne.json", "policy-ops-check", "--bundle", str(bundle))
     codes = {finding["code"] for finding in payload["findings"]}
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "recommended_variant_mismatch" in codes
     assert "tripwire_failed" in codes
     assert "production_mutation_enabled" in codes
@@ -11172,7 +10074,7 @@ def privacy_ops_bundle(
 
 def test_cli_privacy_ops_check_validates_kms_residency_erasure_bundle(tmp_path: Path) -> None:
     bundle = tmp_path / "privacy-ops.json"
-    bundle.write_text(json.dumps(privacy_ops_bundle()), encoding="utf-8", newline="\n")
+    write_json(bundle, privacy_ops_bundle())
 
     report = run_cli(
         tmp_path / "mnemosyne.json", "privacy-ops-check", "--bundle", str(bundle), "--require-case",
@@ -11233,11 +10135,8 @@ def test_cli_privacy_backfill_report_can_fail_closed(tmp_path: Path) -> None:
     store = tmp_path / "mnemosyne.json"
     seed_legacy_evidence(store, "Legacy row has DOB: 1990-04-03.")
 
-    result = run_raw_cli(store, "privacy-backfill-report", "--tenant", TENANT, "--fail-on-findings")
-    report = json.loads(result.stdout)
+    report = run_rejected_cli(store, "privacy-backfill-report", "--tenant", TENANT, "--fail-on-findings")
 
-    assert result.returncode == 1
-    assert report["ok"] is False
     assert report["finding_count"] == 1
     assert report["findings"][0]["needs_backfill"] is True
 
@@ -11413,14 +10312,11 @@ def test_cli_vector_backfill_apply_emits_redacted_report(
 
 def test_cli_privacy_ops_check_fails_closed_on_local_kms_and_bad_erasure(tmp_path: Path) -> None:
     bundle = tmp_path / "bad-privacy-ops.json"
-    bundle.write_text(json.dumps(privacy_ops_bundle(local_kms=True, incomplete_erasure=True)), encoding="utf-8", newline="\n")
+    write_json(bundle, privacy_ops_bundle(local_kms=True, incomplete_erasure=True))
 
-    result = run_raw_cli(tmp_path / "mnemosyne.json", "privacy-ops-check", "--bundle", str(bundle))
-    payload = json.loads(result.stdout)
+    payload = run_rejected_cli(tmp_path / "mnemosyne.json", "privacy-ops-check", "--bundle", str(bundle))
     codes = {finding["code"] for finding in payload["findings"]}
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "kms_provider_local" in codes
     assert "erasure_case_failed" in codes
 
@@ -11432,16 +10328,13 @@ def test_cli_privacy_ops_check_rejects_uncorroborated_operator_delete(tmp_path: 
     operator_case["operator_delete"]["corroborating_source_hashes"] = ["cid-sha256:ccc"]
     operator_case["operator_delete"]["refused_if_uncorroborated"] = False
     bundle_path = tmp_path / "uncorroborated-operator-delete.json"
-    bundle_path.write_text(json.dumps(bundle), encoding="utf-8", newline="\n")
+    write_json(bundle_path, bundle)
 
-    result = run_raw_cli(tmp_path / "mnemosyne.json", "privacy-ops-check", "--bundle", str(bundle_path))
-    payload = json.loads(result.stdout)
+    payload = run_rejected_cli(tmp_path / "mnemosyne.json", "privacy-ops-check", "--bundle", str(bundle_path))
     codes = {finding["code"] for finding in payload["findings"]}
     erasure_check = next(item for item in payload["checks"] if item["name"] == "erasure")
     operator_report = next(item for item in erasure_check["cases"] if item["id"] == "operator-delete")
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "operator_delete_corroboration_missing" in codes
     assert operator_report["ok"] is False
     assert operator_report["operator_delete"]["ok"] is False
@@ -11452,15 +10345,12 @@ def test_cli_privacy_ops_check_rejects_uncorroborated_operator_delete(tmp_path: 
 
 def test_cli_privacy_ops_check_rejects_raw_privacy_material(tmp_path: Path) -> None:
     bundle = tmp_path / "raw-privacy-ops.json"
-    bundle.write_text(json.dumps(privacy_ops_bundle(missing_redaction=True, raw_secret=True)), encoding="utf-8", newline="\n")
+    write_json(bundle, privacy_ops_bundle(missing_redaction=True, raw_secret=True))
 
-    result = run_raw_cli(tmp_path / "mnemosyne.json", "privacy-ops-check", "--bundle", str(bundle))
-    payload = json.loads(result.stdout)
+    payload = run_rejected_cli(tmp_path / "mnemosyne.json", "privacy-ops-check", "--bundle", str(bundle))
     codes = {finding["code"] for finding in payload["findings"]}
     redaction_check = next(item for item in payload["checks"] if item["name"] == "redaction")
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "redaction_flag_missing" in codes
     assert "redaction_raw_field_present" in codes
     assert redaction_check["ok"] is False
@@ -11661,20 +10551,14 @@ def test_release_rechecks_malformed_requirements(factory, check, field, value):
 
 def test_cli_parametric_trainer_check_validates_deployment_bundle(tmp_path: Path) -> None:
     bundle = tmp_path / "parametric-trainer.json"
-    bundle.write_text(json.dumps(parametric_trainer_bundle()), encoding="utf-8", newline="\n")
+    write_json(bundle, parametric_trainer_bundle())
 
-    report = run_cli(
+    report = run_confirmed_cli(
         tmp_path / "mnemosyne.json", "parametric-trainer-check", bundle=str(bundle), min_cases="5",
         min_protected="2",
     )
-    acknowledged = run_cli(
-        tmp_path / "mnemosyne.json", "parametric-trainer-check", bundle=str(bundle), min_cases="5",
-        min_protected="2", expected_fingerprint=report["fingerprint"],
-    )
 
     serialized = json.dumps(report)
-    assert report["ok"] is True
-    assert len(report["fingerprint"]) == 64
     assert report["bundle"]["trainer_provider"] == "vertex-ai-training-prod"
     assert {item["name"] for item in report["checks"]} == {
         "trainer",
@@ -11693,15 +10577,13 @@ def test_cli_parametric_trainer_check_validates_deployment_bundle(tmp_path: Path
     assert report["redaction"]["raw_artifact_bytes_omitted"] is True
     assert report["redaction"]["forbidden_raw_fields_present"] is False
     assert "raw-secret-token" not in serialized
-    assert acknowledged["ok"] is True
-    assert acknowledged["expected_fingerprint_present"] is True
 
 
 def test_cli_parametric_trainer_check_report_passes_release_revalidation(tmp_path: Path) -> None:
     from mnemosyne.cli import _release_parametric_trainer_evidence_findings
 
     bundle = tmp_path / "parametric-trainer.json"
-    bundle.write_text(json.dumps(parametric_trainer_bundle()), encoding="utf-8", newline="\n")
+    write_json(bundle, parametric_trainer_bundle())
     report = run_cli(
         tmp_path / "mnemosyne.json", "parametric-trainer-check", bundle=str(bundle), min_cases="5",
         min_protected="2",
@@ -11717,27 +10599,22 @@ def test_cli_parametric_trainer_check_report_passes_release_revalidation(tmp_pat
 
 def test_cli_parametric_trainer_check_fails_closed_on_bad_bundle(tmp_path: Path) -> None:
     bundle = tmp_path / "bad-parametric-trainer.json"
-    bundle.write_text(
-        json.dumps(
-            parametric_trainer_bundle(
-                local_provider=True,
-                bad_rollback=True,
-                bad_deployment=True,
-                high_mutation=True,
-                bad_gate=True,
-                bad_rail=True,
-                raw_secret=True,
-            )
+    write_json(
+        bundle,
+        parametric_trainer_bundle(
+            local_provider=True,
+            bad_rollback=True,
+            bad_deployment=True,
+            high_mutation=True,
+            bad_gate=True,
+            bad_rail=True,
+            raw_secret=True,
         ),
-        encoding="utf-8",
-     newline="\n")
+    )
 
-    result = run_raw_cli(tmp_path / "mnemosyne.json", "parametric-trainer-check", "--bundle", str(bundle))
-    payload = json.loads(result.stdout)
+    payload = run_rejected_cli(tmp_path / "mnemosyne.json", "parametric-trainer-check", "--bundle", str(bundle))
     codes = {finding["code"] for finding in payload["findings"]}
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert "trainer_provider_local" in codes
     assert "rollback_control_missing" in codes
     assert "rollback_fingerprint_missing" in codes
@@ -11762,15 +10639,12 @@ def test_cli_parametric_trainer_check_rejects_synthetic_suite_even_with_override
     payload["protected_suite"]["synthetic_operator_override"] = True
     payload["synthetic_protected_suite_operator_override"] = True
     bundle = tmp_path / "synthetic-parametric-trainer.json"
-    bundle.write_text(json.dumps(payload), encoding="utf-8", newline="\n")
+    write_json(bundle, payload)
 
-    result = run_raw_cli(tmp_path / "mnemosyne.json", "parametric-trainer-check", "--bundle", str(bundle))
-    report = json.loads(result.stdout)
+    report = run_rejected_cli(tmp_path / "mnemosyne.json", "parametric-trainer-check", "--bundle", str(bundle))
     codes = {finding["code"] for finding in report["findings"]}
     suite_check = next(item for item in report["checks"] if item["name"] == "protected_suite")
 
-    assert result.returncode == 1
-    assert report["ok"] is False
     assert "suite_source_synthetic" in codes
     assert suite_check["ok"] is False
     assert suite_check["source"] == "synthetic"
@@ -12015,20 +10889,28 @@ def test_cli_session_token_accepts_keyring_and_rejects_revoked_key(tmp_path: Pat
     assert "session token key id is revoked" in denied.stderr
 
 
+def _exported_evidence_ids(store: Path, *args: str) -> set[str]:
+    visible = run_cli(store, *args, "export", tenant=TENANT, user=USER, role="agent")
+    return {item["cid"] for item in visible["evidence"]}
+
+
 def test_cli_forget_supports_hard_delete_erasure_mode(tmp_path: Path) -> None:
     store = tmp_path / "mnemosyne.json"
+    keep = run_cli(store, "capture", tenant=TENANT, user=USER, source_type="legal", content="Keep this record.")
     captured = run_cli(
         store, "capture", tenant=TENANT, user=USER, source_type="legal",
         content="Hard-delete this CLI evidence.", trust_tier="0",
     )
+    assert _exported_evidence_ids(store) == {captured["cid"], keep["cid"]}
     forgotten = run_cli(store, "forget", tenant=TENANT, cid=captured["cid"], erasure_mode="hard_delete_legal")
-    exported = run_cli(store, "export", "--tenant", TENANT)
 
     assert forgotten["erasure_mode"] == "hard_delete_legal"
-    assert all(item["cid"] != captured["cid"] for item in exported["evidence"])
+    assert _exported_evidence_ids(store) == {keep["cid"]}
 
 
 def test_cli_hard_delete_crypto_shreds_encrypted_object_payload(tmp_path: Path) -> None:
+    from mnemosyne.storage import EncryptedLocalObjectStore, JsonKeyManager
+
     store = tmp_path / "mnemosyne.json"
     objects = tmp_path / "objects"
     keys = tmp_path / "keys.json"
@@ -12048,19 +10930,23 @@ def test_cli_hard_delete_crypto_shreds_encrypted_object_payload(tmp_path: Path) 
         trust_tier="0",
     )
     raw_objects = [path.read_bytes() for path in objects.rglob("*") if path.is_file()]
+    reader = EncryptedLocalObjectStore(objects, JsonKeyManager(keys))
+    assert reader.read_bytes(ingested["content_pointer"]) == asset.read_bytes()
+    assert _exported_evidence_ids(store, *encrypted_args) == {ingested["cid"]}
 
     forgotten = run_cli(
         store, *encrypted_args, "forget", tenant=TENANT, cid=ingested["cid"],
         erasure_mode="hard_delete_legal",
     )
-    exported = run_cli(store, *encrypted_args, "export", "--tenant", TENANT)
 
     assert raw_objects
     assert all(b"legal payload bytes" not in raw for raw in raw_objects)
     assert forgotten["erasure_mode"] == "hard_delete_legal"
     assert forgotten["object_shred"]["crypto_shredded"] is True
     assert forgotten["object_shred"]["reason"] == "key_shredded"
-    assert all(item["cid"] != ingested["cid"] for item in exported["evidence"])
+    assert _exported_evidence_ids(store, *encrypted_args) == set()
+    with pytest.raises(KeyError, match="unavailable|shredded"):
+        reader.read_bytes(ingested["content_pointer"])
 
 
 def test_cli_encrypted_object_store_can_use_command_key_provider(tmp_path: Path) -> None:
@@ -12143,7 +11029,7 @@ def test_cli_provider_check_fails_closed_on_bad_command_key_provider(tmp_path: P
         encoding="utf-8",
      newline="\n")
     command = join_command((sys.executable, str(script)))
-    result = run_raw_cli(
+    payload = run_rejected_cli(
         store,
         "--object-store",
         str(objects),
@@ -12155,10 +11041,7 @@ def test_cli_provider_check_fails_closed_on_bad_command_key_provider(tmp_path: P
         command,
         "provider-check",
     )
-    payload = json.loads(result.stdout)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["object_key_manager"]["ok"] is False
     assert "32-byte AES-256 key" in payload["checks"]["object_key_manager"]["error"]
 
@@ -12205,7 +11088,7 @@ def test_cli_provider_check_fails_closed_when_command_key_provider_retains_shred
         encoding="utf-8",
      newline="\n")
     command = join_command((sys.executable, str(script), str(state)))
-    result = run_raw_cli(
+    payload = run_rejected_cli(
         store,
         "--object-store",
         str(objects),
@@ -12217,10 +11100,7 @@ def test_cli_provider_check_fails_closed_when_command_key_provider_retains_shred
         command,
         "provider-check",
     )
-    payload = json.loads(result.stdout)
 
-    assert result.returncode == 1
-    assert payload["ok"] is False
     assert payload["checks"]["object_key_manager"]["ok"] is False
     assert "retained key after shred_key" in payload["checks"]["object_key_manager"]["error"]
 
@@ -12428,179 +11308,23 @@ def test_cli_provider_check_covers_parametric_command_contract(tmp_path: Path) -
     assert [call["action"] for call in calls] == ["propose", "rollback"]
 
 
-def test_cli_provider_check_fails_closed_on_bad_parametric_provider(tmp_path: Path) -> None:
-    store = tmp_path / "mnemosyne.json"
-    command = fake_broken_parametric_command(tmp_path, "[]")
-
-    result = run_raw_cli(
-        store,
-        "--parametric-provider",
-        "command",
-        "--parametric-command",
-        command,
-        "provider-check",
+@pytest.mark.parametrize(("provider", "response", "error"), [
+    ("parametric", [], "JSON object"),
+    ("entity_resolver", {}, "requires candidates array"),
+    ("candidate_extractor", {}, "requires candidates array"),
+    ("summarizer", {"summary": ""}, "requires non-empty summary"),
+    ("lesson_distiller", {"lessons": []}, "did not return lessons"),
+    ("skill_inducer", {"procedures": [{"name": "bad"}]}, "requires signature object"),
+])
+def test_cli_provider_check_rejects_malformed_response(tmp_path, provider, response, error):
+    flag = provider.replace("_", "-")
+    command = join_command((sys.executable, "-c", "import sys; print(sys.argv[1])", json.dumps(response)))
+    report = run_rejected_cli(
+        tmp_path / "mnemosyne.json", f"--{flag}-provider", "command", f"--{flag}-command", command, "provider-check",
     )
-    payload = json.loads(result.stdout)
-
-    assert result.returncode == 1
-    assert payload["ok"] is False
-    assert payload["checks"]["parametric"]["ok"] is False
-    assert "JSON object" in payload["checks"]["parametric"]["error"]
-
-
-def test_cli_provider_check_fails_closed_on_bad_entity_resolver(tmp_path: Path) -> None:
-    store = tmp_path / "mnemosyne.json"
-    script = tmp_path / "bad-entity-resolver.py"
-    script.write_text(
-        "\n".join(
-            [
-                "#!/usr/bin/env python3",
-                "import json",
-                "print(json.dumps({}))",
-            ]
-        ),
-        encoding="utf-8",
-     newline="\n")
-    command = join_command((sys.executable, str(script)))
-
-    result = run_raw_cli(
-        store,
-        "--entity-resolver-provider",
-        "command",
-        "--entity-resolver-command",
-        command,
-        "provider-check",
-    )
-    payload = json.loads(result.stdout)
-
-    assert result.returncode == 1
-    assert payload["ok"] is False
-    assert payload["checks"]["entity_resolver"]["ok"] is False
-    assert "requires candidates array" in payload["checks"]["entity_resolver"]["error"]
-
-
-def test_cli_provider_check_fails_closed_on_bad_candidate_extractor(tmp_path: Path) -> None:
-    store = tmp_path / "mnemosyne.json"
-    script = tmp_path / "bad-candidate-extractor.py"
-    script.write_text(
-        "\n".join(
-            [
-                "#!/usr/bin/env python3",
-                "import json",
-                "print(json.dumps({}))",
-            ]
-        ),
-        encoding="utf-8",
-     newline="\n")
-    command = join_command((sys.executable, str(script)))
-
-    result = run_raw_cli(
-        store,
-        "--candidate-extractor-provider",
-        "command",
-        "--candidate-extractor-command",
-        command,
-        "provider-check",
-    )
-    payload = json.loads(result.stdout)
-
-    assert result.returncode == 1
-    assert payload["ok"] is False
-    assert payload["checks"]["candidate_extractor"]["ok"] is False
-    assert "requires candidates array" in payload["checks"]["candidate_extractor"]["error"]
-
-
-def test_cli_provider_check_fails_closed_on_bad_summarizer(tmp_path: Path) -> None:
-    store = tmp_path / "mnemosyne.json"
-    script = tmp_path / "bad-summarizer.py"
-    script.write_text(
-        "\n".join(
-            [
-                "#!/usr/bin/env python3",
-                "import json",
-                "print(json.dumps({'summary': ''}))",
-            ]
-        ),
-        encoding="utf-8",
-     newline="\n")
-    command = join_command((sys.executable, str(script)))
-
-    result = run_raw_cli(
-        store,
-        "--summarizer-provider",
-        "command",
-        "--summarizer-command",
-        command,
-        "provider-check",
-    )
-    payload = json.loads(result.stdout)
-
-    assert result.returncode == 1
-    assert payload["ok"] is False
-    assert payload["checks"]["summarizer"]["ok"] is False
-    assert "requires non-empty summary" in payload["checks"]["summarizer"]["error"]
-
-
-def test_cli_provider_check_fails_closed_on_bad_lesson_distiller(tmp_path: Path) -> None:
-    store = tmp_path / "mnemosyne.json"
-    script = tmp_path / "bad-lesson-distiller.py"
-    script.write_text(
-        "\n".join(
-            [
-                "#!/usr/bin/env python3",
-                "import json",
-                "print(json.dumps({'lessons': []}))",
-            ]
-        ),
-        encoding="utf-8",
-     newline="\n")
-    command = join_command((sys.executable, str(script)))
-
-    result = run_raw_cli(
-        store,
-        "--lesson-distiller-provider",
-        "command",
-        "--lesson-distiller-command",
-        command,
-        "provider-check",
-    )
-    payload = json.loads(result.stdout)
-
-    assert result.returncode == 1
-    assert payload["ok"] is False
-    assert payload["checks"]["lesson_distiller"]["ok"] is False
-    assert "did not return lessons" in payload["checks"]["lesson_distiller"]["error"]
-
-
-def test_cli_provider_check_fails_closed_on_bad_skill_inducer(tmp_path: Path) -> None:
-    store = tmp_path / "mnemosyne.json"
-    script = tmp_path / "bad-skill-inducer.py"
-    script.write_text(
-        "\n".join(
-            [
-                "#!/usr/bin/env python3",
-                "import json",
-                "print(json.dumps({'procedures': [{'name': 'bad'}]}))",
-            ]
-        ),
-        encoding="utf-8",
-     newline="\n")
-    command = join_command((sys.executable, str(script)))
-
-    result = run_raw_cli(
-        store,
-        "--skill-inducer-provider",
-        "command",
-        "--skill-inducer-command",
-        command,
-        "provider-check",
-    )
-    payload = json.loads(result.stdout)
-
-    assert result.returncode == 1
-    assert payload["ok"] is False
-    assert payload["checks"]["skill_inducer"]["ok"] is False
-    assert "requires signature object" in payload["checks"]["skill_inducer"]["error"]
+    check = report["checks"][provider]
+    assert check["ok"] is False
+    assert error in check["error"]
 
 
 def test_cli_profile_record_explicit_and_trajectory_attribute_aliases_persist(tmp_path: Path) -> None:
@@ -12938,7 +11662,7 @@ def _sqlite_retrieval_bundle() -> dict:
 
 def test_cli_retrieval_ops_check_accepts_sqlite_profile(tmp_path: Path) -> None:
     bundle = tmp_path / "sqlite-retrieval-ops.json"
-    bundle.write_text(json.dumps(_sqlite_retrieval_bundle()), encoding="utf-8", newline="\n")
+    write_json(bundle, _sqlite_retrieval_bundle())
     report = run_cli(
         tmp_path / "mnemosyne.json", "retrieval-ops-check", bundle=str(bundle), min_cases="3",
         min_calibration_examples="50",
@@ -12957,15 +11681,12 @@ def test_cli_retrieval_ops_check_production_bundle_rejects_sqlite_backend(tmp_pa
     payload = retrieval_ops_bundle()
     payload["retrieval"]["backend"] = "sqlite"
     bundle = tmp_path / "prod-retrieval-sqlite.json"
-    bundle.write_text(json.dumps(payload), encoding="utf-8", newline="\n")
-    result = run_raw_cli(
+    write_json(bundle, payload)
+    report = run_rejected_cli(
         tmp_path / "mnemosyne.json", "retrieval-ops-check", bundle=str(bundle), min_cases="3",
         min_calibration_examples="50",
     )
-    report = json.loads(result.stdout)
     codes = {finding["code"] for finding in report["findings"]}
-    assert result.returncode == 1
-    assert report["ok"] is False
     assert "retrieval_backend_not_postgres" in codes
     assert report["requirements"]["backend"] == "postgres"
 
@@ -12982,7 +11703,7 @@ def _sqlite_auth_bundle() -> dict:
 
 def test_cli_auth_ops_check_accepts_sqlite_file_per_tenant_profile(tmp_path: Path) -> None:
     bundle = tmp_path / "sqlite-auth-ops.json"
-    bundle.write_text(json.dumps(_sqlite_auth_bundle()), encoding="utf-8", newline="\n")
+    write_json(bundle, _sqlite_auth_bundle())
     report = run_cli(tmp_path / "mnemosyne.json", "auth-ops-check", "--bundle", str(bundle))
     codes = {finding["code"] for finding in report["findings"]}
     assert "tenant_isolation_control_missing" not in codes
@@ -12996,12 +11717,9 @@ def test_cli_auth_ops_check_production_bundle_rejects_sqlite_isolation(tmp_path:
     payload["tenant_isolation"].pop("postgres_rls_enabled", None)
     payload["tenant_isolation"]["sqlite_file_per_tenant"] = True
     bundle = tmp_path / "prod-auth-sqlite-isolation.json"
-    bundle.write_text(json.dumps(payload), encoding="utf-8", newline="\n")
-    result = run_raw_cli(tmp_path / "mnemosyne.json", "auth-ops-check", "--bundle", str(bundle))
-    report = json.loads(result.stdout)
+    write_json(bundle, payload)
+    report = run_rejected_cli(tmp_path / "mnemosyne.json", "auth-ops-check", "--bundle", str(bundle))
     codes = {finding["code"] for finding in report["findings"]}
-    assert result.returncode == 1
-    assert report["ok"] is False
     assert "tenant_isolation_control_missing" in codes
 
 
@@ -13014,7 +11732,7 @@ def _sqlite_provenance_bundle() -> dict:
 
 def test_cli_provenance_ops_check_accepts_sqlite_profile(tmp_path: Path) -> None:
     bundle = tmp_path / "sqlite-provenance-ops.json"
-    bundle.write_text(json.dumps(_sqlite_provenance_bundle()), encoding="utf-8", newline="\n")
+    write_json(bundle, _sqlite_provenance_bundle())
     report = run_cli(tmp_path / "mnemosyne.json", "provenance-ops-check", "--bundle", str(bundle))
     codes = {finding["code"] for finding in report["findings"]}
     assert "ingestion_backend_not_postgres" not in codes
@@ -13027,12 +11745,9 @@ def test_cli_provenance_ops_check_production_bundle_rejects_sqlite_backend(tmp_p
     payload = provenance_ops_bundle()
     payload["ingestion"]["backend"] = "sqlite"
     bundle = tmp_path / "prod-provenance-sqlite.json"
-    bundle.write_text(json.dumps(payload), encoding="utf-8", newline="\n")
-    result = run_raw_cli(tmp_path / "mnemosyne.json", "provenance-ops-check", "--bundle", str(bundle))
-    report = json.loads(result.stdout)
+    write_json(bundle, payload)
+    report = run_rejected_cli(tmp_path / "mnemosyne.json", "provenance-ops-check", "--bundle", str(bundle))
     codes = {finding["code"] for finding in report["findings"]}
-    assert result.returncode == 1
-    assert report["ok"] is False
     assert "ingestion_backend_not_postgres" in codes
     assert report["requirements"]["ingestion_backend"] == "postgres"
 

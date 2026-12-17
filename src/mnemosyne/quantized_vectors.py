@@ -4,7 +4,7 @@ Provides:
 1. ``QuantizedVectorIndex``:
    - 1-bit packed binary codes (Hamming similarity, 32x smaller than fp32 before padding)
    - Symmetric ``int8`` scalar quantization (4x smaller than fp32)
-   - Exact ``float32`` L2-normalized rescoring over the coarse shortlist; ``int8_rescore`` (what
+   - Cosine rescoring of float32 vectors with double-precision accumulators; ``int8_rescore`` (what
      ``auto`` uses with native acceleration) widens the shortlist for near ties.
      The binary stage is explicit opt-in
      (``binary_int8_rescore``) and its recall depends on the data.
@@ -143,16 +143,25 @@ class QuantizedVectorIndex:
     def _ensure_native(self) -> Any:
         native_cls = getattr(text_kernels.NATIVE, "NativeQuantizedIndex", None)
         # Older wheels can discard the true nearest neighbor at a coarse cutoff.
-        if not getattr(native_cls, "ADAPTIVE_INT8", False) or not self._ids:
+        if not getattr(native_cls, "PRECISE_COSINE", False) or not self._ids:
             return None
         if self._native is None:
+            # Share immutable, contiguous buffers across NumPy and detached Rust workers.
+            # Copy one matrix at a time so the temporary peak is bounded by the larger one.
+            def freeze(rows, dtype):
+                if isinstance(rows.base, bytes) and rows.dtype == dtype and rows.nbytes == len(rows.base):
+                    return rows  # Already backed by a single packed section from from_bytes().
+                return np.ndarray(rows.shape, dtype=dtype, buffer=rows.astype(dtype, copy=False).tobytes())
+
+            self._f32 = freeze(self._f32, "<f4")
+            self._int8 = freeze(self._int8, np.int8)
             self._native = native_cls.from_packed_buffers(
                 self.dims,
                 len(self._ids),
-                np.ascontiguousarray(self._binary, dtype=np.uint8).tobytes(),
-                np.ascontiguousarray(self._int8, dtype=np.int8).tobytes(),
-                np.ascontiguousarray(self._scales, dtype="<f4").tobytes(),
-                np.ascontiguousarray(self._f32, dtype="<f4").tobytes(),
+                self._binary.tobytes(),
+                self._int8.base,
+                self._scales.astype("<f4", copy=False).tobytes(),
+                self._f32.base,
             )
         return self._native
 
@@ -223,10 +232,13 @@ class QuantizedVectorIndex:
                     added.append(row)
             for name, data in (("_f32", unit), ("_int8", q_i8), ("_scales", scales), ("_binary", b_u8)):
                 current = getattr(self, name)
+                if added:
+                    current = np.concatenate((current, data[added]))
+                elif not current.flags.writeable:
+                    current = current.copy()
                 if updates:
                     current[updates] = data[source]
-                if added:
-                    setattr(self, name, np.concatenate((current, data[added])))
+                setattr(self, name, current)
         self._native = None
 
     def remove_ids(self, ids_to_remove: Sequence[str] | set[str]) -> int:
@@ -320,9 +332,24 @@ class QuantizedVectorIndex:
             costs = -dots.astype(np.float32) * (scales * scale[0])
             pool = _shortlist(pool, costs, i8_budget, k, 2 * error)
 
-        scores = (self._f32 if pool is None else self._f32[pool]) @ q_f32
-        # Avoid allocating Python tuples for a full exact scan.
-        eligible = scores > np.float64(min_score)
+        # A rounded unit vector need not have length one. Only the contenders
+        # need a second pass, but either side of the cutoff can move.
+        rows = self._f32 if pool is None else self._f32[pool]
+        if len(rows) > k:
+            coarse = rows @ q_f32
+            error = 4.0 * self.dims * np.finfo(np.float32).eps
+            cutoff = max(min_score - error, np.partition(coarse, -k)[-k] - 2 * error)
+            pos = np.flatnonzero(coarse >= cutoff)
+            if len(pos) < len(rows):
+                rows = rows[pos]
+                pool = pos if pool is None else pool[pos]
+        scores = np.einsum("ij,j->i", rows, q_f32, dtype=np.float64)
+        norm = np.einsum("ij,ij->i", rows, rows, dtype=np.float64)
+        norm *= np.einsum("i,i->", q_f32, q_f32, dtype=np.float64)
+        np.sqrt(norm, out=norm)
+        np.divide(scores, norm, out=scores, where=norm > 0)
+        np.clip(scores, -1., 1., out=scores)
+        eligible = scores > min_score
         if np.count_nonzero(eligible) > k:
             valid = scores[eligible]
             valid.partition(-k)
@@ -394,9 +421,9 @@ class QuantizedVectorIndex:
 
         def read(dtype, *shape):
             nonlocal offset
-            data = np.frombuffer(payload, dtype=dtype, count=math.prod(shape), offset=offset)
-            offset += data.nbytes
-            return data.reshape(shape).astype(data.dtype.type, copy=True)
+            start = offset
+            offset += math.prod(shape) * np.dtype(dtype).itemsize
+            return np.ndarray(shape, dtype=dtype, buffer=bytes(payload[start:offset]))
 
         idx._binary = read(np.uint8, count, bin_width)
         idx._int8 = read(np.int8, count, dims)

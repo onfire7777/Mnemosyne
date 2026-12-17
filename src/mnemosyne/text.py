@@ -13,7 +13,7 @@ import os
 import re
 import unicodedata
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Container, Sequence
 from functools import lru_cache
 from hashlib import blake2b
 from operator import mul
@@ -45,6 +45,34 @@ _ACCENT_RE = re.compile("(?<=[a-z])[\u0300-\u036f]+")  # Latin only: Cyrillic й
 
 
 _SUB_TERM_SPLIT_RE = re.compile(r"[-/:]")
+
+
+_ROLES = {
+    **dict.fromkeys(("assistant", "agent", "bot", "ai", "model"), "assistant"),
+    **dict.fromkeys(("observer", "observation", "sensor", "monitor"), "observation"),
+    "human": "user", "user": "user", "tool": "tool", "system": "system", "developer": "developer",
+    "external": "external",
+}
+_LABEL = r"[^\S\r\n]*(" + "|".join(_ROLES) + r")[^\S\r\n]*:[^\S\r\n]*"
+_TURN_LABEL = re.compile(rf"^{_LABEL}(?:{_LABEL})?", re.I | re.M)
+
+
+def _turn_role(match):
+    # Never give an ambiguous nested label ("User: Assistant: …") user authority.
+    return "unknown" if match[2] else match[1].lower()
+
+
+def _role(raw):
+    value = str(raw or "user").strip().lower()
+    return _ROLES.get(value, value)
+
+
+def _word_in(word: str, *groups: Container[str]) -> bool:
+    """Check vocabularies in order without allocating their union per token."""
+    for group in groups:
+        if word in group:
+            return True
+    return False
 
 
 def _underscore_parts(term: str) -> list[str]:
@@ -82,7 +110,6 @@ _NON_ASCII_WORD = re.compile(r"[^\W\x00-\x7f]")
 _NON_ASCII = re.compile(r"[^\x00-\x7f]+")
 _TOKEN_MARK = re.compile(r"[\w:+./-]")
 _ASCII_PREFIX = re.compile(r"[\x00-\x7F]*")
-_ASCII_CHARS = frozenset(map(chr, range(128)))
 
 
 def _fold(text: str) -> str:
@@ -118,13 +145,20 @@ def _ascii_or_unicode(text: str) -> str:
         return text
     # Common punctuation can be replaced in one pass without decomposing
     # and recomposing the whole document.
-    ch = text[_ASCII_PREFIX.match(text).end()]
-    if _plain_separator(ch):
-        plain = text.replace(ch, " ")
-        if plain.isascii():
+    if len(text) >= 512 and (project := getattr(NATIVE, "project_separators", None)):
+        # Avoid retaining a second, UTF-8 copy on large Unicode strings.
+        plain = project(text.encode("utf-8", "surrogatepass"), _plain_separator)
+        if plain is not None:
             return plain
-        if all(map(_plain_separator, set(plain) - _ASCII_CHARS)):
-            return _NON_ASCII.sub(" ", plain)
+    else:
+        plain = text
+        for _ in range(8):
+            ch = plain[_ASCII_PREFIX.match(plain).end()]
+            if not _plain_separator(ch):
+                break
+            plain = plain.replace(ch, " ")
+            if plain.isascii():
+                return plain
     folded = _fold(text)
     if folded.isascii() or _NON_ASCII_WORD.search(folded):
         return folded
@@ -309,80 +343,12 @@ def lexical_scan(query: str, texts: list[str]) -> list[float]:
 
 _BM25_STOPWORDS: frozenset[str] = frozenset(
     {
-        "a",
-        "about",
-        "actually",
-        "all",
-        "also",
-        "an",
-        "and",
-        "are",
-        "as",
-        "at",
-        "be",
-        "been",
-        "being",
-        "but",
-        "by",
-        "can",
-        "could",
-        "did",
-        "do",
-        "does",
-        "for",
-        "from",
-        "had",
-        "has",
-        "have",
-        "how",
-        "i",
-        "in",
-        "into",
-        "is",
-        "it",
-        "its",
-        "just",
-        "me",
-        "more",
-        "most",
-        "my",
-        "not",
-        "now",
-        "of",
-        "on",
-        "or",
-        "our",
-        "please",
-        "really",
-        "should",
-        "some",
-        "still",
-        "than",
-        "that",
-        "the",
-        "their",
-        "them",
-        "then",
-        "there",
-        "these",
-        "they",
-        "this",
-        "those",
-        "to",
-        "was",
-        "we",
-        "were",
-        "what",
-        "when",
-        "where",
-        "which",
-        "who",
-        "why",
-        "will",
-        "with",
-        "would",
-        "you",
-        "your",
+        "a", "about", "actually", "all", "also", "an", "and", "are", "as", "at", "be", "been", "being",
+        "but", "by", "can", "could", "did", "do", "does", "for", "from", "had", "has", "have", "how",
+        "i", "in", "into", "is", "it", "its", "just", "me", "more", "most", "my", "not", "now", "of",
+        "on", "or", "our", "please", "really", "should", "some", "still", "than", "that", "the",
+        "their", "them", "then", "there", "these", "they", "this", "those", "to", "was", "we", "were",
+        "what", "when", "where", "which", "who", "why", "will", "with", "would", "you", "your",
     }
 )
 
@@ -511,9 +477,9 @@ def _bm25_stats_for(
 
 
 @lru_cache(maxsize=131_072)
-def _bm25_doc_stats(text: str) -> tuple[dict[str, int], int]:
+def _bm25_doc_stats(text: str, *, folded: bool = False) -> tuple[dict[str, int], int]:
     """Cached stemmed term-frequency map and token length for one document."""
-    toks = tokenize(text)
+    toks = _tokens(text, _UNICODE_TOKEN_RE) if folded else tokenize(text)
     counts: dict[str, int] = {}
     for tok in toks:
         st = _bm25_stem(tok)
@@ -597,11 +563,12 @@ def bm25_lexical_scan(
     return scores
 
 
-def _hashing_buckets(text: str, dims: int) -> dict[int, float]:
+def _hashing_buckets(text: str, dims: int, *, folded: bool = False) -> dict[int, float]:
     if dims <= 0:
         raise ValueError("embedding dimensions must be positive")
     counts: dict[int, int] = {}
-    for token, occurrences in Counter(_tokenize_pure(text)).items():
+    tokens = _tokens(text, _UNICODE_TOKEN_RE) if folded else _tokenize_pure(text)
+    for token, occurrences in Counter(tokens).items():
         digest = blake2b(token.encode("utf-8"), digest_size=8).digest()
         bucket = int.from_bytes(digest[:4], "big") % dims
         delta = -occurrences if digest[4] & 1 else occurrences
@@ -617,14 +584,23 @@ def _hashing_embedding_pure(text: str, dims: int) -> tuple[float, ...]:
     return tuple(vec)
 
 
+def _hash_input(text: str, dims: int) -> str | dict[int, float]:
+    """The native tokenizer takes ASCII. Python can reuse the already folded Unicode."""
+    projected = _ascii_or_unicode(text)
+    if projected.isascii():
+        return projected
+    return _hashing_buckets(projected, dims, folded=True)
+
+
 def _nonzero_weights(text: str, dims: int) -> dict[int, float]:
-    if NATIVE is not None and dims > 0:
-        projected = _project_ascii_separators(text)
-        if projected is not None:
-            if hasattr(NATIVE, "hashing_nonzero"):
-                return NATIVE.hashing_nonzero(projected, dims)
-            return {i: v for i, v in enumerate(NATIVE.hashing_embedding(projected, dims)) if v}
-    return _hashing_buckets(text, dims)
+    if NATIVE is None or dims <= 0:
+        return _hashing_buckets(text, dims)
+    projected = _hash_input(text, dims)
+    if isinstance(projected, dict):
+        return projected
+    if hasattr(NATIVE, "hashing_nonzero"):
+        return NATIVE.hashing_nonzero(projected, dims)
+    return {i: v for i, v in enumerate(NATIVE.hashing_embedding(projected, dims)) if v}
 
 
 def _hashing_vector(text: str, dims: int) -> list[float]:
@@ -652,15 +628,14 @@ def _cosine_pure(a: Iterable[float], b: Iterable[float]) -> float:
 _hashing_nonzero = lru_cache(maxsize=131_072)(_nonzero_weights)
 
 
+def hashing_text(hit) -> str | None:
+    return None if hit.metadata.get("embedding_partition") == "none" else hit.text
+
+
 def hashing_index_rows(hits: Iterable, dims: int) -> Iterable[str | dict[int, float] | None]:
     """Keep denied rows aligned. Only ASCII-equivalent text goes to the Rust tokenizer."""
-    for hit in hits:
-        if hit.metadata.get("embedding_partition") == "none":
-            yield None
-            continue
-        text = hit.text
-        ascii_text = _project_ascii_separators(text)
-        yield ascii_text if ascii_text is not None else _hashing_buckets(text, dims)
+    for text in map(hashing_text, hits):
+        yield None if text is None else _hash_input(text, dims)
 
 
 class SparseCosine:

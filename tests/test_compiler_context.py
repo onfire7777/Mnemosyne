@@ -133,6 +133,22 @@ def test_compiler_handles_multi_facet_comparison_queries():
     assert "54 seconds" in plan.compiled_history_text
 
 
+def test_omitted_context_label_leaves_room_for_a_cited_record_at_exact_utf8_limit():
+    from mnemosyne.compiler_context import compile_retrieved_context
+
+    main = {"id": "a", "text": "First trip."}
+    held = {"id": "b", "text": "🌎" * 60}
+    key = compile_retrieved_context("Trips", hits=[held], in_context=[])["items"][0]["context_key"]
+    extra = {"rows": [{"snippet": "大阪 trip", "source_cids": ["c"]}]}
+    target = compile_retrieved_context("Trips", hits=[main], enumeration=extra)
+    budget = len(target["text"].encode())
+    args = dict(hits=[main, held], in_context=[key], enumeration=extra)
+    exact = compile_retrieved_context("Trips", max_bytes=budget, **args)
+    short = compile_retrieved_context("Trips", max_bytes=budget - 1, **args)
+    assert exact["text"] == target["text"] and "大阪" in exact["text"]
+    assert "大阪" not in short["text"] and set(short["citations"].values()) == {"a"}
+
+
 def test_compile_retrieved_context_short_handles_and_bracket_safe_budget():
     import re
     from mnemosyne.compiler_context import compile_retrieved_context

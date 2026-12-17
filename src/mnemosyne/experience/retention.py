@@ -204,6 +204,20 @@ def calibration_examples(state: dict) -> list[dict]:
     return rows
 
 
+def application_evidence(episode, artifacts):
+    """Count the same applications and verified targets before and after folding."""
+    applied = set()
+    for key in ("cited_cids", "used_lessons", "used_skills"):
+        applied.update(episode.get(key) or ())
+    for event in episode.get("tool_events") or ():
+        if not isinstance(event, dict) or event.get("source") != "tool":
+            continue
+        for target in event.get("target_ids") or ():
+            if artifacts.get(target, {}).get("kind") in {"procedure", "skill", "chunk"}:
+                applied.add(target)
+    return bool(applied), not applied.isdisjoint(episode.get("target_outcomes") or {})
+
+
 def progress(state: dict) -> dict:
     return _part(state, SUMMARY).get("progress", {})
 
@@ -660,15 +674,11 @@ def _fold(runtime, state: dict, chosen: dict, *, days: int, now: datetime) -> di
             continue
         counts["resolved"] += 1
         part.update(resolved=1, task=_key("c", episode["task_class"]), user=_key("u", episode["user_id"]))
-        applied = {value for name in ("cited_cids", "used_lessons", "used_skills") for value in episode.get(name) or ()}
-        applied.update(
-            target for event in episode.get("tool_events") or () if isinstance(event, dict) and event.get("source") == "tool"
-            for target in event.get("target_ids") or ()
-            if state["artifacts"].get(target, {}).get("kind") in {"procedure", "skill", "chunk"})
+        applied, verified = application_evidence(episode, state["artifacts"])
         if applied:
             counts["applied"] += 1
             part["applied"] = 1
-            if applied & set(episode.get("target_outcomes") or {}):
+            if verified:
                 counts["verified"] += 1
                 part["verified"] = 1
         if (observed := _calibration_row(state, episode)) is not None:

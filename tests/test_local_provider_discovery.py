@@ -6,11 +6,12 @@ import json
 import os
 import socket
 import sys
-import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
 import pytest
+
+from tests.http_support import serving
 
 from mnemosyne.quantized_vectors import discover_local_embedding_provider, discover_local_reranker
 from mnemosyne.retrieval import (
@@ -79,17 +80,11 @@ def local_service(monkeypatch):
             self.wfile.write(body)
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
-    thread.start()
     state.url = f"http://127.0.0.1:{server.server_address[1]}"
     monkeypatch.setenv("MNEMOSYNE_LOCAL_EMBEDDING_URL", state.url + "/v1/embeddings")
     monkeypatch.setenv("MNEMOSYNE_LOCAL_RERANKER_URL", state.url + "/rerank")
-    try:
+    with serving(server):
         yield state
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=2)
 
 
 def test_embedding_uses_health_dimensions_and_model_without_padding(local_service, monkeypatch):

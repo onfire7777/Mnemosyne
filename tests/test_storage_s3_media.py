@@ -108,6 +108,32 @@ def test_s3_object_store_roundtrip_and_key_layout() -> None:
     assert store.exists(record.uri) is False
 
 
+def test_concurrent_key_creation_and_shredding_survive_reopen(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    path = tmp_path / "keys.json"
+    first = JsonKeyManager(path)
+    start = Barrier(8)
+    for i in range(8):
+        first.get_or_create_key("old", str(i))
+
+    def replace(i):
+        manager = JsonKeyManager(path)
+        start.wait(timeout=10)
+        shared = manager.get_or_create_key("new", "shared")
+        assert manager.shred_key("old", str(i))
+        return shared, manager.get_or_create_key("new", str(i))
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        pairs = list(pool.map(replace, range(8)))
+    reopened = JsonKeyManager(path)
+    for i, (shared, key) in enumerate(pairs):
+        assert shared == reopened.get_key("new", "shared")
+        assert key == reopened.get_key("new", str(i))
+        assert not reopened.has_key("old", str(i))
+
+
 def test_encrypted_s3_store_roundtrip_and_crypto_shred(tmp_path) -> None:
     fake = _FakeS3()
     keys = JsonKeyManager(tmp_path / "keys.json")

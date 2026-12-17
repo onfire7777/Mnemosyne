@@ -851,6 +851,13 @@ def test_g0_report_writer_rejects_non_finite_json(tmp_path: Path) -> None:
         write_report(report, tmp_path)
 
 
+def _preregistrations():
+    paths = sorted((REPO_ROOT / "eval/g0/preregistrations").glob("*.json"))
+    assert paths, "G0 needs at least one preregistration"
+    for path in paths:
+        yield path, json.loads(path.read_text(encoding="utf-8"))
+
+
 def test_committed_g0_preregistrations_have_passing_decisions() -> None:
     def target_delta_satisfies(direction: str, target_delta: float, minimum_delta: float) -> bool:
         if direction == "increase":
@@ -870,8 +877,7 @@ def test_committed_g0_preregistrations_have_passing_decisions() -> None:
         if decision.get("passed") is True:
             passed_by_change.setdefault(str(decision.get("change_id")), []).append(decision)
 
-    for prereg_path in sorted((REPO_ROOT / "eval/g0/preregistrations").glob("*.json")):
-        prereg = json.loads(prereg_path.read_text(encoding="utf-8"))
+    for prereg_path, prereg in _preregistrations():
         change_id = str(prereg["change_id"])
         target_metric = str(prereg["target_metric"])
         minimum_delta = float(prereg.get("minimum_delta", 0.0))
@@ -892,8 +898,7 @@ def test_current_g0_candidate_replays_preregistrations_without_regression() -> N
     baseline = json.loads((REPO_ROOT / "eval/g0/baselines/baseline-0.json").read_text(encoding="utf-8"))
     candidate = build_report(REPO_ROOT, baseline_name="candidate-current")
 
-    for prereg_path in sorted((REPO_ROOT / "eval/g0/preregistrations").glob("*.json")):
-        prereg = json.loads(prereg_path.read_text(encoding="utf-8"))
+    for prereg_path, prereg in _preregistrations():
         non_regression_prereg = {**prereg, "minimum_delta": 0.0}
         decision = evaluate_ablation(baseline, candidate, non_regression_prereg)
         assert decision.passed, f"{prereg_path.name} regressed current G0 candidate: {decision.reasons}"

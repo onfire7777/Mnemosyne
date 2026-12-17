@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal, Sequence
 
 from .calibration import reality_monitor_confidence
+from .standing import monitor_reality_class
 
 RealityClass = Literal["evidence_grounded", "self_generated", "externally_suggested", "unknown"]
 
@@ -69,11 +70,9 @@ class RealityMonitor:
     def _classify(*, source_type: str, actor: str, trust_tier: int) -> RealityClass:
         source = source_type.lower()
         lowered_actor = actor.lower()
-        if any(marker in source for marker in ("simulation", "synthetic", "generated", "hypothesis")):
-            return "self_generated"
-        if any(marker in source for marker in ("summary", "trace", "analysis", "consolidation")):
-            return "self_generated"
-        if lowered_actor in {"assistant", "system"}:
+        if lowered_actor in {"assistant", "system"} or any(marker in source for marker in (
+            "simulation", "synthetic", "generated", "hypothesis", "summary", "trace", "analysis", "consolidation",
+        )):
             return "self_generated"
         if lowered_actor == "external" or trust_tier >= 2:
             return "externally_suggested"
@@ -276,19 +275,8 @@ def workspace_bottleneck(items: list[dict[str, Any]], *, limit: int) -> list[dic
 
 
 def _normalise_reality_class(value: Any) -> RealityClass | None:
-    if not isinstance(value, str):
-        return None
-    lowered = value.strip().lower().replace("-", "_")
-    aliases = {
-        "grounded": "evidence_grounded",
-        "evidence_grounded": "evidence_grounded",
-        "self_generated": "self_generated",
-        "simulated": "self_generated",
-        "externally_suggested": "externally_suggested",
-        "external": "externally_suggested",
-        "unknown": "unknown",
-    }
-    return aliases.get(lowered)  # type: ignore[return-value]
+    label = monitor_reality_class(value)
+    return "evidence_grounded" if label == "grounded" else label  # type: ignore[return-value]
 
 
 def _resolve_explicit_reality_class(

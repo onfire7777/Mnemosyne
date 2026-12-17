@@ -20,6 +20,7 @@ from mnemosyne.gate import (
     GateResult,
     PromotionGate,
     RegressionCase,
+    answer_present,
 )
 from mnemosyne.ids import new_id
 from mnemosyne.learning import counterfactual_replay_score
@@ -772,12 +773,8 @@ class SupportsCounterfactualEngine(Protocol):
 
 
 def _session_succeeds(engine: SupportsRetrieve, session: ReplaySession, *, branch: str = "main") -> bool:
-    # Mirror the promotion gate's success criterion exactly (gate.py): the
-    # expected answer must surface in retrieved hit text and not be abstained.
-    # Engine is structural (SupportsRetrieve) — not LocalMemoryEngine-only.
     result = engine.retrieve(session.query, session.tenant_id, branch=branch, record_access=False)
-    rendered = "\n".join(getattr(hit, "text", "") for hit in result.hits)
-    return session.expected_substring.lower() in rendered.lower() and not getattr(result, "abstained", False)
+    return answer_present(session.expected_substring, result.hits, abstained=getattr(result, "abstained", False))
 
 
 def make_counterfactual_hook(

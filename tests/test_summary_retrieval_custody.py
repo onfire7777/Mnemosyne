@@ -2,7 +2,7 @@
 
 from typing import Any
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 import hashlib
 
 import pytest
@@ -238,22 +238,11 @@ def test_incomplete_marker_survives_replay_and_restart(tmp_path: Any, backend: s
         reopened.close()
 
 
-def test_expiring_ancestor_invalidates_warm_result_cache(engine: Any, monkeypatch: Any):
-    import mnemosyne.access_policy as access_policy
-    import mnemosyne.engine as engine_module
-
-    current = datetime.now(UTC)
-
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz: Any = None):
-            return current if tz is not None else current.replace(tzinfo=None)
-
-    monkeypatch.setattr(access_policy, "datetime", Clock)
-    monkeypatch.setattr(engine_module, "utc_now", lambda: current)
-    source = _source(engine, access_policy={"expires_at": (current + timedelta(minutes=1)).isoformat()})
+def test_expiring_ancestor_invalidates_warm_result_cache(engine: Any, expiry_clock):
+    deadline = expiry_clock[0] + timedelta(minutes=1)
+    source = _source(engine, access_policy={"expires_at": deadline.isoformat()})
     derived = _derived(engine, [source])
     assert derived in _read_ids(engine, "retrieve")
     assert derived in _read_ids(engine, "retrieve")
-    current += timedelta(minutes=2)
+    expiry_clock[0] = deadline
     assert derived not in _read_ids(engine, "retrieve")

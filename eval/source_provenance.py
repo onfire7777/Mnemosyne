@@ -98,10 +98,11 @@ def _reject_custom_filters(repo: Path, names: bytes) -> None:
 
 
 def _git_state(repo: Path) -> tuple[str, bytes]:
-    root = Path(os.fsdecode(_git(repo, "rev-parse", "--show-toplevel").removesuffix(b"\n"))).resolve()
+    root_path, _, revision = _git(repo, "rev-parse", "--show-toplevel", "HEAD").removesuffix(b"\n").rpartition(b"\n")
+    root = Path(os.fsdecode(root_path)).resolve()
     if root != repo:
         raise ValueError("Source root is not the Git worktree root")
-    commit = _git(repo, "rev-parse", "HEAD").decode("ascii").strip()
+    commit = revision.decode("ascii")
     if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
         raise ValueError("Invalid Git revision")
     _reject_custom_filters(repo, _git(repo, "ls-files", "--cached", "-z"))

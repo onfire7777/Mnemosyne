@@ -16,7 +16,7 @@ import array
 import struct
 
 import pytest
-from hypothesis import given, settings, strategies as st
+from hypothesis import example, given, settings, strategies as st
 
 native = pytest.importorskip("mnemosyne_native")
 
@@ -46,6 +46,8 @@ texts = st.text(alphabet=st.characters(codec="ascii"), max_size=400)
 
 
 @given(texts, st.sampled_from([1, 2, 16, 127, 256, 1024]))
+@example(("HighPriority-A/long_word " * 80) + " ".join(f"k{i}" for i in range(800)), 127)
+@example(("A aba abaABA xyz_123/ab aaaaAAAAaaaaAAAA longertoken123456 " * 100), 2)
 @settings(max_examples=200, deadline=None)
 def test_hashing_embedding_bit_identical(text, dims):
     # _hashing_embedding_pure = the raw uncached pure compute (the lru_cache
@@ -84,6 +86,122 @@ def test_hashing_embedding_golden_examples_bit_identical():
 @settings(max_examples=200, deadline=None)
 def test_tokenize_identical(text):
     assert dispatched_tokenize(text) == tokenize(text)
+
+
+@pytest.mark.skipif(not hasattr(native, "snapshot_metadata"), reason="older native wheel")
+def test_metadata_snapshot_isolates_each_result_and_defers_rich_values():
+    from collections import UserDict
+
+    from mnemosyne.models import snapshot_value
+
+    event = {"privacy": {"redacted": False}, "scores": [None, -0.0, 1 << 100, "東京"]}
+    original = {"matches": [event, event]}
+    result = native.snapshot_metadata(original)
+    assert result == original
+    first, second = result["matches"]
+    assert bits(first["scores"][1:2]) == bits([-0.0])
+    first["privacy"]["redacted"] = True
+    first["scores"].clear()
+    assert second == event and not event["privacy"]["redacted"] and len(event["scores"]) == 4
+
+    rich = {"matches": UserDict(event)}
+    assert native.snapshot_metadata(rich) is None
+    assert native.snapshot_metadata({("tuple",): []}) is None
+    clone = snapshot_value(rich, export=False)
+    assert isinstance(clone["matches"], UserDict)
+    clone["matches"]["scores"].clear()
+    assert len(event["scores"]) == 4
+    cycle = {}
+    cycle["loop"] = cycle
+    assert native.snapshot_metadata(cycle) is None
+
+
+@pytest.mark.skipif(not hasattr(native, "SupportLexicon"), reason="older native wheel")
+@given(texts, texts)
+@example("one, two\tthree FOUR. home. Work /b AliCe API_PORT", "two 7.12 Retry_3:4 API_PORT")
+@example("one-word:A:B+C.D. two words " * 400, "apiVersion-X_3 3.14 UPPER.cased 4.9B " * 200)
+@example("one two home\tWORK\nblue red. a couple four FOUR", "x9:y.z 4.10 abc..d eF v1.2beta")
+@settings(max_examples=250, deadline=None)
+def test_support_lexicon_preserves_word_boundaries_and_order(canon, original):
+    from mnemosyne import retrieval
+
+    numbers, compounds, identifiers = retrieval._support_words_pure(canon, original)
+    got, joined, raw = retrieval._SUPPORT_WORDS(canon, original)
+    assert got == numbers
+    assert list(dict.fromkeys(joined)) == list(dict.fromkeys(compounds))
+    assert raw == list(identifiers)
+
+
+@pytest.mark.skipif(not hasattr(native, "numeric_privacy_hints"), reason="older native wheel")
+@given(st.text(alphabet="ABCx_0123456789+.()- \r\n\t\v\x1c\x1f", max_size=400))
+@example("(415) 555-0123, 123-45-6789, 192.0.2.6, 12\x1fOak Street")
+@example("4111- 1111- 1111- 1111")
+@example("1\t3rd Ave")
+@settings(max_examples=300, deadline=None)
+def test_numeric_privacy_hints_never_skip_a_matching_rule(text):
+    from mnemosyne import privacy as p
+
+    identifiers, ip, house = native.numeric_privacy_hints(text)
+    if not identifiers:
+        assert not any(r.search(text) for r in (p.PHONE_RE, p.SSN_RE, p.PAYMENT_CARD_CANDIDATE_RE))
+    assert ip or not p.IPV4_RE.search(text)
+    assert house or not p.STREET_ADDRESS_RE.search(text)
+
+
+@pytest.mark.skipif(not hasattr(native, "numeral_hints"), reason="older native wheel")
+@given(st.text(alphabet="0123456789akKpPmM.,:_ $x\r\n\v\t\x1c\x1f", max_size=500))
+@example("Cost $1,200.00, leave at 0.002k pm and arrive by 3\x1cP.M.")
+@example("1.20k 123,456.70 01:02:03 12 AM 12.00 am")
+@example("2k.00")
+@example("0.003k:20 pm")
+@settings(max_examples=300, deadline=None)
+def test_numeral_hints_preserve_amounts_and_times(text):
+    from mnemosyne import retrieval
+
+    for money in (False, True):
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(retrieval, "_NUMERAL_HINTS", None)
+            expected = retrieval._canonical_numerals(text, money=money)
+        assert retrieval._canonical_numerals(text, money=money) == expected
+
+
+@pytest.mark.skipif(not hasattr(native, "support_groups"), reason="older native wheel")
+@given(texts)
+@example("the wound I wound up my clock my_wound found A-B A-B-C a-b abc a-b99")
+@example("API-host/path:8080 jane_doe/report.ODT one/two x-y-z three 3.4 " * 40)
+@settings(max_examples=200, deadline=None)
+def test_grounding_terms_preserve_width_order_and_word_sense(text):
+    from mnemosyne import retrieval
+
+    extra = "1 25 105 pound dollar"
+    actual = native.support_groups(text, extra, retrieval._NOUN_WOUND_PREVS)
+    expected = retrieval._support_groups_pure(text, extra)
+    assert list(map(list, actual)) == list(map(list, expected))
+
+
+@given(st.one_of(texts, st.text(max_size=280)))
+@example("Bob's --bike,, today's ride lasted 4-5 hours, 2026-12-16.")
+@example("D’Angelo visited Zürich, then İzmir. Ελένη.")
+@settings(max_examples=200, deadline=None)
+def test_action_words_preserve_case_and_normalize_apostrophes(text):
+    from mnemosyne import retrieval
+
+    words = retrieval._QUERY_WORD_RE.findall(text)
+    assert retrieval._action_words(text) == (words, [word.lower().replace("’", "'") for word in words])
+
+
+@pytest.mark.skipif(not hasattr(native, "comparison_row"), reason="older native wheel")
+@given(st.one_of(texts, st.text(max_size=300)))
+@example("  Bob'S — Nora's  red-blue--coat,\nnot Ann‘s. Αβ 五 99%")
+@example(("Sandy's red truck, A-A's, AA--BB. " * 80) + " ".join(f"a{i}B" for i in range(250)))
+@example("...Alice-X--Bob?! Apple's, MONA'S ... end'")
+@settings(max_examples=200, deadline=None)
+def test_comparison_tokens_gaps_and_capitals(text):
+    from mnemosyne.retrieval import _comparison_row_pure
+
+    text = text.replace("’", "'")
+    for masked in (False, True):
+        assert native.comparison_row(text, masked) == _comparison_row_pure(text, masked)
 
 
 def test_tokenize_golden_examples():
@@ -196,10 +314,13 @@ def _packed_dense_cases(draw):
 
 
 @given(_packed_dense_cases())
+@example((16, [1.] * 3 + [-0.] * 13, [
+    [1e20, 1., -1e20] + [0.] * 13, [1.] * 15 + [math.inf],
+    None, [0.] * 16, [1.] * 15 + [math.nan], [1.] * 16,
+]))
+@example((17, [1.] * 17, [[1e20, float(i), -1e20] + [0.] * 14 for i in range(9)]))
 @settings(max_examples=200, deadline=None)
-def test_dense_scan_packed_matches_dense_scan_bitwise(case):
-    # dense_scan is the bit-parity-proven oracle (vs pure cosine above), so
-    # packed-vs-dense_scan bit-equality transitively proves packed-vs-pure.
+def test_dense_scan_packed_matches_pure_cosine_bitwise(case):
     dims, q, rows = case
     packed = bytearray()
     mask = bytearray()
@@ -214,13 +335,46 @@ def test_dense_scan_packed_matches_dense_scan_bitwise(case):
     got = native.dense_scan_packed(
         array.array("d", q).tobytes(), bytes(packed), dims, bytes(mask)
     )
-    expected = native.dense_scan(q, rows)
-    assert len(got) == len(expected)
+    expected = [None if row is None else cosine(q, row) for row in rows]
     for g, e in zip(got, expected, strict=True):
         if e is None:
             assert g is None
+        elif math.isnan(e):
+            assert math.isnan(g)
         else:
-            assert struct.pack("<d", g) == struct.pack("<d", e)
+            assert bits([g]) == bits([e])
+
+    # Compare bounded selection to an exhaustive stable scan. Passage scores
+    # must not change the calibration sample or promote a masked parent.
+    sample = [i for i, v in enumerate(expected) if v is not None][::-2]
+    boosts = [(i, 1.0) for i in range(0, len(rows), 2)]
+    top, background = native.dense_rank_packed(bits(q), bytes(packed), bytes(mask), 3, boosts, sample)
+    ranked = [(i, max(score, 1.) if i % 2 == 0 else score)
+              for i, score in enumerate(expected) if score is not None and score > 0]
+    assert top == sorted(ranked, key=lambda item: -item[1])[:3]
+    assert bits(background) == bits([expected[i] for i in sample])
+
+
+def test_packed_ranking_validates_addresses_and_keeps_raw_scores():
+    rank = native.dense_rank_packed
+    args = bits([1.]), bits([0.1, 0.9, 0.9, 0., 0.4]), bytes([1, 1, 1, 1, 0])
+    assert rank(*args, 2, [(0, 0.9), (3, 1.), (4, 1.)], [3, 0]) == ([(0, 0.9), (1, 0.9)], [0., 0.1])
+    assert rank(*args, 0, [], [1]) == ([], [0.9])
+    for updates, sample in (([(5, 1.)], []), ([], [5]), ([], [4])):
+        with pytest.raises(ValueError):
+            rank(*args, 1, updates, sample)
+
+
+def test_segment_maxima_are_positive_first_wins_and_width_checked():
+    def packed(*vector):
+        return struct.pack(f"<{len(vector)}d", *vector)
+
+    query = [1.0, 1.0, 1.0]
+    tiny = packed(1e20, 1., -1e20)
+    groups = [[], [packed(-1., 0., 0.), packed(0., 0., 0.)],
+              [packed(1e24), tiny, packed(0., 0., 1.)],
+              [packed(math.nan, 2., 3.), packed(2., 3., 4.)]]
+    assert native.packed_segment_maxima(query, groups) == [None, None, (1, 1.), (1, 9.)]
 
 
 # --- Task 5: mmr_select_indices ---------------------------------------------
@@ -279,6 +433,35 @@ def test_mmr_select_indices_matches_reference(base_scores, data):
     assert native.mmr_select_indices(base_scores, vectors, q, k, lam) == _reference_mmr(
         base_scores, vectors, q, k, lam
     )
+
+
+@given(st.lists(st.tuples(st.floats(min_value=0, max_value=1),
+                         st.lists(floats, min_size=3, max_size=3)), max_size=12),
+       st.floats(min_value=0, max_value=1))
+@settings(max_examples=150, deadline=None)
+def test_normalized_mmr_matches_greedy_selection(rows, weight):
+    # Recompute the full penalty each round independently of the incremental kernel.
+    chosen = []
+    remaining = list(range(len(rows)))
+    while remaining:
+        def merit(i):
+            penalties = (max(0., min(1., cosine(rows[i][1], rows[j][1]))) for j in chosen)
+            return weight * rows[i][0] - (1. - weight) * max(penalties, default=0.)
+
+        winner = max(remaining, key=merit)
+        chosen.append(winner)
+        remaining.remove(winner)
+    scores = [s for s, _ in rows]
+    vectors = [tuple(v) if i % 2 else v for i, (_, v) in enumerate(rows)]
+    assert native.mmr_normalized_indices(scores, vectors, len(rows), weight) == chosen
+    assert native.mmr_plain_indices(scores, vectors, len(rows), weight) == chosen
+
+
+def test_plain_mmr_leaves_fallback_vectors_to_python():
+    # Even a convertible string changes which pairs use token overlap.
+    good = (0., 1.)
+    for row in (None, [], (1.,), (0., math.nan), (math.inf, 0.), ["0", 1.], (0, 1)):
+        assert native.mmr_plain_indices([1., .8], [good, row], 2, .5) is None
 
 
 def test_mmr_ties_first_wins_on_input_order():
@@ -518,6 +701,10 @@ def _assert_passage_scores_close(got, expected):
 
 
 @given(_passage_corpora())
+@example((["Orchard notes.\n\nPruning apple trees."] * 40,
+          "orchard trees", "new orchard\nAssistant: pruning fruit trees"))
+@example((["User: moving home\nAssistant: moved abroad", "Running. Biking. Running. Biking."] * 130
+          + ["Moved home.\n\nMoved home.\n\nCities changed."], "running moved cities", "moving cities"))
 @settings(max_examples=60, deadline=None)
 def test_passage_index_native_matches_pure(case):
     from mnemosyne import text as text_mod

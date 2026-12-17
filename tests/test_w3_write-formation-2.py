@@ -289,8 +289,14 @@ def test_kinship_and_pet_facts_ignore_unrelated_sentence_dates(text, name, predi
     assert all(a.valid_from == now for a in facts.assertions if a.object == name)
 
 
-def test_future_dated_kin_stays_in_the_current_graph():
-    store = LocalMemoryEngine()
-    project_direct_user_memory(store, "t", source(store, "My sister Ilromisa is getting married in June 2099."))
-    hits = store.graph_ppr(["ilromisa"], 8, tenant_id="t", filt={"tenant_id": "t", "principal": "alice"})
-    assert hits
+def test_future_dated_kin_stays_in_the_current_graph(engine):
+    cid = source(engine, "My sister Ilromisa is getting married in June 2099.")
+    project_direct_user_memory(engine, "t", cid)
+
+    def graph(who):
+        return engine.graph_ppr(["ilromisa"], 8, tenant_id="t", filt={"tenant_id": "t", "principal": who})
+
+    hits = graph("alice")
+    assert {hit.metadata.get("predicate") for hit in hits if hit.kind == "relation"
+            and hit.provenance == [cid] and "Ilromisa" in hit.text} >= {"has_sister", "has_family"}
+    assert not graph("bob")

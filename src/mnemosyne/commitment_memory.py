@@ -8,30 +8,43 @@ require a later, matching user statement.
 from __future__ import annotations
 
 from datetime import UTC, date, datetime, time, timedelta
-import calendar
 import hashlib
 import json
+from itertools import islice
 import os
 import re
+from typing import Any, Callable, NamedTuple
 from uuid import NAMESPACE_URL, uuid5
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from mnemosyne._temporal_anchors import anchor_reference_time
+from mnemosyne._temporal_anchors import (
+    _DATE_FOLD, _MONTH_MAP, _NUMERIC_DATE_TOKEN, _NUMBER, _parse_num_word,
+    _WEEKDAY_NAMES as _WEEKDAYS, _WRITTEN_DAY, _WRITTEN_YEAR, _named_day, _numeric_date,
+    anchor_reference_time,
+)
 from mnemosyne.models import Assertion, parse_dt
-from mnemosyne.semantic_memory import SourceSpan, semantic_metadata, source_spans
+from mnemosyne.semantic_memory import SourceSpan, readable_prior_assertions, semantic_metadata, source_spans
+from mnemosyne.text import NATIVE
 
-_WEEKDAYS = "monday tuesday wednesday thursday friday saturday sunday".split()
-_NUMBER_WORDS = {word: index for index, word in enumerate("zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split())}
-_NUMBER_WORDS.update({"a": 1, "an": 1, "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90})
-_NUMBER = r"(?:\d+|(?:" + "|".join(_NUMBER_WORDS) + r")(?:[- ](?:one|two|three|four|five|six|seven|eight|nine))?)"
-_MONTH = r"(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)"
-_DAY_WORD = (r"(?:the day after tomorrow|tomorrow|today|yesterday|in " + _NUMBER + r" (?:minutes?|hours?|days?|weeks?|months?|years?)|"
-             r"(?:next|this|on|coming) (?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)|"
-             r"Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|\d{4}-\d{2}-\d{2}|"
-             + _MONTH + r"\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s+\d{4})?|\d{1,2}(?:st|nd|rd|th)?\s+" + _MONTH + r"(?:\s+\d{4})?)")
-_TEMPORAL = re.compile(r"(?:\b(?:by|until|to|on|before)\s+)?\b" + _DAY_WORD + r"\b(?:\s+at\s+(?:noon|midnight|\d{1,2}(?::\d{2})?\s*(?:am|pm)?))?"
-                       # A clock time alone ("at 5pm") needs a meridiem or minutes to be a time at all.
-                       r"|\bat\s+(?:noon|midnight|\d{1,2}:\d{2}\s*(?:am|pm)?|\d{1,2}\s*(?:am|pm))\b", re.I)
+_UNITS = ("minute", "hour", "day", "week", "month", "year")
+_WEEKDAY = "(?:" + "|".join(_WEEKDAYS) + ")"
+_EVENT_HINTS = NATIVE.DateHints([
+    *_MONTH_MAP, *_WEEKDAYS, "at", "yesterday", "today", "tomorrow", *_UNITS, *(unit + "s" for unit in _UNITS)
+]) if hasattr(NATIVE, "DateHints") else None
+_DAY_WORD = (
+    r"(?:the day after tomorrow|tomorrow|today|yesterday|in\s+(?P<amount>" + _NUMBER + r")\s+(?P<unit>"
+    + "|".join(_UNITS) + r")s?|(?:(?:next|this|on|coming) )?(?P<weekday>" + _WEEKDAY + r")|"
+    r"(?P<iso>\d{4}-\d{2}-\d{2})|(?P<numeric>" + _NUMERIC_DATE_TOKEN + ")|"
+    + _WRITTEN_DAY + "(?:" + _WRITTEN_YEAR + ")?)"
+)
+# A clock alone needs minutes or a meridiem. A date permits "at 15", but not
+# the first two digits of an address or the "15" in "at 15th Street".
+_CLOCK = r"noon|midnight|\d{1,2}:\d{2}(?:\s*(?:am|pm))?|\d{1,2}\s*(?:am|pm)"
+_TEMPORAL = re.compile(
+    r"\b(?:(?:(?P<link>by|until|to|on|before)\s+)?" + _DAY_WORD + r"\b"
+    r"(?:,?\s+at\s+(?P<clock>" + _CLOCK + r"|\d{1,2})\b(?!:\d))?"
+    r"|at\s+(?P<standalone>" + _CLOCK + r")\b(?!:\d))", re.I,
+)
 _UNCERTAIN = re.compile(r"\b(?:if|maybe|perhaps|might|could|would|may|probably|think|guess|suppose|imagine"
                         r"|thinking|considering|hoping|wondering)\b", re.I)
 _CONTRACTIONS = {"m": "am", "ll": "will", "ve": "have", "re": "are"}
@@ -63,37 +76,71 @@ def default_source_timezone() -> str | None:
     return name
 
 
+def _may_have_time(text):
+    return _EVENT_HINTS is None or not text.isascii() or _EVENT_HINTS(text.lower())
+
+
 def resolve_commitment_time(text: str, observed_at: datetime, timezone: str | None = None) -> dict:
-    """Resolve a date/window, preserving uncertainty instead of inventing time."""
-    match = _TEMPORAL.search(text)
-    result = {"wording": match[0] if match else "", "status": "unknown",
-              "precision": "unknown", "timezone": timezone, "observed_at": observed_at.isoformat()}
-    if match is None:
+    """Resolve one date/window. A choice of dates has no scheduled instant."""
+    matches = list(islice(_TEMPORAL.finditer(text), 3)) if _may_have_time(text) else []
+    return _event_time(matches, observed_at, timezone)
+
+
+def _event_time(matches, observed_at, timezone):
+    result = {"wording": "", "status": "unknown", "precision": "unknown",
+              "timezone": timezone, "observed_at": observed_at.isoformat()}
+    if not matches:
         return result
+    match = matches[0]
+    clock = match["clock"] or match["standalone"]
+    result["wording"] = match[0]
+    if len(matches) > 1:
+        last = matches[-1]
+        result["wording"] = match.string[match.start():last.end()]
+        # A location may separate the clock from its date, as in "at noon in
+        # the lobby tomorrow". Never join alternatives or separate sentences.
+        if (len(matches) != 2 or match["clock"] or last["clock"]
+                or bool(match["standalone"]) == bool(last["standalone"])
+                or re.search(r"[.;?!\n]|\b(?:or|and|except|instead|rather|but)\b",
+                             match.string[match.end():last.start()], re.I)):
+            result.update(status="ambiguous", reason="multiple_event_dates")
+            return result
+        clock = match["standalone"] or last["standalone"]
+        if match["standalone"]:
+            match = last
+    try:
+        return _resolve_time(match, clock, observed_at, timezone, result)
+    except OverflowError:
+        result.update(status="ambiguous", reason="date_out_of_range")
+        return result
+
+
+def _resolve_time(match, clock, observed_at, timezone, result):
     try:
         zone = ZoneInfo(timezone) if timezone else None
     except (ZoneInfoNotFoundError, ValueError, TypeError):
         result.update(status="ambiguous", reason="unknown_timezone")
         return result
-    wording = match[0].lower()
-    explicit = re.search(r"\d{4}-\d{2}-\d{2}", wording)
-    named = re.search(r"(" + _MONTH + r")\s+(\d{1,2})(?:st|nd|rd|th)?\b(?:,?\s+(\d{4}))?", wording, re.I)
-    reverse_named = re.search(r"(\d{1,2})(?:st|nd|rd|th)?\s+(" + _MONTH + r")(?:\s+(\d{4}))?", wording, re.I)
+    wording = match[0].translate(_DATE_FOLD).lower()
     day = None
-    if explicit:
+    if explicit := match["iso"]:
         try:
-            day = date.fromisoformat(explicit[0])
+            day = date.fromisoformat(explicit)
         except ValueError:
             result.update(status="ambiguous", reason="invalid_date")
             return result
-    elif named or reverse_named:
-        month_text, day_text, year_text = named.groups() if named else (reverse_named[2], reverse_named[1], reverse_named[3])
-        if year_text is None:
+    elif match_date := match["numeric"]:
+        parsed = _numeric_date(match_date)
+        if not parsed or parsed[1]:
+            result.update(status="ambiguous", reason="ambiguous_numeric_date" if parsed else "invalid_date")
+            return result
+        day = parsed[0]
+    elif match["md_name"] or match["dm_name"]:
+        if not match["cal_year"]:
             result.update(status="ambiguous", reason="year_required")
             return result
-        month = next(i for i in range(1, 13) if calendar.month_name[i].lower().startswith(month_text[:3].lower()))
         try:
-            day = date(int(year_text), month, int(day_text))
+            day = _named_day(match)
         except ValueError:
             result.update(status="ambiguous", reason="invalid_date")
             return result
@@ -110,14 +157,16 @@ def resolve_commitment_time(text: str, observed_at: datetime, timezone: str | No
             day = today
         elif "yesterday" in wording:
             day = today - timedelta(days=1)
-        elif wording.startswith("at "):
+        elif match["standalone"]:
             day = today  # a clock time alone means its next occurrence, moved below if passed
-        elif offset := re.search(r"in (" + _NUMBER + r") (minute|hour|day|week|month|year)s?", wording):
-            amount = int(offset[1]) if offset[1].isdigit() else sum(_NUMBER_WORDS[word] for word in re.split(r"[- ]", offset[1]))
+        elif raw := match["amount"]:
+            amount = _parse_num_word(raw)
+            if amount is None:
+                raise OverflowError
             if amount > 36525:
                 result.update(status="ambiguous", reason="date_out_of_range")
                 return result
-            unit = offset[2]
+            unit = match["unit"].translate(_DATE_FOLD).lower()
             if unit in {"minute", "hour"}:
                 start = observed_at.astimezone(UTC) + timedelta(seconds=amount * (60 if unit == "minute" else 3600))
                 result.update(status="resolved", precision="instant", date=start.astimezone(zone).date().isoformat(),
@@ -135,20 +184,19 @@ def resolve_commitment_time(text: str, observed_at: datetime, timezone: str | No
             except (ValueError, OverflowError):
                 result.update(status="ambiguous", reason="invalid_relative_date")
                 return result
-        else:
-            weekday = next((i for i, name in enumerate(_WEEKDAYS) if name in wording), None)
-            if weekday is not None:
-                next_day = today + timedelta(days=(weekday - today.weekday()) % 7)
-                if next_day == today and not re.search(r"\bthis\b", wording):
-                    next_day += timedelta(days=7)
-                # "Next Friday" can mean this coming Friday or the following
-                # week. Bare weekdays also lack an explicit week reference.
-                if re.search(r"\b(?:this|coming)\b", wording):
-                    day = next_day
-                else:
-                    result.update(status="ambiguous", precision="day", reason="weekday_reference_ambiguous",
-                                  candidate_dates=[next_day.isoformat(), (next_day + timedelta(days=7)).isoformat()])
-                    return result
+        elif weekday := match["weekday"]:
+            weekday = _WEEKDAYS.index(weekday.translate(_DATE_FOLD).lower())
+            next_day = today + timedelta(days=(weekday - today.weekday()) % 7)
+            if next_day == today and not re.search(r"\bthis\b", wording):
+                next_day += timedelta(days=7)
+            # "Next Friday" can mean this coming Friday or the following
+            # week. Bare weekdays also lack an explicit week reference.
+            if re.search(r"\b(?:this|coming)\b", wording):
+                day = next_day
+            else:
+                result.update(status="ambiguous", precision="day", reason="weekday_reference_ambiguous",
+                              candidate_dates=[next_day.isoformat(), (next_day + timedelta(days=7)).isoformat()])
+                return result
     if day is None:
         return result
     result.update(date=day.isoformat(), precision="day")
@@ -156,12 +204,10 @@ def resolve_commitment_time(text: str, observed_at: datetime, timezone: str | No
         result.update(status="ambiguous", reason="timezone_required")
         return result
     start = datetime.combine(day, time.min, zone)
-    end = datetime.combine(day + timedelta(days=1), time.min, zone)
-    clock_word = re.search(r"\bat\s+(noon|midnight)\b", wording)
-    if clock_word:
-        wording = wording[:clock_word.start()] + ("at 12:00pm" if clock_word[1] == "noon" else "at 12:00am")
-    clock = re.search(r"\bat\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b", wording)
     if clock:
+        clock = clock.translate(_DATE_FOLD).lower()
+        clock = {"noon": "12pm", "midnight": "12am"}.get(clock, clock)
+        clock = re.fullmatch(r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)?", clock)
         hour, minute = int(clock[1]), int(clock[2] or 0)
         if minute > 59 or hour > (12 if clock[3] else 23) or clock[3] and hour == 0:
             result.update(status="ambiguous", reason="invalid_time")
@@ -172,7 +218,7 @@ def resolve_commitment_time(text: str, observed_at: datetime, timezone: str | No
         if clock[3]:
             hour = hour % 12 + (12 if clock[3] == "pm" else 0)
         start = datetime.combine(day, time(hour, minute), zone)
-        if wording.startswith("at ") and start < observed_at:
+        if match["standalone"] and start < observed_at:
             day += timedelta(days=1)
             start = datetime.combine(day, time(hour, minute), zone)
             result["date"] = day.isoformat()
@@ -181,6 +227,8 @@ def resolve_commitment_time(text: str, observed_at: datetime, timezone: str | No
             return result
         end = start
         result["precision"] = "instant"
+    else:
+        end = datetime.combine(day + timedelta(days=1), time.min, zone)
     result.update(status="resolved", start=start.astimezone(UTC).isoformat(), end=end.astimezone(UTC).isoformat())
     return result
 
@@ -225,8 +273,8 @@ def _action_key(action: str) -> str:
 _ACTION_START = re.compile(r"(?:I|We|meet|call|visit|pay|submit|finish|launch)\b", re.I)
 _REMINDER = re.compile("remind me", re.I)
 _COMPLETION = re.compile(r"(?:I|We)\s+(?:(?:have|had)\s+)?(?:already\s+|just\s+)?(" + "|".join(_PAST_VERBS) + r"|(?!(?:need|feed|proceed|exceed|succeed)\b)[a-z]+ed)\s+(.+)", re.I)
-_REMIND_DATE = re.compile(r"Remind me\s+(" + _TEMPORAL.pattern + r")\s*,?\s+to\s+(.+)", re.I)
-_DATE_REMIND = re.compile(r"(" + _TEMPORAL.pattern + r")\s*,?\s*remind me to\s+(.+)", re.I)
+_REMIND_DATE = re.compile(r"Remind me\s+(?P<due>" + _TEMPORAL.pattern + r")\s*,?\s+to\s+(?P<task>.+)", re.I)
+_DATE_REMIND = re.compile(r"(?P<due>" + _TEMPORAL.pattern + r")\s*,?\s*remind me to\s+(?P<task>.+)", re.I)
 
 
 def commitment_changes(source, clauses: list[str] | dict[str, SourceSpan], timezone: str | None = None) -> list[dict]:
@@ -239,11 +287,9 @@ def commitment_changes(source, clauses: list[str] | dict[str, SourceSpan], timez
         text = re.sub(r"\b(I|We)['’](m|ll|ve|re)\b", lambda m: m[1] + " " + _CONTRACTIONS[m[2].lower()], text, flags=re.I)
         # "I promised Maria I would X" is a promise to X, not a hedge on "would".
         text = re.sub(r"^(I|We) promised [A-Z][\w-]*(?: that)? (?:(?:I|we) (?:would|will)|(?:I|we)['’]d) ", r"\1 promised to ", text)
-        kind, action = "pending", None
+        kind, action, needs_time = "pending", None, False
         if m := _OBLIGATION.fullmatch(text):
-            if not _TEMPORAL.search(m[1]):
-                continue  # an undated need ("I need to stop eating sugar") is not a reminder
-            action = m[1]
+            action, needs_time = m[1], True
         elif m := re.fullmatch(r"(?:I|We)\s+(?:cancel(?:led|ed)?|called off|no longer plan to)\s+(.+)", text, re.I):
             kind, action = "cancelled", m[1]
         elif m := re.fullmatch(r"(?:I|We)\s+(?:(?:have|had)\s+)?(?:already\s+|just\s+)?(?:completed|finished)\s+(.+)", text, re.I):
@@ -271,43 +317,33 @@ def commitment_changes(source, clauses: list[str] | dict[str, SourceSpan], timez
         elif m := re.fullmatch(r"(?:Remind me to)\s+(.+)", text, re.I):
             action = m[1]
         elif m := _REMIND_DATE.fullmatch(text) or _DATE_REMIND.fullmatch(text):
-            action = m[2] + " " + m[1]  # the date is resolved and stripped from the action below
-        elif m := re.fullmatch(r"(?:(?:I|We)\s+)?((?:meet|call|visit|pay|submit|finish|launch)\s+.+)", text, re.I):
-            if _TEMPORAL.search(m[1]):
-                action = m[1]
-        elif m := re.fullmatch(r"(?:I|We)\s+have\s+(?:got\s+)?(?:an?\s+)?((?:[\w-]+\s+)?(?:meeting|call|appointment|interview|exam"
-                               r"|flight|class|session|deadline|reservation|presentation)\b.+)", text, re.I):
-            if _TEMPORAL.search(m[1]):
-                action = m[1]
-        elif m := re.fullmatch(r"(?:I|We)\s+(?:am|are)\s+((?!(?:feeling|being|having|getting)\b)[a-z]+ing\s+.+)", text, re.I):
-            if _TEMPORAL.search(m[1]):  # "I'm meeting Sam on <date>" is a plan
-                action = m[1]
-        # Only check uncertainty for a possible action. A date can include the month "May".
-        if action is None or _UNCERTAIN.search(_TEMPORAL.sub("", text)):
+            action = m["task"] + " " + m["due"]  # the date is resolved and stripped from the action below
+        elif (m := re.fullmatch(r"(?:(?:I|We)\s+)?((?:meet|call|visit|pay|submit|finish|launch)\s+.+)", text, re.I)
+              or re.fullmatch(r"(?:I|We)\s+have\s+(?:got\s+)?(?:an?\s+)?((?:[\w-]+\s+)?(?:meeting|call|appointment|interview|exam"
+                              r"|flight|class|session|deadline|reservation|presentation)\b.+)", text, re.I)
+              or re.fullmatch(r"(?:I|We)\s+(?:am|are)\s+((?!(?:feeling|being|having|getting)\b)[a-z]+ing\s+.+)", text, re.I)):
+            action, needs_time = m[1], True
+        if action is None:
             continue
-        temporal_matches = list(_TEMPORAL.finditer(action))
-        temporal_text = action
-        dated = [m for m in temporal_matches if not m[0].lower().startswith("at ")]
-        if dated and len(dated) < len(temporal_matches):
-            # A lone clock ("at 3pm tomorrow") is the time of the date beside it, not a second date.
-            clocks = [m[0] for m in temporal_matches if m[0].lower().startswith("at ")]
-            if len(dated) == 1 and len(clocks) == 1 and " at " not in dated[0][0].lower():
-                temporal_text, temporal_matches = f"{dated[0][0]} {clocks[0]}", dated
-            elif kind == "rescheduled":
-                temporal_matches = dated
+        matches = []
+        # append returns None, so sub keeps the original match for resolution
+        # and removes its words (including the month "May") in one pass.
+        if _may_have_time(action):
+            action = _TEMPORAL.sub(matches.append, action)
+        if (needs_time and not matches) or _UNCERTAIN.search(action):
+            continue
         previous_temporal = None
-        if kind == "rescheduled" and len(temporal_matches) > 1:
-            # "from tomorrow to Friday" describes two dates; never schedule
-            # the replacement on the old date simply because it came first.
-            previous_temporal = resolve_commitment_time(temporal_matches[0][0], said_at, timezone)
-            temporal_text = temporal_matches[-1][0]
-        temporal = resolve_commitment_time(temporal_text, said_at, timezone)
-        if kind != "rescheduled" and len(temporal_matches) > 1:
-            temporal.update(status="ambiguous", reason="multiple_event_dates")
+        if kind == "rescheduled" and len(matches) > 1:
+            # Split on the destination marker, so a clock stays with its date.
+            for i, match in enumerate(matches[1:], 1):
+                if (match["link"] or "").lower() in {"to", "until"}:
+                    previous_temporal = _event_time(matches[:i], said_at, timezone)
+                    matches = matches[i:]
+                    break
+        temporal = _event_time(matches, said_at, timezone)
         if kind == "pending" and temporal["status"] == "resolved" and parse_dt(temporal["end"]) < source.created_at:
             continue  # "I have to say it went well yesterday" is not a reminder
-        action = _TEMPORAL.sub("", action).strip(" ,.;")
-        action = re.sub(r"\s+from\s*$", "", action).strip()
+        action = re.sub(r"\s+from$", "", action.strip(" ,.;")).strip()
         # A statement of an undated decision is retained by the semantic fact
         # path. It becomes prospective memory only for an explicit future act.
         if kind == "pending" and not temporal["wording"] and re.match(r"(?:I|We) decided to\b", text, re.I):
@@ -331,13 +367,47 @@ def commitment_display_status(intention, *, now: datetime) -> str:
     return "overdue" if now >= end else "pending"
 
 
-def _commitment_readable(engine, source, row) -> bool:
-    from mnemosyne.retrieval import projection_sources_readable
-    return bool(row.get("source_evidence_cids")) and projection_sources_readable(
-        engine, row["source_evidence_cids"], tenant_id=source.tenant_id, branch=source.branch,
-        filt={"tenant_id": source.tenant_id, "user_id": source.user_id, "principal": source.user_id},
-        policy=engine.policy,
-    )
+class _CommitmentPreview(NamedTuple):
+    """Consult real history but materialize only the chosen plan in the scratch engine."""
+    reader: Any
+    rows: list[dict]
+    include: Callable[[dict], None]
+
+
+def _reminder_id(identifier: str) -> str:
+    return str(uuid5(NAMESPACE_URL, "commitment-intention-v1:" + identifier))
+
+
+def _commitment_targets(engine, source, rows, change, said_at):
+    """Match the original appointment, never a reschedule's destination."""
+    selector = change["previous_event_time"] if change["state"] == "rescheduled" else change["event_time"]
+    # A completion can happen before or after the appointment. Its date
+    # only breaks ties. An explicit cancellation or "from" date is binding.
+    def matches(when):
+        if not selector or not selector.get("wording"):
+            return True
+        if selector.get("status") != "resolved" and selector.get("reason") != "timezone_required":
+            return False
+        if selector.get("precision") == when.get("precision") == "instant":
+            return selector.get("start") == when.get("start")
+        return bool(selector.get("date")) and selector["date"] == when.get("date")
+
+    completed = change["state"] == "completed"
+    candidates = []
+    for row in rows:
+        if row["status"] != "active":
+            continue
+        state = row.get("calibration", {})
+        if state.get("commitment_state") != "pending" or not (completed or matches(state.get("event_time", {}))):
+            continue
+        if _action_key(state.get("action", "")) != change["action_key"]:
+            continue
+        if (parse_dt(row.get("valid_from")) or said_at) <= said_at:
+            candidates.append(row)
+    targets = readable_prior_assertions(engine, source, candidates)
+    if completed and len(targets) > 1:
+        targets = [r for r in targets if matches(r["calibration"].get("event_time", {}))]
+    return targets
 
 
 def project_commitment_memory(engine, source, policy: dict, clauses: list[str], *, timezone=None, agent_id="codex", session_id=None) -> dict:
@@ -352,7 +422,8 @@ def project_commitment_memory(engine, source, policy: dict, clauses: list[str], 
     return _apply_commitment_changes(engine, source, policy, changes, agent_id, session_id)
 
 
-def _apply_commitment_changes(engine, source, policy, changes, agent_id, session_id) -> dict:
+def _apply_commitment_changes(engine, source, policy, changes, agent_id, session_id, *,
+                              preview: _CommitmentPreview | None = None) -> dict:
     from mnemosyne._engine_prospective import find_intention
     from mnemosyne.engine import Intention, intention_revision
     report = {"assertion_ids": [], "intention_ids": [], "created_count": 0, "unresolved": []}
@@ -367,55 +438,76 @@ def _apply_commitment_changes(engine, source, policy, changes, agent_id, session
         if previous is None:
             return
         old_id = previous.get("calibration", {}).get("intention_id")
+        if not old_id or old_id != _reminder_id(previous["id"]):
+            return
         old = find_intention(engine, source.tenant_id, old_id)
-        if old is not None and old.status == "scheduled":
+        if old is not None and old.user_id == source.user_id and old.status == "scheduled":
             engine.cancel_intention(source.tenant_id, old.intention_id, cancelled_by=source.user_id,
                                     session_id=old.session_id or session_id or "memory-projection",
                                     expected_revision=intention_revision(old),
                                     idempotency_key="commitment:" + identifier)
 
-    # One scan per capture; each write refreshes only the rows it can touch (same commitment scope).
+    # A new plan needs only its own creation record for retries. Changes
+    # may refer to other plans, including ones created earlier in this turn.
     from mnemosyne.memory_formation import _scoped_rows
-    by_id = {r["id"]: r for r in _scoped_rows(engine, source.tenant_id, "main", user_id=source.user_id,
-                                             _predicate="commitment_state")
-             if r.get("user_id") == source.user_id and r["predicate"] == "commitment_state"}
+    identifiers = []
     for change in changes:
+        original = change.get("identity_span", change["span"])
+        key = ["commitment-state-v1", source.tenant_id, source.user_id, source.cid, original.start, change["state"]]
+        identifiers.append(str(uuid5(NAMESPACE_URL, json.dumps(key))))
+    if preview:
+        reader, rows = preview.reader, preview.rows
+    else:
+        reader = engine
+        lookup = ({"ids": identifiers} if all(c["state"] == "pending" for c in changes)
+                  else {"user_id": source.user_id, "_predicate": "commitment_state"})
+        rows = _scoped_rows(engine, source.tenant_id, "main", **lookup)
+
+    def owned(row):
+        return (row.get("tenant_id", source.tenant_id) == source.tenant_id and row.get("user_id") == source.user_id
+                and row.get("branch", "main") == "main" and row["predicate"] == "commitment_state")
+
+    by_id = {r["id"]: r for r in rows if owned(r)}
+    for index, (change, identifier) in enumerate(zip(changes, identifiers, strict=True)):
         span = change["span"]
         original = change.get("identity_span", span)
-        key = ["commitment-state-v1", source.tenant_id, source.user_id, source.cid, original.start, change["state"]]
-        identifier = str(uuid5(NAMESPACE_URL, json.dumps(key)))
         prior = by_id.get(identifier)
         if prior is not None:
             previous = by_id.get(prior.get("calibration", {}).get("previous_assertion_id"))
             # A retry completes an interrupted state-write/cancel sequence.
-            cancel_predecessor(previous, identifier)
+            if (previous and previous.get("scope", {}).get("commitment_id") == prior.get("scope", {}).get("commitment_id")
+                    and readable_prior_assertions(reader, source, [previous])):
+                cancel_predecessor(previous, identifier)
             report["assertion_ids"].append(identifier)
             if prior.get("calibration", {}).get("intention_id"):
                 report["intention_ids"].append(prior["calibration"]["intention_id"])
             continue
-        candidates = [row for row in by_id.values() if row.get("user_id") == source.user_id
-                      and row.get("branch", "main") == "main" and row["status"] == "active"
-                      and row["predicate"] == "commitment_state"
-                      and row.get("calibration", {}).get("commitment_state") == "pending"
-                      and _action_key(row.get("calibration", {}).get("action", "")) == change["action_key"]
-                      and (parse_dt(row.get("valid_from")) or said_at) <= said_at
-                      and _commitment_readable(engine, source, row)]
+        if change["state"] == "rescheduled" and change["event_time"].get("reason") == "multiple_event_dates":
+            report["unresolved"].append({"source_span": span.to_dict(), "reason": "multiple_event_dates",
+                                         "action": change["action"]})
+            continue
         is_change = change["state"] != "pending"
-        selector = change["previous_event_time"] if change["state"] == "rescheduled" else change["event_time"]
-        if is_change and len(candidates) > 1 and selector and selector.get("date"):
-            candidates = [row for row in candidates if row["calibration"].get("event_time", {}).get("date") == selector["date"]]
+        candidates = _commitment_targets(reader, source, by_id.values(), change, said_at) if is_change else []
         if is_change and not candidates and change["state"] == "completed":
             continue  # An ordinary past-tense fact does not invent a prior commitment.
         if is_change and len(candidates) != 1:
             report["unresolved"].append({"source_span": span.to_dict(), "reason": "ambiguous_commitment_target" if candidates else "missing_commitment_target", "action": change["action"]})
             continue
         previous = candidates[0] if is_change else None
+        if previous:
+            link = previous["calibration"].get("intention_id")
+            if link and link != _reminder_id(previous["id"]):
+                report["unresolved"].append({"source_span": span.to_dict(), "reason": "invalid_commitment_link",
+                                             "action": change["action"]})
+                continue
+            if preview and previous.get("source_evidence_cids") != [source.cid]:
+                preview.include(previous)
         commitment_id = previous["scope"]["commitment_id"] if previous else hashlib.sha256(identifier.encode()).hexdigest()[:24]
         state = "pending" if change["state"] == "rescheduled" else change["state"]
         temporal = change["event_time"]
         intention_id = None
         if state == "pending" and temporal["status"] == "resolved":
-            intention_id = str(uuid5(NAMESPACE_URL, "commitment-intention-v1:" + identifier))
+            intention_id = _reminder_id(identifier)
             start = parse_dt(temporal["start"])
             trigger = {"at": temporal["start"]} if temporal["precision"] == "instant" else {"start": temporal["start"], "end": temporal["end"]}
             existing = find_intention(engine, source.tenant_id, intention_id)
@@ -450,9 +542,10 @@ def _apply_commitment_changes(engine, source, policy, changes, agent_id, session
                          valid_from=said_at, source_evidence_cids=[source.cid],
                          status="active", trust_tier=source.trust_tier, access_policy=dict(policy), id=identifier)
         engine.upsert_assertion(fact)
-        touched = [identifier] + [rid for rid, row in by_id.items() if row.get("scope", {}).get("commitment_id") == commitment_id]
-        by_id.update((r["id"], r) for r in _scoped_rows(engine, source.tenant_id, "main", ids=touched)
-                     if r["id"] in touched and r.get("user_id") == source.user_id and r["predicate"] == "commitment_state")
+        if index + 1 < len(changes):
+            touched = [identifier] + [rid for rid, row in by_id.items() if row.get("scope", {}).get("commitment_id") == commitment_id]
+            by_id.update((r["id"], r) for r in _scoped_rows(engine, source.tenant_id, "main", ids=touched)
+                         if r["id"] in touched and owned(r))
         report["created_count"] += 1
         report["assertion_ids"].append(identifier)
         cancel_predecessor(previous, identifier)

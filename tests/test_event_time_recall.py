@@ -190,8 +190,12 @@ def test_temporal_intent_ignores_request_framing(query, axis):
 def test_date_only_speaker_match_is_required_for_temporal_score(engine):
     add(engine, "The workshop was at the museum.", created="2026-10-07T10:00:00Z", actor="assistant")
     result = ask(engine, "What did I say yesterday?")
-    assert result.abstained
-    assert all(hit.score == 0 for hit in result.hits)
+    assert result.abstained and not result.hits
+    note = add(engine, "The workshop was at the beach.", created="2026-10-07T11:00:00Z")
+    matching = ask(engine, "What did I say yesterday?")
+    assert not matching.abstained and matching.hits[0].id == note and matching.hits[0].score > 0
+    other = ask(engine, "What did you say yesterday?")
+    assert other.abstained and [(h.id, h.score) for h in other.hits] == [(note, 0)]
 
 
 def test_date_only_match_does_not_override_low_trust(engine):

@@ -292,38 +292,29 @@ def parity_row() -> dict[str, object]:
     }
 
 
-def test_parity_row_decodes_exact_bytes_and_preserves_fact_order(parity_row) -> None:
+@pytest.mark.parametrize(
+    ("answer_type", "encoded", "expected", "abstained"),
+    [
+        ("span", "ZXhhY3Q=", b"exact", False),
+        ("yes", "eWVz", b"yes", False),
+        ("no", "bm8=", b"no", False),
+        ("span", "", b"", True),
+    ],
+)
+def test_parity_preserves_canonical_answer_and_fact_order(
+    parity_row, answer_type, encoded, expected, abstained
+) -> None:
+    parity_row.update(answer_type=answer_type, decoded_span_b64=encoded, abstained=abstained)
     parsed = parse_parity_row(parity_row)
-
-    assert parsed.decoded_span_bytes == b"exact"
+    assert parsed.answer_type == answer_type
+    assert parsed.decoded_span_bytes == expected
+    assert parsed.abstained is abstained
+    assert parsed.null_margin == -1.5
     assert [(fact.source_id, fact.sentence_index) for fact in parsed.supporting_facts] == [
         ("doc-a", 1),
         ("doc-b", 0),
     ]
     compare_parity_rows(parity_row, deepcopy(parity_row))
-
-
-@pytest.mark.parametrize(
-    ("answer_type", "decoded_span_b64", "abstained"),
-    [
-        ("span", "ZXhhY3Q=", False),
-        ("yes", "eWVz", False),
-        ("no", "bm8=", False),
-        ("span", "", True),
-    ],
-)
-def test_parity_accepts_canonical_answer_states(
-    parity_row, answer_type, decoded_span_b64, abstained
-) -> None:
-    parity_row.update(
-        {
-            "answer_type": answer_type,
-            "decoded_span_b64": decoded_span_b64,
-            "abstained": abstained,
-        }
-    )
-
-    parse_parity_row(parity_row)
 
 
 @pytest.mark.parametrize(

@@ -68,15 +68,11 @@ def test_baseline_security_rails_mirror_security_policy(baseline: dict[str, Any]
     assert declared == live, "SecurityPolicy.immutable_rails drifted from the declared baseline"
 
 
-def test_baseline_tunable_names_exist_on_policy(baseline: dict[str, Any]) -> None:
-    policy = OperatingPolicy()
-    for name in baseline["tunables"]["names"]:
-        assert hasattr(policy, name), f"declared tunable {name!r} is not present on OperatingPolicy"
-
-
 def test_baseline_tunable_defaults_mirror_policy(baseline: dict[str, Any]) -> None:
     policy = OperatingPolicy()
-    for name, declared in baseline["tunables"]["defaults"].items():
+    defaults = baseline["tunables"]["defaults"]
+    assert sorted(baseline["tunables"]["names"]) == sorted([*defaults, "activation_weights"])
+    for name, declared in defaults.items():
         assert getattr(policy, name) == declared, f"tunable default {name!r} drifted from the baseline"
     assert policy.activation_weights == dict(baseline["tunables"]["activation_weights"]), (
         "activation_weights defaults drifted from the baseline"

@@ -1,14 +1,17 @@
-"""Cycle-free pure-stdlib temporal expression resolution and write-time anchor helpers."""
+"""Cycle-free temporal expression resolution and write-time anchor helpers."""
 
 from __future__ import annotations
 
 import calendar
 import re
+from bisect import bisect_left, bisect_right
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta, tzinfo
 from typing import Any
 from zoneinfo import ZoneInfo
+
+from mnemosyne.text import NATIVE
 
 _TEMPORAL_INTERVENING_MODS = frozenset((
     "other", "single", "alternate", "alternating", "first", "second", "third", "fourth", "fifth",
@@ -26,331 +29,131 @@ _WEEKDAY_NIGHT_TITLE_FOLLOWS = frozenset((
     "soccer", "countdown", "sports", "talk", "replay", "lineup",
 ))
 
-_NUMBER_WORDS: dict[str, int] = {
-    "a": 1,
-    "an": 1,
-    "one": 1,
-    "two": 2,
-    "couple": 2,
-    "three": 3,
-    "four": 4,
-    "five": 5,
-    "six": 6,
-    "seven": 7,
-    "eight": 8,
-    "nine": 9,
-    "ten": 10,
-    "eleven": 11,
-    "twelve": 12,
-    "thirteen": 13,
-    "fourteen": 14,
-    "fifteen": 15,
-    "sixteen": 16,
-    "seventeen": 17,
-    "eighteen": 18,
-    "nineteen": 19,
-    "twenty": 20,
-    "thirty": 30,
-}
+_SMALL_CARDINALS = tuple((
+    "zero one two three four five six seven eight nine ten eleven twelve "
+    "thirteen fourteen fifteen sixteen seventeen eighteen nineteen"
+).split())
+_NUMBER_WORDS = {word: n for n, word in enumerate(_SMALL_CARDINALS) if n}
+_NUMBER_WORDS.update(a=1, an=1, couple=2, twenty=20, thirty=30)
 
-_WEEKDAY_MAP: dict[str, int] = {
-    "monday": 0,
-    "mon": 0,
-    "tuesday": 1,
-    "tue": 1,
-    "tues": 1,
-    "wednesday": 2,
-    "wed": 2,
-    "thursday": 3,
-    "thu": 3,
-    "thur": 3,
-    "thurs": 3,
-    "friday": 4,
-    "fri": 4,
-    "saturday": 5,
-    "sat": 5,
-    "sunday": 6,
-    "sun": 6,
-}
+# One bounded grammar for plans, dated memories and questions. A match may
+# never start at "one" inside "twenty-one days ago" or "5" inside "2.5".
+_TENS = "twenty thirty forty fifty sixty seventy eighty ninety".split()
+_COUNTS = {**_NUMBER_WORDS, "zero": 0, **{w: 10 * n for n, w in enumerate(_TENS, 2)}}
+_ONES = "(?:" + "|".join(_SMALL_CARDINALS[1:10]) + ")"
+_BELOW_HUNDRED = rf"(?:{'|'.join(_SMALL_CARDINALS[1:])}|(?:{'|'.join(_TENS)})(?:(?:[-‐‑]|\s+){_ONES})?)"
+_NUMBER = rf"(?:\d+|(?:a|{_ONES})\s+hundred(?:\s+(?:and\s+)?{_BELOW_HUNDRED})?|{_BELOW_HUNDRED}|zero|an?)"
+_RELATIVE_COUNT = rf"(?:a\s+couple(?:\s+of)?|{_NUMBER})"
 
-_MONTH_MAP: dict[str, int] = {
-    "january": 1,
-    "jan": 1,
-    "february": 2,
-    "feb": 2,
-    "march": 3,
-    "mar": 3,
-    "april": 4,
-    "apr": 4,
-    "may": 5,
-    "june": 6,
-    "jun": 6,
-    "july": 7,
-    "jul": 7,
-    "august": 8,
-    "aug": 8,
-    "september": 9,
-    "sep": 9,
-    "sept": 9,
-    "october": 10,
-    "oct": 10,
-    "november": 11,
-    "nov": 11,
-    "december": 12,
-    "dec": 12,
-}
+
+_COUNT_ENDS = _COUNTS.keys() | {"hundred", "of"}
+
+
+def _partial_count(text: str, start: int) -> bool:
+    """Reject the tail of a decimal, fraction, range or longer number."""
+    if not start:
+        return False
+    prev = text[start - 1]
+    if prev in "-‐‑‒–—":
+        # A dash can also join a name to a date ("I saw Ana—a week ago").
+        if start < 2 or not text[start - 2].isalpha():
+            return True
+        left = text[max(0, start - 16):start - 1].lower().rsplit(None, 1)[-1]
+        return left in _COUNTS or left.endswith(("ty", "hundred"))
+    if not prev.isspace():
+        return prev in "+−/" or (prev in ".,:" and start > 1 and text[start - 2].isdecimal())
+    words = text[max(0, start - 80):start].lower().rsplit(None, 2)
+    if not words:
+        return False
+    if len(words) > 1 and words[-1] in {"to", "or", "-", "–", "—", "/"}:
+        return words[-2].isdecimal() or words[-2] in _COUNTS
+    if len(words) > 1 and words[-1] == "and":
+        words.pop()  # "May 19, 2024 and three days later" starts a new reference
+    return words[-1] in {"hundred", "thousand", "million"} or (
+        words[-1][-1] in "-–—/" and words[-1][:-1].isdecimal()
+    )
+
+
+_WEEKDAY_NAMES = tuple("monday tuesday wednesday thursday friday saturday sunday".split())
+_WEEKDAY_MAP = {key: i for i, name in enumerate(_WEEKDAY_NAMES) for key in (name, name[:3])}
+_WEEKDAY_MAP.update(tues=1, thur=3, thurs=3)
+_MONTH_NAMES = tuple("january february march april may june july august september october november december".split())
+_MONTH_MAP = {key: i for i, name in enumerate(_MONTH_NAMES, 1) for key in (name, name[:3])}
+_MONTH_MAP["sept"] = 9
+
+# A period within "Feb. 29" must not split the words from their date.
+_SHORT_MONTHS = "|".join(name[:3] for name in _MONTH_NAMES if name != "may")
+_SENTENCE_BREAK = (r"(?<=[.!?])(?!(?i:(?<=\b(?:" + _SHORT_MONTHS + r")\.)|(?<=\bsept\.))[ \t]+\d)\s+")
+
 
 # Bump when resolution rules change so stores recompute persisted anchor and interval text once.
-TEMPORAL_ANCHOR_VERSION = 5
+TEMPORAL_ANCHOR_VERSION = 6
 
-_IRREGULAR_PAST_TO_BASE: dict[str, str] = {
-    "slept": "sleep",
-    "swam": "swim",
-    "swum": "swim",
-    "flew": "fly",
-    "flown": "fly",
-    "bought": "buy",
-    "taught": "teach",
-    "caught": "catch",
-    "wrote": "write",
-    "written": "write",
-    "ate": "eat",
-    "eaten": "eat",
-    "ran": "run",
-    "sang": "sing",
-    "sung": "sing",
-    "drank": "drink",
-    "drunk": "drink",
-    "woke": "wake",
-    "woken": "wake",
-    "drove": "drive",
-    "driven": "drive",
-    "rode": "ride",
-    "ridden": "ride",
-    "broke": "break",
-    "broken": "break",
-    "chose": "choose",
-    "chosen": "choose",
-    "stole": "steal",
-    "stolen": "steal",
-    "threw": "throw",
-    "thrown": "throw",
-    "drew": "draw",
-    "drawn": "draw",
-    "grew": "grow",
-    "grown": "grow",
-    "knew": "know",
-    "known": "know",
-    "sold": "sell",
-    "built": "build",
-    "sent": "send",
-    "stood": "stand",
-    "kept": "keep",
-    "held": "hold",
-    "began": "begin",
-    "begun": "begin",
-    "heard": "hear",
-    "paid": "pay",
-    "forgave": "forgive",
-    "forgiven": "forgive",
-    "forgot": "forget",
-    "forgotten": "forget",
-    "dug": "dig",
-    "gave": "give",
-    "given": "give",
-    "took": "take",
-    "taken": "take",
-    "spoke": "speak",
-    "spoken": "speak",
-    "wore": "wear",
-    "worn": "wear",
-    "tore": "tear",
-    "torn": "tear",
-    "froze": "freeze",
-    "frozen": "freeze",
-    "shook": "shake",
-    "shaken": "shake",
-    "hid": "hide",
-    "hidden": "hide",
-    "bitten": "bite",
-    "fell": "fall",
-    "fallen": "fall",
-    "blew": "blow",
-    "blown": "blow",
-    "rang": "ring",
-    "rung": "ring",
-    "risen": "rise",
-    "sank": "sink",
-    "sunk": "sink",
-    "swept": "sweep",
-    "swung": "swing",
-    "lent": "lend",
-    "meant": "mean",
-    "struck": "strike",
-    "stuck": "stick",
-    "hung": "hang",
-    "lit": "light",
-    "spent": "spend",
-    "brought": "bring",
-    "won": "win",
-    "lost": "lose",
-    "met": "meet",
-    "sat": "sit",
-    "made": "make",
-    "came": "come",
-    "shone": "shine",
-    "swore": "swear",
-    "sworn": "swear",
-    "fought": "fight",
-    "sought": "seek",
-    "fed": "feed",
-    "bled": "bleed",
-    "fled": "flee",
-    "sped": "speed",
-    "bent": "bend",
-    "crept": "creep",
-    "wept": "weep",
-    "knelt": "kneel",
-    "dealt": "deal",
-    "dreamt": "dream",
-    "leapt": "leap",
-    "burnt": "burn",
-    "learnt": "learn",
-    "spilt": "spill",
-    "spoilt": "spoil",
-    "smelt": "smell",
-    "shrank": "shrink",
-    "shrunk": "shrink",
-    "stank": "stink",
-    "stunk": "stink",
-    "slid": "slide",
-    "spun": "spin",
-    "sprang": "spring",
-    "sprung": "spring",
-    "stung": "sting",
-    "strung": "string",
-    "wove": "weave",
-    "woven": "weave",
-    "trod": "tread",
-    "trodden": "tread",
-    "forbade": "forbid",
-    "forbidden": "forbid",
-    "arose": "arise",
-    "arisen": "arise",
-    "awoke": "awake",
-    "awoken": "awake",
-    "became": "become",
-    "overcame": "overcome",
-    "understood": "understand",
-    "withstood": "withstand",
-    "undertook": "undertake",
-    "undertaken": "undertake",
-    "withdrew": "withdraw",
-    "withdrawn": "withdraw",
-    "mistook": "mistake",
-    "mistaken": "mistake",
-    "clung": "cling",
-    "flung": "fling",
-    "slung": "sling",
-    "wrung": "wring",
-    "strove": "strive",
-    "laid": "lay",
-    "felt": "feel",
-    "wound": "wind",
+# Group each base verb with its irregular past and participle forms.
+_IRREGULAR_PAST_TO_BASE = {
+    form: base
+    for base, *forms in (
+        ("sleep", "slept"), ("swim", "swam", "swum"), ("fly", "flew", "flown"), ("buy", "bought"),
+        ("teach", "taught"), ("catch", "caught"), ("write", "wrote", "written"), ("eat", "ate", "eaten"),
+        ("run", "ran"), ("sing", "sang", "sung"), ("drink", "drank", "drunk"), ("wake", "woke", "woken"),
+        ("drive", "drove", "driven"), ("ride", "rode", "ridden"), ("break", "broke", "broken"),
+        ("choose", "chose", "chosen"), ("steal", "stole", "stolen"), ("throw", "threw", "thrown"),
+        ("draw", "drew", "drawn"), ("grow", "grew", "grown"), ("know", "knew", "known"),
+        ("sell", "sold"), ("build", "built"), ("send", "sent"), ("stand", "stood"), ("keep", "kept"),
+        ("hold", "held"), ("begin", "began", "begun"), ("hear", "heard"), ("pay", "paid"),
+        ("forgive", "forgave", "forgiven"), ("forget", "forgot", "forgotten"), ("dig", "dug"),
+        ("give", "gave", "given"), ("take", "took", "taken"), ("speak", "spoke", "spoken"),
+        ("wear", "wore", "worn"), ("tear", "tore", "torn"), ("freeze", "froze", "frozen"),
+        ("shake", "shook", "shaken"), ("hide", "hid", "hidden"), ("bite", "bitten"),
+        ("fall", "fell", "fallen"), ("blow", "blew", "blown"), ("ring", "rang", "rung"),
+        ("rise", "risen"), ("sink", "sank", "sunk"), ("sweep", "swept"), ("swing", "swung"),
+        ("lend", "lent"), ("mean", "meant"), ("strike", "struck"), ("stick", "stuck"), ("hang", "hung"),
+        ("light", "lit"), ("spend", "spent"), ("bring", "brought"), ("win", "won"), ("lose", "lost"),
+        ("meet", "met"), ("sit", "sat"), ("make", "made"), ("come", "came"), ("shine", "shone"),
+        ("swear", "swore", "sworn"), ("fight", "fought"), ("seek", "sought"), ("feed", "fed"),
+        ("bleed", "bled"), ("flee", "fled"), ("speed", "sped"), ("bend", "bent"), ("creep", "crept"),
+        ("weep", "wept"), ("kneel", "knelt"), ("deal", "dealt"), ("dream", "dreamt"), ("leap", "leapt"),
+        ("burn", "burnt"), ("learn", "learnt"), ("spill", "spilt"), ("spoil", "spoilt"),
+        ("smell", "smelt"), ("shrink", "shrank", "shrunk"), ("stink", "stank", "stunk"),
+        ("slide", "slid"), ("spin", "spun"), ("spring", "sprang", "sprung"), ("sting", "stung"),
+        ("string", "strung"), ("weave", "wove", "woven"), ("tread", "trod", "trodden"),
+        ("forbid", "forbade", "forbidden"), ("arise", "arose", "arisen"), ("awake", "awoke", "awoken"),
+        ("become", "became"), ("overcome", "overcame"), ("understand", "understood"),
+        ("withstand", "withstood"), ("undertake", "undertook", "undertaken"),
+        ("withdraw", "withdrew", "withdrawn"), ("mistake", "mistook", "mistaken"), ("cling", "clung"),
+        ("fling", "flung"), ("sling", "slung"), ("wring", "wrung"), ("strive", "strove"),
+        ("lay", "laid"), ("feel", "felt"), ("wind", "wound"),
+    )
+    for form in forms
 }
+
+
+def _past_forms(words: str, **extra: str) -> dict[str, str]:
+    """Each retrieval path opts into its own vocabulary and exceptions."""
+    return {word: extra[word] if word in extra else _IRREGULAR_PAST_TO_BASE[word] for word in words.split()}
+
+
 _CLAUSE_FINITE_PAST_VERBS = frozenset(
     {
-        "went",
-        "got",
-        "bought",
-        "sold",
-        "met",
-        "slept",
-        "ran",
-        "swam",
-        "sang",
-        "drank",
-        "taught",
-        "caught",
-        "brought",
-        "won",
-        "broke",
-        "chose",
-        "spoke",
-        "wore",
-        "stole",
-        "threw",
-        "drew",
-        "grew",
-        "knew",
-        "fell",
-        "felt",
-        "kept",
-        "built",
-        "sent",
-        "stood",
-        "sat",
-        "held",
-        "began",
-        "came",
-        "heard",
-        "told",
-        "said",
-        "woke",
-        "forgot",
-        "hid",
-        "shook",
-        "rang",
-        "sank",
-        "tore",
-        "blew",
-        "froze",
-        "lent",
-        "meant",
-        "rose",
-        "swept",
-        "swung",
-        "understood",
-        "flew",
-        "drove",
-        "rode",
-        "paid",
-        "spent",
-        "took",
-        "gave",
-        "saw",
-        "ate",
-        "wrote",
-        "made",
-        "did",
-        "was",
-        "were",
-        "had",
-        "left",
-        "lost",
-        "found",
-        "shot",
-        "ground",
-        "wound",
-        "bore",
-        "bit",
+        "went", "got", "bought", "sold", "met", "slept", "ran", "swam", "sang", "drank", "taught",
+        "caught", "brought", "won", "broke", "chose", "spoke", "wore", "stole", "threw", "drew", "grew",
+        "knew", "fell", "felt", "kept", "built", "sent", "stood", "sat", "held", "began", "came",
+        "heard", "told", "said", "woke", "forgot", "hid", "shook", "rang", "sank", "tore", "blew",
+        "froze", "lent", "meant", "rose", "swept", "swung", "understood", "flew", "drove", "rode",
+        "paid", "spent", "took", "gave", "saw", "ate", "wrote", "made", "did", "was", "were", "had",
+        "left", "lost", "found", "shot", "ground", "wound", "bore", "bit",
     }
 )
 
 _WEEKDAY_ABBR = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 
+_CALENDAR_UNIT = r"(?:days?|weeks?|months?|years?)"
 _REL_AGO_RE = re.compile(
-    r"\b(?P<num>\d{1,3}|a\s+couple(?:\s+of)?|one|two|three|four|five|six|seven|eight|nine|ten|"
-    r"eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|a|an)"
-    r"\s+(?P<unit>days?|weeks?|months?|years?)\s+(?P<dir>ago|earlier|before\s+that|prior)\b",
-    re.IGNORECASE,
+    rf"\b(?=\w)(?P<num>{_RELATIVE_COUNT})\s+(?P<unit>{_CALENDAR_UNIT})\s+(?P<dir>ago|earlier|before\s+that|prior)\b", re.I,
 )
 _REL_AHEAD_RE = re.compile(
-    r"\b(?:in\s+(?P<in_num>\d{1,3}|a\s+couple(?:\s+of)?|one|two|three|four|five|six|seven|eight|nine|ten|"
-    r"eleven|twelve|fourteen|fifteen|twenty|thirty|a|an)\s+(?P<in_unit>days?|weeks?|months?|years?)"
-    r"|(?P<lat_num>\d{1,3}|a\s+couple(?:\s+of)?|one|two|three|four|five|six|seven|eight|nine|ten)"
-    r"\s+(?P<lat_unit>days?|weeks?|months?)\s+(?:later|afterwards?|after(?:\s+that)?))\b",
-    re.IGNORECASE,
+    rf"\b(?=\w)(?:in\s+(?P<in_num>{_RELATIVE_COUNT})\s+(?P<in_unit>{_CALENDAR_UNIT})"
+    rf"|(?P<lat_num>{_RELATIVE_COUNT})\s+(?P<lat_unit>{_CALENDAR_UNIT})\s+(?:later|afterwards?|after(?:\s+that)?))\b", re.I,
 )
 _YESTERDAY_TOMORROW_RE = re.compile(
     r"\b(?P<kw>(?:the\s+)?day\s+before\s+yesterday|(?:the\s+)?day\s+after\s+tomorrow|yesterday|tomorrow)\b",
@@ -403,33 +206,48 @@ _ISO_OR_SLASH_DATE_RE = re.compile(
     r"|\b(?P<sl_pre>on\s+|since\s+|from\s+|around\s+|by\s+)(?P<sl_m>0?[1-9]|1[0-2])/(?P<sl_d>0?[1-9]|[12]\d|3[01])(?:/(?P<sl_y>\d{4}|\d{2}))?\b(?![\d/]))",
     re.IGNORECASE,
 )
+# An explicit year disambiguates lower-case month names in day-first text.
+# Keep the stricter yearless anchor grammar above for phrases like "5 may change".
+_MONTH_WORD = "(?:" + "|".join(_MONTH_NAMES) + "|(?:" + _SHORT_MONTHS + r"|sept)(?:\.(?=[ \t]))?)"
+_WRITTEN_DAY = (
+    r"\b(?:(?P<md_name>" + _MONTH_WORD + r")\s+(?P<md_num>\d{1,2})(?:st|nd|rd|th)?"
+    r"|(?:the\s+)?(?P<dm_num>\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?(?P<dm_name>" + _MONTH_WORD + r"))"
+)
+_WRITTEN_YEAR = r"(?:,\s*|\s+)(?P<cal_year>\d{4})"
+_DATED_DAY = re.compile(_WRITTEN_DAY + _WRITTEN_YEAR + r"\b", re.I)
+
+
+def _named_day(match: re.Match[str]) -> date:
+    month = (match["md_name"] or match["dm_name"]).translate(_DATE_FOLD).lower().rstrip(".")
+    return date(int(match["cal_year"]), _MONTH_MAP[month], int(match["md_num"] or match["dm_num"]))
+
+
 # Numeric dates that are unambiguous without a language: YYYY/MM/DD, day-first DD.MM.YYYY,
 # D/M/YYYY or M/D/YYYY (decided below), and YYYY年M月D日. No YYYY.MM.DD: CalVer versions use it.
-_NUMERIC_DATE_FORMS_RE = re.compile(
-    r"(?<![\w/])(?P<ys_y>(?:19|20)\d{2})/(?P<ys_m>0?[1-9]|1[0-2])/(?P<ys_d>0?[1-9]|[12]\d|3[01])(?![\w/])"
-    r"|(?<![\w.])(?P<dot_d>0?[1-9]|[12]\d|3[01])\.(?P<dot_m>0?[1-9]|1[0-2])\.(?P<dot_y>(?:19|20)\d{2})(?!\d|\.\d)"
-    r"|(?<![\w/])(?P<sx_a>\d{1,2})/(?P<sx_b>\d{1,2})/(?P<sx_y>(?:19|20)\d{2})(?![\w/])"
-    r"|(?<!\d)(?P<cj_y>(?:19|20)\d{2})年(?P<cj_m>0?[1-9]|1[0-2])月(?P<cj_d>0?[1-9]|[12]\d|3[01])日"
+# Match the entire date even when impossible. An invalid day may not
+# fall through to a bare year or an unrelated clock time.
+_NUMERIC_DATE_TOKEN = (
+    r"(?:(?<![\w/])(?:19|20)\d{2}/\d{1,2}/\d{1,2}(?![\w/])"
+    r"|(?<![\w.])\d{1,2}\.\d{1,2}\.(?:19|20)\d{2}(?!\d|\.\d)"
+    r"|(?<![\w/])\d{1,2}/\d{1,2}/(?:19|20)\d{2}(?![\w/])"
+    r"|(?<!\d)(?:19|20)\d{2}年\d{1,2}月\d{1,2}日)"
 )
+_NUMERIC_DATE_FORMS_RE = re.compile(_NUMERIC_DATE_TOKEN)
 
 
-def _numeric_date(m: re.Match[str]) -> tuple[date, bool] | None:
-    """``(date, ambiguous)`` for a ``_NUMERIC_DATE_FORMS_RE`` match, or None when invalid."""
+def _numeric_date(text: str) -> tuple[date, bool] | None:
+    """Return a candidate and whether swapping month and day also works."""
+    a, b, c = map(int, re.findall(r"\d+", text))
     ambiguous = False
-    if m.group("ys_y"):
-        y, mo, d = m.group("ys_y", "ys_m", "ys_d")
-    elif m.group("dot_y"):
-        y, mo, d = m.group("dot_y", "dot_m", "dot_d")
-    elif m.group("cj_y"):
-        y, mo, d = m.group("cj_y", "cj_m", "cj_d")
+    if a >= 1900:
+        y, mo, d = a, b, c
+    elif "." in text or a > 12:
+        y, mo, d = c, b, a
     else:
-        a, b, y = int(m.group("sx_a")), int(m.group("sx_b")), m.group("sx_y")
-        # Day-first when the first field cannot be a month; otherwise month-first (and ambiguous
-        # unless the second field cannot be a month either, or both fields are equal).
-        mo, d = (b, a) if a > 12 else (a, b)
-        ambiguous = a <= 12 and b <= 12 and a != b
+        y, mo, d = c, a, b
+        ambiguous = b <= 12 and a != b
     try:
-        return date(int(y), int(mo), int(d)), ambiguous
+        return date(y, mo, d), ambiguous
     except ValueError:
         return None
 
@@ -438,7 +256,7 @@ def to_iso_numeric_dates(text: str) -> str:
     """Rewrite unambiguous numeric dates in ``text`` to ``YYYY-MM-DD``; leave everything else."""
 
     def _sub(m: re.Match[str]) -> str:
-        parsed = _numeric_date(m)
+        parsed = _numeric_date(m[0])
         return parsed[0].isoformat() if parsed and not parsed[1] else m.group(0)
 
     return _NUMERIC_DATE_FORMS_RE.sub(_sub, text)
@@ -498,16 +316,30 @@ _NUMERIC_CUE = re.compile(r"\d(?:/\d|-\d\d-\d\d|\.\d{1,2}\.(?:19|20)\d\d)")
 _EAST_CUE = re.compile("昨|前天|明天|月|年")
 # Preserve Python re.IGNORECASE equivalences and word boundaries (İ.lower() expands).
 _DATE_FOLD = str.maketrans("İıſ", "iis")
-_WEEKDAYS = frozenset(w for w in _WEEKDAY_MAP if w.endswith("day"))
+_WEEKDAYS = frozenset(_WEEKDAY_NAMES)
 _RELATIVE_UNITS = frozenset("day days week weeks month months year years".split())
 _PERIOD_WORDS = frozenset(("week", "weekend", "month", "year"))
 _CONTEXT_WORDS = _RELATIVE_UNITS | _PERIOD_WORDS | frozenset(_MONTH_MAP)
 _INTERVAL_CUES = frozenset(("period", "approx", "end", "quarter", "in_month"))
 
+# For ASCII this is exactly \w+ with no per-match regex work. A negative
+# native scan skips token allocation. Dates and spans always use the grammar below.
+_WORD_BREAKS = "".join(c if c.isalnum() or c == "_" else " " for c in map(chr, range(128)))
+_DATE_HINTS = NATIVE.DateHints([
+    *_WEEKDAYS, *_CONTEXT_WORDS, *_FOREIGN_DAY_OFFSETS,
+    "yesterday", "tomorrow", "tonight", "earlier", "night", "morning", "afternoon", "evening", "ago",
+]) if hasattr(NATIVE, "DateHints") else None
+
 
 def _temporal_cues(text: str) -> set[str]:
-    folded = (text if text.isascii() else text.translate(_DATE_FOLD)).lower()
-    tokens = _DATE_WORDS.findall(folded)
+    if text.isascii():
+        folded = text.lower()
+        if _DATE_HINTS is not None and not _DATE_HINTS(folded):
+            return set()
+        tokens = folded.translate(_WORD_BREAKS).split()
+    else:
+        folded = text.translate(_DATE_FOLD).lower()
+        tokens = _DATE_WORDS.findall(folded)
     words = set(tokens)
     cues: set[str] = set()
     if not words.isdisjoint(("yesterday", "tomorrow")):
@@ -521,7 +353,7 @@ def _temporal_cues(text: str) -> set[str]:
         cues.add("weekday")
     if not words.isdisjoint(_FOREIGN_DAY_OFFSETS):
         cues.add("foreign")
-    if _NUMERIC_CUE.search(text):
+    if ("/" in text or "-" in text or "." in text) and _NUMERIC_CUE.search(text):
         cues.add("numeric")
     if not text.isascii() and _EAST_CUE.search(text):
         cues.add("east")
@@ -547,11 +379,11 @@ def _temporal_cues(text: str) -> set[str]:
                     cues.add("in_month")
             if word in _PERIOD_WORDS and prev in {"last", "past", "this", "next"}:
                 cues.add("period")
-            if word in _RELATIVE_UNITS:
+            if word in _RELATIVE_UNITS and (prev in _COUNT_ENDS or prev.isdecimal()):
                 if after in {"ago", "earlier", "before", "prior"}:
                     cues.add("ago")
-                # Longest prefix in _REL_AHEAD_RE is "in a couple of".
-                if after in {"later", "after", "afterward", "afterwards"} or "in" in tokens[max(0, i - 4):i]:
+                # Longest prefix is "in one hundred and twenty one".
+                if after in {"later", "after", "afterward", "afterwards"} or "in" in tokens[max(0, i - 6):i]:
                     cues.add("ahead")
     return cues
 
@@ -583,12 +415,21 @@ class ResolvedTemporalAnchor:
 
 
 def _parse_num_word(raw: str) -> int | None:
-    cleaned = " ".join(raw.lower().split())
-    if cleaned.isdigit():
-        return int(cleaned)
+    raw = raw.strip()
+    if raw.isdecimal():
+        digits = raw.lstrip("0") or "0"
+        return int(digits) if len(digits) <= 9 else None
+    cleaned = raw.translate(_DATE_FOLD).lower()
+    if cleaned in _COUNTS:
+        return _COUNTS[cleaned]
     if cleaned.startswith("a couple"):
         return 2
-    return _NUMBER_WORDS.get(cleaned)
+    if not re.fullmatch(_NUMBER, cleaned):
+        return None
+    words = re.split(r"[-‐‑]|\s+", cleaned)
+    if words[1] == "hundred":
+        return 100 * _COUNTS[words[0]] + sum(_COUNTS[w] for w in words[2:] if w != "and")
+    return sum(_COUNTS[w] for w in words)
 
 
 def _shift_months(base: date, months_delta: int) -> date:
@@ -646,12 +487,17 @@ def _is_present_be(tok: str) -> bool:
     return tok.endswith("'s") and tok[:-2] in _TENSE_S_PRONOUNS
 
 
+def _clause_prefix(text: str, pos: int) -> str:
+    start = max(text.rfind(c, 0, pos) for c in ".!?;:\n") + 1
+    return text[start:pos].replace("’", "'")
+
+
 def _clause_tense(text: str, pos: int) -> str | None:
     """Tense of the clause before ``pos``: ``"past"``, ``"nonpast"`` or ``None`` (no cue).
 
     Scans the last 12 words of the clause right to left; the nearest cue wins.
     """
-    clause = re.split(r"[.!?;:\n]", text[:pos])[-1].lower().replace("’", "'")
+    clause = _clause_prefix(text, pos).lower()
     toks = re.findall(r"[a-z]+(?:'[a-z]+)?", clause)[-12:]
     for i in range(len(toks) - 1, -1, -1):
         tok = toks[i]
@@ -669,18 +515,29 @@ def _clause_tense(text: str, pos: int) -> str | None:
     return None
 
 
-def _in_negated_clause(text: str, span: tuple[int, int]) -> bool:
-    """A mentioned date in a negated clause is not an asserted event date."""
-    boundary = r"[.!?;,]|\b(?:but|and)\b"
-    prefix = re.split(boundary, text[: span[0]], flags=re.IGNORECASE)[-1]
-    suffix = re.split(boundary, text[span[1] :], flags=re.IGNORECASE)[0]
-    return bool(
-        re.search(
-            r"\b(?:not|never|no longer|didn't|wasn't|weren't|haven't|hasn't|hadn't)\b",
-            prefix + " " + suffix,
-            re.IGNORECASE,
-        )
-    )
+_NEGATION = re.compile(r"\b(?:not|never|no longer|(?:did|was|were|have|has|had|wo)n['’]t(?!\s+forget\b))\b", re.I)
+_POSSIBLE_NEGATION = re.compile(r"n(?:o|ever|['’]t)", re.I)
+# New fields, bullets or paragraphs start a new claim. A wrapped line can
+# continue the same sentence ("I didn't leave on\nMarch 5").
+_JOIN = re.compile(r"[.!?;,]|\b(?:but|and)\b|\n(?=[ \t]*(?:\n|[-*•]\s|[a-z][\w -]{0,40}:))", re.I)
+
+
+def _clause_breaks(text: str) -> list[tuple[int, int]]:
+    """Scan once. Splitting the entire document per date makes long timelines quadratic."""
+    if _POSSIBLE_NEGATION.search(text):
+        return [(-1, 0), *(m.span() for m in _JOIN.finditer(text)), (len(text), len(text))]
+    return []
+
+
+def _in_negated_clause(text: str, breaks: list[tuple[int, int]], span: tuple[int, int]) -> bool:
+    if not breaks:
+        return False
+    start, end = span
+    # Match conjunctions on each side separately. Removing the date may create
+    # word boundaries, especially between scripts that don't require spaces.
+    prefix = text[breaks[bisect_left(breaks, (start, 0)) - 1][1] : start]
+    suffix = text[end : breaks[bisect_left(breaks, (end, 0))][0]]
+    return bool(_NEGATION.search(_JOIN.split(prefix)[-1] + " " + _JOIN.split(suffix, 1)[0]))
 
 
 def resolve_inline_temporal_expressions(
@@ -705,6 +562,8 @@ def resolve_inline_temporal_expressions(
     if not cues:
         return []
 
+    breaks = _clause_breaks(text)
+
     def matches(pattern: re.Pattern, cue: str):
         return pattern.finditer(text) if cue in cues else ()
 
@@ -712,32 +571,29 @@ def resolve_inline_temporal_expressions(
     seen_keys: set[tuple[int, int, date]] = set()
     event_relative: list[tuple[re.Match[str], int, str]] = []
 
-    def _add(expr: str, res_d: date | None, note: str, span: tuple[int, int], *, ambiguous: bool = False) -> None:
-        if res_d is None or _in_negated_clause(text, span):
-            return
+    def _add(
+        match: re.Match[str], res_d: date | None, note: str, *, ambiguous: bool = False,
+    ) -> ResolvedTemporalAnchor | None:
+        span = match.span()
+        if res_d is None or _in_negated_clause(text, breaks, span):
+            return None
         key = (*span, res_d)
         if key in seen_keys:
-            return
+            return None
         seen_keys.add(key)
-        found.append(
-            ResolvedTemporalAnchor(
-                session_index=session_index,
-                turn_index=turn_index,
-                speaker=speaker,
-                expression=expr.strip(),
-                resolved_date=res_d,
-                days_to_query_date=(query_date - res_d).days,
-                note=note,
-                snippet=_snippet_around(text, span[0], span[1]),
-                source_start=span[0],
-                source_end=span[1],
-                is_ambiguous=ambiguous,
-            )
+        item = ResolvedTemporalAnchor(
+            session_index=session_index, turn_index=turn_index, speaker=speaker, expression=match[0].strip(),
+            resolved_date=res_d, days_to_query_date=(query_date - res_d).days,
+            note="ambiguous numeric date; month/day candidate, not established" if ambiguous else note,
+            snippet=_snippet_around(text, *span), source_start=span[0], source_end=span[1], is_ambiguous=ambiguous,
         )
+        found.append(item)
+        return item
+
+    reference = _format_date_with_wd(anchor_date)
 
     def add_relative(match: re.Match, days: int) -> None:
-        _add(match.group(), _relative_date(anchor_date, days),
-             f"relative to {_format_date_with_wd(anchor_date)}", match.span())
+        _add(match, _relative_date(anchor_date, days), f"relative to {reference}")
 
     for m in matches(_YESTERDAY_TOMORROW_RE, "near"):
         kw = m.group("kw").lower()
@@ -754,20 +610,20 @@ def resolve_inline_temporal_expressions(
 
     for m in matches(_REL_AGO_RE, "ago"):
         n = _parse_num_word(m.group("num"))
-        if n is None or n <= 0 or n > 3650:
+        if not n or n > 3650 or _partial_count(text, m.start()):
             continue
         unit = m.group("unit").lower()
         if m.group("dir").lower() != "ago":
             event_relative.append((m, -n, unit))
             continue
         d = _relative_date(anchor_date, -n, unit)
-        _add(m.group(0), d, f"{n} {unit} before {_format_date_with_wd(anchor_date)}", m.span())
+        _add(m, d, f"{n} {unit} before {reference}")
 
     for m in matches(_REL_AHEAD_RE, "ahead"):
         raw_n = m.group("in_num") or m.group("lat_num") or ""
         unit = (m.group("in_unit") or m.group("lat_unit") or "").lower()
         n = _parse_num_word(raw_n)
-        if n is None or n <= 0 or n > 3650 or not unit:
+        if not n or n > 3650 or (m["lat_num"] and _partial_count(text, m.start())):
             continue
         if m.group("lat_num"):
             event_relative.append((m, n, unit))
@@ -775,7 +631,7 @@ def resolve_inline_temporal_expressions(
         if _clause_tense(text, m.start()) == "past":
             continue  # "finished it in 3 days" is a duration, not a future date
         d = _relative_date(anchor_date, n, unit)
-        _add(m.group(0), d, f"{n} {unit} after {_format_date_with_wd(anchor_date)}", m.span())
+        _add(m, d, f"{n} {unit} after {reference}")
 
     for m in matches(_LAST_NEXT_WEEKDAY_RE, "weekday"):
         mod = " ".join(m.group("mod").lower().split())
@@ -784,34 +640,20 @@ def resolve_inline_temporal_expressions(
         if target_wd is None:
             continue
         if mod in {"last", "this past"}:
-            days_back = (anchor_date.weekday() - target_wd) % 7
-            if days_back == 0:
-                days_back = 7
+            days_back = (anchor_date.weekday() - target_wd) % 7 or 7
             d = _relative_date(anchor_date, -days_back)
-            _add(
-                m.group(0),
-                d,
-                f"preceding {wd_name} before {_format_date_with_wd(anchor_date)}",
-                m.span(),
-            )
+            _add(m, d, f"preceding {wd_name} before {reference}")
         elif mod == "this":
             # Bare "this <weekday>": the one in the current week, ahead unless the clause is past.
             if _clause_tense(text, m.start()) == "past":
                 d = _relative_date(anchor_date, -((anchor_date.weekday() - target_wd) % 7))
             else:
                 d = _relative_date(anchor_date, (target_wd - anchor_date.weekday()) % 7)
-            _add(m.group(0), d, f"{wd_name} in week of {_format_date_with_wd(anchor_date)}", m.span())
+            _add(m, d, f"{wd_name} in week of {reference}")
         else:
-            days_fwd = (target_wd - anchor_date.weekday()) % 7
-            if days_fwd == 0:
-                days_fwd = 7
+            days_fwd = (target_wd - anchor_date.weekday()) % 7 or 7
             d = _relative_date(anchor_date, days_fwd)
-            _add(
-                m.group(0),
-                d,
-                f"upcoming {wd_name} after {_format_date_with_wd(anchor_date)}",
-                m.span(),
-            )
+            _add(m, d, f"upcoming {wd_name} after {reference}")
 
     for m in matches(_ON_WEEKDAY_RE, "weekday"):
         if speaker != "user":
@@ -824,7 +666,7 @@ def resolve_inline_temporal_expressions(
         tense = _clause_tense(text, m.start())
         if tense is None:
             # "On Thursday I have a haircut": the verb follows a clause-initial weekday.
-            words = list(re.finditer(r"\S+", re.split(r"[.!?;:\n]", text[m.end() :])[0]))[:12]
+            words = list(re.finditer(r"\S+", re.split(r"[.!?;:\n]", text[m.end() :], maxsplit=1)[0]))[:12]
             for i, word in enumerate(words):
                 if tense := _clause_tense(text, m.end() + word.end()):
                     if word.group(0).lower() in {"have", "has"} and i + 1 < len(words):
@@ -835,22 +677,23 @@ def resolve_inline_temporal_expressions(
         if is_future:
             days_fwd = (target_wd - anchor_date.weekday()) % 7
             d = _relative_date(anchor_date, days_fwd)
-            _add(m.group(0), d, f"upcoming {wd_name} from {_format_date_with_wd(anchor_date)}", m.span())
+            _add(m, d, f"upcoming {wd_name} from {reference}")
         else:
             days_back = (anchor_date.weekday() - target_wd) % 7
             if days_back > 0:
                 d = _relative_date(anchor_date, -days_back)
-                _add(m.group(0), d, f"preceding {wd_name} in week of {_format_date_with_wd(anchor_date)}", m.span())
+                _add(m, d, f"preceding {wd_name} in week of {reference}")
 
     month_first = list(matches(_MONTH_NAME_DATE_RE, "named"))
     # "5 October 12 people": a day-first match sharing its month with a month-first one keeps the old reading.
     day_first = [
         d for d in matches(_DAY_MONTH_DATE_RE, "named")
-        if not any(d.start() < m.end() and m.start() < d.end() for m in month_first)
+        if (i := bisect_right(month_first, d.start(), key=re.Match.end)) == len(month_first)
+        or d.end() <= month_first[i].start()
     ]
     for m in (*month_first, *day_first, *matches(_CJK_MONTH_DAY_RE, "east")):
         if m.re is _CJK_MONTH_DAY_RE:
-            mon_name = next(name for name, num in _MONTH_MAP.items() if num == int(m.group("cj_m")))
+            mon_name = _MONTH_NAMES[int(m.group("cj_m")) - 1]
             day_num = int(m.group("cj_d"))
             yr_raw = None
         elif m.group("full_month"):
@@ -873,7 +716,7 @@ def resolve_inline_temporal_expressions(
         else:
             yr = anchor_date.year
             month_start = m.start("ab_month") if m.groupdict().get("ab_prep") else m.start()
-            clause = re.split(r"[.!?;:\n]", text[:month_start])[-1].replace("\u2019", "'")
+            clause = _clause_prefix(text, month_start)
             try:
                 try_curr = date(yr, mon, day_num)
                 if _FUTURE_CUE_RE.search(clause) and not re.search(r"\b(?:was|were|had)\b", clause, re.IGNORECASE):
@@ -889,65 +732,65 @@ def resolve_inline_temporal_expressions(
             d = date(yr, mon, day_num)
         except ValueError:
             continue
-        _add(m.group(0).strip(), d, "explicit calendar date", m.span())
+        _add(m, d, "explicit calendar date")
 
+    # Preserve "on 11/20/2026" as a single span, including the preposition.
+    prefixed: set[int] = set()
     for m in matches(_ISO_OR_SLASH_DATE_RE, "numeric"):
         ambiguous = False
         if m.group("iso_y"):
             yr, mon, day_num = int(m.group("iso_y")), int(m.group("iso_m")), int(m.group("iso_d"))
-            expr = m.group(0)
         else:
             mon, day_num = int(m.group("sl_m")), int(m.group("sl_d"))
             ambiguous = mon != day_num and day_num <= 12
             raw_y = m.group("sl_y")
             yr = (int(raw_y) + (2000 if len(raw_y) == 2 else 0)) if raw_y else anchor_date.year
-            expr = m.group(0).strip()
         try:
             d = date(yr, mon, day_num)
         except ValueError:
             continue
-        note = "ambiguous numeric date; month/day candidate, not established" if ambiguous else "explicit date"
-        _add(expr, d, note, m.span(), ambiguous=ambiguous)
+        if _add(m, d, "explicit date", ambiguous=ambiguous) and m["sl_pre"]:
+            prefixed.add(m.start("sl_m"))
 
     for m in _NUMERIC_DATE_FORMS_RE.finditer(text) if cues & {"numeric", "east"} else ():
-        parsed = _numeric_date(m)
-        # "on 11/20/2026" may already be anchored by the slash branch above.
-        if parsed is None or any(a.source_start <= m.start() and m.end() <= a.source_end for a in found):
+        if m.start() in prefixed or (parsed := _numeric_date(m[0])) is None:
             continue
         d, ambiguous = parsed
-        note = "ambiguous numeric date; month/day candidate, not established" if ambiguous else "explicit date"
-        _add(m.group(0), d, note, m.span(), ambiguous=ambiguous)
+        _add(m, d, "explicit date", ambiguous=ambiguous)
 
     # Event-relative language is not deictic: "later" refers to a preceding
     # event, never implicitly to the session date. Limit antecedents to the
     # same or immediately previous sentence and require a single date.
-    for m, amount, unit in sorted(event_relative, key=lambda item: item[0].start()):
-        if m.group(0).lower().endswith("after") or re.match(r"\s+(?:to|than)\b", text[m.end() :], re.IGNORECASE):
-            continue  # a named reference is not the preceding dated event
-        if re.search(r"\bthat$", m.group(0), re.IGNORECASE) and not re.match(
-            r"\s*(?:$|[,.;:!?])|\s+(?:I|you|he|she|it|we|they)\b",
-            text[m.end() :],
-            re.IGNORECASE,
-        ):
-            # Only a bare demonstrative may inherit the local date. A noun
-            # phrase such as "that inspection" needs event-identity grounding,
-            # which a nearby date alone cannot supply. Require a clause/end
-            # boundary rather than enumerating possible event names.
-            continue
-        boundaries = [b.end() for b in re.finditer(r"[.!?]\s+", text[: m.start()])]
-        current_start = boundaries[-1] if boundaries else 0
-        previous_start = boundaries[-2] if len(boundaries) >= 2 else 0
-        candidates = [a for a in found if current_start <= a.source_start and a.source_end <= m.start()]
-        if not candidates:
-            candidates = [a for a in found if previous_start <= a.source_start and a.source_end <= m.start()]
-        if any(a.is_ambiguous for a in candidates):
-            continue
-        dates = {a.resolved_date for a in candidates}
-        if len(dates) != 1:
-            continue
-        base = next(iter(dates))
-        d = _relative_date(base, amount, unit)
-        _add(m.group(0), d, f"event-relative to {_format_date_with_wd(base)}", m.span())
+    if event_relative and found:
+        ends = [m.end() for m in re.finditer(r"[.!?]\s+", text)]
+        sentences = {}
+        for item in found:
+            sentences.setdefault(bisect_right(ends, item.source_start), []).append(item)
+        for m, amount, unit in sorted(event_relative, key=lambda item: item[0].start()):
+            if m.group(0).lower().endswith("after") or re.match(r"\s+(?:to|than)\b", text[m.end() :], re.IGNORECASE):
+                continue  # a named reference is not the preceding dated event
+            if re.search(r"\bthat$", m.group(0), re.IGNORECASE) and not re.match(
+                r"\s*(?:$|[,.;:!?])|\s+(?:I|you|he|she|it|we|they)\b",
+                text[m.end() :],
+                re.IGNORECASE,
+            ):
+                # Only a bare demonstrative may inherit the local date. A noun
+                # phrase such as "that inspection" needs event-identity grounding,
+                # which a nearby date alone cannot supply. Require a clause/end
+                # boundary rather than enumerating possible event names.
+                continue
+            index = bisect_right(ends, m.start())
+            for i in (index, index - 1):
+                dates = {
+                    None if a.is_ambiguous else a.resolved_date
+                    for a in sentences.get(i, ()) if a.source_end <= m.start()
+                }
+                if dates:
+                    break
+            if len(dates) == 1 and (base := dates.pop()) is not None:
+                d = _relative_date(base, amount, unit)
+                if item := _add(m, d, f"event-relative to {_format_date_with_wd(base)}"):
+                    sentences.setdefault(index, []).append(item)
 
     return sorted(found, key=lambda a: (a.source_start, a.source_end))
 
@@ -996,13 +839,15 @@ def resolve_inline_temporal_intervals(
     if _INTERVAL_CUES.isdisjoint(cues):
         return []
 
+    breaks = _clause_breaks(text)
+
     def matches(pattern: re.Pattern, cue: str):
         return pattern.finditer(text) if cue in cues else ()
 
     found: list[tuple[date, date, str, tuple[int, int]]] = []
 
     def _add(start: date | None, end: date | None, precision: str, span: tuple[int, int]) -> None:
-        if start is not None and end is not None and not _in_negated_clause(text, span):
+        if start is not None and end is not None and not _in_negated_clause(text, breaks, span):
             found.append((start, end, precision, span))
 
     week_start = anchor_date - timedelta(days=anchor_date.weekday())
@@ -1047,7 +892,7 @@ def resolve_inline_temporal_intervals(
             if m.group("year"):
                 year = int(m.group("year"))
             else:
-                clause = re.split(r"[.!?;:\n]", text[: m.start()])[-1].replace("’", "'")
+                clause = _clause_prefix(text, m.start())
                 future = (
                     _FUTURE_CUE_RE.search(clause) and not re.search(r"\b(?:was|were|had)\b", clause, re.IGNORECASE)
                 ) or _clause_tense(text, m.start()) == "nonpast"
@@ -1115,26 +960,25 @@ def coerce_local_date(
     return None
 
 
+def _iso_day(raw: Any) -> date | None:
+    if isinstance(raw, str) and _ISO_DATE_EXACT_RE.fullmatch(value := raw.strip()):
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            pass
+    return None
+
+
+def _anchor_dates(raw: Any) -> dict[date, None]:
+    """Ordered set of validated calendar days."""
+    if raw is None or not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
+        return {}
+    return {d: None for item in raw if (d := _iso_day(item)) is not None}
+
+
 def normalize_temporal_anchors(raw: Any) -> list[str]:
     """Validate and deduplicate ISO ``YYYY-MM-DD`` anchor strings."""
-    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
-        return []
-    out: list[str] = []
-    seen: set[str] = set()
-    for item in raw:
-        if not isinstance(item, str):
-            continue
-        cand = item.strip()
-        if not _ISO_DATE_EXACT_RE.match(cand):
-            continue
-        try:
-            iso = date.fromisoformat(cand).isoformat()
-        except ValueError:
-            continue
-        if iso not in seen:
-            seen.add(iso)
-            out.append(iso)
-    return out
+    return [d.isoformat() for d in _anchor_dates(raw)]
 
 
 #: How far a caller-supplied ``mentioned_at`` may run ahead of the clock it is checked against.
@@ -1220,17 +1064,16 @@ def normalize_temporal_intervals(raw: Any) -> list[dict[str, str]]:
     """Validate and deduplicate ``{"start", "end", "precision"}`` inclusive ISO day ranges."""
     if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes, bytearray)):
         return []
-    out: list[dict[str, str]] = []
+    ranges = {}
     for item in raw:
-        if not isinstance(item, dict) or not isinstance(item.get("precision"), str) or item["precision"] not in _INTERVAL_PRECISIONS:
+        precision = item.get("precision") if isinstance(item, dict) else None
+        if not isinstance(precision, str) or precision not in _INTERVAL_PRECISIONS:
             continue
-        bounds = normalize_temporal_anchors([item.get("start")]) + normalize_temporal_anchors([item.get("end")])
-        if len(bounds) != 2 or bounds[0] > bounds[1]:
-            continue
-        entry = {"start": bounds[0], "end": bounds[1], "precision": item["precision"]}
-        if entry not in out:
-            out.append(entry)
-    return out
+        start, end = _iso_day(item.get("start")), _iso_day(item.get("end"))
+        if start and end and start <= end:
+            ranges[start, end, precision] = None
+    return [{"start": start.isoformat(), "end": end.isoformat(), "precision": precision}
+            for start, end, precision in ranges]
 
 
 def extract_write_time_temporal_intervals(
@@ -1285,16 +1128,10 @@ def extract_write_time_dates(
 
 def format_temporal_anchor_index_text(anchors: Sequence[str]) -> str:
     """Format validated ISO dates for cross-backend BM25/FTS5/PG tsvector parity."""
-    valid = normalize_temporal_anchors(anchors)
-    if not valid:
-        return ""
-    parts: list[str] = []
-    for iso in valid:
-        d = date.fromisoformat(iso)
-        parts.append(
-            f"{iso} {d.year:04d} {d.month:02d} {d.day:02d} {calendar.month_name[d.month]} {d.year:04d}"
-        )
-    return " ".join(parts)
+    return " ".join(
+        f"{d.isoformat()} {d.year:04d} {d.month:02d} {d.day:02d} {calendar.month_name[d.month]} {d.year:04d}"
+        for d in _anchor_dates(anchors)
+    )
 
 
 def append_temporal_anchor_index_text(text: str, anchors: Sequence[str]) -> str:
@@ -1313,9 +1150,7 @@ def lexical_index_text_for_hit(hit: Any) -> str:
     """Return lexical indexing text for ``hit`` (verbatim ``hit.text`` plus formatted anchors)."""
     text = getattr(hit, "text", "") or ""
     meta = getattr(hit, "metadata", None)
-    if not isinstance(meta, dict):
-        return text
-    anchors = normalize_temporal_anchors(meta.get("temporal_anchors"))
-    if not anchors:
+    anchors = meta.get("temporal_anchors") if isinstance(meta, dict) else None
+    if anchors is None or (isinstance(anchors, (tuple, list)) and not anchors):
         return text
     return append_temporal_anchor_index_text(text, anchors)

@@ -55,6 +55,20 @@ def test_automatic_topic_is_compact_cited_current_and_quiet(engine, context):
     assert read_knowledge_context(engine, replace(context, user_id='bob'), 'Atlas') == []
 
 
+def test_automatic_page_withdrawal_applies_to_warm_context(engine, context):
+    seed(engine)
+    KnowledgeMaintenanceWorker(engine, context).run_once()
+    assert read_knowledge_context(engine, context, 'Atlas')
+    page, = engine.knowledge_page_list('tenant', user_id='alice')
+    engine.knowledge_page_update(replace(page, access_policy={'allow_principals': ['bob']}))
+    assert not read_knowledge_context(engine, context, 'Atlas')
+    fact(engine, 'Atlas moved to Seattle.', 'moved to', 'Seattle')
+    KnowledgeMaintenanceWorker(engine, context).run_once()
+    assert not read_knowledge_context(engine, context, 'Atlas')
+    stored = engine.knowledge_page_get('tenant', page.page_id, validate_custody=False)
+    assert stored.access_policy == {'allow_principals': ['bob']}
+
+
 def test_corrected_source_never_injected_before_or_after_refresh(engine, context):
     seed(engine)
     worker = KnowledgeMaintenanceWorker(engine, context)
@@ -419,3 +433,16 @@ def test_source_embedding_model_change_preserves_verified_topic_until_revocation
         assert worker.run_once()["unchanged"] == 1
     assert engine.retire_evidence("tenant", cid)
     assert read_knowledge_context(engine, context, "Atlas") == []
+
+
+def test_claim_only_quotes_the_source_version_it_authorized(engine, context, monkeypatch):
+    from mnemosyne.knowledge_maintenance import _claim
+
+    cid, row = fact(engine, 'Atlas runs Fedora.', 'runs', 'Fedora')
+    source = engine.get_evidence('tenant', cid)
+    assert _claim(engine, context, row.to_dict())['spans'][0]['quote'] == source.content
+    public = replace(source, content='Atlas runs Debian.')
+    private = replace(source, access_policy={'allow_principals': ['bob']})
+    versions = iter([public])
+    monkeypatch.setattr(engine, 'get_evidence', lambda *a, **kw: next(versions, private))
+    assert _claim(engine, context, row.to_dict()) is None

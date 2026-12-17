@@ -26,6 +26,11 @@ from mnemosyne.text import approx_tokens, cosine
 _MMR_NORMALIZED_MODE: ContextVar[bool] = ContextVar("_MMR_NORMALIZED_MODE", default=False)
 
 
+def mmr_uses_query() -> bool:
+    """Provider scores already supply relevance in normalized mode."""
+    return not _MMR_NORMALIZED_MODE.get()
+
+
 @contextmanager
 def normalized_mmr_context(enabled: bool = True):
     """Enable normalized hit-score MMR with Jaccard fallback within the current call scope."""
@@ -244,21 +249,40 @@ def mmr_from_vectors(
     return _mmr_order(hits, k, relevance, compare_to, mmr_lambda, include_base=True)
 
 
-def _is_finite_vector(vec: list[float] | None) -> bool:
-    return bool(vec) and all(isinstance(v, (int, float)) and math.isfinite(v) for v in vec)
+def _is_finite_vector(vec: Sequence[float] | None) -> bool:
+    if not vec:
+        return False
+    plain = getattr(text.NATIVE, "plain_floats", None)
+    if plain and type(vec) is tuple:
+        vec = list(vec)
+    if plain and type(vec) is list and plain(vec):
+        return text.finite_vector(vec)
+    try:
+        return all(isinstance(v, (int, float)) and math.isfinite(v) for v in vec)
+    except OverflowError:
+        return False
 
 
 def _mmr_select_normalized(hits, k, vectors, mmr_lambda):
     """Use normalized relevance and token overlap when vectors are missing or incompatible."""
+    relevance = []
+    for hit in hits:
+        try:
+            score = float(hit.score)
+        except OverflowError:
+            score = 0.0
+        relevance.append(score if score > 0 and math.isfinite(score) else 0.0)
+    if peak := max(relevance, default=0.0):
+        relevance = [score / peak for score in relevance]
+    plain_kernel = getattr(text.NATIVE, "mmr_plain_indices", None)
+    if plain_kernel and type(vectors) is list:
+        chosen = plain_kernel(relevance, vectors, k, mmr_lambda)
+        if chosen is not None:
+            return [hits[i] for i in chosen]
     valid_vecs = [vec if _is_finite_vector(vec) else None for vec in vectors]
-    raw_scores = [
-        max(float(hit.score), 0.0) if math.isfinite(float(hit.score)) else 0.0
-        for hit in hits
-    ]
-    max_score = max(raw_scores, default=0.0)
-    relevance = [
-        (score / max_score) if max_score > 0.0 else 0.0 for score in raw_scores
-    ]
+    kernel = getattr(text.NATIVE, "mmr_normalized_indices", None)
+    if kernel and (first := valid_vecs[0]) and all(v and len(v) == len(first) for v in valid_vecs):
+        return [hits[i] for i in kernel(relevance, valid_vecs, k, mmr_lambda)]
     token_sets: dict[int, set[str]] = {}
 
     def _tokens_for(idx: int) -> set[str]:

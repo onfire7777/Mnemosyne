@@ -242,6 +242,7 @@ def engine_policy():
 
 def test_generation_window_counts_utf8_bytes_and_skips_erased_rows(engine):
     engine.policy.self_generation_budget_max_events = 2
+    engine.policy.self_generation_budget_window_ticks = 2
     tenant = "bytes-" + uuid4().hex
 
     def write(text):
@@ -257,6 +258,13 @@ def test_generation_window_counts_utf8_bytes_and_skips_erased_rows(engine):
     assert engine.forget(tenant, first.cid)["erased"]
     budget = write("after").metadata["self_generation_budget"]
     assert (budget["current_events"], budget["current_bytes"]) == (1, len("東京".encode()))
+    engine.branch("trial", tenant_id=tenant)
+    seed_evidence(engine, tenant, "u", "First live observation")
+    engine.append_evidence(Evidence(tenant, "u", "user", "chat", "Trial observation"), branch="trial")
+    assert write("still blocked") is None
+    seed_evidence(engine, tenant, "u", "Second live observation")
+    renewed = write("new window").metadata["self_generation_budget"]
+    assert (renewed["current_events"], renewed["current_bytes"]) == (0, 0)
 
 
 def test_sqlite_generation_window_does_not_unpack_vectors(tmp_path, monkeypatch):
@@ -301,3 +309,112 @@ def test_sourced_summaries_do_not_exhaust_autonomous_memory_budget(engine):
     for statements in (batch, window):
         # Both admission and the next budget check must cost less than one source read per citation.
         assert len(sql_reads(statements, "evidence")) < len(sources)
+
+
+def test_a_summary_cannot_claim_an_exemption_from_an_ineligible_source(engine):
+    from mnemosyne.standing import source_backed_summary
+
+    tenant = f"budget:{uuid4()}"
+    original = seed_evidence(engine, tenant, "u", "The sky is blue.")
+    retired = seed_evidence(engine, tenant, "u", "Earlier report.")
+    assert engine.retire_evidence(tenant, retired)
+    invalid = [
+        retired,
+        seed_evidence(engine, tenant, "u", "Old report.", metadata={"valid_until": "2000-01-01"}),
+        seed_evidence(engine, tenant, "u", "A copy.", metadata={"source_evidence_cids": [original]}),
+        seed_evidence(engine, tenant, "u", "Data only.", capability_tags=["data-only"]),
+    ]
+    seed_evidence(engine, tenant, "u", "One hypothesis.", actor="assistant")
+    for source in [*invalid, original]:
+        ev = Evidence(tenant, "u", "system", "consolidation-summary", f"Review of {source}",
+                      metadata={"source_evidence_cids": [original, source]})
+        cid = engine.append_evidence(ev)
+        allowed = source == original
+        assert (engine.get_evidence(tenant, cid) is not None) == allowed
+        assert source_backed_summary(ev, lambda k: engine.get_evidence(tenant, k),
+                                     engine._classify_evidence_reality) == allowed
+
+
+def test_provider_can_only_narrow_source_limits_and_cannot_issue_a_receipt(monkeypatch):
+    from mnemosyne import consolidation as c
+
+    note = Evidence("t", "sam", "user", "note", "Aster opens in June.", cid="a" * 64,
+                    trust_tier=3, sensitivity=2, access_policy={"tenant": "t", "allow_principals": ["sam"]})
+    row = {"signature": "aster", "query": "Aster", "candidate_subject": "Aster",
+           "candidate_predicate": "opens", "candidate_object": "June", "trust_tier": 0,
+           "sensitivity": 0, "access_policy": {"tenant": "t", "allow_principals": ["sam", "other"]}}
+    payload = {"trust_tier": 1, "sensitivity": 1, "access_policy": {"tenant": "t", "embed_ok": False}}
+
+    def response(*args, **kwargs):
+        return {"candidates": [row], "_proposal_record": {"cid": "provider-supplied"}}
+
+    monkeypatch.setattr(c, "_run_json_command_raw", response)
+    monkeypatch.setattr(c, "_post_json_role", response)
+    for provider in (c.CommandCandidateExtractor(["extract"]), c.HttpCandidateExtractor("https://example.invalid")):
+        result = provider.extract("t", payload, [note])
+        [candidate] = result["candidates"]
+        assert "proposal_record" not in result["details"] and "proposal_cids" not in candidate
+        assert (candidate["trust_tier"], candidate["sensitivity"]) == (3, 2)
+        assert candidate["access_policy"] == {"tenant": "t", "allow_principals": ["sam"], "embed_ok": False}
+    row.update(trust_tier=5, sensitivity=3)
+    strict = _normalize_candidate(row, [note], payload)
+    assert (strict["trust_tier"], strict["sensitivity"]) == (5, 3)
+
+
+def test_windowed_extraction_cannot_cite_a_record_from_another_request():
+    from mnemosyne.consolidation import CommandCandidateExtractor, ProviderDisclosurePolicy
+
+    short, long = [
+        Evidence("t", "sam", "user", "chat", text, cid=key * 64)
+        for text, key in [("Monday.", "a"), ("Aster opens in June. " * 120, "b")]
+    ]
+
+    class Extract(CommandCandidateExtractor):
+        def _role_transport(self, request, **kwargs):
+            if len(request["evidence"]) == 2:
+                return {"candidates": []}
+            assert {item["cid"] for item in request["evidence"]} == {long.cid}
+            return {"candidates": [{"signature": "aster", "query": "Aster", "candidate_subject": "Aster",
+                                    "candidate_predicate": "opens", "candidate_object": "June",
+                                    "source_evidence_cids": [short.cid]}]}
+
+    provider = Extract(["extract"], disclosure_policy=ProviderDisclosurePolicy(evidence_window_chars=600))
+    with pytest.raises(ValueError, match="source_evidence_cids"):
+        provider.extract("t", {}, [short, long])
+
+
+def test_extract_scales_with_sources_and_keeps_policies_independent():
+    from mnemosyne.consolidation import CommandCandidateExtractor
+
+    class Sources(list):
+        visits = 0
+
+        def __iter__(self):
+            for item in super().__iter__():
+                self.visits += 1
+                yield item
+
+    class Extract(CommandCandidateExtractor):
+        def _role_transport(self, request, **kwargs):
+            return {"candidates": [
+                {"signature": item["cid"], "query": "color", "candidate_subject": item["cid"],
+                 "candidate_predicate": "is", "candidate_object": "red", "source_evidence_cids": [item["cid"]]}
+                for item in request["evidence"]
+            ]}
+
+    notes = Sources(Evidence("t", "u", "user", "chat", f"Tile {i} is red.", cid=str(i),
+                             access_policy={"tenant": "t", "allow_principals": ["u"]}) for i in range(48))
+    rows = Extract(["extract"]).extract("t", {}, notes)["candidates"]
+    assert [r["source_evidence_cids"] for r in rows] == [[str(i)] for i in range(len(notes))]
+    assert notes.visits <= 8 * len(notes)  # a per-candidate scan would need at least 48 passes
+    rows[0]["access_policy"]["allow_principals"].append("other")
+    assert rows[1]["access_policy"]["allow_principals"] == notes[0].access_policy["allow_principals"] == ["u"]
+
+
+@pytest.mark.parametrize("confidence", [float("nan"), "Infinity", -0.001, 1.1, True, None, 10**400])
+def test_invalid_provider_confidence_is_never_used_for_a_memory(confidence):
+    note = Evidence("t", "sam", "user", "note", "Aster opens in June.", cid="a")
+    row = {"signature": "aster", "query": "Aster", "candidate_subject": "Aster",
+           "candidate_predicate": "opens", "candidate_object": "June", "confidence": confidence}
+    with pytest.raises(ValueError, match="confidence"):
+        _normalize_candidate(row, [note], {})

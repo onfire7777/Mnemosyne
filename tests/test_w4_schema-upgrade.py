@@ -82,9 +82,31 @@ def test_sqlite_anchor_backfill_is_batched_resumable_and_never_locks_out(tmp_pat
     raw.close()
 
 
-def test_sqlite_anchor_freshness_is_per_row_and_never_downgrades(tmp_path):
+def test_sqlite_anchor_backfill_skips_operational_payloads(tmp_path):
+    with SqliteEngine(tmp_path) as engine:
+        event = _evidence("Yesterday's log " * 4096, "log")
+        event.source_type = "learning_tool_result"
+        engine.append_evidence(event)
+        db = engine._connect("t")
+        with db:
+            db.execute("UPDATE evidence SET anchor_version=0, temporal_anchors='stale'")
+        # The projection must clear obsolete dates without transferring bulky logs to Python.
+        seen = []
+        db.text_factory = lambda data: seen.append(len(data)) or data.decode()
+        try:
+            engine.backfill_temporal_anchors("t")
+        finally:
+            db.text_factory = str
+        assert max(seen, default=0) < len(event.content)
+        row = db.execute("SELECT temporal_anchors, temporal_intervals, anchor_version FROM evidence").fetchone()
+        assert tuple(row) == ("", "[]", TEMPORAL_ANCHOR_VERSION)
+
+
+def test_sqlite_anchor_freshness_is_per_row_and_never_downgrades(tmp_path, monkeypatch):
     engine = SqliteEngine(tmp_path / "sq")
-    old = engine.append_evidence(_evidence("Yesterday I adopted a cat named Miso.", "old"))
+    earlier = _evidence("Yesterday I adopted a cat named Miso. Last week I was away.", "old")
+    earlier.metadata["mentioned_at"] = "2024-03-01T00:30:00+00:00"
+    old = engine.append_evidence(earlier)
     newer = engine.append_evidence(_evidence("I went to the dentist yesterday.", "newer"))
     same = engine.append_evidence(_evidence("The weather was nice.", "same"))
     gone = engine.append_evidence(_evidence("I flew home yesterday.", "gone"))
@@ -92,7 +114,8 @@ def test_sqlite_anchor_freshness_is_per_row_and_never_downgrades(tmp_path):
     conn = engine._connect("t")
     with conn:
         # An older release wrote `old` after this store was already stamped and open.
-        conn.execute("UPDATE evidence SET temporal_anchors = '', anchor_version = 0 WHERE cid = ?", (old,))
+        conn.execute("UPDATE evidence SET temporal_anchors = '', temporal_intervals = '[]', anchor_version = 0 "
+                     "WHERE cid = ?", (old,))
         # A newer release wrote `newer` with its own anchors.
         conn.execute(
             "UPDATE evidence SET temporal_anchors = 'custom', anchor_version = ? WHERE cid = ?",
@@ -100,15 +123,22 @@ def test_sqlite_anchor_freshness_is_per_row_and_never_downgrades(tmp_path):
         )
         conn.execute("UPDATE evidence SET anchor_version = 0 WHERE cid IN (?, ?)", (same, gone))
     changes = conn.execute("SELECT count(*) FROM memory_source_changes").fetchone()[0]
+    # A reader can arrive before the next maintenance pass. Force the FTS shortcut
+    # to exercise both candidate selection and the date shown in the result.
+    monkeypatch.setattr("mnemosyne.sqlite_engine._FTS5_BYPASS_THRESHOLD", 0)
+    hits = engine.lexical_search("February", 3, {"tenant_id": "t", "branch": "main"})
+    assert [hit.id for hit in hits] == [old]
+    assert hits[0].metadata["temporal_anchors"] == ["2024-02-28"]
+    assert hits[0].metadata["temporal_intervals"] == [
+        {"start": "2024-02-19", "end": "2024-02-25", "precision": "week"},
+    ]
+    assert conn.execute("SELECT anchor_version FROM evidence WHERE cid=?", (old,)).fetchone()[0] == 0
     engine.close()
 
     engine = SqliteEngine(tmp_path / "sq")
     conn = engine._connect("t")
     stored = {r["cid"]: r for r in conn.execute("SELECT cid, temporal_anchors, anchor_version FROM evidence")}
-    assert stored[old]["temporal_anchors"] == format_temporal_anchor_index_text(
-        anchors("Yesterday I adopted a cat named Miso.", created_at=datetime(2026, 12, 3, 20, 30, tzinfo=LA),
-                tz="America/Los_Angeles")
-    ) != ""
+    assert stored[old]["temporal_anchors"] == format_temporal_anchor_index_text(["2024-02-28"])
     assert (stored[newer]["temporal_anchors"], stored[newer]["anchor_version"]) == ("custom", TEMPORAL_ANCHOR_VERSION + 1)
     assert stored[gone]["temporal_anchors"] == "" and stored[gone]["anchor_version"] == TEMPORAL_ANCHOR_VERSION
     assert stored[same]["anchor_version"] == TEMPORAL_ANCHOR_VERSION
@@ -117,31 +147,47 @@ def test_sqlite_anchor_freshness_is_per_row_and_never_downgrades(tmp_path):
     engine.close()
 
 
-def _store_shape() -> str:
-    """Field names of every persisted row type, the policy, and _persist's top-level keys."""
+def test_local_store_shape_is_pinned_to_its_format_version(tmp_path):
+    """Check the written format, including optional sections and actual shared references."""
     import dataclasses
     import hashlib
-    import inspect
     import json
-    import re
 
     from mnemosyne import engine as local
+    from mnemosyne.knowledge_pages import KnowledgePage
+    from mnemosyne.observations import Observation
     from mnemosyne.policy import OperatingPolicy
+    from tests.test_local_documents import create
+    from tests.test_mental_model_storage import record
+    from tests.test_store_shared_values import _fill
+
+    path = tmp_path / "schema.json"
+    calibrator = local.IsotonicCalibrator((0.0, 1.0), (0.1, 0.9))
+    with local.LocalMemoryEngine(path) as engine:
+        with engine.defer_persistence():
+            cid = _fill(engine, 20)[0]
+            engine.observation_upsert(Observation(tenant_id="t", observation_id="o", user_id="u", subject="notes",
+                                                  topic="index", content="document 0", source_evidence_cids=[cid]))
+            engine.knowledge_page_create(KnowledgePage(tenant_id="t", page_id="p", path="notes/index", title="Notes",
+                                                       content_markdown="document 0", source_observation_ids=["o"]))
+            engine.save_mental_model_record("t", "m", record())
+            engine.set_isotonic_calibrator("t", calibrator)
+        create(engine)
+
+    stored = json.loads(path.read_text())
+    assert stored["format_version"] == local.STORE_FORMAT_VERSION == 3
+    table = stored.pop("shared_values")
+    assert table["cid_lists"] and table["maps"]
+    [entry] = stored["isotonic_calibrators"]
+    assert entry == {"tenant_id": "t", "memory_type": "fact", **calibrator.to_dict()}
 
     models = (local.Evidence, local.Assertion, local.Relation, local.Preference, local.Justification,
               local.Contradiction, local.CalibrationSet, local.Intention, local.WorkingMemoryItem, OperatingPolicy)
-    source = inspect.getsource(local.LocalMemoryEngine._persist)
     shape = {m.__name__: sorted(f.name for f in dataclasses.fields(m)) for m in models}
-    shape["_persist"] = sorted(set(re.findall(r'^\s+"(\w+)": ', source, re.M)) | set(re.findall(r'data\["(\w+)"\]', source)))
-    return hashlib.sha256(json.dumps(shape, sort_keys=True).encode()).hexdigest()
-
-
-def test_local_store_shape_is_pinned_to_its_format_version():
-    from mnemosyne.engine import STORE_FORMAT_VERSION
-
-    # Format 3 stores the model source revision and optional relation history.
-    # A persisted field or store key changed: bump STORE_FORMAT_VERSION, then re-pin this hash.
-    assert (STORE_FORMAT_VERSION, _store_shape()) == (3, "10ec6778a745a5213e6a7847dd8e8ad5eb76d2153a9b0cb4bc47be4d4228db04")
+    # The version 3 fingerprint includes the two table names and calibrator identity fields.
+    shape["_persist"] = sorted(stored.keys() | table.keys() | (entry.keys() - calibrator.to_dict().keys()))
+    digest = hashlib.sha256(json.dumps(shape, sort_keys=True).encode()).hexdigest()
+    assert digest == "10ec6778a745a5213e6a7847dd8e8ad5eb76d2153a9b0cb4bc47be4d4228db04"
 
 
 def test_format_2_model_upgrades_only_on_write_and_never_reuses_a_source_revision(tmp_path, monkeypatch):

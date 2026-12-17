@@ -32,7 +32,7 @@ from mnemosyne.knowledge_pages import (
     KnowledgePageConflict,
 )
 from mnemosyne.mcp_tools import MemoryTools
-from mnemosyne.models import Evidence, Preference
+from mnemosyne.models import Preference
 from mnemosyne.observations import Observation, ObservationConflict, ProofQuoteValidationError
 from mnemosyne.passages import OPENIE_PROMPT, PassageGraphIndex, PassageIndexStore
 import mnemosyne.postgres_engine as postgres_engine_mod
@@ -75,22 +75,12 @@ def _seed_live_evidence(
     branch: str = "main",
     metadata: dict[str, Any] | None = None,
 ) -> str:
-    return engine.append_evidence(
-        Evidence(
-            tenant_id=tenant_id,
-            user_id=user_id,
-            actor=actor,
-            source_type=source_type,
-            content=content,
-            trust_tier=trust_tier,
-            sensitivity=sensitivity,
-            session_id=session_id,
-            source_identity=source_identity,
-            embedding=embedding,
-            access_policy={"tenant": tenant_id, "allow_principals": [user_id]},
-            metadata=dict(metadata or {}),
-        ),
-        branch=branch,
+    return seed_evidence(
+        engine, tenant_id, user_id, content,
+        actor=actor, source_type=source_type, trust_tier=trust_tier, sensitivity=sensitivity,
+        session_id=session_id, source_identity=source_identity, embedding=embedding,
+        access_policy={"tenant": tenant_id, "allow_principals": [user_id]}, metadata=dict(metadata or {}),
+        store_branch=branch,
     )
 
 

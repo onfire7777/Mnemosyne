@@ -83,31 +83,6 @@ def _caller_case(
     return custody_dir, command, environment, mutation_root
 
 
-def _write_blocking_python_probe(tmp_path: Path) -> tuple[Path, Path, Path]:
-    state = tmp_path / "caller-state.json"
-    release = tmp_path / "release-caller"
-    probe = tmp_path / "blocking-bin" / "python3"
-    probe.parent.mkdir()
-    probe.write_text(
-        "#!/bin/sh\n"
-        '"$REAL_PYTHON" - "$CALLER_STATE" <<\'PY\'\n'
-        "import json, os, pathlib\n"
-        "path = pathlib.Path(os.sys.argv[1])\n"
-        "path.write_text(json.dumps({\n"
-        "    'pid': os.getpid(),\n"
-        "    'pgrp': os.getpgrp(),\n"
-        "    'sid': os.getsid(0),\n"
-        "    'uid': os.getuid(),\n"
-        "}))\n"
-        "PY\n"
-        'while [ ! -e "$CALLER_RELEASE" ]; do sleep 0.01; done\n'
-        "exit 97\n",
-        encoding="utf-8",
-     newline="\n")
-    probe.chmod(0o755)
-    return probe, state, release
-
-
 def _custody(tmp_path: Path, *, mode: int = 0o700) -> tuple[Path, Path]:
     custody_dir = tmp_path / "custody"
     locks_dir = custody_dir / "locks"
@@ -332,88 +307,64 @@ def test_caller_rejects_copied_owner_proof_from_unrelated_process(
     assert after == before
 
 
-@pytest.mark.parametrize("caller", ["capture", "rotator"])
-def test_caller_remains_synchronous_in_coordinator_session_without_uid_transition(
-    tmp_path: Path, caller: str
-) -> None:
-    custody_dir, command, environment, _ = _caller_case(tmp_path, caller)
-    probe, state, release = _write_blocking_python_probe(tmp_path)
-    environment.update(
-        {
-            "MNEMOSYNE_PYTHON": str(probe),
-            "REAL_PYTHON": sys.executable,
-            "CALLER_STATE": str(state),
-            "CALLER_RELEASE": str(release),
-        }
-    )
-    process = subprocess.Popen(
-        command,
-        env=environment,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+@pytest.fixture
+def blocked_caller(tmp_path: Path, caller: str):
+    custody, command, env, _ = _caller_case(tmp_path, caller)
+    owner = custody / "locks" / LOCK_NAME / OWNER_NAME
+    state = tmp_path / "caller-state.json"
+    release = tmp_path / "release-caller"
+    probe = tmp_path / "blocking-bin" / "python3"
+    probe.parent.mkdir()
+    # Publish only after the writer exits. An interrupt during Python's
+    # shutdown can otherwise write a traceback to the caller's stderr.
+    probe.write_text(
+        """#!/bin/sh
+set -e
+"$REAL_PYTHON" - > "$CALLER_STATE.tmp" <<'PY'
+import json, os
+print(json.dumps(dict(pid=os.getpid(), pgrp=os.getpgrp(), sid=os.getsid(0), uid=os.getuid())))
+PY
+mv "$CALLER_STATE.tmp" "$CALLER_STATE"
+while [ ! -e "$CALLER_RELEASE" ]; do sleep 0.01; done
+exit 97
+""", encoding="utf-8", newline="\n")
+    probe.chmod(0o755)
+    env.update(MNEMOSYNE_PYTHON=str(probe), CALLER_STATE=str(state), CALLER_RELEASE=str(release))
+    process = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         _wait_for(state)
-        owner = custody_dir / "locks" / LOCK_NAME / OWNER_NAME
         _wait_for(owner)
-        observed = json.loads(state.read_text(encoding="utf-8"))
         assert process.poll() is None
-        assert observed["uid"] == os.getuid()
-        assert observed["sid"] == observed["pgrp"]
-        assert observed["sid"] != os.getsid(0)
-        assert observed["pid"] != observed["sid"]
-        release.touch()
-        process.communicate(timeout=SUBPROCESS_TIMEOUT)
-    except BaseException:
-        release.touch(exist_ok=True)
-        try:
-            process.communicate(timeout=SUBPROCESS_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.communicate(timeout=SUBPROCESS_TIMEOUT)
-        raise
+        yield process, owner, release, json.loads(state.read_text(encoding="utf-8"))
+    finally:
+        if process.poll() is None:
+            release.touch(exist_ok=True)
+            try:
+                process.communicate(timeout=SUBPROCESS_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate(timeout=SUBPROCESS_TIMEOUT)
 
+
+@pytest.mark.parametrize("caller", ["capture", "rotator"])
+def test_caller_remains_synchronous_in_coordinator_session_without_uid_transition(blocked_caller) -> None:
+    process, owner, release, observed = blocked_caller
+    assert observed["uid"] == os.getuid()
+    assert observed["sid"] == observed["pgrp"]
+    assert observed["sid"] != os.getsid(0)
+    assert observed["pid"] != observed["sid"]
+    release.touch()
+    process.communicate(timeout=SUBPROCESS_TIMEOUT)
     assert process.returncode == 97
     assert not owner.exists()
 
 
 @pytest.mark.parametrize("caller", ["capture", "rotator"])
-@pytest.mark.parametrize(
-    "handled_signal", [signal.SIGHUP, signal.SIGINT, signal.SIGTERM]
-)
-def test_caller_handled_signal_releases_shared_lock(
-    tmp_path: Path, caller: str, handled_signal: signal.Signals
-) -> None:
-    custody_dir, command, environment, _ = _caller_case(tmp_path, caller)
-    probe, state, release = _write_blocking_python_probe(tmp_path)
-    environment.update(
-        {
-            "MNEMOSYNE_PYTHON": str(probe),
-            "REAL_PYTHON": sys.executable,
-            "CALLER_STATE": str(state),
-            "CALLER_RELEASE": str(release),
-        }
-    )
-    process = subprocess.Popen(
-        command,
-        env=environment,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    owner = custody_dir / "locks" / LOCK_NAME / OWNER_NAME
-    try:
-        _wait_for(state)
-        _wait_for(owner)
-        process.send_signal(handled_signal)
-        stdout, stderr = process.communicate(timeout=SUBPROCESS_TIMEOUT)
-    finally:
-        release.touch(exist_ok=True)
-        if process.poll() is None:
-            process.kill()
-            process.communicate(timeout=SUBPROCESS_TIMEOUT)
-
+@pytest.mark.parametrize("handled_signal", [signal.SIGHUP, signal.SIGINT, signal.SIGTERM])
+def test_caller_handled_signal_releases_shared_lock(blocked_caller, handled_signal: signal.Signals) -> None:
+    process, owner, _, _ = blocked_caller
+    process.send_signal(handled_signal)
+    stdout, stderr = process.communicate(timeout=SUBPROCESS_TIMEOUT)
     assert process.returncode == -handled_signal
     assert stdout == ""
     assert stderr == ""

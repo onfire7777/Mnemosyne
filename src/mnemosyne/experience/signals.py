@@ -165,15 +165,18 @@ def tool_signals(events: list[dict]) -> list[dict]:
 
 def _current_checks(signals: list[dict]) -> list[dict]:
     """A retry replaces its own check; independent failed checks remain evidence."""
-    latest = {}
-    unkeyed = []
-    for index, item in enumerate(signals):
-        if item.get("check_id"):
-            key = (item["check_id"], tuple(item.get("target_ids", [])))
-            latest[key] = (index, item)
-        else:
-            unkeyed.append((index, item))
-    return [item for _, item in sorted([*unkeyed, *latest.values()])]
+    if not isinstance(signals, list):
+        signals = list(signals)
+    seen, current = set(), []
+    for item in reversed(signals):
+        if check := item.get("check_id"):
+            key = check, tuple(item.get("target_ids", ()))
+            if key in seen:
+                continue
+            seen.add(key)
+        current.append(item)
+    current.reverse()
+    return current
 
 
 def _feedback_text(normalized: str) -> str:
@@ -227,6 +230,8 @@ def user_signals(text: str, previous_text: str = "") -> list[dict]:
 
 
 def reward(signals: list[dict], *, include_diagnostics: bool = False) -> float | None:
+    if not signals:
+        return None
     signals = _current_checks(signals)
     if not include_diagnostics:
         signals = [item for item in signals if item.get("outcome_scope") != "diagnostic"]
@@ -333,7 +338,7 @@ def verified_target_outcome(artifact: dict, episode: dict) -> float | None:
     ]
     if all(operation_checks):
         outcomes.extend(item for checked in operation_checks for item in checked)
-    return reward(_current_checks(outcomes)) if outcomes else None
+    return reward(outcomes)
 
 
 def _repaired_signals(episode: dict, events: list[dict]) -> list[dict]:
@@ -384,6 +389,20 @@ def _raw_tool_output(event: dict) -> str | None:
         if isinstance(value, str) and value:
             return value
     return None
+
+
+def _tool_source_content(event: dict) -> str:
+    """One canonical representation for capture and source-bound recovery."""
+    from .candidates import observed_action
+    content = str(event.get("output") or event.get("evidence") or _raw_tool_output(event) or "")
+    action = observed_action(event)
+    if action and action != event.get("name"):
+        content = action + ("\n" + content if content else "")
+    for field in ("expected_steps", "corrective_steps", "tested_steps"):
+        steps = event.get(field)
+        if isinstance(steps, list) and all(isinstance(step, str) for step in steps):
+            content += "\n" + "\n".join(steps)
+    return content
 
 
 def _compact_tool_observation(event: dict, source_content: str) -> dict:

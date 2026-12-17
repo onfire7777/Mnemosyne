@@ -1,13 +1,15 @@
 """Source receipts use disposable repositories, never a paid or held-out run."""
 
-import importlib
-import importlib.util
+import hashlib
 import json
+import shutil
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
+from eval import source_provenance as provenance
 
 
 def git(repo: Path, *args: str) -> str:
@@ -16,10 +18,9 @@ def git(repo: Path, *args: str) -> str:
     ).stdout.strip()
 
 
-@pytest.fixture
-def source_repo(tmp_path):
-    repo = tmp_path / "repo"
-    repo.mkdir()
+@pytest.fixture(scope="module")
+def committed_source(tmp_path_factory):
+    repo = tmp_path_factory.mktemp("committed-source")
     git(repo, "init", "-q")
     git(repo, "config", "user.name", "Provenance Test")
     git(repo, "config", "user.email", "provenance@example.invalid")
@@ -40,39 +41,37 @@ def source_repo(tmp_path):
     return repo
 
 
-def provenance_module():
-    assert importlib.util.find_spec("eval.source_provenance") is not None, (
-        "Quality gate needs a working-source provenance collector, not just HEAD"
-    )
-    return importlib.import_module("eval.source_provenance")
+@pytest.fixture
+def source_repo(committed_source, tmp_path):
+    # Includes the real index, refs and objects. No test can mutate a sibling's copy.
+    return shutil.copytree(committed_source, tmp_path / "repo")
 
 
 def test_clean_source_receipt_identifies_content_not_only_head(source_repo):
-    receipt = provenance_module().capture_source_provenance(source_repo)
+    receipt = provenance.capture_source_provenance(source_repo)
     assert receipt["git_commit"] == git(source_repo, "rev-parse", "HEAD")
     assert receipt["git_dirty"] is False
     assert len(receipt["source_fingerprint"]) == 64
     assert receipt["source_file_count"] == 7
     assert receipt["fingerprint_scope"]
     assert receipt["errors"] == []
-    assert receipt == provenance_module().capture_source_provenance(source_repo)
+    assert receipt == provenance.capture_source_provenance(source_repo)
 
 
 @pytest.mark.parametrize("name", ["checkout with trailing space ", "checkout with newline\n"])
 def test_clean_worktree_root_preserves_filename_whitespace(source_repo, name):
     renamed = source_repo.with_name(name)
     source_repo.rename(renamed)
-    receipt = provenance_module().capture_source_provenance(renamed)
+    receipt = provenance.capture_source_provenance(renamed)
     assert receipt["git_dirty"] is False
     assert receipt["git_commit"] == git(renamed, "rev-parse", "HEAD")
     assert receipt["errors"] == []
-    assert provenance_module().compare_source_provenance(receipt, receipt)["release_eligible"] is True
+    assert provenance.compare_source_provenance(receipt, receipt)["release_eligible"] is True
 
 
 @pytest.mark.parametrize("state", ["modified", "staged", "untracked", "deleted", "renamed"])
 def test_fingerprint_tracks_working_sources_even_when_head_is_unchanged(source_repo, state):
-    capture = provenance_module().capture_source_provenance
-    before = capture(source_repo)
+    before = provenance.capture_source_provenance(source_repo)
     source = source_repo / "src/package/engine.py"
     if state in {"modified", "staged"}:
         source.write_text("VALUE = 2\n")
@@ -84,7 +83,7 @@ def test_fingerprint_tracks_working_sources_even_when_head_is_unchanged(source_r
         source.unlink()
     else:
         source.rename(source.with_name("renamed.py"))
-    after = capture(source_repo)
+    after = provenance.capture_source_provenance(source_repo)
     assert after["git_commit"] == before["git_commit"]
     assert after["git_dirty"] is True
     assert after["source_fingerprint"] != before["source_fingerprint"]
@@ -97,12 +96,11 @@ def test_fingerprint_tracks_working_sources_even_when_head_is_unchanged(source_r
     "src/package.egg-info/PKG-INFO", "src/package.dist-info/METADATA",
 ])
 def test_generated_outputs_and_dataset_payloads_do_not_change_source_fingerprint(source_repo, name):
-    capture = provenance_module().capture_source_provenance
-    before = capture(source_repo)
+    before = provenance.capture_source_provenance(source_repo)
     path = source_repo / name
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("not source\n")
-    after = capture(source_repo)
+    after = provenance.capture_source_provenance(source_repo)
     assert after["source_fingerprint"] == before["source_fingerprint"]
     assert after["source_file_count"] == before["source_file_count"]
 
@@ -113,12 +111,11 @@ def test_generated_outputs_and_dataset_payloads_do_not_change_source_fingerprint
     "rust/mnemosyne-native/src/lib.rs", "scripts/run.sh", "configs/backend.yaml",
 ])
 def test_untracked_evaluation_source_and_dependencies_are_fingerprinted(source_repo, name):
-    capture = provenance_module().capture_source_provenance
-    before = capture(source_repo)
+    before = provenance.capture_source_provenance(source_repo)
     path = source_repo / name
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("new source\n")
-    after = capture(source_repo)
+    after = provenance.capture_source_provenance(source_repo)
     assert after["source_fingerprint"] != before["source_fingerprint"]
     assert after["git_dirty"] is True
 
@@ -131,7 +128,6 @@ def test_untracked_evaluation_source_and_dependencies_are_fingerprinted(source_r
 ])
 @pytest.mark.parametrize("hidden_state", ["assume_unchanged", "ignored"])
 def test_artifact_named_runtime_paths_cannot_hide_source(source_repo, name, hidden_state):
-    capture = provenance_module().capture_source_provenance
     path = source_repo / name
     path.parent.mkdir(parents=True, exist_ok=True)
     if hidden_state == "assume_unchanged":
@@ -143,14 +139,29 @@ def test_artifact_named_runtime_paths_cannot_hide_source(source_repo, name, hidd
         (source_repo / ".gitignore").write_text(name + "\n")
         git(source_repo, "add", ".gitignore")
         git(source_repo, "commit", "-qm", "ignored runtime fixture")
-    before = capture(source_repo)
+    before = provenance.capture_source_provenance(source_repo)
     assert before["git_dirty"] is False
     path.write_text("VALUE = 2\n")
     assert git(source_repo, "status", "--porcelain") == ""
-    after = capture(source_repo)
+    after = provenance.capture_source_provenance(source_repo)
     assert after["source_fingerprint"] != before["source_fingerprint"]
     assert after["git_dirty"] is True
-    assert not provenance_module().compare_source_provenance(after, after)["release_eligible"]
+    assert not provenance.compare_source_provenance(after, after)["release_eligible"]
+
+
+@pytest.fixture(autouse=True)
+def isolate_source_checks(monkeypatch):
+    from eval import answer_surface_gate, run_quality_gate as gate
+
+    # Source checks exercise the report lifecycle. The real diagnostic suites
+    # run independently in test_mem_eval_gate and the full partition tests.
+    monkeypatch.setattr(gate, "run_state_tracking", lambda *a, **kw: {"summary": {}})
+    monkeypatch.setattr(answer_surface_gate, "run", lambda seed, ctx: {"families": {}})
+
+
+def freeze_inputs(folder):
+    files = {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in folder.glob("*.json") if f.name != "manifest.json"}
+    (folder / "manifest.json").write_text(json.dumps({"files": files}))
 
 
 @pytest.fixture
@@ -159,9 +170,9 @@ def synthetic_gate(source_repo, monkeypatch):
 
     dataset_dir = source_repo / "eval/datasets/quality_gate"
     dataset_dir.mkdir(parents=True)
-    for name in ("quality_gate_dev.json", "quality_gate_heldout.json", "poison_guard.json"):
+    for name in ("quality_gate_dev.json", "quality_gate_heldout.json", "poison_guard.json", "integrity_cases.json"):
         (dataset_dir / name).write_text("{}")
-    (dataset_dir / "manifest.json").write_text('{"files": {}}')
+    freeze_inputs(dataset_dir)
     (dataset_dir.parent / "retrieval_curated.json").write_text("{}")
     git(source_repo, "add", ".")
     git(source_repo, "commit", "-qm", "synthetic fixture datasets")
@@ -191,7 +202,7 @@ def test_dirty_developer_report_labels_actual_source_and_preserves_legacy_fields
     assert report["schema_version"] == "1.1.0"
     assert meta["git_commit"] == git(source_repo, "rev-parse", "HEAD")
     assert meta["git_dirty"] is True
-    assert meta["source_fingerprint"] == provenance_module().capture_source_provenance(
+    assert meta["source_fingerprint"] == provenance.capture_source_provenance(
         source_repo,
     )["source_fingerprint"]
     receipt = meta["source_provenance"]
@@ -225,7 +236,7 @@ def test_clean_revision_required_before_manifest_or_evaluation(
         (source_repo / "src/package/engine.py").write_text("VALUE = 2\n")
         if state == "staged":
             git(source_repo, "add", ".")
-    monkeypatch.setattr(synthetic_gate, "_verify_dataset_manifest", lambda: pytest.fail(
+    monkeypatch.setattr(synthetic_gate, "_verify_dataset_manifest", lambda *_: pytest.fail(
         "Unclean source must fail before loading datasets or running evaluation",
     ))
     with pytest.raises(SystemExit, match="clean.*revision"):
@@ -245,7 +256,7 @@ def test_clean_fixed_revision_is_verified_before_output_writes(source_repo, synt
     assert receipt["release_eligible"] is True
     assert receipt["source_changed"] is False
     assert receipt["require_clean_revision"] is True
-    assert provenance_module().capture_source_provenance(source_repo)["source_fingerprint"] == (
+    assert provenance.capture_source_provenance(source_repo)["source_fingerprint"] == (
         report["meta"]["source_fingerprint"]
     )
 
@@ -316,7 +327,7 @@ def test_unsafe_outputs_fail_before_evaluation_without_any_writes(
     git(source_repo, "add", ".gitignore")
     git(source_repo, "commit", "-qm", "ignore output fixture")
     assert git(source_repo, "status", "--porcelain") == ""
-    monkeypatch.setattr(synthetic_gate, "_verify_dataset_manifest", lambda: pytest.fail(
+    monkeypatch.setattr(synthetic_gate, "_verify_dataset_manifest", lambda *_: pytest.fail(
         "Both output destinations must be rejected before loading any datasets",
     ))
     other = "--summary-md" if flag == "--report" else "--report"
@@ -343,7 +354,6 @@ def test_unknown_provenance_is_not_a_clean_unchanged_revision(source_repo, synth
     assert meta["source_provenance"]["status"] == "unknown"
     assert meta["source_provenance"]["source_changed"] is None
     assert meta["source_provenance"]["release_eligible"] is False
-    assert synthetic_gate._get_git_commit() == "unknown"
 
 
 @pytest.mark.parametrize("mutation", ["unverifiable", "non_source_dirty"])
@@ -368,7 +378,6 @@ def test_clean_revision_rechecked_after_evaluation(
 
 @pytest.mark.parametrize("hidden_state", ["ignored", "assume_unchanged", "skip_worktree"])
 def test_git_status_cannot_hide_uncommitted_working_source(source_repo, hidden_state):
-    capture = provenance_module().capture_source_provenance
     if hidden_state == "ignored":
         (source_repo / ".gitignore").write_text("src/ignored.py\n")
         git(source_repo, "add", ".gitignore")
@@ -379,9 +388,9 @@ def test_git_status_cannot_hide_uncommitted_working_source(source_repo, hidden_s
         git(source_repo, "update-index", flag, "src/package/engine.py")
         (source_repo / "src/package/engine.py").write_text("VALUE = 2\n")
     assert git(source_repo, "status", "--porcelain") == ""
-    receipt = capture(source_repo)
+    receipt = provenance.capture_source_provenance(source_repo)
     assert receipt["git_dirty"] is True
-    assert provenance_module().compare_source_provenance(receipt, receipt)["release_eligible"] is False
+    assert provenance.compare_source_provenance(receipt, receipt)["release_eligible"] is False
 
 
 @pytest.mark.parametrize("normalization", ["autocrlf", "eol_attribute"])
@@ -389,9 +398,8 @@ def test_git_status_cannot_hide_uncommitted_working_source(source_repo, hidden_s
 def test_git_normalized_cleanliness_keeps_raw_fingerprint_and_detects_hidden_drift(
     source_repo, normalization, hidden_flag,
 ):
-    capture = provenance_module().capture_source_provenance
     source = source_repo / "src/package/engine.py"
-    lf_receipt = capture(source_repo)
+    lf_receipt = provenance.capture_source_provenance(source_repo)
     if normalization == "autocrlf":
         git(source_repo, "config", "core.autocrlf", "true")
     else:
@@ -404,18 +412,18 @@ def test_git_normalized_cleanliness_keeps_raw_fingerprint_and_detects_hidden_dri
     # Refresh checkout-index's size cache without changing the normalized blob.
     git(source_repo, "add", "--", "src/package/engine.py")
     assert git(source_repo, "status", "--porcelain") == ""
-    materialized = capture(source_repo)
+    materialized = provenance.capture_source_provenance(source_repo)
     assert materialized["git_dirty"] is False
     assert materialized["errors"] == []
     assert materialized["source_fingerprint"] != lf_receipt["source_fingerprint"]
-    assert provenance_module().compare_source_provenance(materialized, materialized)["release_eligible"]
+    assert provenance.compare_source_provenance(materialized, materialized)["release_eligible"]
     git(source_repo, "update-index", hidden_flag, "src/package/engine.py")
     source.write_bytes(b"VALUE = 2\r\n")
     assert git(source_repo, "status", "--porcelain") == ""
-    changed = capture(source_repo)
+    changed = provenance.capture_source_provenance(source_repo)
     assert changed["git_dirty"] is True
     assert changed["source_fingerprint"] != materialized["source_fingerprint"]
-    assert not provenance_module().compare_source_provenance(changed, changed)["release_eligible"]
+    assert not provenance.compare_source_provenance(changed, changed)["release_eligible"]
 
 
 def test_custom_git_filters_fail_closed_without_running_commands(source_repo):
@@ -424,11 +432,11 @@ def test_custom_git_filters_fail_closed_without_running_commands(source_repo):
     git(source_repo, "commit", "-qm", "filter fixture")
     # Deliberately unusable: the collector must reject, not execute, this driver.
     git(source_repo, "config", "filter.fixture.clean", "must-not-execute-provenance-filter")
-    receipt = provenance_module().capture_source_provenance(source_repo)
+    receipt = provenance.capture_source_provenance(source_repo)
     assert receipt["git_dirty"] is None
     assert receipt["source_fingerprint"] is not None
     assert any("filter" in error.lower() and "unsupported" in error.lower() for error in receipt["errors"])
-    assert not provenance_module().compare_source_provenance(receipt, receipt)["release_eligible"]
+    assert not provenance.compare_source_provenance(receipt, receipt)["release_eligible"]
 
 
 @pytest.mark.parametrize("link_kind", ["file", "directory"])
@@ -442,10 +450,10 @@ def test_symlink_sources_cannot_claim_a_self_contained_revision(source_repo, tmp
     (source_repo / "src/link").symlink_to(target, target_is_directory=link_kind == "directory")
     git(source_repo, "add", ".")
     git(source_repo, "commit", "-qm", "linked fixture")
-    receipt = provenance_module().capture_source_provenance(source_repo)
+    receipt = provenance.capture_source_provenance(source_repo)
     assert receipt["source_fingerprint"] is None
     assert receipt["errors"]
-    assert provenance_module().compare_source_provenance(receipt, receipt)["release_eligible"] is False
+    assert provenance.compare_source_provenance(receipt, receipt)["release_eligible"] is False
 
 
 def test_mutation_during_fingerprinting_is_unverifiable(source_repo, monkeypatch):
@@ -459,7 +467,7 @@ def test_mutation_during_fingerprinting_is_unverifiable(source_repo, monkeypatch
         return data
 
     monkeypatch.setattr(Path, "read_bytes", read_then_mutate)
-    receipt = provenance_module().capture_source_provenance(source_repo)
+    receipt = provenance.capture_source_provenance(source_repo)
     assert receipt["source_fingerprint"] is None
     assert receipt["errors"]
 
@@ -482,11 +490,11 @@ def test_source_io_failure_has_unknown_not_clean_git_state(source_repo, monkeypa
 
         monkeypatch.setattr(Path, "read_bytes", unreadable)
     assert git(source_repo, "status", "--porcelain") == ""
-    receipt = provenance_module().capture_source_provenance(source_repo)
+    receipt = provenance.capture_source_provenance(source_repo)
     assert receipt["git_dirty"] is None
     assert receipt["source_fingerprint"] is None
     assert receipt["errors"]
-    assert provenance_module().compare_source_provenance(receipt, receipt)["status"] == "unknown"
+    assert provenance.compare_source_provenance(receipt, receipt)["status"] == "unknown"
 
 
 @pytest.mark.parametrize("field,value", [
@@ -495,7 +503,7 @@ def test_source_io_failure_has_unknown_not_clean_git_state(source_repo, monkeypa
     ("source_file_count", 0), ("fingerprint_scope", "unrecognized"),
 ])
 def test_unverifiable_report_contract_never_claims_clean_or_unchanged(source_repo, field, value):
-    module = provenance_module()
+    module = provenance
     receipt = module.capture_source_provenance(source_repo)
     receipt[field] = value
     run = module.compare_source_provenance(receipt, receipt)
@@ -505,6 +513,6 @@ def test_unverifiable_report_contract_never_claims_clean_or_unchanged(source_rep
 
 
 def test_missing_provenance_fields_fail_closed():
-    run = provenance_module().compare_source_provenance({}, {})
+    run = provenance.compare_source_provenance({}, {})
     assert run["release_eligible"] is False
     assert run["source_changed"] is None

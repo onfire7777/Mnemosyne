@@ -7,12 +7,12 @@ here in later phases. Stdlib only.
 from __future__ import annotations
 
 import json
-import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from mnemosyne._file_lock import write_private_json
 from mnemosyne.journal import _fsync_dir
 
 
@@ -40,12 +40,7 @@ class ProjectionRegistry:
 
         Same durability idiom as ``journal.CIDJournal._rewrite``.
         """
-        tmp = self._state_path.with_suffix(".tmp")
-        with open(tmp, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps(state, sort_keys=True, indent=2))
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, self._state_path)
+        write_private_json(self._state_path, state, sort_keys=True, indent=2)
         _fsync_dir(self._state_path.parent)
 
     def register(self, spec: ProjectionSpec) -> None:

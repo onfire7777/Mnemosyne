@@ -32,7 +32,7 @@ from mnemosyne.evidence_signing import (
     sign_evidence_manifest,
     verify_evidence_manifest_signature,
 )
-from mnemosyne.models import Assertion, Evidence, MergeReport, Relation
+from mnemosyne.models import Assertion, Evidence, MergeReport
 from mnemosyne.security import SecurityPolicy, SessionIdentity, TrustTier
 from mnemosyne.sqlite_engine import SqliteEngine
 from tests.records import seed_assertion, seed_relation
@@ -295,27 +295,13 @@ def test_r04_legal_delete_cascades_to_every_branch() -> None:
     derived_evidence = _evidence(content=f"{CANARY} plus feature survivor")
     derived_evidence.metadata["source_evidence_cids"] = [feature_ref, survivor]
     world.engine.append_evidence(derived_evidence, branch="feature")
-    world.engine.upsert_assertion(
-        Assertion(
-            tenant_id=TENANT,
-            user_id=USER,
-            subject=CANARY,
-            predicate="is",
-            object="feature projection",
-            confidence=1.0,
-            source_evidence_cids=[feature_ref],
-        ),
-        branch="feature",
+    seed_assertion(
+        world.engine, TENANT, CANARY, "is", "feature projection",
+        user_id=USER, confidence=1.0, source_evidence_cids=[feature_ref], store_branch="feature",
     )
-    world.engine.add_relation(
-        Relation(
-            tenant_id=TENANT,
-            source=CANARY,
-            predicate="projects",
-            target="feature graph",
-            source_evidence_cids=[feature_ref],
-        ),
-        branch="feature",
+    seed_relation(
+        world.engine, TENANT, CANARY, "projects", "feature graph",
+        source_evidence_cids=[feature_ref], store_branch="feature",
     )
     manifest = _delete(world)
     for branch, source_ref in branch_refs.items():

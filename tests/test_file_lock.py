@@ -13,6 +13,45 @@ import pytest
 from mnemosyne._file_lock import exclusive_file_lock
 
 
+def test_store_lock_lives_until_the_last_operation_finishes(tmp_path):
+    from mnemosyne._file_lock import _process_holds, process_shared_file_lock
+
+    path = tmp_path / "store.lock"
+    with process_shared_file_lock(path):
+        with process_shared_file_lock(path):
+            pass
+        with pytest.raises(TimeoutError), exclusive_file_lock(path, timeout=0):
+            pass
+    with exclusive_file_lock(path, timeout=0):
+        assert os.path.realpath(path) not in _process_holds
+
+
+@pytest.mark.parametrize("target", ["store", "runtime", "keys"])
+def test_interrupted_temp_copy_cannot_overwrite_another_file(tmp_path, target):
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.models import Evidence
+    from mnemosyne.runtime_state import RuntimeState
+    from mnemosyne.storage import JsonKeyManager
+
+    original = tmp_path / "existing"
+    original.write_text("preserve this")
+    path = tmp_path / "memory.json"
+    temporary = tmp_path / "memory.json.tmp"
+    temporary.hardlink_to(original)
+    if target == "store":
+        with LocalMemoryEngine(path) as engine:
+            engine.append_evidence(Evidence("t", "u", "user", "note", "new note"))
+    elif target == "runtime":
+        RuntimeState(path).save()
+    else:
+        JsonKeyManager(path).get_or_create_key("t", "source")
+    assert not path.samefile(original)
+    assert original.read_text() == "preserve this"
+    assert not temporary.exists()
+    if os.name != "nt":
+        assert path.stat().st_mode & 0o777 == 0o600
+
+
 def _acquire_then_release(path: str, attempting: Any, acquired: Any, release: Any) -> None:
     lock_path = Path(path)
     attempting.set()

@@ -118,6 +118,7 @@ def test_fit_snippet_keeps_query_sentences_whole_and_brackets_balanced():
     head_tail = _fit_snippet(text, _words("unrelated zebra"), 480)
     assert head_tail.startswith("User asked") and len(head_tail) <= 480
     assert len(_fit_snippet("x" * 2000, set(), 480)) <= 480
+    assert _fit_snippet(" " * 40, set(), 20) == ""
 
 
 def test_injected_digest_keeps_the_answer_sentence_of_long_turns(tmp_path):

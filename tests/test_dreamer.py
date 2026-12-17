@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from mnemosyne.dreamer import SandboxedDreamer
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.models import Evidence
@@ -44,93 +46,110 @@ def test_sandboxed_dreamer_generates_low_trust_candidates_without_mutating_engin
     assert candidate.id.startswith("dream:")
 
 
+def _note(cid, text, tenant="t"):
+    return {"cid": cid, "tenant_id": tenant, "access_policy": {"tenant": tenant}, "content": text}
+
+
 def test_sandboxed_dreamer_requires_multiple_cid_backed_sources() -> None:
-    report = SandboxedDreamer().dream(
-        [
-            {
-                "cid": "cidv1:abc",
-                "tenant_id": "tenant-dreamer",
-                "access_policy": {"tenant": "tenant-dreamer"},
-                "content": "single source evidence",
-            }
-        ],
-        tenant_id="tenant-dreamer",
-    )
-
-    assert report.candidates == ()
-    assert report.source_count == 1
+    report = SandboxedDreamer().dream([_note("a", "single source evidence")], tenant_id="t")
+    assert report.candidates == () and report.source_count == 1
 
 
-def test_sandboxed_dreamer_rejects_cross_tenant_mapped_sources() -> None:
-    report = SandboxedDreamer().dream(
-        [
-            {
-                "cid": "cidv1:wrong-a",
-                "tenant_id": "other-tenant",
-                "access_policy": {"tenant": "other-tenant"},
-                "content": "Wrong tenant replay source should not count.",
-            },
-            {
-                "cid": "cidv1:wrong-b",
-                "tenant_id": "other-tenant",
-                "access_policy": {"tenant": "other-tenant"},
-                "content": "Wrong tenant corroboration should not count.",
-            },
-        ],
-        tenant_id="tenant-dreamer",
-    )
-
-    assert report.candidates == ()
-    assert report.source_count == 0
-
-
-def test_sandboxed_dreamer_rejects_forged_mapping_access_policy() -> None:
-    report = SandboxedDreamer().dream(
-        [
-            {
-                "cid": "cidv1:forged-a",
-                "tenant_id": "tenant-dreamer",
-                "access_policy": {"tenant": "other-tenant"},
-                "content": "Forged tenant id must not bypass access policy.",
-            },
-            {
-                "cid": "cidv1:forged-b",
-                "tenant_id": "tenant-dreamer",
-                "content": "Missing access policy must not count as retained custody.",
-            },
-        ],
-        tenant_id="tenant-dreamer",
-    )
-
-    assert report.candidates == ()
-    assert report.source_count == 0
+@pytest.mark.parametrize("denied", [
+    _note("b", "Archive disabled.", "other"),
+    {**_note("b", "Archive disabled."), "access_policy": {"tenant": "other"}},
+    {"cid": "b", "tenant_id": "t", "content": "Archive disabled."},
+    Evidence("t", "u", "user", "operator-evidence", "Archive disabled.", cid="b"),
+    _note("", "Archive disabled."),
+    {**_note("b", "Archive disabled."), "erased": True},
+    {**_note("b", "Archive disabled."), "retired_at": "2020-01-01"},
+    {**_note("b", "Archive disabled."), "metadata": {"summary": {"status": "superseded"}}},
+    {**_note("b", "Archive disabled."), "metadata": {"quarantine_reason": "pending review"}},
+    {**_note("b", "Archive disabled."), "metadata": {"valid_until": "2020-01-01"}},
+    {**_note("b", "Archive disabled."), "access_policy": {"tenant": "t", "expires_at": "invalid"}},
+], ids=["other-tenant", "forged-tenant", "no-policy", "unscoped-evidence", "missing-cid",
+        "erased", "retired", "superseded", "quarantine", "expired", "invalid-expiry"])
+def test_only_retained_sources_can_corroborate_a_conflict(denied):
+    replay = SandboxedDreamer(max_sources=2)
+    rows = [_note("a", "Archive enabled."), denied, _note("c", "Archive disabled.")]
+    assert replay.dream([denied], tenant_id="t").source_count == 0
+    report = replay.dream(rows, tenant_id="t")
+    assert report.source_count == 1 and not report.candidates
+    assert not replay.detect_contradictions(rows, tenant_id="t")
+    assert not replay.detect_contradictions(rows[::2], tenant_id=None)
+    conflict, = replay.dream("t", rows[::2])
+    assert conflict.source_evidence_cids == ("a", "c") and conflict.candidate_kind == "contradiction"
 
 
-def test_sandboxed_dreamer_rejects_evidence_without_explicit_access_policy() -> None:
-    report = SandboxedDreamer().dream(
-        [
-            Evidence(
-                tenant_id="tenant-dreamer",
-                user_id="user-dreamer",
-                actor="user",
-                source_type="operator-evidence",
-                content="Missing policy source A should not count.",
-                cid="cidv1:missing-policy-a",
-            ),
-            Evidence(
-                tenant_id="tenant-dreamer",
-                user_id="user-dreamer",
-                actor="user",
-                source_type="operator-evidence",
-                content="Missing policy source B should not count.",
-                cid="cidv1:missing-policy-b",
-            ),
-        ],
-        tenant_id="tenant-dreamer",
-    )
+def test_replay_bounds_input_and_never_uses_a_source_to_corroborate_itself():
+    first = _note("a", "Archive enabled.")
 
-    assert report.candidates == ()
-    assert report.source_count == 0
+    def stream():
+        yield first
+        yield first.copy()
+        pytest.fail("replay read beyond max_sources")
+
+    report = SandboxedDreamer(max_sources=2).dream(stream())
+    assert report.source_count == 1 and not report.candidates
+    report = SandboxedDreamer().dream([first, _note("a", "Archive disabled."), first, _note("b", "Archive disabled.")])
+    assert report.source_count == 1 and not report.candidates
+
+
+def test_replay_preserves_cross_session_bridges_after_serialization():
+    rows = [Evidence("t", "u", "user", "chat", text, cid=cid, session_id=cid,
+                     access_policy={"tenant": "t"}) for cid, text in (("a", "cedar port"), ("b", "cedar harbor"))]
+    replay = SandboxedDreamer()
+    report = replay.dream(rows)
+    assert report == replay.dream([row.to_dict() for row in rows])
+    bridge, = report
+    assert bridge.metadata["bridge_term"] == "cedar"
+
+
+def test_numeric_replay_only_compares_values_missing_from_the_other_source():
+    rows = [_note("a", "Server 1 listens on port 443."), _note("b", "Server 1 listens on port 444.")]
+    replay = SandboxedDreamer()
+    conflict, = replay.detect_contradictions(rows, tenant_id="t")
+    assert conflict.metadata["conflict"] == "numeric value 443 vs 444"
+    rows[1]["content"] = "Server 1 listens on a port."
+    assert not replay.detect_contradictions(rows, tenant_id="t")
+
+
+@pytest.mark.parametrize("first,other,opposite", [
+    ("encrypted", "private", "unencrypted"), ("public", "light", "private"),
+    ("sync", "private", "async"), ("dark", "async", "light"),
+])
+def test_replay_distinguishes_oppositions_from_unrelated_properties(first, other, opposite):
+    notes = [_note(word, f"Archive is {word}.") for word in (first, other, opposite)]
+    replay = SandboxedDreamer()
+    assert not replay.detect_contradictions(notes[:2], tenant_id="t")
+    conflict, = replay.detect_contradictions(notes[::2], tenant_id="t")
+    assert conflict.metadata["conflict"] == f"{first} vs {opposite}"
+
+
+def test_replay_keeps_the_first_tied_bridge_and_prefers_distinct_conflicts():
+    rows = [_note("a", "cedar lighthouse"), _note("b", "quartz village"),
+            _note("c", "cedar quartz harbor"), _note("d", "cedar quartz inland")]
+    replay = SandboxedDreamer(max_candidates=2)
+    holes = {h.source_evidence_cids: h.metadata for h in replay.discover_structural_holes(rows, tenant_id="t")}
+    assert holes["a", "b"]["bridge_cid"] == "c"
+    assert holes["a", "b"]["bridge_term"] == "cedar/quartz"
+    assert holes["a", "c"]["hop_count"] == 1 and holes["a", "c"]["bridge_term"] == "cedar"
+    rows += [_note("x", "Archive enabled."), _note("y", "Archive disabled.")]
+    report = replay.dream(rows + rows[-2:], tenant_id="t")
+    assert [item.candidate_kind for item in report] == ["contradiction", "structural_hole"]
+    assert set(report[0].source_evidence_cids) == {"x", "y"}
+
+
+def test_bounded_replay_matches_full_ranking_even_at_ties():
+    rows = [_note(str(i), f"Archive unit{i} is {'disabled' if i % 2 else 'enabled'} in region{i}.")
+            for i in range(10)]
+    replay = SandboxedDreamer()
+    conflicts = replay.detect_contradictions(rows, tenant_id="t")
+    full = replay.dream(rows, max_candidates=100).candidates
+    assert len(full) == 45 and len(conflicts) == 25 and list(full[:25]) == conflicts
+    for limit in (0, 1, 3, 21, 44, 60):
+        assert replay.detect_contradictions(rows, tenant_id="t", limit=limit) == conflicts[:limit]
+        assert replay.dream(rows, max_candidates=limit).candidates == full[:limit]
 
 
 def test_shadow_workspace_controller_recruits_dreamer_off_critical_path() -> None:

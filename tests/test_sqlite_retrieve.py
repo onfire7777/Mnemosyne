@@ -95,17 +95,9 @@ def _seed_matrix(engine: Any, *, tenant: str = TENANT, user: str = USER) -> None
     # assertions with engine-divergent fresh uuids (a Task-6 semantic), which is
     # orthogonal to this Task-7 candidate-pushdown parity.
     engine.branch("feature", frm="main", tenant_id=tenant)
-    engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=user,
-            actor="user",
-            source_type="chat",
-            content="alpha beta feature-branch row",
-            trust_tier=0,
-            access_policy={"tenant": tenant},
-        ),
-        branch="feature",
+    seed_evidence(
+        engine, tenant, user, "alpha beta feature-branch row",
+        trust_tier=0, access_policy={"tenant": tenant}, store_branch="feature",
     )
     # main-branch evidence across trust tiers and sensitivities
     for i in range(4):
@@ -289,6 +281,20 @@ def test_candidate_set_pushdown_parity(filt: dict[str, Any]) -> None:
     # SET and ORDER must match exactly — the pushed-down SQL predicate selects
     # exactly the superset _candidate_hits iterates, in the same rowid order.
     assert actual == expected
+
+
+def test_importing_out_of_order_rows_matches_fresh_candidate_order(tmp_path) -> None:
+    filt = {"tenant_id": TENANT, "branch": "main"}
+    with SqliteEngine(tmp_path) as sq:
+        seed = sq.append_evidence(Evidence(TENANT, "u", "user", "chat", "original note"))
+        assert _sqlite_candidate_ids(sq, filt) == [("evidence", seed)]
+        conn = sq._connect(TENANT)
+        with conn:
+            conn.executemany("""INSERT INTO evidence
+                (rowid, cid, content, tenant_id, user_id, actor, source_type, created_at)
+                SELECT ?, ?, ?, tenant_id, user_id, actor, source_type, created_at FROM evidence WHERE cid=?""",
+                [(3, "later", "third note", seed), (2, "earlier", "second note", seed)])
+        assert _sqlite_candidate_ids(sq, filt) == [("evidence", cid) for cid in (seed, "earlier", "later")]
 
 
 def test_pushdown_narrows_loaded_rows() -> None:

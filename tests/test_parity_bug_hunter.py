@@ -138,28 +138,3 @@ def test_parity_search_handles_missing_tenant_id_in_filter(engine_bundle: tuple[
     assert isinstance(vec_hits, list)
     lex_hits = engine.lexical_search("hello world", 5, filt={})
     assert isinstance(lex_hits, list)
-
-
-def test_postgres_pool_resets_session_gucs_and_roles() -> None:
-    """Postgres connection pool must reset session GUCs and SET ROLE on reuse."""
-    dsn = _live_dsn()
-    if not dsn:
-        pytest.skip("MNEMOSYNE_POSTGRES_TEST_DSN is not set")
-    pytest.importorskip("psycopg")
-
-    engine = PostgresEngine(dsn, require_safe_role=True)
-    with engine.connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT current_user")
-            initial_user = cur.fetchone()[0]
-            # Set a session-level configuration
-            cur.execute("SET mnemosyne.test_leak_check = 'should_not_leak'")
-
-    # Acquire a connection from the pool for reuse
-    with engine.connect() as conn2:
-        with conn2.cursor() as cur:
-            cur.execute("SELECT current_setting('mnemosyne.test_leak_check', true)")
-            val = cur.fetchone()[0]
-            assert val is None or val == "", f"Session GUC leaked across connection reuse: {val!r}"
-            cur.execute("SELECT current_user")
-            assert cur.fetchone()[0] == initial_user

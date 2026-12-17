@@ -9,31 +9,36 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import os
+import re
+from itertools import batched, groupby
 from pathlib import Path
 
+from mnemosyne._file_lock import exclusive_file_lock, publish_locked_text
 from mnemosyne.experience.integration import build_learning_runtime
-from mnemosyne.gate import GATING_CASE_ORIGINS, GateResult
+from mnemosyne.gate import GATING_CASE_ORIGINS, GateResult, answer_present
 from mnemosyne.parametric_adapter import ADAPTER_KIND, score, train_logistic_adapter
 from mnemosyne.experience.signals import reward
 from mnemosyne.experience.candidates import EXCLUDED_SOURCES
-from mnemosyne.retrieval import projection_sources_readable
+from mnemosyne.retrieval import _citation_page, _dialogue_row, projection_sources_readable
 from mnemosyne.security import is_write_tainted
 
 
+_encode = json.JSONEncoder(sort_keys=True).encode
+
+
 def _digest(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+    return hashlib.sha256(_encode(value).encode()).hexdigest()
 
 
-def _write(path, value):
+def _unverified(metadata):
+    return (metadata.get('synthetic') or metadata.get('historical')
+            or metadata.get('imported') or metadata.get('imported_from'))
+
+
+def _write(path, payload):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    temporary = path.with_suffix('.tmp')
-    with temporary.open('w') as stream:
-        temporary.chmod(0o600)
-        json.dump(value, stream, sort_keys=True)
-        stream.flush()
-        os.fsync(stream.fileno())
-    temporary.replace(path)
+    with exclusive_file_lock(path.parent / '.publish.lock'):
+        publish_locked_text(path, payload)
 
 
 class LocalMemoryTrainer:
@@ -50,32 +55,44 @@ class LocalMemoryTrainer:
         return sorted((case for case in cases if case.protected and case.mode == 'active'
                        and case.origin in GATING_CASE_ORIGINS), key=lambda case: case.id)
 
-    def _eligible_episode(self, tenant, row):
+    def _checked_episodes(self, tenant, rows):
+        """Batch the source reads only. Every episode still proves its own permissions."""
+        # A batch of long prompts would retain multiple copies of the input text.
+        for large, batch in groupby(rows, key=lambda row: len(row.get('user_text') or '') > 8192):
+            for group in batched(batch, 1 if large else 3):
+                page = _citation_page(self.engine, tenant, 'main', (r.get('source_cids') for r in group), dialogue='user')
+                for row in group:
+                    yield row if self._eligible_episode(tenant, row, page) else None
+                del page
+
+    def _eligible_episode(self, tenant, row, page=None):
         if row.get('status') != 'resolved' or self._label(row) is None:
             return False
-        sources = [self.engine.get_evidence(tenant, cid) for cid in row.get('source_cids', [])]
-        # The features come from the user's request, never the assistant answer.
-        # Assistant evidence remains linked for erasure but is not a fact source.
-        inputs = [s.cid for s in sources if s is not None and s.actor != 'assistant']
-        if not any(s is not None and s.actor == 'user' and s.content == row.get('user_text') for s in sources):
+        page = self.engine if page is None else page
+        owner = row.get('user_id')
+        if owner is None:
             return False
-        if not projection_sources_readable(
-            self.engine, inputs, tenant_id=tenant, branch='main',
-            filt={'tenant_id': tenant, 'user_id': row['user_id'], 'principal': row['user_id']},
-            policy=self.engine.policy,
-        ):
-            return False
-        return bool(sources) and all(
-            s is not None and s.user_id == row['user_id'] and s.retired_at is None
-            and not is_write_tainted(s.capability_tags)
-            and not any(s.metadata.get(key) for key in ('synthetic', 'historical', 'imported', 'imported_from'))
-            and not s.metadata.get('quarantine_reason')
-            and isinstance(s.metadata.get('provenance', {}), dict)
-            and not any(s.metadata.get('provenance', {}).get(key) for key in
-                        ('synthetic', 'historical', 'imported', 'imported_from'))
-            and s.metadata.get('origin') not in {'imported', 'external', 'synthetic'}
-            and (s.actor == 'assistant' or s.trust_tier in {0, 1})
-            for s in sources
+        inputs, matched = [], False
+        for cid in row.get('source_cids', ()):
+            source = _dialogue_row(page, tenant, cid, 'main')
+            if source is None or source.user_id != owner or source.retired_at is not None:
+                return False
+            meta = source.metadata
+            provenance = meta.get('provenance', {})
+            if (is_write_tainted(source.capability_tags) or meta.get('quarantine_reason')
+                    or _unverified(meta) or not isinstance(provenance, dict) or _unverified(provenance)
+                    or meta.get('origin') in {'imported', 'external', 'synthetic'}):
+                return False
+            # The assistant stays linked for erasure but supplies no training input.
+            if source.actor != 'assistant':
+                if source.trust_tier not in {0, 1}:
+                    return False
+                inputs.append(source.cid)
+                if source.actor == 'user' and source.content == row.get('user_text'):
+                    matched = True
+        return matched and projection_sources_readable(
+            page, inputs, tenant_id=tenant, branch='main',
+            filt={'tenant_id': tenant, 'user_id': owner, 'principal': owner}, policy=self.engine.policy,
         )
 
     @staticmethod
@@ -97,8 +114,9 @@ class LocalMemoryTrainer:
         items = [item for item in [*lessons, *procedures] if item.id in allowed]
         ids = {eid for item in items for eid in item.source_episode_ids}
         state = build_learning_runtime(self.engine).writer.read(tenant_id)
-        training = [row for eid, row in sorted(state['episodes'].items())
-                    if eid in ids and self._eligible_episode(tenant_id, row)]
+        episodes = state['episodes']
+        selected = (episodes[eid] for eid in sorted(ids & episodes.keys()))
+        training = [row for row in self._checked_episodes(tenant_id, selected) if row]
         owners = {row['user_id'] for row in training}
         if len(owners) != 1:
             raise ValueError('Local training requires one source owner per adapter.')
@@ -106,11 +124,12 @@ class LocalMemoryTrainer:
         self._require_labels(training, 'training')
         source_cids = {cid for row in training for cid in row['source_cids']}
         queries = {' '.join(row['user_text'].lower().split()) for row in training}
-        heldout = [row for eid, row in sorted(state['episodes'].items())
-                   if eid not in ids and row.get('user_id') == owner
-                   and self._eligible_episode(tenant_id, row)
-                   and not source_cids.intersection(row['source_cids'])
-                   and ' '.join(row['user_text'].lower().split()) not in queries]
+        independent = (
+            row for eid, row in sorted(episodes.items()) if eid not in ids and row.get('user_id') == owner
+            and row.get('status') == 'resolved' and not source_cids.intersection(row.get('source_cids', ()))
+            and ' '.join(row.get('user_text', '').lower().split()) not in queries
+        )
+        heldout = [row for row in self._checked_episodes(tenant_id, independent) if row]
         self._require_labels(heldout, 'independent held-out evaluation')
         cases = self._cases()
         # A case's own query cannot double as an outcome training example.
@@ -136,8 +155,9 @@ class LocalMemoryTrainer:
             'feature_space': self._feature_fingerprint(),
             'reward_signal': 'external_only',
         }
-        key = _digest(model)
-        _write(self.root / (key + '.json'), model)
+        payload = _encode(model)
+        key = hashlib.sha256(payload.encode()).hexdigest()
+        _write(self.root / (key + '.json'), payload)
         return {'adapter_kind': self.adapter_kind, 'artifact_ref': key,
                 'metrics': {'training_examples': len(training), 'heldout_examples': len(heldout),
                             'source_mutation_rate': 0.0},
@@ -150,13 +170,17 @@ class LocalMemoryTrainer:
             raise ValueError(f'Local adapter requires at least four verified {name} outcomes with positive and negative labels.')
 
     def _load(self, ref, tenant):
-        if not isinstance(ref, str) or len(ref) != 64 or any(c not in '0123456789abcdef' for c in ref):
+        if not isinstance(ref, str) or not re.fullmatch('[0-9a-f]{64}', ref):
             raise ValueError('Invalid local adapter reference.')
         path = (self.root / (ref + '.json')).resolve()
         if path.parent != self.root:
             raise ValueError('Local adapter escaped artifact root.')
-        model = json.loads(path.read_text())
-        if _digest(model) != ref or model['provenance']['tenant_id'] != tenant:
+        raw = path.read_bytes()
+        model = json.loads(raw)
+        # New files already contain canonical JSON. Accept older formatting
+        # only when re-encoding produces the same content address.
+        matches = hashlib.sha256(raw).hexdigest() == ref or _digest(model) == ref
+        if not matches or model['provenance']['tenant_id'] != tenant:
             raise ValueError('Local adapter identity or digest mismatch.')
         return model
 
@@ -164,12 +188,14 @@ class LocalMemoryTrainer:
         p = model['provenance']
         if p['feature_space'] != self._feature_fingerprint():
             raise ValueError('Embedding feature space changed; retraining required.')
-        if _digest([case.to_dict() for case in self._cases()]) != p['protected_hash']:
+        cases = self._cases()
+        if _digest([case.to_dict() for case in cases]) != p['protected_hash']:
             raise ValueError('Protected evaluation suite changed; reevaluation required.')
-        for eid, expected in p['episode_hashes'].items():
-            row = state['episodes'].get(eid)
-            if not row or _digest(row) != expected or not self._eligible_episode(p['tenant_id'], row):
-                raise ValueError('Adapter outcome evidence changed or lost source custody.')
+        # A changed or missing episode is a failed check, never a shorter evaluation.
+        rows = (row if (row := state['episodes'].get(eid)) and _digest(row) == expected else {}
+                for eid, expected in p['episode_hashes'].items())
+        if not all(self._checked_episodes(p['tenant_id'], rows)):
+            raise ValueError('Adapter outcome evidence changed or lost source custody.')
         # Native sources must still be active and admitted. Curated sources are
         # validated by the tier at proposal and do not exist in native storage.
         for sid in p['source_ids']:
@@ -179,6 +205,7 @@ class LocalMemoryTrainer:
         for sid, expected in p['native_sources'].items():
             if _digest(state['artifacts'].get(sid)) != expected:
                 raise ValueError('Adapter source artifact changed or was removed.')
+        return cases
 
     def _protected_results(self, tenant, user, cases):
         passed, failed = [], []
@@ -186,8 +213,7 @@ class LocalMemoryTrainer:
         for case in cases:
             result = self.engine.retrieve(case.query, tenant_id=tenant,
                                           deep=case.tier != 'smoke', record_access=False, filt=filt)
-            rendered = '\n'.join(hit.text for hit in result.hits)
-            ok = bool(case.expected_substring.strip()) and not result.abstained and case.expected_substring.lower() in rendered.lower()
+            ok = answer_present(case.expected_substring, result.hits, abstained=result.abstained)
             (passed if ok else failed).append(case.id)
         return passed, failed
 
@@ -238,34 +264,56 @@ class LocalMemoryTrainer:
         if artifact.status != 'promoted':
             raise ValueError('Only a measured promoted adapter can activate.')
         _write(self._active_path(artifact.tenant_id, model['provenance']['user_id']),
-               {'artifact_id': artifact.id, 'artifact_ref': provider['artifact_ref']})
+               _encode({'artifact_id': artifact.id, 'artifact_ref': provider['artifact_ref'],
+                        'tenant_id': artifact.tenant_id}))
+
+    def _active(self, path, tenant, user, expected=None):
+        active = json.loads(path.read_bytes())
+        if expected is not None and (active['artifact_id'] != expected['artifact_id']
+                                     or active['artifact_ref'] != expected['artifact_ref']):
+            raise ValueError('Active adapter changed during prediction.')
+        model = self._load(active['artifact_ref'], tenant)
+        if active.get('tenant_id', tenant) != tenant or model['provenance']['user_id'] != user:
+            raise ValueError('Local adapter owner mismatch.')
+        return active, model
 
     def predict(self, tenant, user, query, baseline, *, state=None):
         path = self._active_path(tenant, user)
         if not path.exists():
             return None
         try:
-            active = json.loads(path.read_text())
-            model = self._load(active['artifact_ref'], tenant)
-            if model['provenance']['user_id'] != user:
-                return None
+            active, model = self._active(path, tenant, user)
             state = state or build_learning_runtime(self.engine).writer.read(tenant)
-            self._validate(model, state)
-            if self._protected_results(tenant, user, self._cases())[1]:
+            cases = self._validate(model, state)
+            if self._protected_results(tenant, user, cases)[1]:
                 return None
             feature = self.engine.adapters.embedding.embed_many([query])[0]
             prediction = 0.5 * baseline + 0.5 * score(model, feature)
             if not math.isfinite(prediction):
                 return None
-            return {'artifact_id': active['artifact_id'], 'prediction': prediction}
+            return {'artifact_id': active['artifact_id'], 'artifact_ref': active['artifact_ref'],
+                    'prediction': prediction}
         except (ValueError, KeyError, OSError, TypeError):
             return None
 
     def rollback(self, artifact, reason, protected_cases=None):
         directory = self.root / 'active'
-        for path in directory.glob('*.json') if directory.exists() else []:
-            if json.loads(path.read_text()).get('artifact_id') == artifact.id:
-                path.unlink()
+        if directory.is_dir():
+            with exclusive_file_lock(directory / '.publish.lock'):
+                for path in directory.glob('*.json'):
+                    try:
+                        active = json.loads(path.read_bytes())
+                        if active['artifact_id'] != artifact.id:
+                            continue
+                        if 'tenant_id' not in active:  # legacy activation
+                            model = self._load(active['artifact_ref'], artifact.tenant_id)
+                            if path != self._active_path(artifact.tenant_id, model['provenance']['user_id']):
+                                continue
+                        elif active['tenant_id'] != artifact.tenant_id:
+                            continue
+                    except (ValueError, KeyError, TypeError, FileNotFoundError):
+                        continue
+                    path.unlink()
         return {'rollback_ref': 'local-memory-adapter:' + artifact.id,
                 'metrics': {'rolled_back': 1.0, 'source_mutation_rate': 0.0},
                 'metadata': {'rollback_provider_authorized': True}}
@@ -273,12 +321,7 @@ class LocalMemoryTrainer:
     def prediction_is_current(self, tenant, user, prediction, state):
         """Recheck source and activation identity without calling providers."""
         try:
-            active = json.loads(self._active_path(tenant, user).read_text())
-            if active['artifact_id'] != prediction['artifact_id']:
-                return False
-            model = self._load(active['artifact_ref'], tenant)
-            if model['provenance']['user_id'] != user:
-                return False
+            _, model = self._active(self._active_path(tenant, user), tenant, user, prediction)
             self._validate(model, state)
             return True
         except (ValueError, KeyError, OSError, TypeError):

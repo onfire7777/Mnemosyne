@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -155,10 +156,13 @@ class _BudgetExtractor:
         self.count = count
 
     def extract(self, tenant_id: str, payload: dict[str, Any], evidence: list[Evidence]) -> dict[str, Any]:
+        sources: dict[str, list[str]] = {}
+        for item in evidence:
+            if item.cid and (claim := re.search(r"\b(Entity [0-9]+) value is beta\b", item.content)):
+                sources.setdefault(claim[1], []).append(item.cid)
         candidates: list[dict[str, Any]] = []
         for index in range(self.count):
             marker = f"Entity {index}"
-            source_cids = [item.cid for item in evidence if item.cid and marker in item.content]
             candidates.append(
                 {
                     "signature": f"{marker} value is beta",
@@ -168,7 +172,7 @@ class _BudgetExtractor:
                     "candidate_object": "beta",
                     "confidence": 0.72,
                     "trust_tier": int(TrustTier.DIRECT_USER),
-                    "source_evidence_cids": source_cids,
+                    "source_evidence_cids": sources.get(marker, []),
                 }
             )
         return {

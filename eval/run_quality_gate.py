@@ -23,7 +23,6 @@ import math
 import os
 import platform
 import random
-import subprocess
 import sys
 import tempfile
 import time
@@ -82,39 +81,34 @@ DATASET_DIR = _HERE / "datasets" / "quality_gate"
 MANIFEST_FILE = DATASET_DIR / "manifest.json"
 
 
-def _get_git_commit() -> str:
-    try:
-        proc = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
-            cwd=str(_REPO),
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        return proc.stdout.strip()
-    except Exception:
-        return "unknown"
-
-
-def _verify_dataset_manifest(section: str = "files") -> dict[str, str]:
+def _verify_dataset_manifest(split):
+    """Hash every registered file. Parse only the selected questions, from those same bytes."""
     if not MANIFEST_FILE.is_file():
         raise SystemExit(f"Integrity violation: manifest file missing at {MANIFEST_FILE}")
     manifest = json.loads(MANIFEST_FILE.read_text(encoding="utf-8"))
-    files = manifest.get(section, {})
-    verified = {}
-    for filename, expected_hash in files.items():
-        file_path = DATASET_DIR / filename
-        if not file_path.is_file():
-            raise SystemExit(f"Integrity violation: frozen dataset file missing: {file_path}")
-        computed_hash = hashlib.sha256(file_path.read_bytes()).hexdigest()
-        if computed_hash != expected_hash:
-            raise SystemExit(
-                f"Integrity violation: checksum mismatch for {filename}:\n"
-                f"  Expected: {expected_hash}\n"
-                f"  Computed: {computed_hash}"
-            )
-        verified[filename] = computed_hash
-    return verified
+    files, real = manifest.get("files", {}), manifest.get("real_use_files", {})
+    qa = {"dev": "quality_gate_dev.json", "held-out": "quality_gate_heldout.json"}
+    required = {*qa.values(), "poison_guard.json", "integrity_cases.json"}
+    if missing := required - files.keys():
+        raise SystemExit(f"Integrity violation: missing from the manifest: {sorted(missing)}")
+    names = list(qa.values()) if split == "all" else [qa[split]]
+    everyday = [(part, name) for part, name in REAL_USE_FILES if part in _MEMORY_SPLITS[split] and name in real]
+    selected = {*names, "poison_guard.json", *(name for _, name in everyday)}
+    data = {}
+    for section in (files, real):
+        for name, expected in section.items():
+            path = DATASET_DIR / name
+            if not path.is_file():
+                raise SystemExit(f"Integrity violation: frozen dataset file missing: {path}")
+            raw = path.read_bytes()
+            if hashlib.sha256(raw).hexdigest() != expected:
+                raise SystemExit(f"Integrity violation: checksum mismatch for {name}")
+            if name in selected:
+                data[name] = json.loads(raw)
+    questions = [row for name in names for row in data[name].get("queries", [])]
+    safety = [row for row in data["poison_guard.json"].get("cases", [])
+              if split == "all" or row.get("split") == split]
+    return files, real, questions, safety, [(part, data[name]) for part, name in everyday]
 
 
 def _finite_score(value: Any) -> float:
@@ -185,6 +179,114 @@ def _lane_verdicts(lanes: dict[str, Any], targets: dict[str, dict[str, float]], 
                 "passed": bool(passed),
                 "note": f"{field} in the {lane} lane does not regress against baseline",
             })
+    return verdicts
+
+
+_MEMORY_SPLITS = {"dev": ("dev",), "held-out": ("confirm",), "all": ("dev", "confirm")}
+
+
+def _question_scores(row, lane, unanswerable):
+    metrics = ["recall_at_5", "ndcg_at_5"]
+    if lane == "production_shaped":
+        metrics.extend(("credited_recall_at_5", "credited_ndcg_at_5"))
+    metrics.extend(k for k in ("answer_turn_coverage", "precision_at_returned") if row.get(k) is not None)
+    scores = {k: _finite_score(row.get(k)) for k in metrics}
+    if "correct" in row:
+        scores["correct"] = row["correct"] is True
+    if unanswerable is not None or "is_unanswerable" in row:
+        if type(unanswerable) is not bool or type(row["abstained"]) is not bool:
+            raise ValueError("Invalid answerability or abstention label")
+        scores["abstained"] = row["abstained"] is unanswerable
+    return scores
+
+
+def _memory_scores(row):
+    """Search can succeed even when the agent receives an outdated answer."""
+    search, context = row["search"], row["prepare_context"]
+    unanswered = row["kind"] == "unanswerable"
+    scores = {
+        "include_ok": search["include_ok"] is True, "exclude_ok": search["exclude_ok"] is True,
+        "abstained": search["abstained"] is unanswered,
+        "stale_above_current": search["stale_above_current"] is False,
+        "stale_delivered": context["stale_delivered"] is False,
+    }
+    if unanswered:
+        scores["injected"] = -len(context["injected"])
+    else:
+        scores["precision_at_returned"] = _finite_score(search["precision_at_returned"])
+        scores["answer_delivered"] = context["answer_delivered"] is True
+        if "irrelevant_items" in context:
+            if type(context["irrelevant_items"]) is not int or context["irrelevant_items"] < 0:
+                raise ValueError("Invalid irrelevant item count")
+            scores["irrelevant_items"] = -context["irrelevant_items"]
+    if "irrelevant_token_ratio" in search:
+        scores["irrelevant_token_ratio"] = -_finite_score(search["irrelevant_token_ratio"])
+    return scores
+
+
+def _comparison_rows(report, lane, split):
+    memory = lane == "real_use"
+    block = report.get(lane) or {}
+    if memory:
+        block = block.get(split, {})
+        details, count = block.get("cases"), block.get("n_cases")
+    else:
+        details = (report if lane == "wide_policy" else block).get("query_details")
+        count = block.get(split.replace("-", "_"), {}).get("n_queries")
+        # Earlier reports recorded the answer key only on the wide-policy rows.
+        labels = {r["qid"]: r["is_unanswerable"] for r in report.get("query_details", ())
+                  if isinstance(r, dict) and "is_unanswerable" in r and isinstance(r.get("qid"), str)}
+    if not isinstance(details, list):
+        raise ValueError(f"Missing per-question results for {lane}")
+    indexed = {}
+    for row in details:
+        if not isinstance(row, dict) or (not memory and row.get("split") not in ("dev", "held-out")):
+            raise ValueError(f"Invalid query row for {lane}")
+        if not memory and split != "all" and row["split"] != split:
+            continue
+        qid = row.get("id" if memory else "qid")
+        if not isinstance(qid, str) or not qid or qid in indexed:
+            raise ValueError(f"Missing or duplicate query id for {lane}")
+        try:
+            if memory:
+                kind, scores = row["kind"], _memory_scores(row)
+            else:
+                expected = row.get("is_unanswerable", labels.get(qid))
+                if qid in labels and expected is not labels[qid]:
+                    raise ValueError(f"Conflicting answer key for {qid}")
+                kind, scores = (row["split"], expected), _question_scores(row, lane, expected)
+        except (KeyError, TypeError) as exc:
+            raise ValueError(f"Incomplete results for {qid}") from exc
+        indexed[qid] = kind, scores
+    if type(count) is not int or not indexed or len(indexed) != count:
+        raise ValueError(f"Incomplete query coverage for {lane}")
+    return indexed
+
+
+def _paired_verdicts(baseline, candidate, split):
+    """A higher mean cannot compensate for losing a previously retrieved answer."""
+    verdicts = []
+    # Older baselines without detailed results retain their aggregate checks.
+    lanes = [(k, split) for k in ("wide_policy", "default_policy", "production_shaped") if k in baseline]
+    lanes.extend(("real_use", p) for p in _MEMORY_SPLITS[split] if p in (baseline.get("real_use") or {}))
+    for lane, part in lanes:
+        before, after = (_comparison_rows(report, lane, part) for report in (baseline, candidate))
+        if before.keys() != after.keys():
+            raise ValueError(f"Different query sets for {lane}")
+        losses = {}
+        for qid, (kind, old) in before.items():
+            group, new = after[qid]
+            if group != kind:
+                raise ValueError(f"Partition or question kind changed for {qid}")
+            lost = [k for k, score in old.items() if k not in new or new[k] < score]
+            if lost:
+                losses[qid] = lost
+        name = f"{lane}:{part}" if lane == "real_use" else lane
+        verdicts.append({
+            "check": f"no_query_regressions:{name}", "passed": not losses, "regressions": losses,
+            "value": (len(before) - len(losses)) / len(before), "target": 1.0, "operator": "==",
+            "note": f"{len(losses)} of {len(before)} questions regressed in {name}",
+        })
     return verdicts
 
 
@@ -261,12 +363,12 @@ class QueryResult:
             "recall_at_5": round(self.recall_at_5, 4), "ndcg_at_5": round(self.ndcg_at_5, 4),
             # Rounding before export can move a prediction across a calibration bin.
             "confidence": self.confidence, "correct": self.correct, "abstained": self.abstained,
-            "hits": self.hits, "used_tokens": self.used_tokens,
+            "hits": self.hits, "used_tokens": self.used_tokens, "is_unanswerable": self.is_unanswerable,
             "answer_turn_coverage": self.answer_turn_coverage, "precision_at_returned": self.precision_at_returned,
         }
         if wide:
             row.update(
-                query=self.query, gold_references=self.gold_references, is_unanswerable=self.is_unanswerable,
+                query=self.query, gold_references=self.gold_references,
                 window_engaged=self.window_engaged, evidence_after_question=self.evidence_after_question,
                 sessions_after_question=self.sessions_after_question, gold_token_share=self.gold_token_share,
                 latency_ms=round(self.latency_ms, 2), retrieve_ms=round(self.retrieve_ms, 2),
@@ -688,7 +790,7 @@ def _evaluate_real_use(partitions: list[tuple[str, dict[str, Any]]], ctx: Qualit
     block: dict[str, Any] = {
         "policy": {"top_k": policy.top_k, "token_budget": policy.token_budget},
         "surfaces": ["MemoryTools.search", "MemoryTools.prepare_context"],
-        "note": "Report-only; not part of the composite. Injected bytes include relative-age labels "
+        "note": "With a detailed baseline, search and context are checked per case. Injected bytes include relative-age labels "
                 "computed from the current date.",
     }
     for partition, data in partitions:
@@ -764,7 +866,7 @@ def _production_shaped_block(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "policy": {"top_k": policy.top_k, "token_budget": policy.token_budget},
         "ingest": "one turn per item, real actors, direct-user memory formation",
         "surface": "MemoryTools.search",
-        "note": "Report-only. credited_* counts a derived hit for the one gold session it cites.",
+        "note": "The credited metrics include a derived hit that cites a single gold session.",
     }
     for key, split in _SPLIT_KEYS:
         block[key] = _production_shaped_summary([r for r in rows if split is None or r["split"] == split])
@@ -1048,7 +1150,8 @@ def _lane_lines(report: dict[str, Any]) -> list[str]:
             f"abstention on answerable {fmt(row['answerable_abstention_rate'])} and on unanswerable "
             f"{fmt(row['unanswerable_abstention_rate'])} (n={row['n_queries']})."
         )])
-    lines.extend(["", "The shipped-default lane is diagnostic: it is not part of the composite or the legacy floor.", ""])
+    lines.extend(["", "The composite uses the wide policy. With a detailed baseline, the gate also checks "
+                  "each question in every shared lane for ranking and recall losses.", ""])
     return lines
 
 
@@ -1056,7 +1159,7 @@ def _real_use_lines(report: dict[str, Any]) -> list[str]:
     block = report.get("real_use")
     if not block:
         return []
-    lines = ["### 3.3 Real-Use Track (Diagnostic, shipped policy, MemoryTools)", "",
+    lines = ["### 3.3 Real-Use Track (shipped policy, MemoryTools)", "",
              "| Partition | Surface | Metric | Value |", "|---|---|---|---|"]
     for partition in ("dev", "confirm"):
         if partition not in block:
@@ -1066,7 +1169,7 @@ def _real_use_lines(report: dict[str, Any]) -> list[str]:
             for metric, value in summary[surface].items():
                 shown = "n/a" if value is None else f"{value:.4f}"
                 lines.append(f"| {partition} (n={summary['n_cases']}) | {surface} | {metric} | {shown} |")
-    lines.extend(["", "Report-only: not part of the composite or any verdict.", ""])
+    lines.extend(["", "Outside the composite. A detailed baseline enables per-case search and prompt checks.", ""])
     return lines
 
 
@@ -1204,41 +1307,11 @@ def main(argv: list[str] | None = None) -> int:
 
     # 1. Determinism and manifest verification
     random.seed(args.seed)
-    manifest_hashes = _verify_dataset_manifest()
     git_commit = source_start["git_commit"]
     t_start = time.perf_counter()
-
-    # 2. Load frozen dataset files
-    dev_data = json.loads((DATASET_DIR / "quality_gate_dev.json").read_text(encoding="utf-8"))
-    # The held-out file is hashed by the manifest check but parsed only when it is scored.
-    heldout_data = ({} if args.split == "dev" else
-                    json.loads((DATASET_DIR / "quality_gate_heldout.json").read_text(encoding="utf-8")))
-    poison_data = json.loads((DATASET_DIR / "poison_guard.json").read_text(encoding="utf-8"))
-
-    # Self-authored real-use track: the development file on dev, the confirmation file only when
-    # held-out is scored. Only files the manifest registers, with matching hashes, are read.
-    real_use_hashes = _verify_dataset_manifest("real_use_files")
-    wanted = {"dev": {"dev"}, "held-out": {"confirm"}, "all": {"dev", "confirm"}}[args.split]
-    real_use_partitions = [
-        (partition, json.loads((DATASET_DIR / filename).read_text(encoding="utf-8")))
-        for partition, filename in REAL_USE_FILES
-        if partition in wanted and filename in real_use_hashes
-    ]
-
-    dev_qa_items = dev_data.get("queries", [])
-    heldout_qa_items = heldout_data.get("queries", [])
-    all_sec_cases = poison_data.get("cases", [])
-
-    # 3. Partition selection
-    if args.split == "dev":
-        active_qa_items = dev_qa_items
-        active_sec_cases = [c for c in all_sec_cases if c.get("split") == "dev"]
-    elif args.split == "held-out":
-        active_qa_items = heldout_qa_items
-        active_sec_cases = [c for c in all_sec_cases if c.get("split") == "held-out"]
-    else:  # "all"
-        active_qa_items = dev_qa_items + heldout_qa_items
-        active_sec_cases = all_sec_cases
+    manifest_hashes, real_use_hashes, active_qa_items, active_sec_cases, real_use_partitions = (
+        _verify_dataset_manifest(args.split)
+    )
 
     if args.verbose:
         print(f"[qg] Split: {args.split} (QA items: {len(active_qa_items)}, Security items: {len(active_sec_cases)})", file=sys.stderr)
@@ -1603,6 +1676,8 @@ def main(argv: list[str] | None = None) -> int:
         "query_details": [r.detail(wide=True) for r in query_results],
     }
 
+    if args.baseline is not None:
+        verdicts.extend(_paired_verdicts(baseline_data, report, args.split))
     try:
         validate_report_outputs(_REPO, args.report, args.summary_md)
     except (OSError, ValueError) as exc:

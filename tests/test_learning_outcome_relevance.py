@@ -4,7 +4,7 @@ import pytest
 
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.experience.runtime import LearningRuntime
-from mnemosyne.experience.signals import reward, tool_signals
+from mnemosyne.experience.signals import reward, tool_signals, user_signals
 from mnemosyne.policy import OperatingPolicy
 
 
@@ -31,6 +31,14 @@ def test_verified_retry_replaces_only_the_same_check():
     assert reward(tool_signals(events)) == -1
 
 
+def test_retried_check_keeps_other_targets_and_takes_its_latest_position():
+    a = {"check_id": "unit", "target_ids": ["first"], "verdict": False}
+    b = dict(a, target_ids=["second"])
+    signals = tool_signals([a, b, {"verdict": True}, dict(a, verdict=True)])
+    assert [s.get("target_ids") for s in signals] == [["second"], None, ["first"]]
+    assert reward(signals) == -1
+
+
 def test_a_shared_tool_name_does_not_establish_the_same_check():
     assert reward(tool_signals([
         {"name": "verifier", "verdict": False},
@@ -43,7 +51,9 @@ def test_final_task_verifier_supersedes_attempts_but_not_user_correction():
         {"check_id": "attempt", "verdict": False},
         {"check_id": "task", "verdict": True, "outcome_scope": "task", "final": True},
     ]
-    assert reward(tool_signals(events)) == 1
+    passing = tool_signals(events)
+    assert reward(passing) == 1
+    assert reward(passing + user_signals("Wrong.")) == pytest.approx((1 - .7) / 1.7)
 
 
 def _lesson():

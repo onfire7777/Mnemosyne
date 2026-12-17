@@ -133,12 +133,13 @@ def test_tombstone_hides_evidence_keeps_row_and_journal_marker(tmp_path: Path):
     jdir = tmp_path / "j"
     engine = _make(tmp_path / "root", jdir)
     cid = engine.append_evidence(_ev("t", "Tombstone me but keep the row."))
+    keep = engine.append_evidence(_ev("t", "Keep this unrelated record."))
     result = engine.forget("t", cid, erasure_mode=TOMBSTONE)
 
     assert result["erased"] is True
     assert engine.get_evidence("t", cid) is None  # hidden from reads
     export = engine.export_tenant("t")
-    assert all(item["cid"] != cid for item in export["evidence"])  # export hides erased rows
+    assert [row["cid"] for row in export["evidence"]] == [keep]
     # ...but the tombstone row is retained in the ledger table (content shredded);
     # that surviving erased row IS the replay blocklist.
     ledger = _ledger_state(engine, "t")
@@ -176,7 +177,7 @@ def test_hard_delete_removes_row_and_purges_journal(tmp_path: Path):
     assert result["erased"] is True
     assert engine.get_evidence("t", cid) is None
     export = engine.export_tenant("t")
-    assert all(item["cid"] != cid for item in export["evidence"])  # row gone
+    assert export["evidence"] == [] and cid not in _ledger_state(engine, "t")
     assert _journal_records(jdir, "t") == []  # journal line purged
 
 

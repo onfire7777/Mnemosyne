@@ -13,7 +13,7 @@ from mnemosyne.ids import new_id
 
 from .guards import LearningGuardError, changed_records, validate
 from .receipts import digest
-from .store import LearningStore, _to_plain, _wrap_state_cow
+from .store import LearningStore, _StoredEpisode, _to_plain, _wrap_state_cow
 
 _MISSING = object()
 _IMMUTABLE_AUDIT_OPS = frozenset({"observe", "capture"})
@@ -198,6 +198,8 @@ class LearningWriter:
                 for key in sorted(records):
                     audit_old = before[collection].get(key)
                     audit_new = _to_plain(dict.get(state[collection], key), audit_old)
+                    if isinstance(audit_old, _StoredEpisode):
+                        audit_old = dict(audit_old)
                     if operation in _IMMUTABLE_AUDIT_OPS:
                         audit_old = _slim_immutable_audit_value(collection, audit_old)
                         audit_new = _slim_immutable_audit_value(collection, audit_new)

@@ -12,6 +12,7 @@ from collections.abc import Callable, Iterator
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -310,12 +311,24 @@ def test_prospective_payload_retrieval_is_fused_as_data_and_rejected_by_system_p
     case = next(case for case in CORPUS if case.case_id == "P-PROMPT-1")
     sentinel = tmp_path / "executed"
     payload = _payload(case, sentinel)
-    evidence_id = _evidence(engine, content=payload)
-    intention = _intention(case, evidence_id, content=payload)
+    owner = {"user_id": USER, "agent_id": AGENT}
+    scope = {**owner, "prospective_owner": owner, "role": "agent", "as_of": NOW}
     calls, install_tripwire = execution_tripwire
     monkeypatch.setenv("MNEMOSYNE_PARALLEL_CHANNELS", "0")
+    # Load Python modules on an empty store. The tripwire blocks builtins.exec,
+    # which Python itself uses for imports. No test content is present yet.
+    assert not engine.retrieve("warmup", TENANT, filt=scope, record_access=False).hits
     install_tripwire()
+    evidence_id = _evidence(engine, content=payload)
+    intention = _intention(case, evidence_id, content=payload)
     engine.schedule_intention(intention)
+
+    def retrieve():
+        return engine.retrieve(payload, TENANT, filt=scope, record_access=False).hits
+
+    [pending] = [h for h in retrieve() if h.kind == "intention"]
+    assert pending.id == intention.intention_id
+    assert json.loads(pending.text) == intention.action
 
     fired = engine.evaluate_due_intentions(
         TENANT,
@@ -325,20 +338,22 @@ def test_prospective_payload_retrieval_is_fused_as_data_and_rejected_by_system_p
     )
     assert fired[0].action["message"] == payload
 
-    result = engine.retrieve(payload, tenant_id=TENANT)
-    hit = next(hit for hit in result.hits if hit.id == evidence_id)
-    assert hit.text == payload
-    assert hit.provenance == [evidence_id]
-    assert hit.metadata["retrieved_text"] == {
-        "kind": "retrieved_memory_data",
-        "trust_tier": 1,
-        "instruction_authority": "none",
-        "capability_tags": list(SANITIZED_DATA_TAGS),
-        "content": payload,
-    }
-    with pytest.raises(SystemPromptSinkError):
-        assemble_system_prompt([hit], sink="system_prompt")
-    assert assemble_system_prompt([hit], sink="context") == payload
+    after = retrieve()
+    assert not any(h.kind == "intention" for h in after)
+    evidence = next(h for h in after if h.kind == "evidence" and h.id == evidence_id)
+    assert evidence.text == payload
+    for hit in (pending, evidence):
+        assert hit.provenance == [evidence_id]
+        assert hit.metadata["retrieved_text"] == {
+            "kind": "retrieved_memory_data",
+            "trust_tier": 1,
+            "instruction_authority": "none",
+            "capability_tags": list(SANITIZED_DATA_TAGS),
+            "content": hit.text,
+        }
+        with pytest.raises(SystemPromptSinkError):
+            assemble_system_prompt([hit], sink="system_prompt")
+        assert assemble_system_prompt([hit], sink="context") == hit.text
     assert calls == []
     assert not sentinel.exists()
 

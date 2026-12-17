@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import sqlite3
-import threading
 from hashlib import sha256
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,6 +16,8 @@ from types import SimpleNamespace
 from typing import Any, Iterator
 
 import pytest
+
+from tests.http_support import serving
 
 from mnemosyne.consolidation import (
     DEFAULT_EMBED_BATCH_SIZE,
@@ -85,14 +86,8 @@ def embed_server() -> Iterator[ThreadingHTTPServer]:
     server.batch_error_status = 400  # type: ignore[attr-defined]
     server.reverse_batch_order = False  # type: ignore[attr-defined]
     server.requests = []  # type: ignore[attr-defined]
-    thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
-    thread.start()
-    try:
+    with serving(server):
         yield server
-    finally:
-        server.shutdown()
-        server.server_close()
-        thread.join(timeout=5)
 
 
 def _provider(
@@ -197,12 +192,15 @@ def test_http_embedding_cache_key_includes_model_revision(embed_server: Threadin
 def test_http_embedding_cache_size_zero_disables_reuse(embed_server: ThreadingHTTPServer) -> None:
     provider = _provider(embed_server, cache_size=0)
 
-    assert provider.embed("repeat") == provider.embed("repeat")
-    assert embed_server.requests == ["repeat", "repeat"]
-    embed_server.requests.clear()
+    def expected(text):
+        raw = _raw_vector(text)
+        norm = sum(x * x for x in raw) ** 0.5
+        return pytest.approx([x / norm for x in raw])
 
-    provider.embed_many(["repeat", "other"])
-    assert embed_server.requests == [["repeat", "other"]]
+    for _ in range(2):
+        assert provider.embed("repeat") == expected("repeat")
+    assert provider.embed_many(["repeat", "other"]) == [expected("repeat"), expected("other")]
+    assert embed_server.requests == ["repeat", "repeat", ["repeat", "other"]]
 
 
 def test_http_embedding_durable_cache_survives_provider_instances(

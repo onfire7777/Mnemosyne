@@ -52,7 +52,9 @@ from typing import Any
 
 from mnemosyne.models import OPERATIONAL_SOURCE_TYPES_SQL
 
-SCHEMA_VERSION = 1
+# v2 stores learning audit keys and slots individually. Null markers prevent
+# a still-open v1 client from treating the moved maps as empty dictionaries.
+SCHEMA_VERSION = 2
 
 # Normalize whole seconds and UTC offsets without letting SQLite round the
 # fraction to milliseconds. Use the same expression for the index and cursor.
@@ -109,7 +111,7 @@ PRAGMA_STATEMENTS: tuple[str, ...] = (
 )
 
 
-def check_schema_version(conn: sqlite3.Connection) -> None:
+def check_schema_version(conn: sqlite3.Connection) -> int:
     # Refuse a store a newer release wrote before touching it: older code could
     # drop or misread its erasure, trust or history fields.
     try:
@@ -117,12 +119,38 @@ def check_schema_version(conn: sqlite3.Connection) -> None:
     except sqlite3.OperationalError as exc:
         if str(exc) != "no such table: meta":
             raise
-        return
-    if stored is not None and not (str(stored[0]).isdigit() and int(stored[0]) <= SCHEMA_VERSION):
+        return 0
+    if stored is None:
+        return 0
+    if not (str(stored[0]).isdigit() and int(stored[0]) <= SCHEMA_VERSION):
         raise RuntimeError(
             f"sqlite store was written by a newer Mnemosyne (schema {stored[0]!r} > {SCHEMA_VERSION}); "
             "upgrade or restore a backup"
         )
+    version = int(stored[0])
+    if version >= 2:
+        # CREATE IF NOT EXISTS must never turn a lost keyring into an empty one.
+        for table in AUDIT_TABLES.values():
+            try:
+                conn.execute(f"SELECT tenant_id, record_key, payload FROM {table} LIMIT 0")
+            except sqlite3.OperationalError as exc:
+                if "no such table" not in str(exc):
+                    raise
+                raise RuntimeError(f"missing {table}, restore a verified backup") from exc
+    return version
+
+
+def begin_immediate(conn: sqlite3.Connection, *, nowait: bool) -> None:
+    """Acquire the writer slot, preserving the connection's own wait policy."""
+    if not nowait:
+        conn.execute("BEGIN IMMEDIATE")
+        return
+    timeout = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+    conn.execute("PRAGMA busy_timeout=0")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+    finally:
+        conn.execute(f"PRAGMA busy_timeout={timeout}")
 
 
 def configure_connection(conn: sqlite3.Connection) -> None:
@@ -170,16 +198,53 @@ def _fts_projection(prefix: str, anchors: bool) -> str:
             f"WHERE {prefix}source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL} AND {prefix}erased = 0")
 
 
-def _fts_triggers(anchors: bool) -> dict[str, str]:
+def _fts_triggers(anchors: bool, *, segments=True) -> dict[str, str]:
     insert = _fts_projection("new.", anchors) + ";"
     delete = "DELETE FROM evidence_fts WHERE rowid = old.rowid;"
-    fields = "cid, tenant_id, branch, content, source_type, erased" + (", temporal_anchors" if anchors else "")
+    keys = "cid, tenant_id, branch, rowid, _rowid_, oid"
+    fields = keys + ", content, source_type, erased" + (", temporal_anchors" if anchors else "")
+    changed = ("(new.tenant_id,new.branch,new.cid,new.rowid) IS NOT "
+               "(old.tenant_id,old.branch,old.cid,old.rowid)")
+    # With recursive triggers off, REPLACE can evict one row by key and
+    # another by rowid. Save only numeric positions. IGNORE can leave a
+    # marker until the next write, so always check the parent before removal.
+    segment = """(SELECT s.seq FROM evidence e JOIN evidence_segment_vectors s
+                   USING(tenant_id,branch,cid) WHERE e.rowid=new.rowid LIMIT 1)""" if segments else "NULL"
+    previous = f"""INSERT INTO meta(key, value)
+        SELECT 'evidence_prior_row', json_array(prior, {segment}) FROM (
+            SELECT rowid AS prior FROM evidence
+            WHERE tenant_id=new.tenant_id AND branch=new.branch AND cid=new.cid
+            UNION ALL SELECT rowid FROM evidence WHERE rowid=new.rowid LIMIT 1
+        ) WHERE true ON CONFLICT(key) DO UPDATE SET value=excluded.value;"""
+    marker = "FROM meta WHERE key='evidence_prior_row'"
+    pending = f"EXISTS (SELECT 1 {marker})"
+
+    def cleanup(displaced: str) -> str:
+        sql = f"""DELETE FROM evidence_fts WHERE rowid IN (
+                SELECT json_extract(value,'$[0]') {marker} UNION ALL SELECT new.rowid)
+            AND NOT EXISTS (SELECT 1 FROM evidence WHERE rowid=evidence_fts.rowid
+                            AND source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL} AND erased=0);"""
+        if segments:
+            sql += f"""DELETE FROM evidence_segment_vectors WHERE {displaced};
+                DELETE FROM evidence_segment_vectors WHERE (tenant_id,branch,cid)=(
+                    SELECT tenant_id,branch,cid FROM evidence_segment_vectors s
+                    WHERE seq=(SELECT json_extract(value,'$[1]') {marker})
+                    AND NOT EXISTS (SELECT 1 FROM evidence e
+                                    WHERE (e.tenant_id,e.branch,e.cid)=(s.tenant_id,s.branch,s.cid)));"""
+        return sql + "DELETE FROM meta WHERE key='evidence_prior_row';"
+
+    target = "(tenant_id,branch,cid)=(new.tenant_id,new.branch,new.cid)"
+    moved = "(tenant_id,branch,cid) IS NOT (old.tenant_id,old.branch,old.cid)"
     return {
-        name: f"CREATE TRIGGER IF NOT EXISTS {name} AFTER {operation} ON evidence BEGIN {body} END"
-        for name, operation, body in (
-            ("evidence_fts_ai", "INSERT", insert),
-            ("evidence_fts_ad", "DELETE", delete),
-            ("evidence_fts_au", f"UPDATE OF {fields}", f"{delete} {insert}"),
+        "evidence_fts_" + key: f"CREATE TRIGGER IF NOT EXISTS evidence_fts_{key} {op} ON evidence {when} BEGIN {body} END"
+        for key, op, when, body in (
+            ("bi", "BEFORE INSERT", "", previous),
+            ("bu", f"BEFORE UPDATE OF {keys}", f"WHEN {changed}", previous),
+            ("ri", "AFTER INSERT", f"WHEN {pending}", cleanup(target)),
+            ("ru", f"AFTER UPDATE OF {keys}", f"WHEN {changed} AND {pending}", cleanup(f"{target} AND {moved}")),
+            ("ai", "AFTER INSERT", "", insert),
+            ("ad", "AFTER DELETE", "", delete),
+            ("au", f"AFTER UPDATE OF {fields}", "", f"{delete} {insert}"),
         )
     }
 
@@ -190,11 +255,11 @@ _FTS_TRIGGERS = _fts_triggers(True)
 def refresh_evidence_fts(conn: sqlite3.Connection, *, force: bool = False, anchors: bool = True) -> None:
     """Repair the tenant file inside the caller's transaction, including lost or legacy triggers."""
     stored = dict(conn.execute(
-        "SELECT name, sql FROM sqlite_master WHERE name IN "
-        "('evidence_fts','evidence_fts_ai','evidence_fts_ad','evidence_fts_au')"
+        "SELECT name, sql FROM sqlite_master WHERE name IN ('evidence_fts','evidence_segment_vectors') "
+        "OR (type='trigger' AND name GLOB 'evidence_fts_*')"
     ))
     table = stored.get("evidence_fts")
-    for name, ddl in (_FTS_TRIGGERS if anchors else _fts_triggers(False)).items():
+    for name, ddl in _fts_triggers(anchors, segments="evidence_segment_vectors" in stored).items():
         if stored.get(name) != ddl.replace(" IF NOT EXISTS", "", 1):
             conn.execute(f"DROP TRIGGER IF EXISTS {name}")
             conn.execute(ddl)
@@ -264,8 +329,21 @@ ENSURE_STATEMENTS: list[str] = [
     )
     """,
     "CREATE INDEX IF NOT EXISTS evidence_erased_idx ON evidence(tenant_id, branch) WHERE erased = 1",
+    # SQLite appends rowid to the key. Read the newest rows of one branch in insertion order.
+    "CREATE INDEX IF NOT EXISTS evidence_branch_live ON evidence(tenant_id, branch) WHERE erased = 0",
     "CREATE INDEX IF NOT EXISTS evidence_scope_source_idx ON evidence(tenant_id, branch, erased, source_type, trust_tier, sensitivity)",
-    "CREATE INDEX IF NOT EXISTS evidence_scope_created_idx ON evidence(tenant_id, branch, erased, source_type, created_at)",
+    "DROP INDEX IF EXISTS evidence_scope_created_idx",
+    # Check fixed filters first. Comparing branch='main' to a bound branch
+    # first makes SQLite recompile unrelated reads on each execution.
+    """CREATE INDEX IF NOT EXISTS evidence_learning_session
+       ON evidence(tenant_id, user_id, session_id, actor, trust_tier, created_at)
+       WHERE erased=0 AND source_type='learning_turn' AND branch='main'""",
+    """CREATE INDEX IF NOT EXISTS evidence_learning_prefix
+       ON evidence(tenant_id, user_id, json_extract(metadata, '$.prefix_hash'), session_id)
+       WHERE erased=0 AND source_type='learning_turn' AND branch='main' AND actor='user'
+         AND json_valid(metadata) AND length(json_extract(metadata, '$.prefix_hash'))=64""",
+    f"""CREATE INDEX IF NOT EXISTS evidence_user_turns
+        ON evidence(tenant_id, branch, user_id, {OBSERVATION_CLOCK}, cid, session_id) WHERE actor = 'user'""",
     # Cross-branch "any live copy of this cid" probe (journal publish and forget).
     "CREATE INDEX IF NOT EXISTS evidence_tenant_cid_live_idx ON evidence(tenant_id, cid) WHERE erased = 0",
     # assertions — UNIQUE(tenant_id, branch, id); columns mirror the Assertion
@@ -333,12 +411,6 @@ ENSURE_STATEMENTS: list[str] = [
         ON assertions (tenant_id, branch, user_id, id) WHERE {ENTITY_BEARING}""",
     """CREATE INDEX IF NOT EXISTS assertions_owner_commitments
         ON assertions (tenant_id, branch, user_id, id) WHERE predicate = 'commitment_state'""",
-    *(f"""CREATE INDEX IF NOT EXISTS assertions_source_{i}
-          ON assertions (tenant_id, branch, {slot})
-          WHERE json_valid(source_evidence_cids) AND {slot} IS NOT NULL"""
-      for i, slot in enumerate(CITATION_SLOTS)),
-    f"""CREATE INDEX IF NOT EXISTS assertions_source_tail
-        ON assertions (tenant_id, branch) WHERE {CITATION_TAIL}""",
     # relations — UNIQUE(tenant_id, branch, id); mirrors the Relation model.
     """
     CREATE TABLE IF NOT EXISTS relations (
@@ -362,6 +434,13 @@ ENSURE_STATEMENTS: list[str] = [
         FOREIGN KEY (tenant_id, branch) REFERENCES branches(tenant_id, name)
     )
     """,
+    *(f"""CREATE INDEX IF NOT EXISTS {table}_source_{i}
+          ON {table} (tenant_id, branch, substr({slot}, -12))
+          WHERE json_valid(source_evidence_cids) AND {slot} IS NOT NULL"""
+      for table in ("assertions", "relations") for i, slot in enumerate(CITATION_SLOTS)),
+    *(f"""CREATE INDEX IF NOT EXISTS {table}_source_tail
+          ON {table} (tenant_id, branch) WHERE {CITATION_TAIL}"""
+      for table in ("assertions", "relations")),
     # preferences / justifications / contradictions — PK(id); the record
     # column holds the full to_dict() JSON so rows rehydrate through the
     # exact model constructors (Preference.from_dict etc.), byte-identically
@@ -725,9 +804,22 @@ ENSURE_STATEMENTS: list[str] = [
     """,
     """
     CREATE TRIGGER IF NOT EXISTS evidence_segment_vectors_au
-    AFTER UPDATE OF embedding, content, erased ON evidence
+    AFTER UPDATE OF embedding, content, erased, tenant_id, branch, cid ON evidence
     WHEN OLD.embedding IS NOT NEW.embedding OR OLD.content IS NOT NEW.content OR NEW.erased != 0
-      OR CASE WHEN json_valid(OLD.metadata) AND json_valid(NEW.metadata)
+      OR (OLD.tenant_id, OLD.branch, OLD.cid) IS NOT (NEW.tenant_id, NEW.branch, NEW.cid)
+    BEGIN
+        DELETE FROM evidence_segment_vectors
+        WHERE tenant_id = OLD.tenant_id AND branch = OLD.branch AND cid = OLD.cid;
+    END
+    """,
+    # Recording an access also changes metadata. Avoid loading the evidence
+    # text and vector on that path. Parse only if there are segments to retire.
+    """
+    CREATE TRIGGER IF NOT EXISTS evidence_segment_vectors_space
+    AFTER UPDATE OF metadata ON evidence
+    WHEN EXISTS (SELECT 1 FROM evidence_segment_vectors
+                 WHERE tenant_id=OLD.tenant_id AND branch=OLD.branch AND cid=OLD.cid)
+      AND CASE WHEN json_valid(OLD.metadata) AND json_valid(NEW.metadata)
               THEN json_extract(OLD.metadata, '$.embedding_space') IS NOT json_extract(NEW.metadata, '$.embedding_space')
               ELSE OLD.metadata IS NOT NEW.metadata END
     BEGIN
@@ -745,9 +837,28 @@ ENSURE_STATEMENTS: list[str] = [
 ]
 
 
+_encode_json = json.JSONEncoder(sort_keys=True).encode
+_decode_json = json.JSONDecoder().decode
+
+
+def json_value(raw):
+    """Decode a SQLite JSON column. Empty containers must be independent on each read."""
+    if type(raw) is not str:
+        return json.loads(raw)
+    if raw == "{}":
+        return {}
+    if raw == "[]":
+        return []
+    return _decode_json(raw)
+
+
 def json_text(value: Any) -> str:
     """Canonical JSON TEXT for SQLite columns (sorted keys, Local-store shape)."""
-    return json.dumps(value, sort_keys=True)
+    if type(value) is list and not value:
+        return "[]"
+    if type(value) is dict and not value:
+        return "{}"
+    return _encode_json(value)
 
 
 _EMBEDDING_MAGIC_F32 = b"MNEMF32\x00"
@@ -756,9 +867,19 @@ _EMBEDDING_MAGIC_F16 = b"MNEMF16\x00"
 
 # Read only the format tag and BLOB length when checking a parent vector.
 EMBEDDING_DIMS_SQL = (
-    f"CASE WHEN substr(embedding, 1, 8) = X'{_EMBEDDING_MAGIC_F32.hex()}' THEN (length(embedding) - 8) / 4 "
-    f"WHEN substr(embedding, 1, 8) = X'{_EMBEDDING_MAGIC_F16.hex()}' THEN (length(embedding) - 8) / 2 "
+    f"CASE substr(embedding, 1, 8) WHEN X'{_EMBEDDING_MAGIC_F32.hex()}' THEN (length(embedding) - 8) / 4 "
+    f"WHEN X'{_EMBEDDING_MAGIC_F16.hex()}' THEN (length(embedding) - 8) / 2 "
     "ELSE length(embedding) / 8 END"
+)
+
+# A store normally has one text vector width. Invalid metadata needs the
+# original ordered probe, which may ignore it outside the latest 256 rows.
+TEXT_WIDTH = (
+    "CASE WHEN NOT json_valid(metadata) THEN -1 "
+    f"WHEN json_extract(metadata, '$.media_embedding') IS NULL THEN {EMBEDDING_DIMS_SQL} END"
+)
+ENSURE_STATEMENTS.append(
+    f"CREATE INDEX IF NOT EXISTS evidence_text_width ON evidence({TEXT_WIDTH}) WHERE embedding IS NOT NULL"
 )
 
 
@@ -809,6 +930,16 @@ def _stored_array(blob):
     return values
 
 
+_VECTOR_LAYOUTS = {tag: (len(tag), struct.calcsize(code)) for tag, code in _VECTOR_FORMATS.values()}
+
+
+def packed_embedding_width(blob: bytes) -> int | None:
+    """Measure without unpacking. Malformed rows still go through the decoder."""
+    offset, size = _VECTOR_LAYOUTS.get(blob[:8], (0, 8))
+    dims, remainder = divmod(len(blob) - offset, size)
+    return None if remainder else dims
+
+
 def unpack_embedding(blob: bytes | None) -> list[float] | None:
     """Decode an on-disk vector or a row of the shared f64 scan buffer."""
     if blob is None:
@@ -837,12 +968,92 @@ def embedding_blob_to_f64_bytes(blob: bytes | None) -> bytes | None:
 
 
 # Experience records use the engine transaction and tenant database.
+AUDIT_TABLES = {"audit_keys": "learning_audit_keys", "audit_key_slots": "learning_audit_key_slots"}
 LEARNING_TABLES = ("learning_receipts", "learning_episodes", "learning_credit",
-                   "learning_stats", "learning_artifacts", "learning_defects", "learning_policy_state")
+                   "learning_stats", "learning_artifacts", "learning_defects", "learning_policy_state",
+                   *AUDIT_TABLES.values())
+
+
+# The lookup holds only hashed identifiers, never a decrypted value.
+# A new or edited row is always considered until its header is indexed.
+_AUDIT_LOOKUP = {
+    "learning_audit_lookup": """CREATE TABLE learning_audit_lookup (
+        ref BLOB NOT NULL CHECK(length(ref) IN (0,32,33)), seq INTEGER NOT NULL, PRIMARY KEY (ref,seq)) WITHOUT ROWID""",
+    "learning_audit_seq": "CREATE INDEX learning_audit_seq ON learning_audit_lookup(seq)",
+}
+for _op in ("INSERT", "UPDATE", "DELETE"):
+    _name = "learning_audit_dirty_" + _op.lower()
+    _AUDIT_LOOKUP[_name] = (
+        f"CREATE TRIGGER {_name} AFTER {_op} ON audit_log BEGIN "
+        + ("DELETE FROM learning_audit_lookup WHERE seq=OLD.seq; " if _op != "INSERT" else "")
+        + ("DELETE FROM learning_audit_lookup WHERE seq=NEW.seq; "
+           "INSERT INTO learning_audit_lookup VALUES (x'',NEW.seq); " if _op != "DELETE" else "")
+        + "END"
+    )
+
+
+def audit_lookup_valid(conn) -> bool:
+    return dict(conn.execute(
+        "SELECT name,sql FROM sqlite_master WHERE name GLOB 'learning_audit_*' AND "
+        "(name IN ('learning_audit_lookup','learning_audit_seq') OR name GLOB 'learning_audit_dirty_*')"
+    )) == _AUDIT_LOOKUP
+
+
+def ensure_audit_lookup(conn) -> None:
+    if audit_lookup_valid(conn):
+        return
+    for name, sql in reversed(_AUDIT_LOOKUP.items()):
+        conn.execute(f"DROP {sql.split()[1]} IF EXISTS {name}")
+    for sql in _AUDIT_LOOKUP.values():
+        conn.execute(sql)
+    conn.execute("INSERT OR REPLACE INTO meta(key,value) SELECT 'audit_lookup_legacy',seq "
+                 "FROM audit_log ORDER BY seq DESC LIMIT 1")
+
+
+def save_audit_map(conn, tenant, name, entries, previous=None, touched=None):
+    """Only a changed key needs a new payload. No secret enters the change feed."""
+    if not isinstance(entries, dict):
+        raise ValueError(f"invalid learning {name} map")
+    table = AUDIT_TABLES[name]
+    insert = f"INSERT INTO {table}(tenant_id, record_key, payload) VALUES (?, ?, ?)"
+    if previous is not None:
+        if touched is None:
+            conn.executemany(f"DELETE FROM {table} WHERE tenant_id=? AND record_key=?",
+                             ((tenant, k) for k in previous.keys() - entries.keys()))
+        insert += " ON CONFLICT(tenant_id,record_key) DO UPDATE SET payload=excluded.payload"
+    rows = entries.items() if touched is None else ((k, entries[k]) for k in touched)
+    conn.executemany(insert, (
+        (tenant, k, json.dumps(v, sort_keys=True, allow_nan=False)) for k, v in rows
+        if not previous or k not in previous or (previous[k] is not v and previous[k] != v)
+    ))
+
+
+def split_audit_maps(conn: sqlite3.Connection, tenant: str) -> None:
+    """Upgrade a v1 store within the caller's transaction."""
+    for name in AUDIT_TABLES:
+        row = conn.execute("SELECT payload FROM learning_policy_state WHERE tenant_id=? AND record_key=?",
+                           (tenant, name)).fetchone()
+        if row is None:
+            continue
+        save_audit_map(conn, tenant, name, json.loads(row[0]))
+        conn.execute("UPDATE learning_policy_state SET payload='null' WHERE tenant_id=? AND record_key=?",
+                     (tenant, name))
+
+
 ENSURE_STATEMENTS.extend(
     f"CREATE TABLE IF NOT EXISTS {table} (tenant_id TEXT NOT NULL, record_key TEXT NOT NULL, "
     "payload TEXT NOT NULL, PRIMARY KEY (tenant_id, record_key))"
     for table in LEARNING_TABLES
+)
+# Even a v1 process that opened an empty file before another client upgraded
+# it must never be allowed to start writing a second, inline keyring.
+ENSURE_STATEMENTS.extend(
+    f"CREATE TRIGGER IF NOT EXISTS learning_policy_audit_{op.lower()} "
+    f"BEFORE {op} ON learning_policy_state "
+    f"WHEN NEW.record_key IN {tuple(AUDIT_TABLES)} AND NEW.payload <> 'null' "
+    "AND (SELECT CAST(value AS INTEGER) FROM meta WHERE key='schema_version') >= 2 "
+    "BEGIN SELECT RAISE(ABORT, 'audit keys require an upgraded client'); END"
+    for op in ("INSERT", "UPDATE")
 )
 ENSURE_STATEMENTS.append(
     "CREATE INDEX IF NOT EXISTS learning_episodes_open_idx "
@@ -852,14 +1063,6 @@ ENSURE_STATEMENTS.append(
 ENSURE_STATEMENTS.append(
     "CREATE TABLE IF NOT EXISTS learning_revisions (tenant_id TEXT PRIMARY KEY, revision INTEGER NOT NULL)"
 )
-for _learning_table in LEARNING_TABLES:
-    for _learning_op, _learning_side in (("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")):
-        ENSURE_STATEMENTS.append(
-            f"CREATE TRIGGER IF NOT EXISTS {_learning_table}_revision_{_learning_op.lower()} "
-            f"AFTER {_learning_op} ON {_learning_table} BEGIN "
-            f"INSERT INTO learning_revisions VALUES ({_learning_side}.tenant_id, 1) "
-            f"ON CONFLICT(tenant_id) DO UPDATE SET revision = revision + 1; END"
-        )
 # Per-row change log: a cached learning snapshot patches only the rows other
 # connections changed instead of reloading every row. Keys only, no payloads.
 ENSURE_STATEMENTS.append(
@@ -870,15 +1073,21 @@ ENSURE_STATEMENTS.append(
     "CREATE INDEX IF NOT EXISTS learning_changes_seq_idx ON learning_changes(tenant_id, seq)"
 )
 for _learning_table in LEARNING_TABLES:
-    for _learning_op, _learning_side in (("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD")):
-        ENSURE_STATEMENTS.append(
-            f"CREATE TRIGGER IF NOT EXISTS {_learning_table}_change_{_learning_op.lower()} "
-            f"AFTER {_learning_op} ON {_learning_table} BEGIN "
-            f"INSERT INTO learning_changes VALUES ({_learning_side}.tenant_id, '{_learning_table}', "
-            f"{_learning_side}.record_key, (SELECT COALESCE(MAX(seq), 0) + 1 FROM learning_changes "
-            f"WHERE tenant_id = {_learning_side}.tenant_id)) "
-            f"ON CONFLICT(tenant_id, record_table, record_key) DO UPDATE SET seq = excluded.seq; END"
-        )
+    for _op, _side in (("INSERT", "NEW"), ("UPDATE", "NEW"), ("DELETE", "OLD"), ("REKEY", "OLD")):
+        # A renamed or transferred record must also invalidate its previous identity.
+        _event = (f"UPDATE OF tenant_id, record_key ON {_learning_table} "
+                  "WHEN OLD.tenant_id IS NOT NEW.tenant_id OR OLD.record_key IS NOT NEW.record_key"
+                  if _op == "REKEY" else f"{_op} ON {_learning_table}")
+        _tenant = f"{_side}.tenant_id"
+        ENSURE_STATEMENTS.extend((
+            f"CREATE TRIGGER IF NOT EXISTS {_learning_table}_revision_{_op.lower()} "
+            f"AFTER {_event} BEGIN INSERT INTO learning_revisions VALUES ({_tenant}, 1) "
+            "ON CONFLICT(tenant_id) DO UPDATE SET revision = revision + 1; END",
+            f"CREATE TRIGGER IF NOT EXISTS {_learning_table}_change_{_op.lower()} "
+            f"AFTER {_event} BEGIN INSERT INTO learning_changes VALUES ({_tenant}, '{_learning_table}', "
+            f"{_side}.record_key, (SELECT COALESCE(MAX(seq), 0) + 1 FROM learning_changes WHERE tenant_id = {_tenant})) "
+            "ON CONFLICT(tenant_id, record_table, record_key) DO UPDATE SET seq = excluded.seq; END",
+        ))
 
 # Transaction-coupled source changes let maintained answers revalidate only the
 # affected source dependency closure. These tables contain identifiers only.
@@ -887,16 +1096,6 @@ ENSURE_STATEMENTS.extend([
     "CREATE TABLE IF NOT EXISTS memory_source_changes (tenant_id TEXT NOT NULL, revision INTEGER NOT NULL, collection TEXT NOT NULL, branch TEXT NOT NULL, item_id TEXT NOT NULL, PRIMARY KEY (tenant_id, revision))",
     "CREATE INDEX IF NOT EXISTS memory_source_changes_item_idx ON memory_source_changes(tenant_id, collection, item_id)",
 ])
-_RELATION_UPDATE_WHEN = (
-    "WHEN OLD.tenant_id IS NOT NEW.tenant_id OR OLD.branch IS NOT NEW.branch "
-    "OR OLD.source IS NOT NEW.source OR OLD.predicate IS NOT NEW.predicate "
-    "OR OLD.target IS NOT NEW.target OR OLD.confidence IS NOT NEW.confidence "
-    "OR OLD.weight IS NOT NEW.weight OR OLD.valid_from IS NOT NEW.valid_from "
-    "OR OLD.valid_to IS NOT NEW.valid_to OR OLD.expired_at IS NOT NEW.expired_at "
-    "OR OLD.justification_id IS NOT NEW.justification_id OR OLD.status IS NOT NEW.status "
-    "OR OLD.source_evidence_cids IS NOT NEW.source_evidence_cids "
-    "OR OLD.access_policy IS NOT NEW.access_policy "
-)
 
 
 def _ddl_columns(table: str) -> list[str]:
@@ -915,10 +1114,8 @@ def _ddl_columns(table: str) -> list[str]:
 # closed: any other column, or metadata beyond the two counters, still fires.
 # temporal_anchors/anchor_version/temporal_intervals are derived; their backfill logs one wildcard change per batch.
 _ACCESS_PATHS = "'$.lifecycle.access_count', '$.lifecycle.last_accessed'"
-_EVIDENCE_UPDATE_WHEN = (
-    "WHEN "
-    + " OR ".join(f"OLD.{c} IS NOT NEW.{c}" for c in _ddl_columns("evidence") if c not in {"metadata", "temporal_anchors", "anchor_version", "temporal_intervals"})
-    + " OR CASE WHEN json_valid(OLD.metadata) AND json_valid(NEW.metadata) "
+_METADATA_CHANGED = (
+    "CASE WHEN json_valid(OLD.metadata) AND json_valid(NEW.metadata) "
     f"THEN json_remove(OLD.metadata, {_ACCESS_PATHS}) IS NOT json_remove(NEW.metadata, {_ACCESS_PATHS}) "
     # A first access creates the lifecycle object. No other field may appear in it.
     "AND NOT (json_type(OLD.metadata, '$.lifecycle') IS NULL "
@@ -927,23 +1124,27 @@ _EVIDENCE_UPDATE_WHEN = (
     "AND json(OLD.metadata) IS json_remove(NEW.metadata, '$.lifecycle')) "
     "ELSE OLD.metadata IS NOT NEW.metadata END "
 )
-_ASSERTION_UPDATE_WHEN = (
-    "WHEN "
-    + " OR ".join(
-        f"OLD.{c} IS NOT NEW.{c}"
-        for c in _ddl_columns("assertions")
-        if c not in {"last_accessed", "access_count"}
-    )
-    + " "
-)
-_UPDATE_WHEN = {
-    "relations": _RELATION_UPDATE_WHEN,
-    "evidence": _EVIDENCE_UPDATE_WHEN,
-    "assertions": _ASSERTION_UPDATE_WHEN,
-}
-# Derived rows invalidate their own readers without becoming mental-model
-# sources. Each SQLite database has one tenant.
-for _table, _kind in (("knowledge_pages", "page"), ("evidence_segment_vectors", "segment")):
+
+
+def _source_update(table: str) -> str:
+    # Avoid loading old content and vectors for a derived-only stamp or access count.
+    # Primary key and rowid moves have their own trigger.
+    ignored = {
+        "relations": {"id", "recorded_at"},
+        "evidence": {"temporal_anchors", "anchor_version", "temporal_intervals"},
+        "assertions": {"last_accessed", "access_count"},
+    }.get(table)
+    if ignored is None:
+        return f"UPDATE ON {table}"
+    columns = [c for c in _ddl_columns(table) if c not in ignored]
+    changed = [_METADATA_CHANGED if c == "metadata" else f"OLD.{c} IS NOT NEW.{c}" for c in columns]
+    return f"UPDATE OF {', '.join(columns)} ON {table} WHEN " + " OR ".join(changed)
+
+
+# Each SQLite file holds one tenant. Dedicated counters avoid sweeping these
+# tables on every prompt and detect edits that do not increment a model version.
+for _table, _kind in (("knowledge_pages", "page"), ("evidence_segment_vectors", "segment"),
+                      ("observations", "observation_view")):
     for _operation in ("INSERT", "UPDATE", "DELETE"):
         ENSURE_STATEMENTS.append(
             f"CREATE TRIGGER IF NOT EXISTS memory_source_{_kind}s_{_operation.lower()} "
@@ -953,16 +1154,29 @@ for _table, _kind in (("knowledge_pages", "page"), ("evidence_segment_vectors", 
         )
 
 for _source_table in ("evidence", "assertions", "relations", "preferences", "observations"):
+    # A raw REPLACE at an explicit rowid can evict a *different* key
+    # without a DELETE trigger. Moving a row also changes scan order.
+    # Invalidate the tenant file without logging the evicted identity.
+    _key = {"evidence": "cid", "observations": "observation_id"}.get(_source_table, "id")
+    _pk = [_key] if _source_table == "preferences" else ["tenant_id", "branch", _key]
+    _hit = " AND ".join(f"{c}=NEW.{c}" for c in _pk)
+    _moved = " OR ".join(f"OLD.{c} IS NOT NEW.{c}" for c in ["rowid", *_pk])
+    for _tag, _event, _when in (
+        ("insert", "BEFORE INSERT", f"EXISTS (SELECT 1 FROM {_source_table} WHERE rowid=NEW.rowid) "
+                                    f"OR EXISTS (SELECT 1 FROM {_source_table} WHERE {_hit})"),
+        ("update", "AFTER UPDATE OF rowid, _rowid_, oid, " + ", ".join(_pk), _moved),
+    ):
+        ENSURE_STATEMENTS.append(
+            f"CREATE TRIGGER IF NOT EXISTS memory_source_{_source_table}_rowid_{_tag} "
+            f"{_event} ON {_source_table} WHEN {_when} BEGIN "
+            "UPDATE memory_source_revisions SET revision=revision+1; "
+            "INSERT INTO memory_source_changes SELECT tenant_id, revision, '*', '*', '*' FROM memory_source_revisions; END"
+        )
     for _operation in ("INSERT", "UPDATE", "DELETE"):
         _sides = ("OLD", "NEW") if _operation == "UPDATE" else (("OLD",) if _operation == "DELETE" else ("NEW",))
         _body = []
         for _side in _sides:
-            if _source_table == "evidence":
-                _id = f"{_side}.cid"
-            elif _source_table == "observations":
-                _id = f"{_side}.observation_id"
-            else:
-                _id = f"{_side}.id"
+            _id = f"{_side}.{_key}"
             _branch = "'*'" if _source_table == "preferences" else f"{_side}.branch"
             if _operation == "DELETE":
                 _body.append(f"DELETE FROM memory_source_changes WHERE tenant_id = OLD.tenant_id AND collection = '{_source_table}' AND item_id = {_id};")
@@ -973,9 +1187,10 @@ for _source_table in ("evidence", "assertions", "relations", "preferences", "obs
                 f"INSERT INTO memory_source_revisions VALUES ({_side}.tenant_id, 1) ON CONFLICT(tenant_id) DO UPDATE SET revision = revision + 1;",
                 f"INSERT INTO memory_source_changes SELECT {_side}.tenant_id, revision, '{_collection}', {_branch}, {_id} FROM memory_source_revisions WHERE tenant_id = {_side}.tenant_id;",
             ])
-        _when = _UPDATE_WHEN.get(_source_table, "") if _operation == "UPDATE" else ""
+        _event = _source_update(_source_table) if _operation == "UPDATE" else f"{_operation} ON {_source_table}"
         ENSURE_STATEMENTS.append(
-            f"CREATE TRIGGER IF NOT EXISTS memory_source_{_source_table}_{_operation.lower()} AFTER {_operation} ON {_source_table} {_when}BEGIN {' '.join(_body)} END"
+            f"CREATE TRIGGER IF NOT EXISTS memory_source_{_source_table}_{_operation.lower()} AFTER {_event} "
+            f"BEGIN {' '.join(_body)} END"
         )
 
 

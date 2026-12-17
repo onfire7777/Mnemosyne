@@ -29,6 +29,21 @@ def test_hundred_large_profile_claims_share_total_budget_with_host_envelope():
     assert result["omitted"] == 100
 
 
+def test_a_partial_property_link_cannot_deliver_a_detached_answer():
+    detail = {"id": "fact", "kind": "evidence", "text": "The Kepler brand is Clove."}
+    label = {"id": "name", "kind": "evidence", "text": "My telescope is called Kepler."}
+    def render(budget, hits):
+        result = compose_context("What brand is my telescope?", {"hits": hits}, budget,
+                                 property_sources=["fact", "name"])
+        assert token_bound(result["text"]) <= budget
+        return result
+    full = render(4096, [detail, label])
+    assert len(full["packet"]["hits"]) == 2
+    for result in (render(full["used_tokens_upper_bound"] - 5, [detail, label]), render(4096, [detail])):
+        assert detail["text"] not in result["text"]
+        assert result["omitted"] >= 1
+
+
 def test_irrelevant_profile_is_omitted_but_hard_instruction_is_retained():
     result = compose_context("debug PostgreSQL connection", {"user_model": {"authoritative": [
         {"id": "food", "kind": "preference", "statement": "I prefer strawberry ice cream."},
@@ -47,6 +62,21 @@ def test_negation_and_qualifiers_are_never_cut_to_fit(budget):
     delivered = result["packet"].get("hits", [])
     assert not delivered or delivered[0]["text"] == claim
     assert claim in result["text"] or "The Paris deployment" not in result["text"]
+
+
+def test_last_claim_fits_at_exact_utf8_boundary_with_aliases_and_escaped_text():
+    packet = {"observations": [
+        {"id": "o", "observation_id": "o", "text": "café 東京", "content": "café 東京"},
+    ], "hits": [{"kind": "evidence", "id": k, "text": f'café "{k}"\n🫖'} for k in "ab"]}
+    full = compose_context("café", packet, 4096)
+    assert len(full["packet"]["hits"]) == 2
+    assert full["packet"]["observations"][0]["content"] == "café 東京"
+    assert full["text"].count("東京") == 1
+    size = len(full["text"].encode())
+    assert compose_context("café", packet, size) == full
+    short = compose_context("café", packet, size - 1)
+    assert short["omitted"] == 1 and len(short["text"].encode()) < size
+    assert short["packet"]["hits"] == packet["hits"][:1]
 
 
 def _identity(session="session"):

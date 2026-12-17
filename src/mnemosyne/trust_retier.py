@@ -40,8 +40,11 @@ def _live(row: dict[str, Any]) -> bool:
 
 def _turn_segment(tenant_id: str, row: dict[str, Any]) -> bool:
     """The two turn-capture paths derive the segment id from owner and session."""
-    return row.get("document_segment_id") == source_segment_id(
-        tenant_id, str(row.get("user_id") or ""), str(row.get("session_id") or ""), "assistant")
+    args = (tenant_id, str(row.get("user_id") or ""), str(row.get("session_id") or ""), "assistant")
+    workspace = (row.get("metadata") or {}).get("workspace")
+    segment = row.get("document_segment_id")
+    return segment == source_segment_id(*args) or (
+        row.get("source_type") == "learning_turn" and segment == source_segment_id(*args, workspace=workspace))
 
 
 def assistant_retier(

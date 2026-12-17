@@ -176,6 +176,20 @@ summary. Only their audit diffs and IDs changed (growth row 199 and conflicts
 rows 284, 285 and 300). Two runs per branch mode matched those edits exactly.
 Retrieval and unrelated records stayed identical.
 
+On 15 Dec 2026 two scenarios gained independent reports for selected subjects.
+Previously the three-character term filter let a different numbered subject count
+as a second witness. Only a matching statement now qualifies. An atomic observation
+change also adds one reconciliation audit event. The original synthetic-conflicts
+replay with the audit change alone matched after accounting for that event. The
+new scenarios retain single-source controls, successful and refused promotions,
+revisions, erasure and cross-tenant isolation. Both branch modes must agree.
+
+On 15 Dec 2026 the grounding counts in three queries were reconciled with the
+existing per-source standing records in the fixtures. Previously the report
+treated missing cached standing as zero. The expected rows were derived from
+the original standing records and then compared to both branch modes. All
+other fields, including the decision, hit order and abstention, matched.
+
 To reproduce the original historical baseline, run
 
     python eval/perf/golden_equivalence.py dump --scenario NAME --src <737a1ef8 checkout>/src --out x.json
@@ -189,7 +203,7 @@ from pathlib import Path
 
 import pytest
 
-from eval.perf.golden_equivalence import diff, run
+from eval.perf.golden_equivalence import diff, run, scenario
 from mnemosyne.canary_overlay import THIN_CANARIES_ENV
 
 GOLDEN = Path(__file__).resolve().parents[1] / "eval" / "perf" / "golden"
@@ -223,6 +237,54 @@ def test_engine_reproduces_the_legacy_golden_dump(name: str, thin: str, monkeypa
         dump.pop("engine_source", None)
     problems = diff(expected, actual)
     assert not problems, "golden dump drifted:\n" + "\n".join(problems)
+
+
+@pytest.mark.parametrize("name", ["synthetic-growth", "synthetic-conflicts"])
+def test_promotions_require_two_live_witnesses_to_the_same_statement(name):
+    """Check the snapshots independently, using the plain sentences in the synthetic reports."""
+    import re
+    from collections import defaultdict
+
+    saved = json.loads(gzip.decompress((GOLDEN / f"{name}.json.gz").read_bytes()))
+    captures = []
+    for action, result in zip(scenario(name, None)["steps"], saved["steps"], strict=True):
+        if "forget" in action:
+            batch, row = action["forget"]
+            captures[batch][row] = None
+        captures.append([] if "error" in result else list(action.get("capture", ())))
+        witnesses = defaultdict(set)
+        for rows in captures:
+            for item in rows:
+                if item:
+                    for sentence in re.split(r"[.\n]", item["content"]):
+                        key = item["tenant"], sentence.strip().casefold().removeprefix("the ")
+                        witnesses[key].add(item["source_identity"])
+        for job in result.get("consolidation", {}).get("jobs", ()):
+            outcome = job["result"]
+            for candidate in outcome["candidate_results"]:
+                key = outcome["tenant_id"], candidate["candidate_id"].removeprefix("candidate-")
+                assert candidate["promoted"] == (len(witnesses[key]) >= 2), key
+    for tenant, state in saved["state"].items():
+        for row in state["assertions"]:
+            if row["status"] == "active":
+                text = f"{row['subject']} {row['predicate']} {row['object']}".casefold()
+                assert len(witnesses[tenant, text]) >= 2, (tenant, text)
+
+
+@pytest.mark.parametrize("name", ["synthetic-growth", "synthetic-conflicts"])
+def test_saved_grounding_reports_agree_with_source_authority(name):
+    saved = json.loads(gzip.decompress((GOLDEN / f"{name}.json.gz").read_bytes()))
+    for result in saved["queries"]["results"]:
+        for report in (result["explanation"], result["search"]["explain"]):
+            live = report["standing"]["hits"]
+            floor = report["answer_grounding_floor"]
+            for source, row in zip(live, floor["rows"], strict=True):
+                assert row["hit_id"] == source["hit_id"]
+                assert row["groundedness"] == source["groundedness"]
+                assert row["standing_authority"] is source["authority"]
+            expected = sum(h["authority"] and h["reality_class"] == "grounded" for h in live)
+            assert floor["grounded_support_count"] == expected
+            assert floor["grounded_support_fraction"] == round(expected / max(1, len(live)), 6)
 
 
 def test_golden_fixtures_cover_decisions_state_and_retrieval() -> None:

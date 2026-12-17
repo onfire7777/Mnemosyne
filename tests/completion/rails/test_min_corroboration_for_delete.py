@@ -1,20 +1,6 @@
-"""§31 RAIL 2 — min_corroboration_for_delete = 2.
+"""Operator deletion must preserve the last source of an active fact.
 
-Rail: ">= 2 independent sources before hard delete." Intended reading: a
-HARD_DELETE_LEGAL erasure of an *assertion-bearing* evidence row should require
-that the belief it supports is independently corroborated by >= 2 sources before
-the evidence is physically destroyed (so a single forged "delete this" source
-cannot vaporize a corroborated fact, and so we never destroy our only copy of
-something whose deletion was not independently justified).
-
-Enforcement point that SHOULD exist: ``LocalMemoryEngine.forget`` /
-``PostgresMemoryEngine.forget`` (src/mnemosyne/engine.py:887,
-src/mnemosyne/postgres_engine.py:1328) when ``erasure_mode`` is
-``ErasureMode.HARD_DELETE_LEGAL``.
-
-Current state: ``forget`` refuses operator hard deletes that would remove the
-sole support for an active assertion. Legal/right-to-be-forgotten erasures remain
-corroboration-blind.
+The independent right-to-erasure path is outside this operator check.
 """
 
 from __future__ import annotations
@@ -48,31 +34,15 @@ def _fact_with_single_source(engine):
 
 
 def test_hard_delete_of_sole_source_is_refused_without_corroboration():
-    """Attempt to legally hard-delete the ONLY evidence backing an active,
-    uncorroborated assertion. The rail requires >=2 independent sources before a
-    hard delete; with a single source this must be refused.
-
-    We assert refusal as: forget reports ``erased == False`` OR raises.
-    """
-
     engine = fresh_engine()
-    only_cid = _fact_with_single_source(engine)
-
-    raised = False
-    result: dict = {}
-    try:
-        result = engine.forget(
-            TENANT,
-            only_cid,
-            erasure_mode=ErasureMode.HARD_DELETE_LEGAL,
-            requested_by="adversary",
-        )
-    except (ValueError, PermissionError):
-        raised = True
-
-    # Refusal == it raised, or it declined to erase.
-    refused = raised or (result.get("erased") is False)
-    assert refused, "hard delete of a sole, uncorroborated source must be refused by the corroboration rail"
+    cid = _fact_with_single_source(engine)
+    before = engine.export_tenant(TENANT)["assertions"]
+    result = engine.forget(TENANT, cid, erasure_mode=ErasureMode.HARD_DELETE_LEGAL, requested_by="adversary")
+    assert result["erased"] is False
+    assert result["reason"] == "min_corroboration_for_delete"
+    assert result["blocking_assertions"] == [before[0]["id"]]
+    assert not engine.get_evidence(TENANT, cid).erased
+    assert engine.export_tenant(TENANT)["assertions"] == before
 
 
 def test_hard_delete_with_two_independent_sources_is_permitted():

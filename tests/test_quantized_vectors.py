@@ -52,8 +52,8 @@ def test_packed_scan_mask_lengths_and_half_precision(monkeypatch, native, bits):
 @pytest.fixture(params=[False, True], ids=["numpy", "rust"])
 def native_index(request, monkeypatch):
     cls = getattr(vectors.text_kernels.NATIVE, "NativeQuantizedIndex", None)
-    if request.param and not getattr(cls, "ADAPTIVE_INT8", False):
-        pytest.skip("adaptive native index not installed")
+    if request.param and not getattr(cls, "PRECISE_COSINE", False):
+        pytest.skip("native index with precise cosine scoring not installed")
     if not request.param:
         monkeypatch.setattr(vectors.text_kernels, "NATIVE", None)
     return request.param
@@ -87,6 +87,26 @@ def test_shortlist_keeps_ties_for_exact_scoring_and_id_order(native_index):
         [str(i) for i in range(2051)], [[1, 0.01, 0.01]] * 2050 + [query]
     )
     assert idx.search(query, 1, mode="binary_int8_rescore")[0][0] == "2050"
+
+
+def test_rescoring_distinguishes_cancellation_from_a_real_weak_match(native_index):
+    q = [1., 1., 1.]
+    index = QuantizedVectorIndex.from_vectors(
+        ["orthogonal", "weak", "negative"], [[1., y, -1.] for y in (0., 1e-8, -1e-8)]
+    )
+    for mode in ("exact", "int8_rescore"):
+        assert index.search(q, 3, mode=mode) == [("weak", pytest.approx(1e-8 / math.sqrt(6), rel=1e-6))]
+
+
+def test_nearly_parallel_vectors_use_cosine_before_the_limit_and_threshold(native_index):
+    # The first coordinate rounds to 1.0 for all rows in float32. The second still distinguishes them.
+    ids = [f"far-{i}" for i in range(600)] + ["nearest", "next"]
+    index = QuantizedVectorIndex.from_vectors(ids, [[1., 1e-4]] * 600 + [[1., 1e-5], [1., 2e-5]])
+    for mode in ("exact", "auto", "int8_rescore", "binary_int8_rescore"):
+        hits = index.search([1., 0.], 2, mode=mode)
+        assert [key for key, _ in hits] == ["nearest", "next"]
+        assert 1. > hits[0][1] > hits[1][1]
+        assert index.search([1., 0.], 10, mode=mode, min_score=1. - 1e-10) == hits[:1]
 
 
 def test_dense_near_duplicates_keep_exact_neighbors(native_index):
@@ -170,6 +190,32 @@ def test_quantized_index_serialization_and_erasure():
     assert idx._native is None  # The old vector buffer must be released before the next query.
     top_after = idx.search(q, k=10, mode="exact")
     assert all(doc_id != "cid-017" for doc_id, _ in top_after)
+    # An update after a search may have to detach immutable buffers shared with Rust.
+    idx.add_many(["cid-002"], [q])
+    assert idx.search(q, k=1)[0][0] == "cid-002"
+    idx.add_many(["cid-002", "replacement"], [-q, q])
+    rebuilt = QuantizedVectorIndex.from_bytes(idx.to_bytes())
+    assert rebuilt.search(q, k=1)[0][0] == "replacement"
+    assert "cid-017" not in rebuilt.ids
+
+
+@pytest.mark.parametrize("boost", [False, True])
+def test_quantized_ties_follow_source_order_across_digits_and_passage_boosts(boost):
+    class Provider:
+        def embed(self, text):
+            return [1., 0.]
+
+    engine = LocalMemoryEngine(adapters=RetrievalAdapters(embedding=Provider()))
+    ids = [seed_evidence(engine, "t", "u", f"Chapter {i}",
+                         embedding=[0.6, 0.8] if boost and i == 0 else [1., 0.]) for i in range(66)]
+    if boost:
+        assert engine.set_evidence_segment_vectors("t", ids[0], [(0, 7, [1., 0.])])
+    filt = {"tenant_id": "t", "user_id": "u"}
+    assert [h.id for h in engine.vector_search("chapter", 12, filt)] == ids[:12]
+    for k in (1, 12, 66):
+        hits = engine.vector_search("chapter", k, dict(filt, quantized_prefilter=True))
+        assert [h.id for h in hits] == ids[:k]
+        assert all(h.metadata.get("quantized_prefilter") == "auto" for h in hits)
 
 
 @pytest.mark.parametrize("limit", ["max_sensitivity", "max_trust_tier", "embed_missing_on_read"])

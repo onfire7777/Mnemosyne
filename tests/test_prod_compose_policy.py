@@ -230,12 +230,10 @@ def test_host_llm_relay_network_is_least_privilege() -> None:
 
 
 def test_repo_relative_mounts_exist() -> None:
-    for line in _compose_text().splitlines():
-        match = re.match(r"^\s+-\s+(\./[^:]+):", line)
-        if not match:
-            continue
-        mounted = INFRA / match.group(1)[2:]
-        assert mounted.exists(), f"compose mounts a repo path that does not exist: {match.group(1)}"
+    mounts = re.findall(r"""^\s*-\s+["']?(\./[^:\n]+):""", _compose_text(), re.MULTILINE)
+    assert mounts, "expected production bind mounts"
+    for path in mounts:
+        assert (INFRA / path).exists(), f"compose mounts a repo path that does not exist: {path}"
 
 
 def test_secret_files_live_outside_the_repo() -> None:

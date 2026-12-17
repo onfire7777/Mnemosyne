@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import datetime as dt
-import ipaddress
 import json
 import os
 import socket
@@ -20,12 +19,13 @@ from typing import Any
 from urllib import error as urlerror, request as urlrequest
 
 import pytest
+from tests.http_support import serving
+from tests.identity_fixtures import (
+    IDP_AUDIENCE, IDP_ISSUER, MFA_RULE, idp_claims, make_tls_material, signed_oidc_token as make_oidc_token,
+)
+from tests.runtime_providers import fake_kms_command, fake_parametric_command, fake_session_secret_command
+
 from mnemosyne.parametric import ParametricArtifactStore
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
-from cryptography.hazmat.primitives import serialization
-from cryptography import x509
-from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
 import mnemosyne.mcp_server as mcp_server
 from mnemosyne.mcp_server import (
@@ -39,7 +39,7 @@ from mnemosyne.consolidation import ConsolidationWorker
 from mnemosyne.engine import Intention, LocalMemoryEngine
 from mnemosyne.gate import RegressionCase
 from mnemosyne.mcp_tools import MemoryTools, TOOL_SPEC
-from mnemosyne.models import Assertion, Evidence, Hit
+from mnemosyne.models import Hit
 from mnemosyne.postgres_engine import PostgresEngine, _bytes_to_cid, _cid_to_bytes, _stable_uuid, _uuid_or_none, _vector_literal
 from mnemosyne.retrieval import (
     CommandMediaEmbeddingProvider,
@@ -49,7 +49,6 @@ from mnemosyne.retrieval import (
     semantic_entropy,
 )
 from mnemosyne.security import SessionIdentity, SessionTokenVerifier
-from mnemosyne.command_line import join_command
 from tests.records import sample_hit, seed_assertion, seed_evidence, seed_relation
 
 
@@ -57,14 +56,6 @@ TENANT = "tenant-runtime"
 USER = "user-runtime"
 PARAMETRIC_AUTH = {"role": "operator", "source_trust_tier": 0}
 MCP_SESSION_SECRET = "mnemosyne-mcp-session-secret"
-IDP_ISSUER = "https://idp.example.test/"
-IDP_AUDIENCE = "mnemosyne-production"
-MFA_ACR = "urn:mnemosyne:mfa"
-MFA_RULE = {
-    "required_acr": MFA_ACR,
-    "required_amr": "mfa",
-    "max_auth_age_seconds": 300,
-}
 
 
 def seed_grounded_gate_evidence(
@@ -115,187 +106,14 @@ def mcp_session_token(
     )
 
 
-def b64url(data: bytes) -> str:
-    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
-
-
-def make_oidc_token(payload: dict[str, object], *, kid: str = "idp-key-1") -> tuple[dict[str, object], str]:
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    public_numbers = key.public_key().public_numbers()
-    jwks = {
-        "keys": [
-            {
-                "kty": "RSA",
-                "kid": kid,
-                "alg": "RS256",
-                "use": "sig",
-                "n": b64url(public_numbers.n.to_bytes((public_numbers.n.bit_length() + 7) // 8, "big")),
-                "e": b64url(public_numbers.e.to_bytes((public_numbers.e.bit_length() + 7) // 8, "big")),
-            }
-        ]
-    }
-    header = {"alg": "RS256", "kid": kid, "typ": "JWT"}
-    header_b64 = b64url(json.dumps(header, sort_keys=True, separators=(",", ":")).encode("utf-8"))
-    payload_b64 = b64url(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8"))
-    signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
-    signature = key.sign(signing_input, padding.PKCS1v15(), hashes.SHA256())
-    return jwks, f"{header_b64}.{payload_b64}.{b64url(signature)}"
-
-
 def oidc_payload(**overrides: object) -> dict[str, object]:
-    payload: dict[str, object] = {
-        "iss": IDP_ISSUER,
-        "aud": IDP_AUDIENCE,
-        "sub": USER,
-        "tenant_id": TENANT,
-        "mnemosyne_role": "operator",
-        "mnemosyne_source_trust_tier": 0,
-        "exp": 2_000_000_000,
-        "auth_time": int(time.time()) - 30,
-        "acr": MFA_ACR,
-        "amr": ["pwd", "mfa"],
-        "jti": "mcp-idp-session",
-    }
-    payload.update(overrides)
-    return payload
+    return idp_claims(TENANT, USER, "mcp-idp-session", **overrides)
 
 
-def make_tls_material(tmp_path: Path) -> dict[str, Path]:
-    now = dt.datetime.now(dt.timezone.utc)
-    ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Mnemosyne test CA")])
-    ca_cert = (
-        x509.CertificateBuilder()
-        .subject_name(ca_name)
-        .issuer_name(ca_name)
-        .public_key(ca_key.public_key())
-        .serial_number(x509.random_serial_number())
-        .not_valid_before(now - dt.timedelta(minutes=1))
-        .not_valid_after(now + dt.timedelta(days=1))
-        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
-        .add_extension(
-            x509.KeyUsage(
-                digital_signature=True,
-                content_commitment=False,
-                key_encipherment=False,
-                data_encipherment=False,
-                key_agreement=False,
-                key_cert_sign=True,
-                crl_sign=True,
-                encipher_only=False,
-                decipher_only=False,
-            ),
-            critical=True,
-        )
-        .add_extension(x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()), critical=False)
-        .sign(ca_key, hashes.SHA256())
-    )
-
-    def signed_cert(
-        common_name: str,
-        *,
-        usage_oid: ExtendedKeyUsageOID,
-        subject_alt_names: list[x509.GeneralName] | None = None,
-    ) -> tuple[object, x509.Certificate]:
-        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-        subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
-        builder = (
-            x509.CertificateBuilder()
-            .subject_name(subject)
-            .issuer_name(ca_cert.subject)
-            .public_key(key.public_key())
-            .serial_number(x509.random_serial_number())
-            .not_valid_before(now - dt.timedelta(minutes=1))
-            .not_valid_after(now + dt.timedelta(days=1))
-            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
-            .add_extension(
-                x509.KeyUsage(
-                    digital_signature=True,
-                    content_commitment=False,
-                    key_encipherment=True,
-                    data_encipherment=False,
-                    key_agreement=False,
-                    key_cert_sign=False,
-                    crl_sign=False,
-                    encipher_only=False,
-                    decipher_only=False,
-                ),
-                critical=True,
-            )
-            .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
-            .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()), critical=False)
-            .add_extension(x509.ExtendedKeyUsage([usage_oid]), critical=False)
-        )
-        if subject_alt_names:
-            builder = builder.add_extension(x509.SubjectAlternativeName(subject_alt_names), critical=False)
-        return key, builder.sign(ca_key, hashes.SHA256())
-
-    server_key, server_cert = signed_cert(
-        "localhost",
-        usage_oid=ExtendedKeyUsageOID.SERVER_AUTH,
-        subject_alt_names=[
-            x509.DNSName("localhost"),
-            x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
-        ],
-    )
-    client_key, client_cert = signed_cert("mnemosyne-test-client", usage_oid=ExtendedKeyUsageOID.CLIENT_AUTH)
-
-    paths = {
-        "ca_cert": tmp_path / "ca.pem",
-        "server_cert": tmp_path / "server.pem",
-        "server_key": tmp_path / "server-key.pem",
-        "client_cert": tmp_path / "client.pem",
-        "client_key": tmp_path / "client-key.pem",
-    }
-    paths["ca_cert"].write_bytes(ca_cert.public_bytes(serialization.Encoding.PEM))
-    paths["server_cert"].write_bytes(server_cert.public_bytes(serialization.Encoding.PEM))
-    paths["client_cert"].write_bytes(client_cert.public_bytes(serialization.Encoding.PEM))
-    for key_name, key in (("server_key", server_key), ("client_key", client_key)):
-        paths[key_name].write_bytes(
-            key.private_bytes(
-                encoding=serialization.Encoding.PEM,
-                format=serialization.PrivateFormat.PKCS8,
-                encryption_algorithm=serialization.NoEncryption(),
-            )
-        )
-    return paths
-
-
-def start_mcp_http_server(**kwargs: object) -> tuple[ThreadingHTTPServer, threading.Thread, str]:
+def mcp_http_server(**kwargs: object) -> tuple[ThreadingHTTPServer, str]:
     server = build_http_server(host="127.0.0.1", port=0, **kwargs)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    return server, thread, f"http://127.0.0.1:{server.server_port}"
-
-
-def fake_session_secret_command(tmp_path: Path, response: dict[str, object], *, name: str = "fake-session-secret") -> str:
-    response_file = tmp_path / f"{name}.json"
-    response_file.write_text(json.dumps(response, sort_keys=True), encoding="utf-8", newline="\n")
-    script = tmp_path / f"{name}.py"
-    script.write_text(
-        "\n".join(
-            [
-                "from __future__ import annotations",
-                "import json, sys",
-                "from pathlib import Path",
-                "response = Path(sys.argv[1])",
-                "action = sys.argv[2]",
-                "request = json.load(sys.stdin)",
-                "if action != 'get_session_secret' or request.get('action') != 'get_session_secret':",
-                "    print('bad action', file=sys.stderr)",
-                "    raise SystemExit(2)",
-                "print(response.read_text(encoding='utf-8'))",
-            ]
-        ),
-        encoding="utf-8",
-     newline="\n")
-    return join_command((sys.executable, str(script), str(response_file)))
-
-
-def stop_mcp_http_server(server: ThreadingHTTPServer, thread: threading.Thread) -> None:
-    server.shutdown()
-    thread.join(timeout=5)
-    server.server_close()
+    scheme = "https" if kwargs.get("tls_cert_file") else "http"
+    return server, f"{scheme}://127.0.0.1:{server.server_port}"
 
 
 def http_json(
@@ -326,78 +144,6 @@ def http_post_raw(url: str, body: bytes) -> tuple[int, dict[str, object] | None]
     except urlerror.HTTPError as exc:
         response_body = exc.read()
         return exc.code, None if not response_body else json.loads(response_body.decode("utf-8"))
-
-
-def fake_kms_command(tmp_path: Path) -> tuple[str, Path]:
-    state = tmp_path / "kms-state.json"
-    script = tmp_path / "fake-kms.py"
-    script.write_text(
-        "\n".join(
-            [
-                "from __future__ import annotations",
-                "import base64, hashlib, json, sys",
-                "from pathlib import Path",
-                "state = Path(sys.argv[1])",
-                "action = sys.argv[2]",
-                "request = json.load(sys.stdin)",
-                "data = json.loads(state.read_text()) if state.exists() else {'keys': {}}",
-                "keys = data.setdefault('keys', {})",
-                "key_id = request['key_id']",
-                "def save(): state.write_text(json.dumps(data, sort_keys=True), encoding='utf-8')",
-                "if action == 'get_or_create_key':",
-                "    keys.setdefault(key_id, base64.urlsafe_b64encode(hashlib.sha256(key_id.encode()).digest()).decode('ascii'))",
-                "    save()",
-                "    print(json.dumps({'key': keys[key_id]}))",
-                "elif action == 'get_key':",
-                "    if key_id not in keys:",
-                "        print('missing key', file=sys.stderr)",
-                "        raise SystemExit(4)",
-                "    print(json.dumps({'key': keys[key_id]}))",
-                "elif action == 'has_key':",
-                "    print(json.dumps({'exists': key_id in keys}))",
-                "elif action == 'shred_key':",
-                "    shredded = keys.pop(key_id, None) is not None",
-                "    save()",
-                "    print(json.dumps({'shredded': shredded}))",
-                "else:",
-                "    print('bad action', file=sys.stderr)",
-                "    raise SystemExit(2)",
-            ]
-        ),
-        encoding="utf-8",
-     newline="\n")
-    command = join_command((sys.executable, str(script), str(state)))
-    return command, state
-
-
-def fake_parametric_command(tmp_path: Path) -> tuple[str, Path]:
-    state = tmp_path / "parametric-state.json"
-    script = tmp_path / "fake-parametric.py"
-    script.write_text(
-        "\n".join(
-            [
-                "from __future__ import annotations",
-                "import json, sys",
-                "from pathlib import Path",
-                "state = Path(sys.argv[1])",
-                "action = sys.argv[2]",
-                "request = json.load(sys.stdin)",
-                "data = json.loads(state.read_text()) if state.exists() else {'calls': []}",
-                "data.setdefault('calls', []).append({'action': action, 'tenant_id': request.get('tenant_id'), 'source_ids': request.get('source_ids'), 'protected_suite': request.get('protected_suite'), 'protected_cases': [case.get('id') for case in request.get('protected_cases', [])]})",
-                "state.write_text(json.dumps(data, sort_keys=True), encoding='utf-8')",
-                "if action == 'propose':",
-                "    print(json.dumps({'adapter_kind': 'test-time-command-adapter', 'artifact_ref': 'provider://' + request['tenant_id'] + '/adapter', 'metrics': {'source_count': len(request['source_ids']), 'rail_count': len(request['immutable_rails'])}, 'metadata': {'lesson_count': len(request['lessons']), 'procedure_count': len(request['procedures'])}}))",
-                "elif action == 'rollback':",
-                "    print(json.dumps({'rollback_ref': 'provider-rollback-' + request['artifact']['id'], 'metrics': {'provider_rolled_back': 1}}))",
-                "else:",
-                "    print('bad action', file=sys.stderr)",
-                "    raise SystemExit(2)",
-            ]
-        ),
-        encoding="utf-8",
-     newline="\n")
-    command = join_command((sys.executable, str(script), str(state)))
-    return command, state
 
 
 def test_semantic_entropy_distinguishes_identical_and_divergent_answers() -> None:
@@ -447,10 +193,8 @@ def test_http_embedding_and_reranker_adapters_use_json_provider_contract() -> No
             return
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
     base = f"http://127.0.0.1:{server.server_port}"
-    try:
+    with serving(server):
         embedding = HttpEmbeddingProvider(f"{base}/embed", model="embed-model", api_key="secret", dims=3)
         vector = embedding.embed("hello")
         reranker = HttpReranker(f"{base}/rerank", model="rank-model")
@@ -462,10 +206,6 @@ def test_http_embedding_and_reranker_adapters_use_json_provider_contract() -> No
             ],
             k=2,
         )
-    finally:
-        server.shutdown()
-        thread.join(timeout=5)
-        server.server_close()
 
     assert vector == [0.6, 0.8, 0.0]
     assert [hit.id for hit in ranked] == ["b", "a"]
@@ -510,19 +250,13 @@ def test_http_embedding_provider_caches_single_and_batch_calls() -> None:
             return
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
     base = f"http://127.0.0.1:{server.server_port}"
-    try:
+    with serving(server):
         embedding = HttpEmbeddingProvider(f"{base}/embed", model="embed-model", dims=3, cache_size=16)
         assert embedding.embed("alpha") == [0.6, 0.8, 0.0]
         assert embedding.embed("alpha") == [0.6, 0.8, 0.0]
         assert embedding.embed_many(["alpha", "beta"]) == [[0.6, 0.8, 0.0], [0.0, 1.0, 0.0]]
         assert embedding.embed_many(["beta", "gamma"]) == [[0.0, 1.0, 0.0], [0.8, 0.6, 0.0]]
-    finally:
-        server.shutdown()
-        thread.join(timeout=5)
-        server.server_close()
 
     assert [request["payload"]["input"] for request in requests] == ["alpha", "beta", "gamma"]
 
@@ -547,10 +281,8 @@ def test_http_retrieval_adapters_fail_closed_on_malformed_provider_responses() -
             return
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
     base = f"http://127.0.0.1:{server.server_port}"
-    try:
+    with serving(server):
         with pytest.raises(ValueError, match="non-zero vector"):
             HttpEmbeddingProvider(f"{base}/embed-zero", dims=3).embed("hello")
         with pytest.raises(ValueError, match="at least one scored result"):
@@ -567,10 +299,6 @@ def test_http_retrieval_adapters_fail_closed_on_malformed_provider_responses() -
             )
         with pytest.raises(ValueError, match="must be http\\(s\\) with a hostname"):
             HttpEmbeddingProvider("file:///tmp/embed", dims=3).embed("hello")
-    finally:
-        server.shutdown()
-        thread.join(timeout=5)
-        server.server_close()
 
 
 def test_hosted_json_probe_rejects_unsafe_fetch_url_without_network() -> None:
@@ -705,20 +433,10 @@ def test_memory_tools_confirm_fails_closed_when_id_absent_from_populated_map() -
     # source id. confirm must still fail closed instead of returning an unrelated
     # id (exercises the populated-map lookup miss, not just the empty-map path).
     tools.branch("populated-candidate", role="operator", source_trust_tier=0, tenant_id=TENANT)
-    engine.upsert_assertion(
-        Assertion(
-            tenant_id=TENANT,
-            user_id=USER,
-            subject="unrelated candidate fact",
-            predicate="present on",
-            object="populated candidate branch",
-            confidence=0.8,
-            source_evidence_cids=["b" * 64],
-            status="active",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        ),
-        branch="populated-candidate",
+    seed_assertion(
+        engine, TENANT, "unrelated candidate fact", "present on", "populated candidate branch",
+        user_id=USER, confidence=0.8, source_evidence_cids=["b" * 64], status="active", trust_tier=0,
+        access_policy={"tenant": TENANT}, store_branch="populated-candidate",
     )
     with pytest.raises(KeyError, match="no authoritative destination mapping"):
         tools.confirm(
@@ -767,20 +485,10 @@ def test_merge_assertion_id_map_persists_across_local_reopen(tmp_path: Path) -> 
     store = tmp_path / "idmap-local-store.json"
     engine = LocalMemoryEngine(store_path=store)
     engine.branch("idmap-candidate", frm="main", tenant_id=TENANT)
-    source_id = engine.upsert_assertion(
-        Assertion(
-            tenant_id=TENANT,
-            user_id=USER,
-            subject="local reopen idmap",
-            predicate="persists",
-            object="across reopen",
-            confidence=0.8,
-            source_evidence_cids=["a" * 64],
-            status="active",
-            trust_tier=0,
-            access_policy={"tenant": TENANT},
-        ),
-        branch="idmap-candidate",
+    source_id = seed_assertion(
+        engine, TENANT, "local reopen idmap", "persists", "across reopen",
+        user_id=USER, confidence=0.8, source_evidence_cids=["a" * 64], status="active", trust_tier=0,
+        access_policy={"tenant": TENANT}, store_branch="idmap-candidate",
     )
     report = engine.merge("idmap-candidate", into="main", tenant_id=TENANT)
     assert report.assertion_id_map == {source_id: source_id}
@@ -860,17 +568,10 @@ def test_memory_tools_direct_branch_merge_discard_facades() -> None:
         source_trust_tier=0,
         tenant_id=TENANT,
     )
-    low_trust_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="direct-low-trust-branch",
-            content="Low-trust branch promotion denial must not mutate main or branch state.",
-            trust_tier=1,
-            access_policy={"tenant": TENANT},
-        ),
-        branch="low-trust-promotion-branch",
+    low_trust_cid = seed_evidence(
+        engine, TENANT, USER, "Low-trust branch promotion denial must not mutate main or branch state.",
+        source_type="direct-low-trust-branch", trust_tier=1, access_policy={"tenant": TENANT},
+        store_branch="low-trust-promotion-branch",
     )
     low_trust_audit_count = len(engine.audit_log)
     with pytest.raises(PermissionError, match="branch promotion requires operator/consolidator authority"):
@@ -896,17 +597,10 @@ def test_memory_tools_direct_branch_merge_discard_facades() -> None:
         kind="proposal",
         tenant_id=TENANT,
     )
-    branch_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="direct-branch",
-            content="Direct branch facade evidence moves to main.",
-            trust_tier=1,
-            access_policy={"tenant": TENANT},
-        ),
-        branch="direct-merge-branch",
+    branch_cid = seed_evidence(
+        engine, TENANT, USER, "Direct branch facade evidence moves to main.",
+        source_type="direct-branch", trust_tier=1, access_policy={"tenant": TENANT},
+        store_branch="direct-merge-branch",
     )
     merged = tools.merge(
         "direct-merge-branch",
@@ -921,17 +615,10 @@ def test_memory_tools_direct_branch_merge_discard_facades() -> None:
         source_trust_tier=0,
         tenant_id=TENANT,
     )
-    discard_cid = engine.append_evidence(
-        Evidence(
-            tenant_id=TENANT,
-            user_id=USER,
-            actor="user",
-            source_type="direct-discard",
-            content="Direct discard facade evidence stays off main.",
-            trust_tier=1,
-            access_policy={"tenant": TENANT},
-        ),
-        branch="direct-discard-branch",
+    discard_cid = seed_evidence(
+        engine, TENANT, USER, "Direct discard facade evidence stays off main.",
+        source_type="direct-discard", trust_tier=1, access_policy={"tenant": TENANT},
+        store_branch="direct-discard-branch",
     )
     discarded = tools.discard(
         "direct-discard-branch",
@@ -2020,6 +1707,42 @@ def test_mcp_production_profile_fails_closed_on_unsafe_defaults(tmp_path: Path) 
     assert server.object_key_provider == "command"
 
 
+def test_mcp_sqlite_queue_never_creates_a_directory_at_a_local_json_path(tmp_path):
+    path = tmp_path / "store.json"
+    with pytest.raises(ValueError, match="SQLite queue"):
+        with MnemosyneMcpServer(backend="local", queue_backend="sqlite", store_path=path):
+            pass
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("wrapper", [False, True], ids=["mneme-mcp", "mneme mcp-serve"])
+def test_mcp_sqlite_queue_flag_persists_jobs_for_the_selected_tenant(tmp_path, monkeypatch, wrapper):
+    from contextlib import closing
+
+    from mnemosyne.queue import SqliteQueue
+
+    store = tmp_path / "shared"
+    monkeypatch.delenv("MNEMOSYNE_OBJECT_STORE", raising=False)
+    monkeypatch.setenv("MNEMOSYNE_MCP_QUEUE_BACKEND", "local")
+
+    def enqueue(server):
+        assert server.tools.ingestion.object_store.root == (tmp_path / "objects").resolve()
+        server.tools.ingestion.queue.enqueue("extract", {"input": "aurora"})
+
+    monkeypatch.setattr(MnemosyneMcpServer, "serve", enqueue)
+    args = ["--store", str(store), "--backend", "sqlite", "--queue-backend=sqlite", "--queue-tenant", "workshop"]
+    if wrapper:
+        from mnemosyne import cli
+
+        assert cli.main([*args, "mcp-serve"]) == 0
+    else:
+        mcp_server.main(args)
+    with closing(SqliteQueue(store, "workshop")) as queue:
+        assert [(job.kind, job.payload) for job in queue.list_jobs()] == [("extract", {"input": "aurora"})]
+    with closing(SqliteQueue(store, "system")) as queue:
+        assert not queue.list_jobs()
+
+
 def test_mcp_server_main_dispatches_serving_modes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple[str, dict[str, object]]] = []
     monkeypatch.delenv("MNEMOSYNE_MCP_SDK_STREAMABLE_HTTP", raising=False)
@@ -2625,8 +2348,8 @@ def test_mcp_cli_self_test_reports_deployment_health(tmp_path: Path) -> None:
 
 
 def test_mcp_http_transport_health_lists_and_calls_capture_search(tmp_path: Path) -> None:
-    server, thread, base = start_mcp_http_server(store_path=tmp_path / "store.json")
-    try:
+    server, base = mcp_http_server(store_path=tmp_path / "store.json")
+    with serving(server):
         health_status, health = http_json("GET", f"{base}/healthz")
         init_status, initialized = http_json("POST", f"{base}/mcp", {"jsonrpc": "2.0", "id": 1, "method": "initialize"})
         list_status, listed = http_json("POST", f"{base}/mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
@@ -2668,8 +2391,6 @@ def test_mcp_http_transport_health_lists_and_calls_capture_search(tmp_path: Path
             f"{base}/mcp",
             {"jsonrpc": "2.0", "method": "notifications/initialized"},
         )
-    finally:
-        stop_mcp_http_server(server, thread)
 
     assert health_status == 200
     assert health is not None
@@ -2697,8 +2418,8 @@ def test_mcp_http_transport_health_lists_and_calls_capture_search(tmp_path: Path
 
 def test_mcp_http_transport_surfaces_gist_only_abstention(tmp_path: Path) -> None:
     store = tmp_path / "store.json"
-    server, thread, base = start_mcp_http_server(store_path=store)
-    try:
+    server, base = mcp_http_server(store_path=store)
+    with serving(server):
         capture_status, captured = http_json(
             "POST",
             f"{base}/mcp",
@@ -2722,8 +2443,6 @@ def test_mcp_http_transport_surfaces_gist_only_abstention(tmp_path: Path) -> Non
                 },
             },
         )
-    finally:
-        stop_mcp_http_server(server, thread)
 
     assert capture_status == 200
     assert captured is not None
@@ -2739,8 +2458,8 @@ def test_mcp_http_transport_surfaces_gist_only_abstention(tmp_path: Path) -> Non
         )
     summary = next(item for item in summary_run.pass_results if item["name"] == "summarizer")["details"]
 
-    server, thread, base = start_mcp_http_server(store_path=store)
-    try:
+    server, base = mcp_http_server(store_path=store)
+    with serving(server):
         search_status, searched = http_json(
             "POST",
             f"{base}/mcp",
@@ -2755,8 +2474,6 @@ def test_mcp_http_transport_surfaces_gist_only_abstention(tmp_path: Path) -> Non
                 },
             },
         )
-    finally:
-        stop_mcp_http_server(server, thread)
 
     assert search_status == 200
     assert searched is not None
@@ -2793,8 +2510,8 @@ def test_mcp_http_transport_suppresses_gist_derived_graph_without_source(tmp_pat
             source_evidence_cids=[source_key], access_policy={"tenant": TENANT},
         )
 
-    server, thread, base = start_mcp_http_server(store_path=store)
-    try:
+    server, base = mcp_http_server(store_path=store)
+    with serving(server):
         deep_status, deep_searched = http_json(
             "POST",
             f"{base}/mcp",
@@ -2821,8 +2538,6 @@ def test_mcp_http_transport_suppresses_gist_derived_graph_without_source(tmp_pat
                 },
             },
         )
-    finally:
-        stop_mcp_http_server(server, thread)
 
     assert deep_status == 200
     assert explain_status == 200
@@ -2844,17 +2559,14 @@ def test_mcp_http_transport_suppresses_gist_derived_graph_without_source(tmp_pat
 
 def test_mcp_http_transport_serves_tls_health(tmp_path: Path) -> None:
     tls = make_tls_material(tmp_path)
-    server, thread, _ = start_mcp_http_server(
+    server, base = mcp_http_server(
         store_path=tmp_path / "store.json",
         tls_cert_file=str(tls["server_cert"]),
         tls_key_file=str(tls["server_key"]),
     )
-    base = f"https://127.0.0.1:{server.server_port}"
     context = ssl.create_default_context(cafile=str(tls["ca_cert"]))
-    try:
+    with serving(server):
         health_status, health = http_json("GET", f"{base}/healthz", context=context)
-    finally:
-        stop_mcp_http_server(server, thread)
 
     assert health_status == 200
     assert health is not None
@@ -2866,23 +2578,20 @@ def test_mcp_http_transport_serves_tls_health(tmp_path: Path) -> None:
 
 def test_mcp_http_transport_requires_client_certificate(tmp_path: Path) -> None:
     tls = make_tls_material(tmp_path)
-    server, thread, _ = start_mcp_http_server(
+    server, base = mcp_http_server(
         store_path=tmp_path / "store.json",
         tls_cert_file=str(tls["server_cert"]),
         tls_key_file=str(tls["server_key"]),
         tls_client_ca_file=str(tls["ca_cert"]),
         tls_require_client_cert=True,
     )
-    base = f"https://127.0.0.1:{server.server_port}"
     server_trust_context = ssl.create_default_context(cafile=str(tls["ca_cert"]))
     client_identity_context = ssl.create_default_context(cafile=str(tls["ca_cert"]))
     client_identity_context.load_cert_chain(str(tls["client_cert"]), str(tls["client_key"]))
-    try:
+    with serving(server):
         with pytest.raises((ssl.SSLError, urlerror.URLError, ConnectionError, OSError)):
             http_json("GET", f"{base}/healthz", context=server_trust_context)
         health_status, health = http_json("GET", f"{base}/healthz", context=client_identity_context)
-    finally:
-        stop_mcp_http_server(server, thread)
 
     assert health_status == 200
     assert health is not None
@@ -2919,13 +2628,13 @@ def test_mcp_http_transport_rejects_incomplete_tls_config(
 
 def test_mcp_http_transport_enforces_auth_session_and_schema(tmp_path: Path) -> None:
     auth_token = "http-mcp-auth-token"
-    server, thread, base = start_mcp_http_server(
+    server, base = mcp_http_server(
         store_path=tmp_path / "store.json",
         auth_token=auth_token,
         session_secret=MCP_SESSION_SECRET,
         require_session=True,
     )
-    try:
+    with serving(server):
         _, health = http_json("GET", f"{base}/healthz")
         _, missing_auth = http_json(
             "POST",
@@ -3011,8 +2720,6 @@ def test_mcp_http_transport_enforces_auth_session_and_schema(tmp_path: Path) -> 
             },
             headers={"Authorization": f"Bearer {auth_token}", "X-Mnemosyne-Session-Token": session_token},
         )
-    finally:
-        stop_mcp_http_server(server, thread)
 
     encoded = json.dumps([health, missing_auth, wrong_auth, missing_session, tampered_session, tenant_mismatch, schema_error, ok])
     assert health is not None
@@ -3050,13 +2757,13 @@ def test_mcp_http_transport_uses_session_secret_command(tmp_path: Path) -> None:
     session_token = SessionTokenVerifier(command_secret).sign(
         SessionIdentity(tenant_id=TENANT, user_id=USER, role="operator", source_trust_tier=0)
     )
-    server, thread, base = start_mcp_http_server(
+    server, base = mcp_http_server(
         store_path=tmp_path / "store.json",
         auth_token=auth_token,
         session_secret_command=command,
         require_session=True,
     )
-    try:
+    with serving(server):
         status, response = http_json(
             "POST",
             f"{base}/mcp",
@@ -3068,8 +2775,6 @@ def test_mcp_http_transport_uses_session_secret_command(tmp_path: Path) -> None:
             },
             headers={"Authorization": f"Bearer {auth_token}", "X-Mnemosyne-Session-Token": session_token},
         )
-    finally:
-        stop_mcp_http_server(server, thread)
 
     encoded = json.dumps(response)
     assert status == 200
@@ -3083,7 +2788,7 @@ def test_mcp_http_transport_uses_session_secret_command(tmp_path: Path) -> None:
 def test_mcp_http_session_exchange_validates_idp_and_issues_usable_session(tmp_path: Path) -> None:
     auth_token = "http-session-exchange-auth"
     jwks, idp_token = make_oidc_token(oidc_payload())
-    server, thread, base = start_mcp_http_server(
+    server, base = mcp_http_server(
         store_path=tmp_path / "store.json",
         auth_token=auth_token,
         session_secret=MCP_SESSION_SECRET,
@@ -3093,7 +2798,7 @@ def test_mcp_http_session_exchange_validates_idp_and_issues_usable_session(tmp_p
         idp_audience=IDP_AUDIENCE,
         session_max_ttl_seconds=600,
     )
-    try:
+    with serving(server):
         _, health = http_json("GET", f"{base}/healthz")
         unauthorized_status, unauthorized = http_json(
             "POST",
@@ -3127,8 +2832,6 @@ def test_mcp_http_session_exchange_validates_idp_and_issues_usable_session(tmp_p
             },
             headers={"Authorization": f"Bearer {auth_token}", "X-Mnemosyne-Session-Token": str(session_token)},
         )
-    finally:
-        stop_mcp_http_server(server, thread)
 
     encoded = json.dumps([health, unauthorized, exchanged, bad_exchange, call])
     assert health is not None
@@ -3161,7 +2864,7 @@ def test_mcp_http_session_exchange_refreshes_file_jwks_rotation_on_unknown_kid(t
     new_jwks, new_idp_token = make_oidc_token(oidc_payload(jti="new-idp-session"), kid="new-idp-key")
     jwks_file = tmp_path / "idp-jwks.json"
     jwks_file.write_text(json.dumps(old_jwks), encoding="utf-8", newline="\n")
-    server, thread, base = start_mcp_http_server(
+    server, base = mcp_http_server(
         store_path=tmp_path / "store.json",
         auth_token=auth_token,
         session_secret=MCP_SESSION_SECRET,
@@ -3171,7 +2874,7 @@ def test_mcp_http_session_exchange_refreshes_file_jwks_rotation_on_unknown_kid(t
         idp_audience=IDP_AUDIENCE,
         idp_jwks_cache_ttl_seconds=300,
     )
-    try:
+    with serving(server):
         old_status, old_exchange = http_json(
             "POST",
             f"{base}/session/exchange",
@@ -3185,8 +2888,6 @@ def test_mcp_http_session_exchange_refreshes_file_jwks_rotation_on_unknown_kid(t
             {"idp_token": new_idp_token},
             headers={"Authorization": f"Bearer {auth_token}"},
         )
-    finally:
-        stop_mcp_http_server(server, thread)
 
     encoded = json.dumps([old_exchange, new_exchange])
     assert old_status == 200
@@ -3231,7 +2932,7 @@ def test_mcp_http_session_exchange_maps_claims_through_authz_policy(tmp_path: Pa
         ),
         encoding="utf-8",
      newline="\n")
-    server, thread, base = start_mcp_http_server(
+    server, base = mcp_http_server(
         store_path=tmp_path / "store.json",
         auth_token=auth_token,
         session_secret=MCP_SESSION_SECRET,
@@ -3241,7 +2942,7 @@ def test_mcp_http_session_exchange_maps_claims_through_authz_policy(tmp_path: Pa
         idp_issuer=IDP_ISSUER,
         idp_audience=IDP_AUDIENCE,
     )
-    try:
+    with serving(server):
         _, health = http_json("GET", f"{base}/healthz")
         exchange_status, exchanged = http_json(
             "POST",
@@ -3267,8 +2968,6 @@ def test_mcp_http_session_exchange_maps_claims_through_authz_policy(tmp_path: Pa
             },
             headers={"Authorization": f"Bearer {auth_token}", "X-Mnemosyne-Session-Token": str(session_token)},
         )
-    finally:
-        stop_mcp_http_server(server, thread)
 
     encoded = json.dumps([health, exchanged, bad_exchange, call])
     assert health is not None
@@ -3292,8 +2991,8 @@ def test_mcp_http_session_exchange_maps_claims_through_authz_policy(tmp_path: Pa
 
 
 def test_mcp_http_transport_rejects_malformed_and_oversized_payloads(tmp_path: Path) -> None:
-    server, thread, base = start_mcp_http_server(store_path=tmp_path / "store.json", max_body_bytes=128)
-    try:
+    server, base = mcp_http_server(store_path=tmp_path / "store.json", max_body_bytes=128)
+    with serving(server):
         malformed_status, malformed = http_post_raw(f"{base}/mcp", b"{bad-json")
         non_object_status, non_object = http_post_raw(f"{base}/mcp", b"[]")
         unsupported_status, unsupported = http_json(
@@ -3306,8 +3005,6 @@ def test_mcp_http_transport_rejects_malformed_and_oversized_payloads(tmp_path: P
             b'{"jsonrpc":"2.0","id":1,"method":"initialize","padding":"' + (b"a" * 160) + b'"}',
         )
         missing_status, missing = http_json("GET", f"{base}/missing")
-    finally:
-        stop_mcp_http_server(server, thread)
 
     assert malformed_status == 400
     assert malformed is not None
@@ -3327,8 +3024,8 @@ def test_mcp_http_transport_rejects_malformed_and_oversized_payloads(tmp_path: P
 
 def test_mcp_http_transport_stateless_mode_reloads_durable_state(tmp_path: Path) -> None:
     store = tmp_path / "store.json"
-    server, thread, base = start_mcp_http_server(store_path=store, stateless=True)
-    try:
+    server, base = mcp_http_server(store_path=store, stateless=True)
+    with serving(server):
         _, captured = http_json(
             "POST",
             f"{base}/mcp",
@@ -3349,11 +3046,9 @@ def test_mcp_http_transport_stateless_mode_reloads_durable_state(tmp_path: Path)
                 },
             },
         )
-    finally:
-        stop_mcp_http_server(server, thread)
 
-    server, thread, base = start_mcp_http_server(store_path=store, stateless=True)
-    try:
+    server, base = mcp_http_server(store_path=store, stateless=True)
+    with serving(server):
         _, searched = http_json(
             "POST",
             f"{base}/mcp",
@@ -3367,8 +3062,6 @@ def test_mcp_http_transport_stateless_mode_reloads_durable_state(tmp_path: Path)
                 },
             },
         )
-    finally:
-        stop_mcp_http_server(server, thread)
 
     assert captured is not None
     assert searched is not None
@@ -3379,7 +3072,7 @@ def test_mcp_http_transport_stateless_mode_reloads_durable_state(tmp_path: Path)
 
 def test_mcp_http_server_close_releases_facade_and_is_idempotent(tmp_path: Path) -> None:
     store = tmp_path / "store.json"
-    server, thread, base = start_mcp_http_server(store_path=store)
+    server, _ = mcp_http_server(store_path=store)
     facade = server.mnemosyne_facade
     assert facade is not None
     close_calls: list[int] = []
@@ -3390,12 +3083,10 @@ def test_mcp_http_server_close_releases_facade_and_is_idempotent(tmp_path: Path)
         original_close()
 
     facade.close = counting_close  # type: ignore[method-assign]
-    try:
+    with serving(server):
         with pytest.raises(RuntimeError, match="already has a writer"):
             LocalMemoryEngine(store_path=store)
-    finally:
-        stop_mcp_http_server(server, thread)
-    # stop_mcp_http_server already called server_close; a second call must not
+    # The context closed the server. A second call must not
     # close the facade again. Counting here (rather than only observing that a
     # successor can open the store) is what makes the drop-the-reference guard
     # in server_close observable — MnemosyneMcpServer.close is independently
@@ -3939,7 +3630,7 @@ def test_mcp_server_persists_parametric_artifacts_and_rolls_back(tmp_path: Path)
 
 def test_mcp_server_parametric_tier_can_use_command_provider(tmp_path: Path) -> None:
     store = tmp_path / "store.json"
-    command, provider_state = fake_parametric_command(tmp_path)
+    command, provider_state = fake_parametric_command(tmp_path, "test-time-command-adapter")
     server = MnemosyneMcpServer(
         store_path=store,
         parametric_provider="command",
@@ -4635,12 +4326,10 @@ def test_postgres_engine_exposes_memory_tools_runtime_surface() -> None:
 
 
 def test_mcp_http_refuses_cross_site_and_rebound_posts(tmp_path: Path) -> None:
-    server, thread, url = start_mcp_http_server(store_path=tmp_path / "store.json")
-    try:
+    server, url = mcp_http_server(store_path=tmp_path / "store.json")
+    with serving(server):
         call = {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
         assert http_json("POST", f"{url}/mcp", call)[0] == 200
         # What a browser sends without preflight, and what a rebound DNS name sends.
         assert http_json("POST", f"{url}/mcp", call, headers={"Content-Type": "text/plain;charset=UTF-8"})[0] == 403
         assert http_json("POST", f"{url}/mcp", call, headers={"Host": "rebind.evil.example"})[0] == 403
-    finally:
-        stop_mcp_http_server(server, thread)

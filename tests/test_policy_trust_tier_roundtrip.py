@@ -10,8 +10,8 @@ import pytest
 
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.ingestion import IngestRequest, IngestionPipeline
-from mnemosyne.models import Evidence
 from mnemosyne.policy import OperatingPolicy
+from tests.records import seed_evidence
 
 
 FIELDS = (
@@ -87,10 +87,7 @@ def test_ingestion_caps_and_debias_floors_survive_local_restart(tmp_path: Path) 
         write_priority_debias_floor_by_trust_tier={tier: 0.09 - 0.01 * tier for tier in range(6)},
     )
     with LocalMemoryEngine(path, policy=policy) as engine:
-        engine.append_evidence(Evidence(
-            tenant_id="tenant", user_id="owner", actor="user",
-            source_type="chat", content="Persist the configured operating policy.",
-        ))
+        seed_evidence(engine, "tenant", "owner", "Persist the configured operating policy.")
         before = _priorities(engine)
         for tier in range(6):
             assert before[tier, 1.0]["trust_cap"] == round(0.8 - 0.1 * tier, 6)

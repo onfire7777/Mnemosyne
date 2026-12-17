@@ -171,14 +171,18 @@ def test_nonempty_additional_routes_are_not_replaced(engine, monkeypatch, route)
     extra = Hit(id="extra", kind="relation", tenant_id="t", branch="main",
                 text="Quasar observatory directions", score=1, channel=route,
                 provenance=[], trust_tier=0, sensitivity=0)
+    scope = {}
     if route == "graph":
         monkeypatch.setattr(engine, "graph_ppr", lambda *a, **kw: [extra])
     elif route == "working":
+        scope = {"working_session_id": "active"}
         monkeypatch.setattr(pipeline, "_working_memory_route", lambda *a, **kw: ([extra], {}))
     else:
+        owner = {"user_id": "u", "agent_id": "reader"}
+        scope = {**owner, "prospective_owner": owner}
         monkeypatch.setattr(pipeline, "prospective_memory_hits", lambda *a, **kw: [extra])
     forbid_passage_scan(monkeypatch, engine)
-    result = retrieve(engine)
+    result = retrieve(engine, filt=scope)
     assert "extra" in {hit.id for hit in result.hits}
     assert "source_only_local_fallback" not in result.explain
 

@@ -8,10 +8,10 @@ import math
 import os
 import random
 import re
+from collections import Counter
 from contextlib import nullcontext
 from contextvars import copy_context
 from itertools import batched
-from types import SimpleNamespace
 from datetime import UTC, datetime, timedelta
 from mnemosyne._engine_common import _capture_scopes
 from mnemosyne.evidence_redaction import redact_secret_tree
@@ -19,44 +19,24 @@ from mnemosyne.ids import new_id
 
 from mnemosyne.models import Evidence, strip_nul
 from mnemosyne.learning import Trajectory
-from mnemosyne.retrieval import _citation_page, is_neural_rerank_metadata, projection_sources_readable
+from mnemosyne.policy import LEARNING_COMPONENTS as COMPONENTS
+from mnemosyne.retrieval import _citation_page, _dialogue_row, is_hashing_embedding_provider, is_neural_rerank_metadata, projection_sources_readable
 from mnemosyne.security import TrustTier, turn_trust_tier
 from .guards import require
 from .receipts import ContextReceipt, ROUTE_OF_CHANNEL, ServedItem, digest, reporting_aliases, reporting_references, source_segment_id
 from .signals import (
     OUTCOME_VERSION, current_signals, ratification, reward, same_tool_event, signal, tool_signals, user_signals,
-    verified_target_outcome, receipt_target, _raw_tool_output, _compact_tool_observation, _compact_episode_tool_event,
+    verified_target_outcome, receipt_target, _tool_source_content, _compact_tool_observation, _compact_episode_tool_event,
 )
-from .stats import Posterior, contingency_lower_bound, wilson_interval
+from .stats import Posterior, trial_bound, wilson_interval
 from .task_class import METHOD as TASK_CLASS_METHOD, classify, resolve_task
 from .traces import plastic_rate, stiff_step, trace
 from .writer import LearningWriter
-from .retention import folded_episode, receipt_count, resolved_classes, session_turns, summary as retention_summary
-from .utility import selection_utility, exposure_record, artifact_exposure_record
-
-COMPONENTS = (
-    "routes",
-    "skills",
-    "items",
-    "lessons",
-    "three_factor",
-    "adaptive_rates",
-    "stiffness",
-    "deferred_resolution",
-    "reconsolidation",
-    "pattern_separation",
-    "schema",
-    "homeostasis",
-    "revalidation",
-    "dreamer",
-    "contingency",
-    "curiosity",
-    "exploration",
-    "fast_path",
-    "chunking",
-    "insight",
-    "metacognition",
-    "selective_import",
+from .retention import folded_episode, receipt_count, session_turns, summary as retention_summary
+from .utility import (
+    POOL_PREFIX, applied_target, artifact_exposure_record, exposure_record,
+    pool_task_class, randomized_counts, randomized_exposures, randomized_pool,
+    resolved_task_keys, selection_scorer,
 )
 
 
@@ -105,20 +85,6 @@ def _is_high_confidence_hit(hit: dict) -> bool:
     if isinstance(score, (int, float)) and not isinstance(score, bool) and math.isfinite(score):
         return float(score) >= (0.85 if kind == "logit" else 0.70)
     return False
-
-
-def _tool_source_content(event: dict) -> str:
-    """One canonical representation for capture and source-bound recovery."""
-    from .candidates import observed_action
-    content = str(event.get("output") or event.get("evidence") or _raw_tool_output(event) or "")
-    action = observed_action(event)
-    if action and action != event.get("name"):
-        content = action + ("\n" + content if content else "")
-    for field in ("expected_steps", "corrective_steps", "tested_steps"):
-        steps = event.get(field)
-        if isinstance(steps, list) and all(isinstance(step, str) for step in steps):
-            content += "\n" + "\n".join(steps)
-    return content
 
 
 def calibrate_prediction(prediction: float, state: dict) -> float:
@@ -178,6 +144,29 @@ def _posterior(row: dict | None) -> Posterior:
 
 def stat_key(kind: str, target: str, revision: int, task: str) -> str:
     return digest([kind, target, revision, task])
+
+
+def _posterior_scorer(state, task):
+    """Share class discovery across candidates without carrying priors across turns."""
+    stats, keys = state["stats"], None
+
+    def score(kind, target, revision):
+        nonlocal keys
+        local = _posterior(dict.get(stats, stat_key(kind, target, revision, task)))
+        if local.n >= 20:
+            return local
+        if keys is None:
+            keys = resolved_task_keys(state, exclude=task)
+        # An absent row is the neutral prior with zero observations.
+        others = [row for key in keys(kind, target, revision) if (row := dict.get(stats, key))]
+        total = sum(row.get("n", 0.0) for row in others)
+        if not total:
+            return local
+        mean = sum(row.get("alpha", 1.0) - 1 for row in others) / total
+        strength = min(2.0, (20 - local.n) / 10)
+        return Posterior(local.alpha + strength * mean, local.beta + strength * (1 - mean), local.n + strength)
+
+    return score
 
 
 class _PolicyEvaluationEngine:
@@ -259,56 +248,41 @@ class LearningRuntime:
     def protected_cases(self, value):
         self._protected_cases = value
 
+    def _mode(self, state, component):
+        policy, config = state["policy"], self.engine.policy
+        if policy.get("frozen", False) or not policy.get("enabled", getattr(config, "learning_enabled", True)):
+            return "off"
+        return policy.get("modes", {}).get(component, getattr(config, "learning_modes", {}).get(component, "active"))
+
     def _enabled(self, state: dict, component: str) -> bool:
-        policy = self.engine.policy
-        enabled = state["policy"].get(
-            "enabled", getattr(policy, "learning_enabled", True)
-        )
-        modes = state["policy"].get("modes", {})
-        mode = modes.get(
-            component, getattr(policy, "learning_modes", {}).get(component, "active")
-        )
-        return enabled and not state["policy"].get("frozen", False) and mode == "active"
+        return self._mode(state, component) == "active"
 
     def _collects(self, state: dict, component: str) -> bool:
-        policy = self.engine.policy
-        mode = (
-            state["policy"]
-            .get("modes", {})
-            .get(
-                component,
-                getattr(policy, "learning_modes", {}).get(component, "active"),
-            )
-        )
-        return (
-            state["policy"].get("enabled", getattr(policy, "learning_enabled", True))
-            and not state["policy"].get("frozen", False)
-            and mode != "off"
-        )
+        return self._mode(state, component) != "off"
+
+    def _controls(self, state):
+        """Effective configuration at the same revision as the inspected episodes."""
+        policy, config = state["policy"], self.engine.policy
+        modes = policy.get("modes", {})
+        defaults = getattr(config, "learning_modes", {})
+        return {
+            "enabled": policy.get("enabled", getattr(config, "learning_enabled", True)),
+            "frozen": policy.get("frozen", False),
+            "modes": {name: modes.get(name, defaults.get(name, "active")) for name in COMPONENTS},
+        }
 
     def status(self, tenant_id: str) -> dict:
         state = self.writer.read(tenant_id)
+        controls = self._controls(state)
         return {
-            "enabled": state["policy"].get(
-                "enabled", getattr(self.engine.policy, "learning_enabled", True)
-            ),
-            "frozen": state["policy"].get("frozen", False),
+            "enabled": controls["enabled"],
+            "frozen": controls["frozen"],
             "episodes": len(state["episodes"]),
             "credit_rows": len(state["credit"]),
             "artifacts": len(state["artifacts"]),
             "guard_failures": len(state["defects"]),
             "revision": state["policy"].get("revision", 0),
-            "modes": {
-                name: state["policy"]
-                .get("modes", {})
-                .get(
-                    name,
-                    getattr(self.engine.policy, "learning_modes", {}).get(
-                        name, "active"
-                    ),
-                )
-                for name in COMPONENTS
-            },
+            "modes": controls["modes"],
             "task_class_method": TASK_CLASS_METHOD,
             "open_defects": sum(
                 row["status"] != "verified" for row in state["defects"].values()
@@ -414,9 +388,7 @@ class LearningRuntime:
             page = _citation_page(self.engine, tenant, "main", (group,), dialogue=True)
             live = self._source_check(tenant, user, (), page=page)
             for cid in group:
-                row = page.get_evidence(tenant, cid, "main")
-                if isinstance(row, dict):
-                    row = SimpleNamespace(**row)
+                row = _dialogue_row(page, tenant, cid, "main")
                 if not row or row.user_id != user or row.session_id != session:
                     continue
                 if mirror:
@@ -578,6 +550,7 @@ class LearningRuntime:
             # compose_context drops past request echoes; exclude them below
             # ranking so they cannot crowd the answering memory out of top-k.
             retrieval_filter["_exclude_request_echoes"] = True
+            retrieval_filter["_include_property_source"] = True
         effective_policy = self.engine.policy.to_dict()
         effective_policy["learning_enabled"] = state["policy"].get(
             "enabled", effective_policy["learning_enabled"]
@@ -631,6 +604,8 @@ class LearningRuntime:
         effective_policy["applied_policy_variant"] = (
             active_variant["id"] if active_variant else None
         )
+        utility = selection_scorer(state, task, user_id)
+        score = _posterior_scorer(state, task)
         artifacts = []
         tool_names = {name.casefold() for name in tools}
         capability_gated = False
@@ -701,18 +676,8 @@ class LearningRuntime:
                                              risk="high" if high_risk else risk_level or "normal",
                                              workspace=workspace, require_workspace=True)):
                     continue
-            stats = self._target_posterior(
-                state, item["kind"], item["id"], item["revision"], task
-            )
-            artifacts.append(
-                {
-                    **item,
-                    "confidence": stats.mean,
-                    "lower_bound": stats.lower_bound,
-                    "low_confidence": stats.lower_bound < 0.8,
-                    "learning_utility": selection_utility(state, item["kind"], item["id"], item["revision"], task, user_id=user_id),
-                }
-            )
+            key = item["kind"], item["id"], item["revision"]
+            artifacts.append({**item, **score(*key).confidence_fields(), "learning_utility": utility(*key)})
         seed = int(
             digest([tenant_id, session_id, query, len(state["receipts"]) + receipt_count(state)])[:16], 16
         )
@@ -878,8 +843,7 @@ class LearningRuntime:
             # Scoring occurs only after the engine's access, trust and tenant filters.
             if self._enabled(state, "items"):
                 for hit in hits:
-                    key = stat_key("item", hit["id"], 1, task)
-                    hit["learning_utility"] = selection_utility(state, "item", hit["id"], 1, task, user_id=user_id)
+                    hit["learning_utility"] = utility("item", hit["id"], 1)
                 hits.sort(
                     key=lambda hit: (
                         float(hit.get("score", 0)) * hit["learning_utility"]
@@ -1120,38 +1084,18 @@ class LearningRuntime:
                 chosen = []
                 chosen_exploration = False
                 if trial_choices:
-                    trials = [
-                        row["probation_trial"]
+                    counts = Counter(
+                        (trial["candidate_id"], trial["revision"])
                         for row in dict.values(current["receipts"])
-                        if row.get("user_id") == user_id
-                        and row.get("task_class") == task
-                        and row.get("probation_trial")
-                    ]
-                    counts = {
-                        item["id"]: sum(
-                            trial["candidate_id"] == item["id"]
-                            and trial["revision"] == item["revision"]
-                            for trial in trials
-                        )
-                        for item in trial_choices
-                    }
-                    candidate = min(
-                        trial_choices, key=lambda item: (counts[item["id"]], item["id"])
+                        if row.get("user_id") == user_id and row.get("task_class") == task
+                        and (trial := row.get("probation_trial"))
                     )
-                    stat_row = current["stats"].get(
-                        stat_key(candidate["kind"], candidate["id"], candidate["revision"], task),
-                        {},
-                    )
-                    posterior = self._target_posterior(
-                        current, candidate["kind"], candidate["id"], candidate["revision"], task
-                    )
-                    candidate = {
-                        **candidate,
-                        "confidence": posterior.mean,
-                        "lower_bound": posterior.lower_bound,
-                        "low_confidence": posterior.lower_bound < 0.8,
-                    }
-                    index = counts[candidate["id"]]
+                    candidate = min(trial_choices, key=lambda item: (counts[item["id"], item["revision"]], item["id"]))
+                    key = candidate["kind"], candidate["id"], candidate["revision"]
+                    stat_row = current["stats"].get(stat_key(*key, task), {})
+                    posterior = self._target_posterior(current, *key, task)
+                    candidate = {**candidate, **posterior.confidence_fields()}
+                    index = counts[candidate["id"], candidate["revision"]]
                     resolved_served = int(stat_row.get("served_n", 0))
                     resolved_control = int(stat_row.get("control_n", 0))
                     probation_cfg = getattr(
@@ -1346,8 +1290,25 @@ class LearningRuntime:
                 int(self.engine.policy.token_budget),
                 int(getattr(self.engine.policy, "delivery_byte_budget", 16384)),
             )
-            composed = compose_context(query, packet, delivery_budget,
-                                       envelope=delivery_envelope)
+            confidence = explain.get("confidence") if full_retrieval_performed else None
+            support = confidence.get("query_support") if isinstance(confidence, dict) else None
+            # Preserve search history without supplying a plan as a current
+            # value, or the current value as its own predecessor.
+            if isinstance(support, dict):
+                missing = support.get("history_sources") == [] or support.get("property_sources") == []
+                excluded = set(support.get("nonanswer_ids", ()))
+                if missing or excluded:
+                    packet["hits"] = [h for h in packet["hits"] if h.get("required") or h.get("metadata", {}).get("required")
+                                      or not missing and h["id"] not in excluded]
+            composed = compose_context(
+                query, packet, delivery_budget, envelope=delivery_envelope,
+                other_actor_ids=support.get("other_actor_ids", ()) if isinstance(support, dict) else (),
+                property_sources=support.get("property_sources", ()) if isinstance(support, dict) else (),
+                owner_statements=explain.get("owner_statements", ()) if full_retrieval_performed else (),
+                lexical_abstention=full_retrieval_performed and not grounding_note and not enumeration
+                and getattr(retrieval, "abstained", False)
+                and is_hashing_embedding_provider(getattr(getattr(self.engine, "adapters", None), "embedding", None)),
+            )
             rendered = composed["packet"]
             delivered = {row["id"] for section in ("hits", "lessons", "procedures", "skills")
                          for row in rendered.get(section, []) if row.get("id")}
@@ -1423,8 +1384,11 @@ class LearningRuntime:
             # Explicit API consumers retain diagnostic details for admitted
             # items; lifecycle injection uses only the bounded _context_text.
             for section in ("hits", "lessons", "procedures", "skills"):
-                identifiers = {row["id"] for row in result[section]}
-                result[section] = [row for row in packet[section] if row["id"] in identifiers]
+                admitted_rows = {row["id"]: row for row in result[section]}
+                result[section] = [
+                    dict(row, related_only=True) if admitted_rows[row["id"]].get("related_only") else row
+                    for row in packet[section] if row["id"] in admitted_rows
+                ]
             # Keep internal policy_variant request on the structured API dict
             # while keeping it out of the prompt-injected _context_text.
             result["verification_requests"] = list(result["verification_requests"]) + [
@@ -1493,129 +1457,75 @@ class LearningRuntime:
 
         flush_deferred_writes(self.engine, timeout)
 
-    def _is_superseded_source(self, tenant_id: str, cid: str, branch: str = "main") -> bool:
-        """Return True if any superseded assertion (with valid_to) cites ``cid``."""
-        if getattr(getattr(self.writer, "store", None), "backend", None) == "sqlite":
-            with self.engine._lock:
-                conn = self.engine._connect(tenant_id)
-                row = conn.execute(
-                    "SELECT 1 FROM assertions "
-                    "WHERE tenant_id = ? AND branch = ? AND status = 'superseded' "
-                    "AND superseded_by IS NOT NULL AND valid_to IS NOT NULL "
-                    "AND instr(source_evidence_cids, ?) > 0 LIMIT 1",
-                    (tenant_id, branch, cid),
-                ).fetchone()
-                return row is not None
-        assertions = getattr(self.engine, "assertions", None)
-        if isinstance(assertions, dict):
-            return any(
-                a.tenant_id == tenant_id
-                and a.branch == branch
-                and a.status == "superseded"
-                and a.superseded_by
-                and a.valid_to
-                and cid in a.source_evidence_cids
-                for a in assertions.values()
-            )
-        rows = self.engine.export_tenant(tenant_id).get("assertions", [])
-        return any(
-            row.get("branch", "main") == branch
-            and row.get("status") == "superseded"
-            and row.get("superseded_by")
-            and row.get("valid_to")
-            and cid in row.get("source_evidence_cids", [])
-            for row in rows
-        )
+    def _learning_rows(self, tenant, user, actor):
+        """Read just the local branch. Older adapters may only support paged reads."""
+        store = getattr(self.engine, "evidence", None)
+        if isinstance(store, dict):
+            with getattr(self.engine, "_lock", nullcontext()):
+                branch = store.in_branch(tenant, "main") if hasattr(store, "in_branch") else store
+                for ev in branch.values():
+                    if (ev.tenant_id == tenant and ev.branch == "main" and ev.user_id == user and ev.actor == actor
+                            and ev.source_type == "learning_turn" and not ev.erased and ev.retired_at is None):
+                        yield ev
+            return
+        from types import SimpleNamespace
 
-    def _find_existing_learning_turn(
-        self,
-        tenant_id: str,
-        user_id: str,
-        session_id: str,
-        actor: str,
-        text: str,
-        trust_tier: int,
-        workspace: str | None,
-        *,
-        check_superseded: bool = False,
-    ) -> str | None:
-        """Deduplicate exact live learning_turn captures without losing restatements."""
-        expected_policy = {"tenant": tenant_id, "allow_principals": [user_id]}
-        candidates: list[str] = []
-        if getattr(getattr(self.writer, "store", None), "backend", None) == "sqlite":
-            with self.engine._lock:
-                conn = self.engine._connect(tenant_id)
-                rows = conn.execute(
-                    "SELECT cid, metadata, access_policy FROM evidence "
-                    "WHERE tenant_id = ? AND branch = 'main' AND user_id = ? "
-                    "AND session_id = ? "
-                    "AND actor = ? AND source_type = 'learning_turn' "
-                    "AND erased = 0 AND retired_at IS NULL AND trust_tier = ? "
-                    "AND content = ? ORDER BY created_at DESC LIMIT 8",
-                    (tenant_id, user_id, session_id, actor, trust_tier, text),
-                ).fetchall()
-            for cid, meta_raw, pol_raw in rows:
-                try:
-                    meta = json.loads(meta_raw) if isinstance(meta_raw, str) else (meta_raw or {})
-                    pol = json.loads(pol_raw) if isinstance(pol_raw, str) else (pol_raw or {})
-                except (ValueError, TypeError):
-                    continue
-                if meta.get("workspace") != workspace or pol != expected_policy:
-                    continue
-                candidates.append(cid)
+        after = ""
+        while True:
+            rows = self.engine.knowledge_source_batch(tenant, "main", collection="evidence", after=after, limit=4096)
+            for row in rows:
+                if (row.get("user_id") == user and row.get("actor") == actor and row.get("source_type") == "learning_turn"
+                        and not row.get("erased") and row.get("retired_at") is None):
+                    yield SimpleNamespace(**row)
+            if len(rows) < 4096:
+                return
+            after = rows[-1]["cid"]
+
+    def _find_existing_learning_turn(self, tenant_id, user_id, session_id, actor, text, trust_tier,
+                                     workspace, *, check_superseded=False):
+        """Keep the first writer's identity only for an exact, currently readable turn."""
+        match = getattr(self.engine, "_matching_turn_ids", None)
+        if match:
+            ids = match(tenant_id, user_id, session_id, actor, trust_tier, text)
         else:
-            store = getattr(self.engine, "evidence", None)
-            if isinstance(store, dict):
-                matched = [
-                    ev
-                    for ev in store.values()
-                    if ev.tenant_id == tenant_id
-                    and ev.branch == "main"
-                    and ev.user_id == user_id
-                    and ev.session_id == session_id
-                    and ev.actor == actor
-                    and ev.source_type == "learning_turn"
-                    and not ev.erased
-                    and ev.retired_at is None
-                    and ev.trust_tier == trust_tier
-                    and ev.content == text
-                    and (ev.metadata or {}).get("workspace") == workspace
-                    and ev.access_policy == expected_policy
-                ]
-                matched.sort(key=lambda ev: ev.created_at, reverse=True)
-                candidates = [ev.cid for ev in matched[:8]]
-        for cid in candidates:
-            if not self._sources_live(tenant_id, [cid], user_id):
-                continue
-            if check_superseded and self._is_superseded_source(tenant_id, cid):
-                continue
-            return cid
+            hits = (ev for ev in self._learning_rows(tenant_id, user_id, actor)
+                    if ev.session_id == session_id and ev.trust_tier == trust_tier and ev.content == text)
+            ids = [ev.cid for ev in sorted(hits, key=lambda ev: ev.created_at, reverse=True)]
+
+        expected = {"tenant": tenant_id, "allow_principals": [user_id]}
+        # Page after matching. Other workspaces, expired sources and superseded statements
+        # must not displace an older valid turn.
+        for group in batched(ids, 32):
+            page = _citation_page(self.engine, tenant_id, "main", (group,), dialogue=True)
+            live = self._source_check(tenant_id, user_id, (group,), page=page)
+            for cid in group:
+                row = _dialogue_row(page, tenant_id, cid, "main")
+                if (row is None or row.user_id != user_id or row.session_id != session_id
+                        or row.source_type != "learning_turn" or row.actor != actor or row.trust_tier != trust_tier
+                        or row.content != text or (row.metadata or {}).get("workspace") != workspace
+                        or (row.metadata or {}).get("source_evidence_cid")
+                        or row.access_policy != expected or not live([cid])):
+                    continue
+                if check_superseded and any(
+                    a.status == "superseded" and a.superseded_by and a.valid_to
+                    for a in self.engine.assertions_citing(tenant_id, [cid])
+                ):
+                    continue
+                return cid
         return None
 
-    def _template_sessions(self, tenant_id: str, user_id: str, session_id: str, prefix_hash: str) -> set[str]:
-        """Other sessions holding a live user turn that opens with the same long template."""
-        if getattr(getattr(self.writer, "store", None), "backend", None) == "sqlite":
-            with self.engine._lock:
-                rows = self.engine._connect(tenant_id).execute(
-                    "SELECT DISTINCT session_id FROM evidence WHERE tenant_id = ? AND branch = 'main' "
-                    "AND user_id = ? AND actor = 'user' AND source_type = 'learning_turn' AND erased = 0 "
-                    "AND retired_at IS NULL AND session_id != ? AND json_extract(metadata, '$.prefix_hash') = ?",
-                    (tenant_id, user_id, session_id, prefix_hash),
-                ).fetchall()
-            return {row[0] for row in rows}
-        # shortcut: keyset scan of the tenant's evidence; add an indexed engine lookup if observe_turn latency shows it.
-        sessions, after = set(), ""
-        while True:
-            chunk = self.engine.knowledge_source_batch(tenant_id, "main", collection="evidence", after=after, limit=4096)
-            sessions.update(
-                row.get("session_id") for row in chunk
-                if row.get("user_id") == user_id and row.get("actor") == "user"
-                and row.get("source_type") == "learning_turn" and not row.get("erased") and row.get("retired_at") is None
-                and row.get("session_id") != session_id and (row.get("metadata") or {}).get("prefix_hash") == prefix_hash
-            )
-            if len(chunk) < 4096:
-                return sessions
-            after = chunk[-1]["cid"]
+    def _repeated_template(self, tenant, user, session, prefix):
+        """Only two distinct other sessions make a long opening a host template."""
+        probe = getattr(self.engine, "_repeated_template", None)
+        if probe:
+            return probe(tenant, user, session, prefix)
+        sessions = set()
+        for ev in self._learning_rows(tenant, user, "user"):
+            if ev.session_id and ev.session_id != session and (ev.metadata or {}).get("prefix_hash") == prefix:
+                sessions.add(ev.session_id)
+                if len(sessions) == 2:
+                    return True
+        return False
 
     def _record_ratified_proposal(self, tenant_id: str, user_id: str, session_id: str,
                                   user_cid: str, episode: dict, state: dict) -> None:
@@ -1702,6 +1612,9 @@ class LearningRuntime:
         if replies or episode.get("signals"):
             self.resolve(tenant_id, episode["id"])
 
+    def _append_batch(self, tenant):
+        return getattr(self.engine, "_append_batch", self.engine.source_transaction)(tenant)
+
     def _write_tool_sources(self, tenant, user, session, events, *, workspace=None, agent_id=None, amendment=None):
         """Prepare outside the write lock. Each page commits together, in event order."""
         if not events:
@@ -1737,7 +1650,7 @@ class LearningRuntime:
 
         cids = []
         for page in batched(map(source, events), 128):
-            with self.engine.source_transaction(tenant) if len(page) > 1 else nullcontext():
+            with self._append_batch(tenant) if len(page) > 1 else nullcontext():
                 cids.extend(self.engine.append_evidence(row) if row else None for row in page)
         return cids
 
@@ -1892,102 +1805,88 @@ class LearningRuntime:
         from mnemosyne.context_composer import is_conversational_request
         from mnemosyne.memory_formation import direct_user_clauses, is_host_envelope, restated_segment_id, turn_prefix_hash
         from mnemosyne.pipeline import is_low_information_turn
-        for actor, text in [("user", user_text), ("assistant", assistant_text)]:
+        def turn(actor: str, text: str) -> str | Evidence | None:
             if not text:
-                continue
-            existing = next(
-                (
-                    source
-                    for source in supplied
-                    if source.actor == actor and source.content == text
-                ),
-                None,
-            )
-            if existing is not None:
-                cids.append(existing.cid)
-                continue
-            # A wholly marked-up prompt was generated by a host, not typed by the user. So is a long
-            # prompt whose opening already arrived in two other sessions; the first two copies still form memory.
-            prefix_hash = turn_prefix_hash(text) if actor == "user" else None
-            host_generated = actor == "user" and (is_host_envelope(text) or prefix_hash is not None and len(
-                self._template_sessions(tenant_id, user_id, session_id, prefix_hash)) >= 2)
-            trust_tier = turn_trust_tier(actor, host_generated=host_generated)
-            if actor == "user":  # a captured row that held the raw turn keeps its trust ceiling
-                trust_tier = max(trust_tier, inherited.get("trust_tier", 0))
-            has_direct_clauses = bool(
-                actor == "user" and direct_user_clauses(text, include_directives=True)
-            )
-            is_conv_request = bool(
-                actor == "user"
-                and not has_direct_clauses
-                and is_conversational_request(text)
-            )
-            # Shared across clients: a turn another client already stored keeps its first writer's agent_id.
-            dedup_cid = self._find_existing_learning_turn(
-                tenant_id,
-                user_id,
-                session_id,
-                actor,
-                text,
-                trust_tier,
-                turn_workspace,
-                check_superseded=has_direct_clauses,
-            )
-            if dedup_cid is not None:
-                cids.append(dedup_cid)
-                continue
-            evidence = Evidence(
-                        tenant_id=tenant_id,
-                        user_id=user_id,
-                        actor=actor,
-                        source_type="learning_turn",
-                        content=text,
-                        document_segment_id=source_segment_id(tenant_id, user_id, session_id, actor),
-                        session_id=session_id,
-                        trust_tier=trust_tier,
-                        metadata={
-                            "reality_class": "externally_suggested"
-                            if host_generated
-                            else "grounded"
-                            if actor == "user"
-                            else "self_generated",
-                            **({"memory_role": "host_generated"} if host_generated
-                               else {"memory_role": "phatic"} if is_low_information_turn(text)
-                               else {"memory_role": "conversational_request"} if is_conv_request
-                               else {"memory_role": "memory_echo", "echo_of": sorted(echo_sources)}
-                               if actor == "assistant" and echo_sources else {}),
-                            **({"workspace": turn_workspace} if turn_workspace else {}),
-                            **({"prefix_hash": prefix_hash} if prefix_hash else {}),
-                            # The writing client, as metadata only: source_identity is the corroboration root.
-                            **({"agent_id": agent_id} if agent_id else {}),
-                            **({"mentioned_at": mentioned_at, "mentioned_at_source": "host"} if mentioned_at else {}),
-                            **({"source_timezone": self.engine._learning_configuration["source_timezone"]}
-                               if getattr(self.engine, "_learning_configuration", {}).get("source_timezone") else {}),
-                        },
-                        access_policy={
-                            "tenant": tenant_id,
-                            "allow_principals": [user_id],
-                        },
-                    )
-            if actor == "user" and inherited:
-                evidence.sensitivity, evidence.capability_tags = inherited["sensitivity"], inherited["capability_tags"]
-                evidence.access_policy = inherited["access_policy"] or evidence.access_policy
-                # Naming the captured row makes forgetting it erase what was split from it.
-                evidence.metadata = {**evidence.metadata, **raw_source.metadata, "source_evidence_cid": raw_source.cid}
-            # Clause guard keeps chatter such as "continue" from paying for a tenant export.
-            if has_direct_clauses:
-                evidence.document_segment_id = restated_segment_id(self.engine, evidence)
-            # Pair link so a hit on either turn can bring its partner at read time.
-            if actor == "user" and assistant_text:
-                from mnemosyne.ids import evidence_cid
-                evidence.metadata["reply_cid"] = evidence_cid(
-                    assistant_text, tenant_id=tenant_id, user_id=user_id,
-                    source_type="learning_turn", content_pointer=None, modality="text", sensitivity=0,
-                    document_segment_id=source_segment_id(tenant_id, user_id, session_id, "assistant"),
+                return None
+            for source in supplied:
+                if source.actor == actor and source.content == text:
+                    return source.cid
+
+            user_turn = actor == "user"
+            parent = raw_source if user_turn else None
+            # The first two copies still form memory. A third session with the same
+            # long opening indicates a template written by the host.
+            prefix_hash = turn_prefix_hash(text) if user_turn else None
+            host = user_turn and (is_host_envelope(text) or (
+                prefix_hash is not None and self._repeated_template(tenant_id, user_id, session_id, prefix_hash)
+            ))
+            tier = turn_trust_tier(actor, host_generated=host)
+            direct = user_turn and bool(direct_user_clauses(text, include_directives=True))
+            if parent:
+                tier = max(tier, int(parent.trust_tier))
+            else:
+                cid = self._find_existing_learning_turn(
+                    tenant_id, user_id, session_id, actor, text, tier, turn_workspace, check_superseded=direct,
                 )
-            elif actor == "assistant" and user_text and cids:
-                evidence.metadata["reply_to_cid"] = cids[0]
-            cids.append(self.engine.append_evidence(evidence))
+                if cid is not None and not direct:
+                    return cid
+
+            meta = {"reality_class": "externally_suggested" if host else "grounded" if user_turn else "self_generated"}
+            if host:
+                meta["memory_role"] = "host_generated"
+            elif is_low_information_turn(text):
+                meta["memory_role"] = "phatic"
+            elif user_turn and not direct and is_conversational_request(text):
+                meta["memory_role"] = "conversational_request"
+            elif not user_turn and echo_sources:
+                meta.update(memory_role="memory_echo", echo_of=sorted(echo_sources))
+            if turn_workspace:
+                meta["workspace"] = turn_workspace
+            if prefix_hash:
+                meta["prefix_hash"] = prefix_hash
+            if agent_id:
+                meta["agent_id"] = agent_id
+            if mentioned_at:
+                meta.update(mentioned_at=mentioned_at, mentioned_at_source="host")
+            if zone := getattr(self.engine, "_learning_configuration", {}).get("source_timezone"):
+                meta["source_timezone"] = zone
+            if parent:
+                meta.update(parent.metadata)
+                meta["source_evidence_cid"] = parent.cid
+            # Never let an identical typed phrase lend its permissions or trust to a split import.
+            evidence = Evidence(
+                tenant_id=tenant_id, user_id=user_id, session_id=session_id, actor=actor, content=text,
+                source_type="learning_turn", trust_tier=tier, metadata=meta,
+                document_segment_id=source_segment_id(
+                    tenant_id, user_id, session_id, actor, workspace=turn_workspace,
+                    origin=parent.cid if parent else "host" if host else None,
+                ),
+                sensitivity=parent.sensitivity if parent else 0,
+                capability_tags=list(parent.capability_tags) if parent else [],
+                access_policy=(parent and parent.access_policy) or {"tenant": tenant_id, "allow_principals": [user_id]},
+            )
+            if direct:
+                if not parent and cid is not None:
+                    from mnemosyne.memory_formation import _intervening_change
+
+                    if not _intervening_change(self.engine, self.engine.get_evidence(tenant_id, cid), evidence):
+                        return cid
+                evidence.document_segment_id = restated_segment_id(self.engine, evidence)
+            return evidence
+
+        # Resolve both addresses before writing. An imported reply can have a
+        # different id from one this client would generate.
+        question, reply = turn("user", user_text), turn("assistant", assistant_text)
+        if isinstance(question, Evidence) and reply:
+            question.metadata["reply_cid"] = reply.computed_cid() if isinstance(reply, Evidence) else reply
+        pair = isinstance(question, Evidence) and isinstance(reply, Evidence)
+        with self._append_batch(tenant_id) if pair else nullcontext():
+            if question:
+                cids.append(self.engine.append_evidence(question) if isinstance(question, Evidence) else question)
+            if reply:
+                if isinstance(reply, Evidence) and cids:
+                    reply.metadata["reply_to_cid"] = cids[0]
+                cids.append(self.engine.append_evidence(reply) if isinstance(reply, Evidence) else reply)
         correction_source_cid = cids[0] if user_text else None
         if (correction_source_cid and previous and getattr(self.engine.policy, "learning_ratified_proposals", False)
                 and ratification(user_text) and not direct_user_clauses(user_text, include_directives=True)):
@@ -2080,8 +1979,6 @@ class LearningRuntime:
             "outcome_version": OUTCOME_VERSION,
             "reward": None,
             "rpe": None,
-            "turn_index": sum(e["session_id"] == session_id and not e.get("feedback_for_episode_id")
-                              for e in dict.values(state["episodes"])) + session_turns(state, session_id),
         }).to_record()
         feedback = None
         if (
@@ -2113,18 +2010,22 @@ class LearningRuntime:
                 return observation_key, None, None
             if consumed(current):
                 raise ValueError("receipt was consumed concurrently")
+            # Another client can finish between the initial read and this commit.
+            episode["turn_index"] = session_turns(current, session_id) + sum(
+                1 for row in dict.values(current["episodes"])
+                if row["session_id"] == session_id and not row.get("feedback_for_episode_id")
+            )
             feedback_id = None
             if feedback is not None:
                 latest = self._latest_turn(current, user_id, session_id)
                 if latest is not None and latest["id"] == feedback["feedback_for_episode_id"]:
+                    feedback["turn_index"] = episode["turn_index"]
                     current["episodes"].setdefault(feedback["id"], feedback)
                     feedback_id = feedback["id"]
             current["episodes"][episode_id] = episode
             for receipt_id in episode["receipt_ids"]:
                 current["policy"].get("reported_use", {}).pop(receipt_id, None)
-            current["policy"].setdefault("turns", {})[session_id] = (
-                episode["turn_index"] + 1
-            )
+            current["policy"].setdefault("turns", {})[session_id] = episode["turn_index"] + 1
             return episode_id, feedback_id, False
 
         episode_id, feedback_id, already_observed = self.writer.apply(tenant_id, "observe", observe)
@@ -2590,7 +2491,6 @@ class LearningRuntime:
             )
 
     def _credit(self, state: dict, episode: dict, *, rebuild: bool = False) -> None:
-        from .utility import POOL_PREFIX, applied_target, pool_task_class, pooled_randomized_counts, randomized_opportunity
         task, outcome = episode["task_class"], episode["reward"]
         probability = (outcome + 1) / 2
         receipts = [state["receipts"][key] for key in episode["receipt_ids"]]
@@ -2614,11 +2514,14 @@ class LearningRuntime:
                     (item["kind"], item["item_id"], item["revision"]), None
                 )
         route_rewards = {}
+        pool_counts = randomized_pool(state)
+        minimum = max(8, getattr(self.engine.policy, "learning_contingency_min_samples", 8))
+        history = item_share = None
+        opportunities = randomized_exposures(receipts)
         for (kind, target, revision), served in targets.items():
             component = "skills" if kind in {"skill", "chunk"} else "lessons" if kind in {"lesson", "procedure"} else "items"
             if not episode.get("learning_components", {}).get(component, True):
                 continue
-            artifact = state["artifacts"].get(target)
             target_result = episode.get("target_outcomes", {}).get(target)
             verified_outcome = target_result["value"] if served and target_result else None
             if episode.get("outcome_version", 1) < 2 and served and any(
@@ -2644,24 +2547,22 @@ class LearningRuntime:
             row["exposed_n"] = row.get("exposed_n", 0) + int(bool(served))
             applied = bool(served) and applied_target(episode, kind, target)
             row["applied_n"] = row.get("applied_n", 0) + int(applied)
-            opportunity = randomized_opportunity(episode, receipts, kind, target, revision)
+            opportunity = opportunities.get((kind, target, revision))
             # Missing or composition-trimmed items are not randomized controls.
             # Keep exposure diagnostics separate from comparable trial counts.
-            comparable = opportunity is not None
             prefix = "served" if served else "control"
             row[prefix + "_n"] += 1
             row[prefix + "_successes"] += target_probability
-            if comparable:
-                if opportunity:
-                    # Cross-class pooling needs rows randomized at one propensity.
-                    fresh = not (row.get("randomized_served_n") or row.get("randomized_control_n"))
-                    row["randomized_propensity"] = (
-                        opportunity["propensity"]
-                        if fresh or row.get("randomized_propensity") == opportunity["propensity"] else None)
-                    row["randomized_" + prefix + "_n"] = row.get("randomized_" + prefix + "_n", 0) + 1
-                    row["randomized_" + prefix + "_successes"] = row.get("randomized_" + prefix + "_successes", 0.0) + target_probability
-                    row[prefix + "_ipw_n"] = row.get(prefix + "_ipw_n", 0.0) + opportunity["inverse_propensity"]
-                    row[prefix + "_ipw_successes"] = row.get(prefix + "_ipw_successes", 0.0) + opportunity["inverse_propensity"] * target_probability
+            if opportunity is not None:
+                # Cross-class pooling needs rows randomized at one propensity.
+                fresh = not (row.get("randomized_served_n") or row.get("randomized_control_n"))
+                row["randomized_propensity"] = (
+                    opportunity["propensity"]
+                    if fresh or row.get("randomized_propensity") == opportunity["propensity"] else None)
+                row["randomized_" + prefix + "_n"] = row.get("randomized_" + prefix + "_n", 0) + 1
+                row["randomized_" + prefix + "_successes"] = row.get("randomized_" + prefix + "_successes", 0.0) + target_probability
+                row[prefix + "_ipw_n"] = row.get(prefix + "_ipw_n", 0.0) + opportunity["inverse_propensity"]
+                row[prefix + "_ipw_successes"] = row.get(prefix + "_ipw_successes", 0.0) + opportunity["inverse_propensity"] * target_probability
             if served:
                 if verified_outcome is not None:
                     row["verified_n"] = row.get("verified_n", 0) + 1
@@ -2679,88 +2580,45 @@ class LearningRuntime:
                 posterior = _posterior(row)
                 posterior.update(target_probability)
                 row.update(posterior.to_dict())
-            comparison_prefix = "randomized_"
-            minimum = max(8, getattr(self.engine.policy, "learning_contingency_min_samples", 8))
-            ledger, scope = row, "class"
-            if (kind == "item" and applied and comparable and not rebuild
-                    and min(row.get("randomized_served_n", 0), row.get("randomized_control_n", 0)) < minimum):
-                # Too few randomized trials in this exact class: pool the same
-                # item across classes, at this episode's propensity only.
-                ledger = {"randomized_" + field: value for field, value in pooled_randomized_counts(
-                    state, kind, target, revision, opportunity["propensity"]).items()}
-                scope = "pooled"
-            lower = contingency_lower_bound(
-                ledger.get(comparison_prefix + "served_successes", 0),
-                ledger.get(comparison_prefix + "served_n", 0),
-                ledger.get(comparison_prefix + "control_successes", 0),
-                ledger.get(comparison_prefix + "control_n", 0),
-                minimum=minimum,
-            )
-            direction = "beneficial"
-            if lower is not None and lower <= 0 and verified_outcome is not None and verified_outcome < 0 and target_error < 0:
-                # The same confidence and sample gates can establish harm.
-                # Requiring prior benefit before reducing utility otherwise
-                # leaves a consistently harmful memory permanently neutral.
-                harmful = contingency_lower_bound(
-                    ledger.get(comparison_prefix + "control_successes", 0),
-                    ledger.get(comparison_prefix + "control_n", 0),
-                    ledger.get(comparison_prefix + "served_successes", 0),
-                    ledger.get(comparison_prefix + "served_n", 0), minimum=minimum)
-                if harmful is not None and harmful > 0:
-                    lower, direction = harmful, "harmful"
-            if rebuild or not applied or not comparable or lower is None or lower <= 0:
+            if rebuild or not applied or opportunity is None:
                 continue
-            cited = set(episode.get("cited_cids", []))
+            counts, scope = randomized_counts(row), "class"
+            if kind == "item" and min(counts["served_n"], counts["control_n"]) < minimum:
+                # Only pool the same revision at the episode's withholding rate.
+                counts = pool_counts(kind, target, revision, opportunity["propensity"])
+                scope = "pooled"
+            direction = "beneficial"
+            lower = trial_bound(counts, direction, minimum)
+            if lower is not None and lower <= 0 and verified_outcome is not None and verified_outcome < 0 and target_error < 0:
+                # The same evidence threshold can establish harm without any prior benefit.
+                direction = "harmful"
+                lower = trial_bound(counts, direction, minimum)
+            if lower is None or lower <= 0:
+                continue
             if kind == "item":
-                cited_items = sum(
-                    item is not None and key[0] == "item" and key[1] in cited
-                    for key, item in targets.items()
-                )
-                other_items = sum(
-                    item is not None and key[0] == "item" and key[1] not in cited
-                    for key, item in targets.items()
-                )
-                share = (
-                    0.7 / max(1, cited_items)
-                    if target in cited
-                    else 0.3 / max(1, other_items)
-                )
+                # applied_target already requires a citation for this item.
+                if item_share is None:
+                    cited = set(episode["cited_cids"])
+                    item_share = 0.7 / sum(item is not None and k[0] == "item" and k[1] in cited
+                                           for k, item in targets.items())
+                share = item_share
             elif kind in {"skill", "chunk"} and target in episode.get(
                 "used_skills", []
             ):
                 share = 1.0
-            elif kind == "lesson" and target in episode.get("used_lessons", []):
+            elif kind == "lesson":
                 share = 0.5
             else:
-                share = 0.3 / max(1, sum(item is not None for item in targets.values()))
-            elapsed = (
-                (
-                    datetime.fromisoformat(episode["resolved_at"])
-                    - datetime.fromisoformat(receipts[-1]["created_at"])
-                ).total_seconds()
-                / 60
-                if receipts
-                else 0
-            )
+                share = 0.3 / sum(item is not None for item in targets.values())
+            last = receipts[-1]
+            policy = last.get("effective_policy", {})
+            elapsed = datetime.fromisoformat(episode["resolved_at"]) - datetime.fromisoformat(last["created_at"])
             eligibility = trace(
                 share,
-                max(
-                    0,
-                    episode.get("resolved_turn_index", episode["turn_index"] + 1)
-                    - receipts[-1]["turn_index"]
-                    - 1,
-                ),
-                elapsed,
-                lam=receipts[-1]
-                .get("effective_policy", {})
-                .get("learning_trace_lambda", 0.7)
-                if receipts
-                else 0.7,
-                tau=receipts[-1]
-                .get("effective_policy", {})
-                .get("learning_trace_tau_minutes", 30)
-                if receipts
-                else 30,
+                max(0, episode.get("resolved_turn_index", episode["turn_index"] + 1) - last["turn_index"] - 1),
+                elapsed.total_seconds() / 60,
+                lam=policy.get("learning_trace_lambda", 0.7),
+                tau=policy.get("learning_trace_tau_minutes", 30),
             )
             rate = (
                 plastic_rate(0.1, row["n"], 20, row.get("volatility", 0))
@@ -2769,16 +2627,22 @@ class LearningRuntime:
             )
             delta = max(-1.0, min(1.0, target_error))
             step = rate * eligibility * delta
+            if history is None:
+                # The budget spans revisions. Add new steps below in ledger order.
+                history = {(k, t): [] for (k, t, _), item in targets.items() if item}
+                for entry in dict.values(state["credit"]):
+                    bucket = history.get((entry["target_kind"], entry["target_id"]))
+                    if bucket is not None:
+                        bucket.append(entry)
+            previous = history[kind, target]
             if self._enabled(state, "stiffness"):
                 step = stiff_step(
                     step,
                     row["importance"]
                     + sum(
                         max(0.0, credit["delta"]) * credit.get("share", 1.0)
-                        for credit in state["credit"].values()
-                        if credit["target_id"] == target
-                        and credit["target_kind"] == kind
-                        and credit["task_class"] != task
+                        for credit in previous
+                        if credit["task_class"] != task
                         and not credit["task_class"].startswith(POOL_PREFIX)
                     ),
                     verified_failure=verified_outcome is not None and verified_outcome < 0,
@@ -2788,13 +2652,8 @@ class LearningRuntime:
                 day = episode["resolved_at"][:10]
                 used_budget = sum(
                     abs(credit.get("step", 0.0))
-                    for credit in state["credit"].values()
-                    if credit["target_kind"] == "item"
-                    and credit["target_id"] == target
-                    and (prior := state["episodes"].get(credit["episode_id"], {})).get(
-                        "user_id"
-                    )
-                    == episode.get("user_id")
+                    for credit in previous
+                    if (prior := dict.get(state["episodes"], credit["episode_id"], {})).get("user_id") == episode.get("user_id")
                     and prior.get("session_id") == episode.get("session_id")
                     and prior.get("resolved_at", "")[:10] == day
                 )
@@ -2809,7 +2668,7 @@ class LearningRuntime:
             if target_probability > 0.5:
                 row["importance"] += target_probability
             credit_id = digest([episode["id"], kind, target, revision])
-            state["credit"][credit_id] = {
+            state["credit"][credit_id] = issued = {
                 "episode_id": episode["id"],
                 "target_kind": kind,
                 "target_id": target,
@@ -2822,23 +2681,17 @@ class LearningRuntime:
                 "step": row["utility"] - old_utility,
                 "contingency_lb": lower,
                 "contingency_direction": direction,
-                "served_n": ledger.get(comparison_prefix + "served_n", 0),
-                "control_n": ledger.get(comparison_prefix + "control_n", 0),
-                "served_successes": ledger.get(comparison_prefix + "served_successes", 0),
-                "control_successes": ledger.get(comparison_prefix + "control_successes", 0),
+                **counts,
                 "evidence_version": 5,
                 "contingency_scope": scope,
-                "propensity": opportunity["propensity"] if opportunity else None,
+                "propensity": opportunity["propensity"],
             }
-            if kind == "item":
+            previous.append(issued)
+            if kind == "item" and task != (pool := pool_task_class(episode.get("user_id"))):
                 # Also credit the user's pool, gated on cross-class randomized
                 # counts, so other wordings of the request can use this outcome.
-                pool = pool_task_class(episode.get("user_id"))
-                pooled = pooled_randomized_counts(state, kind, target, revision, opportunity["propensity"])
-                arms = ("control", "served") if direction == "harmful" else ("served", "control")
-                pool_lower = contingency_lower_bound(
-                    pooled[arms[0] + "_successes"], pooled[arms[0] + "_n"],
-                    pooled[arms[1] + "_successes"], pooled[arms[1] + "_n"], minimum=minimum)
+                pooled = pool_counts(kind, target, revision, opportunity["propensity"])
+                pool_lower = lower if scope == "pooled" else trial_bound(pooled, direction, minimum)
                 if pool_lower is not None and pool_lower > 0:
                     pool_row = state["stats"].setdefault(
                         stat_key(kind, target, revision, pool),
@@ -2847,11 +2700,13 @@ class LearningRuntime:
                     pool_remaining = max(0.0, remaining - abs(row["utility"] - old_utility))
                     if self._collects(state, "three_factor"):
                         pool_row["utility"] = max(0.8, min(1.2, pool_old + max(-pool_remaining, min(pool_remaining, raw_step))))
-                    state["credit"][digest([episode["id"], kind, target, revision, pool])] = {
-                        **state["credit"][credit_id], **pooled, "task_class": pool,
+                    pool_id = digest([episode["id"], kind, target, revision, pool])
+                    state["credit"][pool_id] = pooled_credit = {
+                        **issued, **pooled, "task_class": pool,
                         "step": pool_row["utility"] - pool_old, "contingency_lb": pool_lower,
-                        "contingency_scope": "pooled", "evidence_version": 5,
+                        "contingency_scope": "pooled",
                     }
+                    previous.append(pooled_credit)
             artifact = state["artifacts"].get(target)
             if (
                 artifact
@@ -2870,28 +2725,7 @@ class LearningRuntime:
     def _target_posterior(
         self, state: dict, kind: str, target: str, revision: int, task: str
     ):
-        local = _posterior(state["stats"].get(stat_key(kind, target, revision, task)))
-        if local.n >= 20:
-            return local
-        classes = {
-            row["task_class"]
-            for row in state["episodes"].values()
-            if row["status"] == "resolved" and row["task_class"] != task
-        } | (resolved_classes(state) - {task})
-        others = [
-            _posterior(state["stats"].get(stat_key(kind, target, revision, other)))
-            for other in classes
-        ]
-        total = sum(row.n for row in others)
-        if not total:
-            return local
-        mean = sum(row.alpha - 1 for row in others) / total
-        strength = min(2.0, (20 - local.n) / 10)
-        return Posterior(
-            local.alpha + strength * mean,
-            local.beta + strength * (1 - mean),
-            local.n + strength,
-        )
+        return _posterior_scorer(state, task)(kind, target, revision)
 
     def _route_prior(self, state: dict, task: str):
         from mnemosyne.self_optimization import AdaptiveRouteWeighter
@@ -3536,6 +3370,7 @@ class LearningRuntime:
             ):
                 if row["status"] == "resolved" and row.get("learning_collected", True):
                     self._credit(state, row, rebuild=True)
+            pool_counts = randomized_pool(state)
             for credit_id, credit in list(state["credit"].items()):
                 key = stat_key(
                     credit["target_kind"],
@@ -3543,21 +3378,12 @@ class LearningRuntime:
                     credit["revision"],
                     credit["task_class"],
                 )
-                row = state["stats"].get(key)
-                ledger = row
                 if credit.get("contingency_scope") == "pooled":
-                    from .utility import pooled_randomized_counts
-                    ledger = {"randomized_" + field: value for field, value in pooled_randomized_counts(
-                        state, credit["target_kind"], credit["target_id"], credit["revision"],
-                        credit.get("propensity")).items()}
-                # Same randomized counts and direction as _credit; the row keeps its issue-time fields.
-                arms = ("control", "served") if credit.get("contingency_direction") == "harmful" else ("served", "control")
-                bound = (
-                    contingency_lower_bound(*(ledger.get("randomized_" + arm + field, 0)
-                                              for arm in arms for field in ("_successes", "_n")))
-                    if ledger
-                    else None
-                )
+                    counts = pool_counts(credit["target_kind"], credit["target_id"],
+                                         credit["revision"], credit.get("propensity"))
+                else:
+                    counts = randomized_counts(state["stats"].get(key, {}))
+                bound = trial_bound(counts, credit.get("contingency_direction", "beneficial"))
                 if bound is None or bound <= 0:
                     del state["credit"][credit_id]
                     continue

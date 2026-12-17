@@ -280,6 +280,27 @@ def test_http_reranker_caps_the_sent_query_to_head_and_tail(monkeypatch):
     assert sent[1]["documents"] == sent[3]["documents"]
 
 
+def test_repeated_window_cannot_block_a_distinct_update(monkeypatch):
+    from mnemosyne import retrieval
+
+    def block(text):
+        return ("." * 70 + " " + text + " ").ljust(256, ".")
+
+    original = block("Design review meeting in January.")
+    correction = block("Correction: rescheduled to February.")
+
+    def score(url, payload, *args, **kwargs):
+        assert payload["documents"] == [original, correction, "Unrelated"]
+        return {"results": [{"index": 1, "score": 0.9}, {"index": 2, "score": 0.3}]}
+
+    monkeypatch.setattr(retrieval, "_post_json", score)
+    reranker = retrieval.HttpReranker(url="http://127.0.0.1/r", max_window_chars=256)
+    result = reranker.rerank("Design review meeting January correction",
+                             [hit("a", original * 2 + correction), hit("b", "Unrelated")], k=1)
+    assert [item.id for item in result] == ["a"]
+    assert result[0].metadata["rerank_windows"] == 2
+
+
 def test_activation_recency_reads_ledger_time_for_evidence():
     from datetime import UTC, datetime, timedelta
 

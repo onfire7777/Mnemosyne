@@ -50,6 +50,31 @@ def test_read_matches_transaction_state(tmp_path):
     assert store.read("t") == expected
 
 
+def test_retaining_one_tool_argument_releases_unrelated_history():
+    import gc
+    import weakref
+    from copy import copy
+
+    from mnemosyne.experience.store import _CowDict
+
+    class Payload:
+        pass
+
+    unrelated = Payload()
+    check = weakref.ref(unrelated)
+    original = {"tool_events": [{"args": {"count": 1}}]}
+    history = _CowDict({"selected": original, "older": {"data": unrelated}})
+    args = history["selected"]["tool_events"][0]["args"]
+    saved = copy(args)
+    del history, unrelated
+    gc.collect()
+    assert check() is None
+    args["count"] = 2
+    assert args == {"count": 2}
+    assert saved == {"count": 1}
+    assert original["tool_events"][0]["args"] == {"count": 1}
+
+
 def test_large_records_do_not_need_a_second_full_size_sql_text_copy(tmp_path):
     engine, store = _store(tmp_path)
     conn = engine._connect("t")

@@ -20,12 +20,11 @@ from eval.learning.runner import load_manifest, reserve_sealed_run
 from eval.learning.simulator import ScriptedAgent
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.lifecycle import FidelityTier, LifecycleState, decayed_salience
-from mnemosyne.models import Hit
 from mnemosyne.observations import compute_dynamic_salience, compute_dynamic_standing
 from mnemosyne.policy import OperatingPolicy
 from mnemosyne.retrieval import apply_activation_scores
 from mnemosyne.sqlite_engine import SqliteEngine
-from tests.records import seed_evidence
+from tests.records import sample_hit, seed_evidence
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -333,9 +332,7 @@ def test_access_cannot_raise_forgetting_utility_or_activation():
     assert decayed_salience(state, now) == decayed_salience(
         replace(state, access_count=500, last_accessed=now), now
     )
-    hit = Hit(
-        "e", "evidence", "t", "main", "x", 0.5, "lexical", metadata={"access_count": 0}
-    )
+    hit = sample_hit("e", "x", 0.5, metadata={"access_count": 0})
     policy = OperatingPolicy()
     base = apply_activation_scores([hit], policy, now=now)[0]
     hit.metadata.update(

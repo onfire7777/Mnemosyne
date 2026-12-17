@@ -9,8 +9,8 @@ import pytest
 from mnemosyne.engine import (
     Intention, ProspectiveOperatingPoint, TriggerEvaluationContext, intention_fire_receipt_id,
 )
-from mnemosyne.models import Evidence
 from mnemosyne.postgres_engine import PostgresEngine, _stable_uuid
+from tests.records import seed_evidence
 
 
 @pytest.fixture
@@ -133,10 +133,7 @@ def test_live_receipt_does_not_override_other_audit_identity(
 def test_live_recurrence_retains_event_identity_without_erased_payload(live_engine, erasure_mode):
     engine, tenant = live_engine
     secret = "PRIVATE original reminder payload"
-    cid = engine.append_evidence(Evidence(
-        tenant_id=tenant, user_id="owner", actor="user", source_type="chat",
-        content=secret, trust_tier=1, access_policy={"tenant": tenant},
-    ))
+    cid = seed_evidence(engine, tenant, "owner", secret, trust_tier=1, access_policy={"tenant": tenant})
     due = datetime(2026, 7, 16, 12, tzinfo=UTC)
     intention_id = "arbitrary-recurring-intention"
     engine.schedule_intention(Intention(

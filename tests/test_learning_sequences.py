@@ -42,7 +42,7 @@ def test_generated_learning_sequences_preserve_guards_and_erasure(backend, opera
                     runtime.resume("t")
                 elif operation == "erase":
                     if not erased:
-                        engine.forget("t", cid)
+                        assert engine.forget("t", cid)["erased"]
                         erased = True
                 else:
                     before = runtime.writer.read("t")
@@ -89,15 +89,12 @@ def test_generated_learning_sequences_preserve_guards_and_erasure(backend, opera
                 )
                 assert not state["defects"]
                 if erased:
-                    assert all(
-                        cid not in row.get("source_cids", [])
-                        for row in state["episodes"].values()
-                    )
-                    assert all(
-                        item["item_id"] != cid
-                        for receipt in state["receipts"].values()
-                        for item in receipt["items"]
-                    )
+                    assert engine.get_evidence("t", cid) is None
+                    for row in (*state["episodes"].values(), *state["receipts"].values()):
+                        assert cid not in row.get("source_cids", ())
+                    for receipt in state["receipts"].values():
+                        for field in ("items", "eligible_targets"):
+                            assert cid not in {item["item_id"] for item in receipt[field]}
         finally:
             engine.close()
 

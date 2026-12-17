@@ -24,6 +24,7 @@ from mnemosyne.retrieval import HashingEmbeddingProvider, LocalSimilarityReranke
 from mnemosyne.retrieval_maintenance import maintain_retrieval_index
 from mnemosyne.sqlite_engine import SqliteEngine
 from mnemosyne.text import cosine, normalize_vector
+from tests.records import seed_evidence
 
 TARGET = "Garage router admin password: written inside the blue notebook."
 QUERY = "garage router admin password notebook"
@@ -87,10 +88,7 @@ def _segment_rows(engine, tenant: str, cid: str) -> int:
 def _seed(engine, tenant: str, content: str, **row) -> str:
     distractors = ["garage", "router", "admin", "password", "notebook"]
     for i in range(80):
-        engine.append_evidence(Evidence(
-            tenant_id=tenant, user_id="u", actor="user", source_type="chat",
-            content=f"Reminder {i}: the {distractors[i % 5]} needs a look on day {i}.",
-        ))
+        seed_evidence(engine, tenant, "u", f"Reminder {i}: the {distractors[i % 5]} needs a look on day {i}.")
     return engine.append_evidence(Evidence(
         tenant_id=tenant, user_id="u", actor="user", source_type="chat", content=content, **row,
     ))
@@ -187,16 +185,118 @@ def test_changing_the_model_stamp_retires_only_stale_segments(engine_and_tenant)
     engine, tenant = engine_and_tenant
     text = "The green gate is on the west side."
     vector = EMBEDDER.embed(text)
-    cid = engine.append_evidence(Evidence(
-        tenant_id=tenant, user_id="u", actor="user", source_type="chat", content=text,
-        embedding=vector, metadata={"embedding_space": "old"},
-    ))
+    cid = seed_evidence(engine, tenant, "u", text, embedding=vector, metadata={"embedding_space": "old"})
     assert engine.set_evidence_segment_vectors(tenant, cid, [(0, len(text), vector)], space="old")
     assert engine.update_evidence_metadata(tenant, cid, {"lifecycle": "active"})
     assert _segment_rows(engine, tenant, cid) == 1
     assert engine.update_evidence_metadata(tenant, cid, {"embedding_space": "corrected"})
     assert _segment_rows(engine, tenant, cid) == 0
     assert not engine.set_evidence_segment_vectors(tenant, cid, [(0, len(text), vector)], space="old")
+
+
+@pytest.mark.parametrize("engine_and_tenant", ["sqlite", "postgres"], indirect=True)
+def test_sql_metadata_repairs_invalidate_segments_only_when_the_model_changes(engine_and_tenant):
+    engine, tenant = engine_and_tenant
+    text = "Meet at the green gate."
+    vector = EMBEDDER.embed(text)
+    cid = engine.append_evidence(Evidence(tenant, "u", "user", "chat", text, embedding=vector))
+    assert engine.set_evidence_segment_vectors(tenant, cid, [(0, len(text), vector)])
+    for patch, expected in [({"revision": 2}, 1), ({"embedding_space": "corrected"}, 0)]:
+        if isinstance(engine, SqliteEngine):
+            with engine._connect(tenant) as conn:
+                conn.execute("UPDATE evidence SET metadata=json_patch(metadata, ?) WHERE cid=?", (json.dumps(patch), cid))
+        else:
+            from mnemosyne.postgres_engine import _cid_to_bytes, _stable_uuid
+
+            with engine.connect() as conn, conn.cursor() as cur:
+                engine._set_tenant(cur, _stable_uuid("tenant", tenant))
+                cur.execute("UPDATE evidence SET metadata=metadata || %s::jsonb WHERE cid=%s",
+                            (json.dumps(patch), _cid_to_bytes(cid)))
+        assert _segment_rows(engine, tenant, cid) == expected
+
+
+@pytest.mark.parametrize("reuse_rowid", [False, True])
+def test_sqlite_replacing_a_parent_cannot_inherit_its_old_segments(tmp_path, reuse_rowid):
+    from mnemosyne.sqlite_schema import pack_embedding
+
+    with SqliteEngine(tmp_path) as engine:
+        cid = engine.append_evidence(Evidence("t", "u", "user", "chat", "green gate", embedding=[1.0, 0.0]))
+        assert engine.set_evidence_segment_vectors("t", cid, [(0, 5, [1.0, 0.0])])
+        conn = engine._connect("t")
+        conn.execute("PRAGMA recursive_triggers=OFF")
+        cols = "tenant_id, branch, cid, user_id, actor, source_type, content, created_at"
+        if reuse_rowid:
+            cols = "rowid, " + cols
+        sql = f"INTO evidence({cols}, embedding) SELECT {cols}, ? FROM evidence WHERE cid=?"
+        values = pack_embedding([0.0, 1.0]), cid
+
+        def verify(changed):
+            expected = [0.0, 1.0] if changed else [1.0, 0.0]
+            assert engine.get_evidence("t", cid).embedding == expected
+            projection = conn.execute("SELECT rowid FROM evidence_fts WHERE cid=?", (cid,)).fetchall()
+            assert projection == conn.execute("SELECT rowid FROM evidence WHERE cid=?", (cid,)).fetchall()
+            assert _segment_rows(engine, "t", cid) == (0 if changed else 1)
+
+        with conn:
+            conn.execute("INSERT OR IGNORE " + sql, values)
+        engine.append_evidence(Evidence("t", "u", "user", "chat", "another note"))
+        verify(False)
+        scope = {"tenant_id": "t", "user_id": "u"}
+        assert [e.content for e in engine._scan_oracle(scope).evidence.values()] == ["green gate", "another note"]
+        conn.execute("BEGIN")
+        conn.execute("INSERT OR REPLACE " + sql, values)
+        conn.rollback()
+        verify(False)
+        with conn:
+            conn.execute("INSERT OR REPLACE " + sql, values)
+        verify(True)
+        expected = ["green gate", "another note"]
+        assert [e.content for e in engine._scan_oracle(scope).evidence.values()] == (expected if reuse_rowid else expected[::-1])
+        engine.forget("t", cid)
+        assert not conn.execute("SELECT 1 FROM evidence_fts WHERE cid=?", (cid,)).fetchone()
+
+
+@pytest.mark.parametrize("command", ["INSERT OR REPLACE", "UPDATE OR REPLACE"])
+def test_sqlite_replacing_two_rows_removes_both_old_search_projections(tmp_path, command):
+    with SqliteEngine(tmp_path) as engine:
+        first, second = (
+            engine.append_evidence(Evidence("t", "u", "user", "chat", item, embedding=[1.0, 0.0]))
+            for item in ("yellow awning", "indigo shutters")
+        )
+        conn = engine._connect("t")
+        conn.execute("PRAGMA recursive_triggers=OFF")
+        for cid in (first, second):
+            assert engine.set_evidence_segment_vectors("t", cid, [(0, 4, [1.0, 0.0])])
+        scope = {"tenant_id": "t", "user_id": "u"}
+        assert engine._scan_oracle(scope).get_evidence("t", first).content == "yellow awning"
+        with conn:
+            if command.startswith("INSERT"):
+                conn.execute("""INSERT OR REPLACE INTO evidence
+                    (rowid, tenant_id, cid, user_id, actor, source_type, content, created_at)
+                    SELECT rowid, tenant_id, ?, user_id, actor, 'learning_tool_result', 'output', created_at
+                    FROM evidence WHERE cid=?""", (second, first))
+            else:
+                conn.execute("UPDATE OR REPLACE evidence SET cid=?, source_type='learning_tool_result' WHERE cid=?",
+                             (second, first))
+        assert not conn.execute("SELECT cid FROM evidence_fts").fetchall()
+        assert not conn.execute("SELECT cid FROM evidence_segment_vectors").fetchall()
+        assert engine._scan_oracle(scope).get_evidence("t", first) is None
+
+
+def test_sqlite_moving_a_row_keeps_its_vectors_and_retires_the_displaced_item(tmp_path):
+    with SqliteEngine(tmp_path) as engine:
+        scope = {"tenant_id": "t", "user_id": "u"}
+        conn = engine._connect("t")
+        conn.execute("PRAGMA recursive_triggers=OFF")
+        for text in ("yellow awning", "indigo shutters"):
+            cid = engine.append_evidence(Evidence("t", "u", "user", "chat", text, embedding=[1.0, 0.0]))
+            assert engine.set_evidence_segment_vectors("t", cid, [(0, 4, [1.0, 0.0])])
+        assert len(engine._scan_oracle(scope).evidence) == 2
+        with conn:
+            conn.execute("UPDATE OR REPLACE evidence SET rowid=(SELECT min(rowid) FROM evidence) WHERE cid=?", (cid,))
+        assert [r[0] for r in conn.execute("SELECT cid FROM evidence_fts WHERE evidence_fts MATCH 'indigo'")] == [cid]
+        assert [r[0] for r in conn.execute("SELECT cid FROM evidence_segment_vectors")] == [cid]
+        assert [e.content for e in engine._scan_oracle(scope).evidence.values()] == ["indigo shutters"]
 
 
 @pytest.mark.parametrize("change", ["vector", "model"])
@@ -236,9 +336,7 @@ def test_segment_spans_are_character_offsets_not_fractional_or_boolean(engine_an
     engine, tenant = engine_and_tenant
     text = "North 📖 gate"
     vector = EMBEDDER.embed(text)
-    cid = engine.append_evidence(Evidence(
-        tenant_id=tenant, user_id="u", actor="user", source_type="chat", content=text, embedding=vector,
-    ))
+    cid = seed_evidence(engine, tenant, "u", text, embedding=vector)
     assert engine.set_evidence_segment_vectors(tenant, cid, [(0, 5, vector), (6, len(text), vector)])
     for start, end in [(0.25, 0.75), (False, 1), (0, len(text) + 1)]:
         assert not engine.set_evidence_segment_vectors(tenant, cid, [(start, end, vector)])
@@ -250,9 +348,7 @@ def test_invalid_vector_cannot_replace_a_usable_projection(engine_and_tenant, ta
     engine, tenant = engine_and_tenant
     text = "The north gate closes first."
     vector = EMBEDDER.embed(text)
-    cid = engine.append_evidence(Evidence(
-        tenant_id=tenant, user_id="u", actor="user", source_type="chat", content=text, embedding=vector,
-    ))
+    cid = seed_evidence(engine, tenant, "u", text, embedding=vector)
     assert engine.set_evidence_segment_vectors(tenant, cid, [(0, 5, vector)])
     before = engine.get_evidence(tenant, cid)
     for bad in ([], [*vector[:-1], float("inf")], [float("nan"), *vector[1:]]):
@@ -270,9 +366,7 @@ def test_sqlite_segment_bounds_cover_unicode_after_nul_in_each_storage_format(tm
 
     with SqliteEngine(tmp_path) as engine:
         text, vector = "East\x00🌐 entrance", [1., 2., 3.]
-        cid = engine.append_evidence(Evidence(
-            tenant_id="t", user_id="u", actor="user", source_type="chat", content=text, embedding=vector,
-        ))
+        cid = seed_evidence(engine, "t", "u", text, embedding=vector)
         conn = engine._connect("t")
         with conn:
             # New writes replace NUL with U+FFFD. A legacy SQLite row can still contain the original byte.
@@ -284,6 +378,54 @@ def test_sqlite_segment_bounds_cover_unicode_after_nul_in_each_storage_format(tm
         assert engine.set_evidence_segment_vectors("t", cid, [(5, len(text), vector)])
         assert not engine.set_evidence_segment_vectors("t", cid, [(5, len(text) + 1, vector)])
         assert not engine.set_evidence_segment_vectors("t", cid, [(5, len(text), [1., 2.])])
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_equal_scores_after_segment_boost_keep_the_same_winner_at_every_width(tmp_path, native, monkeypatch):
+    from mnemosyne import text
+
+    if not native:
+        monkeypatch.setattr(text, "NATIVE", None)
+    elif text.NATIVE is None:
+        pytest.skip("requires the packed SQLite scan")
+    with SqliteEngine(tmp_path, adapters=_adapters()) as engine:
+        best = EMBEDDER.embed(QUERY)
+        weaker = EMBEDDER.embed(QUERY + " green valley")
+        ids = [engine.append_evidence(Evidence(
+            "t", "u", "user", "chat", content, embedding=vec,
+        )) for content, vec in [("Green valley", weaker), ("Direct answer", best)]]
+        assert engine.set_evidence_segment_vectors("t", ids[0], [(0, 5, best)])
+        full = engine.vector_search(QUERY, 2, _filt("t"))
+        assert full[0].score == full[1].score and [h.id for h in full] == ids
+        assert engine.vector_search(QUERY, 1, _filt("t")) == full[:1]
+
+
+def test_segment_only_winners_keep_both_tie_orders_without_materializing_losers(tmp_path, monkeypatch):
+    from mnemosyne import engine as local
+
+    spans = []
+    build = local.dense_segment_metadata
+
+    def record(*args):
+        spans.append(args)
+        return build(*args)
+
+    with SqliteEngine(tmp_path, adapters=_adapters()) as engine:
+        same = EMBEDDER.embed(QUERY)
+        opposite = [-v for v in same]
+        ids = []
+        for i in range(16):
+            cid = engine.append_evidence(Evidence(
+                "t", "u", "user", "chat", f"row {i}: first second", embedding=opposite,
+                access_policy={"allow_principals": ["elsewhere"]} if not i else {},
+            ))
+            assert engine.set_evidence_segment_vectors("t", cid, [(0, 3, same), (4, 5, same)])
+            ids.append(cid)
+        monkeypatch.setattr(local, "dense_segment_metadata", record)
+        hits = engine.vector_search(QUERY, 3, _filt("t"))
+        assert [hit.id for hit in hits] == ids[1:4]
+        assert [hit.metadata["dense_segment"]["index"] for hit in hits] == [0, 0, 0]
+        assert len(spans) == len(hits)
 
 
 @pytest.mark.parametrize("dtype", ["f64", "f32", "f16"])
@@ -362,6 +504,32 @@ def test_privacy_backfill_that_clears_the_vector_drops_segments(engine_and_tenan
     assert engine.backfill_evidence_privacy(tenant, cid, ["email"], pii_sensitivity=4)
     assert _segment_rows(engine, tenant, cid) == 0
     assert maintain_retrieval_index(engine, tenant, "u", limit=100)["segments_indexed"] == 0
+
+
+def test_readable_ancestor_opt_out_applies_to_existing_segments(engine_and_tenant):
+    engine, tenant = engine_and_tenant
+    filt = _filt(tenant)
+    original = engine.append_evidence(Evidence(tenant, "u", "user", "chat", "Source note"))
+    cid = engine.append_evidence(Evidence(
+        tenant, "u", "user", "chat", "Depot location", embedding=EMBEDDER.embed("garage"),
+        metadata={"source_evidence_cids": [original]},
+    ))
+    assert engine.set_evidence_segment_vectors(tenant, cid, [(0, 5, EMBEDDER.embed(QUERY))])
+    assert cid in {h.id for h in engine.vector_search(QUERY, 3, filt) if "dense_segment" in h.metadata}
+    # An imported policy can change independently of both vector tables.
+    if isinstance(engine, LocalMemoryEngine):
+        engine.evidence[engine._evidence_key(tenant, "main", original)].access_policy = {"embed_ok": False}
+    elif isinstance(engine, SqliteEngine):
+        with engine._connect(tenant) as conn:
+            conn.execute("UPDATE evidence SET access_policy=? WHERE cid=?", ('{"embed_ok":false}', original))
+    else:
+        from mnemosyne.postgres_engine import _cid_to_bytes, _stable_uuid
+
+        with engine.connect() as conn, conn.cursor() as cur:
+            engine._set_tenant(cur, _stable_uuid("tenant", tenant))
+            cur.execute("UPDATE evidence SET access_policy=%s WHERE cid=%s", ('{"embed_ok":false}', _cid_to_bytes(original)))
+    assert cid in {h.id for h in engine.lexical_search("Depot", 3, filt)}
+    assert cid not in {h.id for h in engine.vector_search(QUERY, 3, filt)}
 
 
 def test_rows_that_may_not_be_embedded_get_no_segments(engine_and_tenant):

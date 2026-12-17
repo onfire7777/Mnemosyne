@@ -216,17 +216,10 @@ def test_install_reembed_flow_and_gate(tmp_path):
     engine = SqliteEngine(store)
     seed_evidence(engine, "personal", "jake", "Main evidence", embedding=[1.0, 0.0, 0.0, 0.0], branch="main")
     engine.branch("gbrain-history", frm="main", tenant_id="personal")
-    engine.append_evidence(
-        Evidence(
-            tenant_id="personal",
-            user_id="jake",
-            actor="import",
-            source_type="gbrain_fact",
-            content="History evidence",
-            embedding=[1.0, 0.0, 0.0, 0.0],
-            branch="gbrain-history",
-        ),
-        branch="gbrain-history",
+    seed_evidence(
+        engine, "personal", "jake", "History evidence",
+        actor="import", source_type="gbrain_fact", embedding=[1.0, 0.0, 0.0, 0.0],
+        branch="gbrain-history", store_branch="gbrain-history",
     )
     engine.close()
 

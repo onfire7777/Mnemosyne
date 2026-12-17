@@ -124,6 +124,46 @@ def test_first_person_clauses_preserve_text_and_negation():
     ]
 
 
+@pytest.mark.parametrize("former, transition, current, predicate, prior, value", [
+    ("I lived in Denver until last summer", "now", "I live in Portland.", "residence", "Denver", "Portland"),
+    ("I worked for Topaz until last month", "currently", "I work for Opal.", "work_for", "Topaz", "Opal"),
+    ("I worked at Rowan until last year", "these days", "I work at Linden.", "work_at", "Rowan", "Linden"),
+])
+def test_a_present_clause_after_a_comma_owns_its_own_evidence_span(
+    engine, former, transition, current, predicate, prior, value,
+):
+    text = f"{former}, {transition} {current}"
+    cid = source(engine, text)
+    result = project_direct_user_memory(engine, "t", cid)
+    rows = [a for a in engine.export_tenant("t")["assertions"]
+            if a["id"] in result["assertion_ids"] and a["predicate"] == predicate]
+    assert {(a["object"], a["status"], a["calibration"]["source_quote"]) for a in rows} == {
+        (prior, "superseded", former), (value, "active", current),
+    }
+    assert project_direct_user_memory(engine, "t", cid)["created_count"] == 0
+
+
+@pytest.mark.parametrize("sentence", [
+    "If I lived in Denver, now I work for Cedar.",
+    "My coworker said I worked at Rowan, now I work at Linden.",
+    "Suppose I moved to Prague and I live in Berlin.",
+    "My friend said I worked at Cedar and I now work at Basil.",
+    'The text says "I worked in Rome, now I live in Madrid."',
+    "I wrote a story, now I live in Sydney.",
+    "My sister wrote that I moved to Munich and I work in Berlin.",
+    "I might join this team,   so I own the rollout.",
+])
+def test_a_join_cannot_turn_reported_or_conditional_text_into_a_fact(sentence):
+    assert direct_user_clauses(sentence) == []
+
+
+@pytest.mark.parametrize("prior", [
+    "I read a book and", "I may move abroad, but", "I am not sure yet, currently",
+])
+def test_an_independent_clause_can_still_report_a_certain_fact(prior):
+    assert direct_user_clauses(f"{prior} I live in Leeds.") == ["I live in Leeds."]
+
+
 def test_source_expiry_is_inherited_by_projection_policy(engine):
     cid = source(engine, "I live in Paris.", metadata={"valid_until": "2999-01-01T00:00:00Z"})
     project_direct_user_memory(engine, "t", cid)
@@ -234,3 +274,19 @@ def test_restating_a_replaced_fact_makes_it_current_again(engine):
         result = tools.capture(tenant_id="t", user_id="alice", actor="user", source_type="chat", content=f"I live in {city}.")
     assert result["idempotent"]
     assert [row["object"] for row in engine.export_tenant("t")["assertions"] if row["status"] == "active"] == ["Paris"]
+
+
+@pytest.mark.parametrize("text", [
+    "I currently have 3 guitars that need repairs.",
+    "I've got 5 lamps which are on loan.",
+    "I have 2 students who missed the exam.",
+])
+def test_subset_count_stays_in_its_source_without_becoming_a_general_holding(engine, text):
+    cid = source(engine, text)
+    project_direct_user_memory(engine, "t", cid)
+    inventory = source(engine, "I have six guitars.")
+    project_direct_user_memory(engine, "t", inventory)
+    saved = engine.export_tenant("t")
+    assert engine.get_evidence("t", cid).content == text
+    counts = [row for row in saved["assertions"] if row["predicate"] == "count"]
+    assert [(row["object"], row["source_evidence_cids"]) for row in counts] == [("6 guitars", [inventory])]

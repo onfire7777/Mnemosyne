@@ -203,32 +203,27 @@ def test_search_ranks_the_sessions_working_memory_with_long_term_memory(
     engine, tenant, user = engine_bundle
     tools = MemoryTools(engine)
     identity, cids = _seed_conversation(tools, tenant, user)
-
-    with_session = tools.search(
-        tenant_id=tenant, query=KAYAK, user_id=user, role="agent",
-        session_id=SESSION, session_identity=identity,
-    )
-    without = tools.search(tenant_id=tenant, query=KAYAK, user_id=user, role="agent")
-
-    assert "four hundred" in _texts(with_session)
-    assert "four hundred" not in _texts(without)
-    assert with_session["explain"]["working_memory"]["status"] == "applied"
-    # Without the session nothing is asked of the working store at all.
+    durable = tools.capture(tenant_id=tenant, user_id=user, actor="user", source_type="conversation",
+                            content="The kayak has an agreed budget and a blue paddle.")["cid"]
+    ask = dict(tenant_id=tenant, query=KAYAK, user_id=user, role="agent")
+    current = tools.search(**ask, session_id=SESSION, session_identity=identity)
+    other = tools.search(**ask, session_id=SESSION, session_identity=_identity(tenant, user, agent="another-agent"))
+    without = tools.search(**ask)
+    assert current["explain"]["working_memory"]["status"] == "applied"
     assert "working_memory" not in without["explain"]
-    assert all(hit["kind"] != "working" for hit in without["hits"])
-
-    for hit in with_session["hits"]:
-        metadata = hit["metadata"]
-        assert metadata["memory_type"] == ("working" if hit["kind"] == "working" else hit["kind"])
-        assert datetime.fromisoformat(metadata["created_at"]).tzinfo is not None
-        assert metadata["created_at_source"] in {"record", "source_evidence"}
-    note = next(hit for hit in with_session["hits"] if "four hundred" in hit["text"])
+    note, = [hit for hit in current["hits"] if "four hundred" in hit["text"]]
     assert note["kind"] == "working"
     assert note["metadata"]["working_kind"] == "intermediate_conclusion"
-    assert note["metadata"]["evidence_ids"] == [cids[0]]
-    assert note["provenance"] == [cids[0]]
-    # Evidence hits are dated too, without the session.
-    assert all(hit["metadata"].get("created_at") for hit in without["hits"])
+    assert note["metadata"]["evidence_ids"] == note["provenance"] == [cids[0]]
+    for result in (current, without, other):
+        assert durable in {hit["id"] for hit in result["hits"] if hit["kind"] == "evidence"}
+        for hit in result["hits"]:
+            if result is not current:
+                assert hit["kind"] != "working" and "four hundred" not in hit["text"].lower()
+            metadata = hit["metadata"]
+            assert metadata["memory_type"] == hit["kind"]
+            assert datetime.fromisoformat(metadata["created_at"]).tzinfo is not None
+            assert metadata["created_at_source"] in {"record", "source_evidence"}
 
 
 def test_a_turn_held_in_both_planes_comes_back_once(engine_bundle: tuple[Any, str, str]) -> None:
@@ -311,23 +306,6 @@ def test_session_search_is_refused_without_proof_of_that_session(engine_bundle: 
             tenant_id=tenant, query=KAYAK, user_id=user, session_id="  ",
             session_identity=_identity(tenant, user),
         )
-
-
-def test_session_search_shows_only_the_token_subjects_items(engine_bundle: tuple[Any, str, str]) -> None:
-    """Another agent's items in the same session never reach this token's holder."""
-
-    engine, tenant, user = engine_bundle
-    tools = MemoryTools(engine)
-    _seed_conversation(tools, tenant, user)
-
-    other_agent = _identity(tenant, user, agent="another-agent")
-    result = tools.search(
-        tenant_id=tenant, query=KAYAK, user_id=user, role="agent",
-        session_id=SESSION, session_identity=other_agent,
-    )
-
-    assert "four hundred" not in _texts(result)
-    assert all(hit["kind"] != "working" for hit in result["hits"])
 
 
 def test_same_words_is_about_the_line_not_its_labels() -> None:

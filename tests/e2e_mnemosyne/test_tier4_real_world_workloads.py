@@ -60,7 +60,7 @@ from mnemosyne.knowledge_maintenance import (
     read_knowledge_context,
 )
 from mnemosyne.knowledge_pages import KnowledgePage
-from mnemosyne.models import Assertion, utc_now
+from mnemosyne.models import utc_now
 from mnemosyne.observations import Observation
 from mnemosyne.policy import OperatingPolicy
 from mnemosyne.premise_verifier import PremiseConsistencyVerifier
@@ -71,7 +71,7 @@ from mnemosyne.queue import QueueWorker, SqliteQueue
 from mnemosyne.retrieval import RetrievalAdapters
 from mnemosyne.sqlite_engine import SqliteEngine
 from tests.recall_host import load_recall_server
-from tests.records import seed_evidence
+from tests.records import seed_assertion, seed_evidence
 from tests.e2e_mnemosyne.harness import (
     DeterministicCandidateExtractor,
     DeterministicEmbeddingProvider,
@@ -851,26 +851,17 @@ def test_tier4_scenario5_live_capture_consolidation_entity_merge_atms_and_kp_idf
 
     # Seed raw-path page vs durable decision page and run KnowledgeMaintenanceWorker
     valkey_quote = "Atlas uses Valkey for distributed cache."
-    sqlite_engine.upsert_assertion(
-        Assertion(
-            tenant_id=e2e_tenant_id,
-            subject="Atlas",
-            predicate="decision",
-            object="use Valkey for distributed cache",
-            user_id=user_id,
-            branch="main",
-            source_evidence_cids=[cid_2],
-            status="active",
-            trust_tier=1,
-            access_policy=policy_acl,
-            calibration={
-                "epistemic_class": "direct_user",
-                "source_spans": [{"cid": cid_2, "start": 0, "end": len(valkey_quote), "quote": valkey_quote}],
-                "source_quote": valkey_quote,
-                "entity_mentions": ["Atlas"],
-            },
-        ),
-        branch="main",
+    seed_assertion(
+        sqlite_engine, e2e_tenant_id, "Atlas", "decision", "use Valkey for distributed cache",
+        user_id=user_id, branch="main", source_evidence_cids=[cid_2], status="active", trust_tier=1,
+        access_policy=policy_acl,
+        calibration={
+            "epistemic_class": "direct_user",
+            "source_spans": [{"cid": cid_2, "start": 0, "end": len(valkey_quote), "quote": valkey_quote}],
+            "source_quote": valkey_quote,
+            "entity_mentions": ["Atlas"],
+        },
+        store_branch="main",
     )
     sqlite_engine.knowledge_page_create(
         KnowledgePage(
@@ -1519,26 +1510,17 @@ def test_tier4_scenario9_multi_session_project_evolution_ttl_kp_and_compiled_rec
             created_at=datetime(2026, 4, 11, 10, 0, tzinfo=UTC),
         )
     )
-    sqlite_engine.upsert_assertion(
-        Assertion(
-            tenant_id=e2e_tenant_id,
-            subject="Atlas Queue",
-            predicate="decision",
-            object="use SQLite WAL for local dev",
-            user_id=user_id,
-            branch="main",
-            source_evidence_cids=[cid_early],
-            status="active",
-            trust_tier=1,
-            access_policy=acl,
-            calibration={
-                "epistemic_class": "direct_user",
-                "source_spans": [{"cid": cid_early, "start": 0, "end": len(early_quote), "quote": early_quote}],
-                "source_quote": early_quote,
-                "entity_mentions": ["Atlas Queue"],
-            },
-        ),
-        branch="main",
+    seed_assertion(
+        sqlite_engine, e2e_tenant_id, "Atlas Queue", "decision", "use SQLite WAL for local dev",
+        user_id=user_id, branch="main", source_evidence_cids=[cid_early], status="active", trust_tier=1,
+        access_policy=acl,
+        calibration={
+            "epistemic_class": "direct_user",
+            "source_spans": [{"cid": cid_early, "start": 0, "end": len(early_quote), "quote": early_quote}],
+            "source_quote": early_quote,
+            "entity_mentions": ["Atlas Queue"],
+        },
+        store_branch="main",
     )
 
     # Session 2: transient git diff noise + expired TTL temporary note
@@ -1590,26 +1572,17 @@ def test_tier4_scenario9_multi_session_project_evolution_ttl_kp_and_compiled_rec
             created_at=datetime(2026, 5, 1, 10, 0, tzinfo=UTC),
         )
     )
-    sqlite_engine.upsert_assertion(
-        Assertion(
-            tenant_id=e2e_tenant_id,
-            subject="Atlas Queue",
-            predicate="decision",
-            object="migrate to PostgreSQL advisory locks",
-            user_id=user_id,
-            branch="main",
-            source_evidence_cids=[cid_late],
-            status="active",
-            trust_tier=1,
-            access_policy=acl,
-            calibration={
-                "epistemic_class": "direct_user",
-                "source_spans": [{"cid": cid_late, "start": 0, "end": len(late_quote), "quote": late_quote}],
-                "source_quote": late_quote,
-                "entity_mentions": ["Atlas Queue"],
-            },
-        ),
-        branch="main",
+    seed_assertion(
+        sqlite_engine, e2e_tenant_id, "Atlas Queue", "decision", "migrate to PostgreSQL advisory locks",
+        user_id=user_id, branch="main", source_evidence_cids=[cid_late], status="active", trust_tier=1,
+        access_policy=acl,
+        calibration={
+            "epistemic_class": "direct_user",
+            "source_spans": [{"cid": cid_late, "start": 0, "end": len(late_quote), "quote": late_quote}],
+            "source_quote": late_quote,
+            "entity_mentions": ["Atlas Queue"],
+        },
+        store_branch="main",
     )
 
     # KnowledgeMaintenanceWorker creates KP for durable "Atlas Queue" only, never diff paths or expired temp_patch

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import heapq
-from bisect import bisect_left, insort
+from bisect import bisect_left, bisect_right, insort
 from itertools import chain, islice
 from operator import attrgetter, itemgetter
 import json
@@ -27,12 +27,12 @@ from mnemosyne.assertion_semantics import (
     assertion_predicate_key,
 )
 from mnemosyne.access_policy import (
+    PRINCIPAL_KEYS,
     allowed_owner_ids,
     apply_statement_redactions,
     apply_text_redactions,
     evidence_expiry_deadline,
     may_read_item,
-    may_use_stored_embedding,
     validate_access_policy,
     valid_citations,
 )
@@ -56,6 +56,7 @@ from mnemosyne.branch_index import (
 from mnemosyne.canary_overlay import CanaryOverlayMixin
 from mnemosyne.cid_lists import (
     CidList,
+    JSON_SCALARS,
     SharedMap,
     bump_evidence_epoch,
     evidence_caching_safe,
@@ -89,6 +90,7 @@ from mnemosyne.mental_model_storage import (
     validate_record as validate_model_record,
 )
 from mnemosyne.models import (
+    ASSERTION_TIMES as _ASSERTION_TIMES,
     Assertion,
     Contradiction,
     Evidence,
@@ -96,6 +98,7 @@ from mnemosyne.models import (
     Justification,
     MergeReport,
     OPERATIONAL_SOURCE_TYPES,
+    PERSONAL_SOURCE_TYPES,
     Preference,
     RELATION_HISTORY,
     Relation,
@@ -103,6 +106,7 @@ from mnemosyne.models import (
     dt_to_json,
     iso_utc,
     parse_dt,
+    snapshot_value,
     utc_now,
     is_passage,
 )
@@ -113,20 +117,18 @@ from mnemosyne.knowledge_pages import (
     KnowledgePage,
     KnowledgePageConflict,
 )
-from mnemosyne.passages import SEGMENT_MIN_CHARS
+from mnemosyne.passages import SEGMENT_MIN_CHARS, text_sha
 from mnemosyne.policy import OperatingPolicy
 from mnemosyne.privacy import ErasureMode
 from mnemosyne.retrieval import (
     DENSE_BACKGROUND_ROWS,
     embedding_space_id,
     is_hashing_embedding_provider,
-    stored_vector_in_space,
     stored_vector_stale,
     dense_background,
     _native_evidence_reader,
     _spans_calendar_period,
     derived_evidence_readable,
-    evidence_current_for_context,
     projection_sources_readable,
     is_derived_evidence,
     EmbeddingScope,
@@ -138,17 +140,17 @@ from mnemosyne.retrieval import (
     is_retired_summary_metadata,
     scored_channel_for_hit,
 )
-from mnemosyne.security import (
-    is_write_tainted,
-    trust_weight,
-)
+from mnemosyne.security import trust_weight as trust_weight
 from mnemosyne.erasure_ids import erasure_tombstone_hash
 from mnemosyne.text import SparseCosine, cosine
-from mnemosyne._file_lock import FileStamp, file_stamp as _file_stamp, process_shared_file_lock
+from mnemosyne._file_lock import FileStamp, file_stamp as _file_stamp, process_shared_file_lock, publish_locked_text
 from mnemosyne._engine_common import (
     DenseSegment,
     GraphWindow,
     audit_record,
+    corroboration_rejection,
+    source_vote,
+    independent_source_key_from_evidence,
     EvidenceReview,
     search_limits,
     assertion_vector_partition,
@@ -161,7 +163,7 @@ from mnemosyne._engine_common import (
     RoutePlan as RoutePlan,
     _EngineCommonMixin,
     clone_record, RECORD_FIELDS,
-    apply_preference_replay, prepare_preference, preference_audit, check_preference_owner, preference_vector_current,
+    apply_preference_replay, prepare_write, preference_audit, check_preference_owner, preference_vector_current,
     RelationGraph,
     retrieval_access_refs,
     embedding_key,
@@ -190,7 +192,9 @@ from mnemosyne._engine_custody import (
     prepare_evidence_erasure,
     projection_impact,
     erase_manual_knowledge_pages,
+    direct_citations,
     erase_observation_for_sources,
+    remaining_snapshots,
     erased_metadata,
     format_unembedded_target as format_unembedded_target,
     merge_relation_overlap_component as _merge_relation_overlap_component_impl,
@@ -255,7 +259,7 @@ from mnemosyne._engine_working_memory import (
     working_receipt,
     working_replacements,
     working_touch,
-    working_touch_audit,
+    working_touch_receipt,
 )
 
 
@@ -293,6 +297,9 @@ def _copy_evidence_metadata(source: Mapping[str, Any], target: dict[str, Any]) -
             target[key] = source[key]
 
 
+_EVENT_BOUNDARIES = frozenset(("event_start", "event_end", "occurred_start", "occurred_end"))
+
+
 def _candidate_time_metadata(
     created_at: Any,
     metadata: Mapping[str, Any],
@@ -325,11 +332,11 @@ def _candidate_time_metadata(
     if created is not None:
         result["_candidate_created_at"] = created
     # A caller-supplied original time is source content, so a redacted read keeps the recorded time.
-    said_at = created_at if redacted else anchor_reference_time(created_at, metadata)
+    said_at = created_at if redacted or not metadata else anchor_reference_time(created_at, metadata)
     if said_at is not created_at and (mentioned := canonical(said_at)) is not None:
         result["mentioned_at"] = mentioned
     source_tz = metadata.get("source_timezone")
-    if valid_source_timezone(source_tz) is None:
+    if source_tz is not None and valid_source_timezone(source_tz) is None:
         source_tz = None
     if source_type not in OPERATIONAL_SOURCE_TYPES:
         if redacted:
@@ -340,9 +347,9 @@ def _candidate_time_metadata(
                 text, created_at=said_at, actor=actor, tz=source_tz,
                 days=precomputed_anchors is None, periods=precomputed_intervals is None,
             )
-        if precomputed_anchors is not None:
+        if precomputed_anchors:
             anchors = normalize_temporal_anchors(precomputed_anchors)
-        if precomputed_intervals is not None:
+        if precomputed_intervals:
             intervals = normalize_temporal_intervals(precomputed_intervals)
         if intervals:
             result["temporal_intervals"] = intervals
@@ -351,7 +358,7 @@ def _candidate_time_metadata(
             if source_tz is not None:
                 # Lets read-time anchor re-extraction use the writer's calendar day.
                 result["_candidate_source_timezone"] = source_tz
-    if not redacted:
+    if not redacted and not _EVENT_BOUNDARIES.isdisjoint(metadata):
         dates: dict[str, str] = {}
         local_dates: dict[str, datetime] = {}
         for name, alias in (
@@ -456,9 +463,6 @@ class _RowSecurity:
 
 
 _ROW_MISSING = _RowSecurity()  # a CID that resolves to no row: never readable
-# Retrieval-filter keys the access predicate never reads (verified against access_policy.py):
-# they must not split the relation-security memo, or no canary could reuse another's result.
-_SECURITY_CONTEXT_IGNORED = frozenset({"branch", "_retrieval_deep"})
 # Filter keys that steer ranking, budgeting or the working-memory route but are never
 # read by the candidate projection: they must not split the candidate/packed/quantized memos.
 _CANDIDATE_CONTEXT_IGNORED = frozenset(
@@ -481,23 +485,26 @@ def _candidate_context_key(filt: Mapping[str, Any]) -> str:
     return repr(sorted((k, v) for k, v in filt.items() if k not in _CANDIDATE_CONTEXT_IGNORED))
 
 
-def _no_json(value: Any) -> Any:
-    raise TypeError(f"not JSON: {type(value).__name__}")
+# Branch resolution is already in each graph key. Neither authority check
+# depends on the ranking budget, local clock labels or working-memory route.
+_SECURITY_CONTEXT_IGNORED = _CANDIDATE_CONTEXT_IGNORED | {"branch"}
 
 
 def _access_context_key(context: Mapping[str, Any] | None) -> str | None:
     """A stable key for the access context, or None when it cannot be keyed exactly."""
     if not context:
         return ""
+    # Principal checks compare strings. JSON can collapse different Python
+    # identities (e.g. tuples and lists) or escape two code units as one.
+    if any(type(k) is not str for k in context) or any(
+        type(context.get(k)) not in (str, int, float, bool, type(None))
+        for k in PRINCIPAL_KEYS
+    ):
+        return None
     try:
         return json.dumps(
-            {
-                str(key): value
-                for key, value in context.items()
-                if key not in _SECURITY_CONTEXT_IGNORED
-            },
-            sort_keys=True,
-            default=_no_json,
+            {k: v for k, v in context.items() if k not in _SECURITY_CONTEXT_IGNORED},
+            sort_keys=True, ensure_ascii=False,
         )
     except (TypeError, ValueError):
         return None
@@ -573,6 +580,9 @@ def _row_snapshot(item: Any, times: tuple[str, ...] | None = None) -> dict[str, 
 # ---------------------------------------------------------------- compact store encoding
 
 _SHARED_VALUES_KEY = "shared_values"
+# Only these collections use reference encoding. Every other key belongs to
+# plain JSON, even when a user supplies a dictionary that looks like a marker.
+_SHARED_SECTIONS = ("evidence", "assertions", "relations", "entities", "audit_log", "deletion_log", "merge_log")
 #: Bump when a persisted row field, policy field or top-level store key is added,
 #: renamed or removed; a store with a higher format is refused, never partly read.
 #: 2: OperatingPolicy gained learning_ratified_proposals, host_injection_byte_budget,
@@ -589,13 +599,6 @@ _SHARED_MARKERS = frozenset({_SHARED_CIDS_REF, _SHARED_MAP_REF, _SHARED_ESCAPE})
 # Only shared values at least this large are written by reference; smaller ones stay inline.
 _SHARED_VALUE_MIN = 16
 _EVIDENCE_TIMES = ("created_at", "retired_at")
-_ASSERTION_TIMES = (
-    "valid_from",
-    "valid_to",
-    "transaction_time",
-    "expired_at",
-    "last_accessed",
-)
 _RELATION_TIMES = ("valid_from", "valid_to")
 _SOURCE_FIELDS = {
     "evidence": RECORD_FIELDS[Evidence], "assertions": RECORD_FIELDS[Assertion],
@@ -653,7 +656,7 @@ class _SharedValueEncoder:
         if kind is SharedMap and len(value) >= _SHARED_VALUE_MIN:
             return self._ref(value, self.maps, _SHARED_MAP_REF, dict)
         if isinstance(value, dict):
-            encoded = {key: self.encode(item) for key, item in value.items()}
+            encoded = {key: item if type(item) in JSON_SCALARS else self.encode(item) for key, item in value.items()}
             if len(encoded) == 1 and next(iter(encoded)) in _SHARED_MARKERS:
                 # Metadata and access policies are user-controlled, so a row may legitimately
                 # hold a one-key dict named exactly like a reference. Wrapped here, it decodes
@@ -661,7 +664,7 @@ class _SharedValueEncoder:
                 return {_SHARED_ESCAPE: encoded}
             return encoded
         if isinstance(value, (list, tuple)):
-            return [self.encode(item) for item in value]
+            return [item if type(item) in JSON_SCALARS else self.encode(item) for item in value]
         return value
 
     def _ref(
@@ -800,35 +803,64 @@ def _expand_shared_cids(entries: list[Any]) -> list[Any]:
 
 
 def _decode_shared_values(data: Any, shared: dict[str, Any]) -> Any:
-    """Resolve the references ``_SharedValueEncoder`` wrote back into shared objects."""
+    """Restore shared values in freshly parsed JSON. Only encoded sections reach this function."""
     lists = _expand_shared_cids(shared.get("cid_lists") or [])
     maps = [shared_map(values) for values in shared.get("maps") or []]
 
-    def decode(value: Any) -> Any:
-        if isinstance(value, dict):
-            if len(value) == 1:
+    def decode(value, literal=False):
+        if type(value) is dict:
+            if len(value) == 1 and not literal:
                 if _SHARED_ESCAPE in value:
-                    # A user value that merely looks like a reference: unwrap it unchanged.
-                    inner = value[_SHARED_ESCAPE]
-                    return (
-                        {key: decode(item) for key, item in inner.items()}
-                        if isinstance(inner, dict)
-                        else decode(inner)
-                    )
+                    # The wrapped key is user data. Its children can still be encoded.
+                    return decode(value[_SHARED_ESCAPE], literal=True)
                 index = value.get(_SHARED_CIDS_REF)
                 if type(index) is int and 0 <= index < len(lists):
                     return lists[index]
                 index = value.get(_SHARED_MAP_REF)
                 if type(index) is int and 0 <= index < len(maps):
                     return maps[index]
-                # Anything else named like a reference is data: a store written before this
-                # encoding, or a hand-edited one, must still open.
-            return {key: decode(item) for key, item in value.items()}
-        if isinstance(value, list):
-            return [decode(item) for item in value]
+                # Old stores and invalid reference indices stay ordinary data.
+            items = value.items()
+        elif type(value) is list:
+            items = enumerate(value)
+        else:
+            return value
+        for key, child in items:
+            if type(child) in (dict, list):
+                value[key] = decode(child)
         return value
 
     return decode(data)
+
+
+def _encode_local_store(data):
+    """Encode a newly assembled store without modifying the source records."""
+    data["format_version"] = STORE_FORMAT_VERSION
+    encoder = _SharedValueEncoder()
+    for name in _SHARED_SECTIONS:
+        if name in data:
+            data[name] = encoder.encode(data[name])
+    if encoder.lists or encoder.maps:
+        data[_SHARED_VALUES_KEY] = {"cid_lists": encoder.lists, "maps": encoder.maps}
+    return data
+
+
+def _decode_local_store(payload: str, path, error=RuntimeError):
+    data = json.loads(payload)
+    found = data.pop("format_version", 0)
+    if type(found) is not int or found > STORE_FORMAT_VERSION:
+        raise error(
+            f"local memory store {path} was written by a newer Mnemosyne "
+            f"(format {found!r} > {STORE_FORMAT_VERSION}); upgrade or restore a backup"
+        )
+    shared = data.pop(_SHARED_VALUES_KEY, None)
+    # A marker starts with a dollar sign, which JSON can also write as a
+    # Unicode escape. Even without a shared table, literals need unwrapping.
+    if shared or r"\u0024" in payload or ("$" in payload and (_SHARED_ESCAPE in payload or r"\u" in payload)):
+        del payload
+        encoded = {key: data[key] for key in _SHARED_SECTIONS if key in data}
+        data.update(_decode_shared_values(encoded, shared if isinstance(shared, dict) else {}))
+    return data
 
 
 def reality_monitoring_report(source_classes: dict[str, str]) -> dict[str, Any]:
@@ -953,10 +985,7 @@ def relation_is_erased(relation: Relation) -> bool:
 
 
 def prepare_relation(relation: Relation, branch: str) -> Relation:
-    item = clone_record(relation)
-    item.branch = branch
-    item.access_policy = validate_access_policy(relation.access_policy, tenant_id=relation.tenant_id,
-                                                location="relation.access_policy")
+    item = prepare_write(relation, "relation", branch)
     if item.status not in ("active", "superseded", "retracted"):
         raise ValueError("invalid relation status")
     return item
@@ -1843,20 +1872,34 @@ def _candidate_memo_enabled() -> bool:
     }
 
 
-def _copy_jsonish(value: Any) -> Any:
-    """Deep-copy the JSON-shaped (dict/list/scalar) metadata trees Hit carries.
+class _DocumentIds(dict[str, int]):
+    """Add a posting on the first occurrence, even midway through a projection."""
 
-    Equivalent to copy.deepcopy for _candidate_hits output — its metadata is
-    built exclusively from dicts, lists, and immutable scalars — without
-    deepcopy's per-object dispatch overhead.
-    """
-    if type(value) is CidList or type(value) is SharedMap:
-        return value  # shared and read-only: deepcopy returns it too
-    if isinstance(value, dict):
-        return {key: _copy_jsonish(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_copy_jsonish(item) for item in value]
-    return value
+    def __init__(self, native, texts, counts):
+        self.counts = counts
+        if counts or not hasattr(native, "from_ascii"):
+            self.index = native()
+            return
+
+        bulk = getattr(native, "from_projected", None)
+
+        def documents():
+            # Distinct originals can fold to identical ASCII tokens.
+            for text in dict.fromkeys(texts):
+                projected = text_kernels._ascii_or_unicode(text)
+                if not projected.isascii():
+                    if bulk is None:  # Older wheels append these rows in __missing__.
+                        continue
+                    projected = text_kernels._bm25_doc_stats.__wrapped__(projected, folded=True)
+                self[text] = len(self)
+                yield projected
+
+        self.index = (bulk or native.from_ascii)(documents(), text_kernels._bm25_stem)
+
+    def __missing__(self, text):
+        counts, length = self.counts.get(text) or text_kernels._bm25_doc_stats.__wrapped__(text)
+        self[text] = row = self.index.append(counts, length)
+        return row
 
 
 class _LexicalStats:
@@ -1866,7 +1909,7 @@ class _LexicalStats:
 
     def __init__(self):
         self.counts = {}
-        self.ids: dict[str, int] = {}
+        self.ids = {}
         self.lock = threading.Lock()
 
     def __len__(self):
@@ -1874,30 +1917,13 @@ class _LexicalStats:
 
     def project(self, texts, native):
         with self.lock:
-            counts_by_text = self.counts
             if self.index is None:
-                if not counts_by_text and hasattr(native, "from_ascii") and any(map(str.isascii, texts)):
-                    ids = {t: i for i, t in enumerate(filter(str.isascii, dict.fromkeys(texts)))}
-                    self.index = native.from_ascii(ids, text_kernels._bm25_stem)
-                    self.ids = ids
-                else:
-                    self.index = native()
+                self.ids = _DocumentIds(native, texts, self.counts)
+                self.index = self.ids.index
                 # Concurrent scalar readers can finish in the old map.
                 self.counts = {}
-            if self.ids:
-                try:
-                    positions = list(map(self.ids.__getitem__, texts))
-                except KeyError:
-                    pass  # New evidence or a row requiring Unicode tokenization.
-                else:
-                    return self.index, self.index.project(positions)
-            rows = []
-            for text in texts:
-                row = self.ids.get(text)
-                if row is None:
-                    counts, length = counts_by_text.get(text) or text_kernels._bm25_doc_stats.__wrapped__(text)
-                    row = self.ids[text] = self.index.append(counts, length)
-                rows.append(row)
+            rows = list(map(self.ids.__getitem__, texts))
+            self.ids.counts = self.counts
             return self.index, self.index.project(rows)
 
 
@@ -1907,6 +1933,35 @@ class _QuantizedRows(NamedTuple):
     index: Any
     stored: bytes
     background: list[tuple[str, Sequence[float]]]
+
+    def search(self, query, templates, k, mode, segments):
+        matches = self.index.search(query, k=k, mode=mode)
+        if segments:
+            # A weaker parent can reach the cutoff via a passage. Keep its
+            # original position and storage flag, even outside the first k.
+            positions = templates.evidence_positions
+            width = len(str(len(templates)))
+            extra = {str(positions[cid]).zfill(width) for _, _, cid in segments if cid in positions}
+            extra.difference_update(key for key, _ in matches)
+            if extra:
+                matches.extend(self.index.search(query, len(extra), allowed_ids=extra, mode="exact"))
+            matches.sort(key=itemgetter(0))
+        for key, score in matches:
+            i = int(key)
+            yield score, templates[i], bool(self.stored[i])
+
+
+class _TrialHashes(NamedTuple):
+    """Only the evidence precedes the trial's mutable assertions and preferences."""
+
+    evidence: Any
+    trial: Any
+    offset: int
+
+    def top_k(self, query, k):
+        # Stable merge keeps evidence first on a tie, as in a full scan.
+        rest = ((i + self.offset, score) for i, score in self.trial.top_k(query, k))
+        return islice(heapq.merge(self.evidence.top_k(query, k), rest, key=itemgetter(1), reverse=True), k)
 
 
 class _ScanRows(list[Hit]):
@@ -1921,18 +1976,19 @@ class _ScanRows(list[Hit]):
         finish = getattr(self, "finish", None)
         return finish(hit, template) if finish else hit
 
-    def index_vectors(self, adapters, space, dims, candidates, vectors) -> _QuantizedRows | None:
+    def index_vectors(self, adapters, space, dims, stored, vectors) -> _QuantizedRows | None:
         from mnemosyne.quantized_vectors import QuantizedVectorIndex
 
         positions = [i for i, v in enumerate(vectors) if v is not None]
         if len(positions) < 64 or any(len(vectors[i]) != dims for i in positions):
             return None
-        index = QuantizedVectorIndex.from_vectors([str(i) for i in positions], [vectors[i] for i in positions])
+        # QuantizedVectorIndex resolves ties by string ID. Encode scan order.
+        width = len(str(len(self)))
+        index = QuantizedVectorIndex.from_vectors([str(i).zfill(width) for i in positions], [vectors[i] for i in positions])
         background = heapq.nsmallest(DENSE_BACKGROUND_ROWS, (
             (self[i].id, vectors[i]) for i in positions if self[i].kind == "evidence"
         ), key=itemgetter(0))
-        stored = bytes(bool(hit.metadata.get("stored_embedding_used")) for hit in candidates)
-        projection = _QuantizedRows(adapters, space, index, stored, background)
+        projection = _QuantizedRows(adapters, space, index, bytes(map(bool, stored)), background)
         self.quantized = projection
         return projection
 
@@ -1945,22 +2001,33 @@ class _ScanRows(list[Hit]):
         self._bm25_index: Any = None
         self.hashing_index: tuple[int, bool, Any] | None = None
 
-    @cached_property
-    def access_positions(self) -> dict[str, dict[str, int]]:
-        # Identifiers are unique within a kind on this tenant and branch.
-        positions = {"evidence": {}, "assertion": {}}
-        for i, row in enumerate(self):
-            if row.kind in positions:
-                positions[row.kind][row.id] = i
-        return positions
-
+    # Full projections and append patches put all evidence first.
     @cached_property
     def evidence_count(self) -> int:
         return sum(row.kind == "evidence" for row in self)
 
     @cached_property
+    def evidence_positions(self) -> dict[str, int]:
+        return {self[i].id: i for i in range(self.evidence_count)}
+
+    @cached_property
+    def assertion_positions(self) -> dict[str, int]:
+        return {self[i].id: i for i in range(self.evidence_count, len(self)) if self[i].kind == "assertion"}
+
+    @cached_property
+    def projection_positions(self) -> list[int]:
+        return [i for i in range(self.evidence_count, len(self))
+                if self[i].kind in {"assertion", "preference"} and self[i].provenance]
+
+    @cached_property
     def lexical_texts(self) -> list[str]:
         return [lexical_index_text_for_hit(row) for row in self]
+
+    @cached_property
+    def _first_person(self):
+        from mnemosyne._personal_lookup import candidates
+
+        return [i for i, _ in candidates(self)]
 
     @cached_property
     def _passage_inputs(self):
@@ -1974,6 +2041,15 @@ class _ScanRows(list[Hit]):
         at = self.evidence_count
         combined[at:at] = extra
         combined.evidence_count = at + len(extra)
+        if "evidence_positions" in vars(self):
+            combined.evidence_positions = self.evidence_positions.copy()
+            combined.evidence_positions.update((hit.id, i) for i, hit in enumerate(extra, at))
+        if "_first_person" in vars(self):
+            from mnemosyne._personal_lookup import candidates
+
+            combined._first_person = self._first_person + [i for i, _ in candidates(extra, at)]
+            if positions := getattr(self, "_owner_rows", None):
+                combined._owner_rows = positions.copy()
         if "lexical_texts" in vars(self):
             combined.lexical_texts = self.lexical_texts.copy()
             combined.lexical_texts[at:at] = [lexical_index_text_for_hit(hit) for hit in extra]
@@ -2052,39 +2128,97 @@ def _clone_candidate_hit(hit: Hit) -> Hit:
     ``stored_embedding_used``), so every _candidate_hits caller gets its own
     Hit and its own metadata tree — the cached entry stays pristine.
     """
-    return hit.with_metadata(_copy_jsonish(hit.metadata))
+    return hit.with_metadata(snapshot_value(hit.metadata, export=False))
 
 
-def _apply_dense_channel(hit: Hit, score: float) -> None:
-    hit.score = score
-    media = hit.metadata.get("stored_embedding_used") and hit.metadata.get("stored_media_embedding")
-    hit.channel = scored_channel_for_hit(kind=hit.kind, base_channel="dense_media" if media else "dense_hash")
+def _best_segments(query_vec, groups):
+    """One best positive span per authorized parent, in scan order."""
+    native = text_kernels.NATIVE
+    packed = getattr(native, "packed_segment_maxima", None)
+    if packed and isinstance(groups[0][1][0][3], memoryview):
+        # Each SQLite view spans exactly one immutable little-endian f64 buffer.
+        scores = packed(query_vec, [[r[3].obj for r in rows] for _, rows in groups])
+        return {id(h): (match[1], h, rows[match[0]])
+                for (h, rows), match in zip(groups, scores, strict=True) if match is not None}
+
+    dims = len(query_vec)
+    spans = [(h, row) for h, rows in groups for row in rows if len(row[3]) == dims]
+    vectors = [row[3] for _, row in spans]
+    if native is None:
+        scores = (cosine(query_vec, v) for v in vectors)
+    elif vectors and isinstance(vectors[0], memoryview):
+        import struct
+
+        scores = native.dense_scan_packed(
+            struct.pack(f"<{dims}d", *query_vec), b"".join(vectors), dims, b"\x01" * len(vectors)
+        )
+    else:
+        scores = native.dense_scan(query_vec, vectors)
+    best = {}
+    for (hit, row), score in zip(spans, scores, strict=True):
+        key = id(hit)
+        if score > best.get(key, (0.0,))[0]:
+            best[key] = score, hit, row
+    return best
+
+
+def _score_vectors(query, templates, vectors, stored, background):
+    """Rank positive rows, retaining even nonpositive evidence for the query's score distribution."""
+    native = text_kernels.NATIVE
+    scores = (native.dense_scan(query, vectors) if native is not None
+              else (cosine(query, v) if v is not None else None for v in vectors))
+    for template, score, used in zip(templates, scores, stored, strict=True):
+        if score is None:
+            continue
+        if background is not None and template.kind == "evidence":
+            background.append((template.id, score))
+        if score > 0:
+            yield score, template, used
+
+
+def _boost_segment_scores(rows, remaining):
+    """Existing parents win ties against segment-only rows, both in original order."""
+    for score, template, stored in rows:
+        if match := remaining.pop(id(template), None):
+            score = max(score, match[0])
+        yield score, template, stored
+    for score, template, _ in remaining.values():
+        yield score, template, True
 
 
 def _ranked_template_hits(
     rows: Iterable[tuple[float, Hit, bool | None]], k: int | None,
-    finish: Callable[[Hit, Hit], Hit] | None,
+    finish: Callable[[Hit, Hit], Hit] | None, *, segments=None, quantized=None,
 ) -> list[Hit]:
-    """Clone only winners, keeping input order on ties. Dense rows carry a
-    stored-embedding flag. Lexical rows have no embedding decision. Leave all
-    rows in scan order when segments or expansion can still change the ranking.
-    """
+    """Detach just the winners. A missing storage flag denotes a lexical score."""
+    if segments:
+        # Both lookups refer to the same live templates for this scan.
+        segment_only = segments.copy()
+        rows = _boost_segment_scores(rows, segment_only)
     if k is not None:
         if k < 0:  # Preserve the local API's negative slice semantics.
-            rows = sorted(rows, key=lambda row: row[0], reverse=True)[:k]
+            rows = sorted(rows, key=itemgetter(0), reverse=True)[:k]
         else:
-            rows = heapq.nlargest(k, rows, key=lambda row: row[0])
+            rows = heapq.nlargest(k, rows, key=itemgetter(0))
     hits = []
     for score, template, stored in rows:
         hit = _clone_candidate_hit(template)
         if finish is not None:
             hit = finish(hit, template)
-        if stored is None:
-            hit.score = score
-            hit.channel = scored_channel_for_hit(kind=hit.kind, base_channel="lexical")
-        else:
+        hit.score = score
+        channel = "lexical"
+        if stored is not None:
             hit.metadata["stored_embedding_used"] = stored
-            _apply_dense_channel(hit, score)
+            channel = "dense_hash"
+            if segments and (match := segments.get(id(template))):
+                value, _, (index, start, end, _) = match
+                hit.metadata["dense_segment"] = dense_segment_metadata(index, start, end, value)
+            if not segments or id(template) not in segment_only:
+                if stored and hit.metadata.get("stored_media_embedding"):
+                    channel = "dense_media"
+                if quantized:
+                    hit.metadata["quantized_prefilter"] = quantized
+        hit.channel = scored_channel_for_hit(kind=hit.kind, base_channel=channel)
         hits.append(hit)
     return hits
 
@@ -2096,11 +2230,10 @@ def _refresh_access_templates(
     if not evidence and not assertions:
         return templates
     # Lifecycle stamps change neither row order, indexed text nor vector positions.
-    positions = templates.access_positions
     updated = _ScanRows(templates)
     vars(updated).update(vars(templates))
     for cid, item in evidence.items():
-        i = positions["evidence"].get(cid)
+        i = updated.evidence_positions.get(cid)
         # Initial projection withholds all lifecycle fields on a redacted hit.
         # A later access must not copy private annotations back from storage.
         if i is not None and templates[i].metadata.get("privacy", {}).get("redacted") is False:
@@ -2111,7 +2244,7 @@ def _refresh_access_templates(
             else:
                 clone.metadata.pop("lifecycle", None)
     for aid, assertion in assertions.items():
-        i = positions["assertion"].get(aid)
+        i = updated.assertion_positions.get(aid)
         if i is not None:
             clone = updated[i] = _clone_candidate_hit(templates[i])
             stamp = assertion.last_accessed
@@ -2125,7 +2258,7 @@ def _shallow_record[T](row: T) -> T:
     names = RECORD_FIELDS.get(cls)
     if names is None:
         return copy.copy(row)
-    result = object.__new__(cls)
+    result = cls.__new__(cls)
     for name in names:
         object.__setattr__(result, name, getattr(row, name))
     return result
@@ -2144,9 +2277,12 @@ class _RowEdits:
     def __init__(self):
         self.changes = []
 
-    def __call__(self, records, key, value):
+    def remember(self, records, key, *, mutable=False):
         previous = records[key] if isinstance(records, list) else records.get(key)
-        self.changes.append((records, key, previous))
+        self.changes.append((records, key, _shallow_record(previous) if mutable else previous))
+
+    def __call__(self, records, key, value):
+        self.remember(records, key)
         _set_entry(records, key, value)
 
     def watch(self, row):
@@ -2257,7 +2393,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         # (id(evidence row), scope...) -> (row, evidence epoch, _RowSecurity)
         self._security_row_memo: dict[tuple[Any, ...], tuple[Any, int, Any]] = {}
         # (shared source list, tenant, branch read) -> (list, evidence epoch, corroboration report)
-        self._corroboration_memo: dict[tuple[Any, ...], tuple[Any, int, Any]] = {}
+        self._corroboration_memo: dict[tuple[Any, ...], tuple[int, dict]] = {}
         # (shared source list, tenant, branch read) -> (list, evidence epoch, reality monitoring)
         self._projection_memo: dict[tuple[Any, ...], tuple[Any, int, Any]] = {}
         self.branches: dict[str, dict[str, Any]] = {
@@ -2298,10 +2434,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         self.audit_log: list[dict[str, Any]] = []
         self.deletion_log: list[dict[str, Any]] = []
         self.merge_log: list[dict[str, Any]] = []
-        # Candidate-scan memo (see _candidate_hits): _store_version is bumped
-        # by every _persist() call — the single write choke point all mutators
-        # (including belief.py's direct-dict writers) already reach, even when
-        # store_path is unset — so any committed write invalidates the memo.
+        # Every memory write invalidates candidate scans, including in-memory
+        # writes. Standalone authorization and read receipts have no source changes.
         self._store_version = 0
         self._append_window = (0, 0)
         self._source_change_revision = 0
@@ -2482,6 +2616,13 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 fields,
             )
 
+    def _read_version(self):
+        # Direct edits to the public mappings do not call _persist. Keep this
+        # local so loading an unrelated SQL snapshot cannot evict warm results.
+        ev, facts, edges = self._evidence_items, self._assertion_items, self._relation_items
+        edits = visibility_epoch(), ev.revision, facts.revision, edges.revision, len(edges)
+        return self._store_version, edits, len(ev), len(facts)
+
     def _retrieval_result_cache_token(
         self, tenant_id: str, branch: str, effective_filter: dict[str, Any]
     ) -> tuple[Any, ...] | None:
@@ -2490,8 +2631,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             self._retrieval_result_cache_nonce,
             tenant_id,
             branch,
-            self._store_version,
-            visibility_epoch(),
+            self._read_version(),
             effective_filter.get("_retrieval_deep", False),
             self._retrieval_policy_deadline_token(tenant_id, branch),
         )
@@ -2533,10 +2673,12 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
 
     def mental_model_source_changes(self, tenant_id: str, branch: str, after: int) -> list[tuple[str, str, str]]:
         with self._lock:
+            events = self._source_change_events
+            start = bisect_right(events, after, key=itemgetter(0))
             return list(dict.fromkeys(
                 (collection, row_branch, item_id)
-                for revision, tenant, collection, row_branch, item_id in self._source_change_events
-                if revision > after and tenant in {tenant_id, "*"} and row_branch in {branch, "*"}
+                for _, tenant, collection, row_branch, item_id in (events[start:] if start else events)
+                if tenant in (tenant_id, "*") and row_branch in (branch, "*")
             ))
 
     def _retrieval_policy_deadline_token(
@@ -2548,7 +2690,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         repeated cache hits do not rescan the evidence collection.
         """
         now = utc_now()
-        key = (tenant_id, branch, self._store_version, visibility_epoch())
+        key = (tenant_id, branch, self._read_version())
         memo = getattr(self, "_result_policy_deadline", None)
         if memo is not None and memo[0] == key and (memo[1] is None or now < memo[1]):
             deadline = memo[1]
@@ -2634,7 +2776,10 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 trust_tier=trust_tier,
                 capability_tags=capability_tags,
             )
-            self._persist()
+            if tenant_id is None and op == "authorize_write" and source == "mcp_tools":
+                self._persist(receipt_only=True)
+            else:
+                self._persist()
 
     def _main_sources(self, tenant: str, cids: Iterable[str], fields) -> dict[str, dict[str, Any]]:
         sources = {}
@@ -2714,22 +2859,21 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             if key in self.intentions:
                 raise ValueError(f"intention {intention.intention_id!r} already exists")
             validate_intention_dependencies(intention, self.intentions)
-            stored = clone_record(intention)
             trust_tier, capability_tags = intention_audit_context(provenance)
             with self._memory_write() as stage:
-                stage(self.intentions, key, stored)
+                stage(self.intentions, key, intention)
                 self._audit(
-                    stored.tenant_id,
-                    stored.agent_id,
+                    intention.tenant_id,
+                    intention.agent_id,
                     "schedule_intention",
-                    stored.intention_id,
-                    intention_audit_diff(stored, status=stored.status),
+                    intention.intention_id,
+                    intention_audit_diff(intention, status=intention.status),
                     source="prospective_memory",
                     trust_tier=trust_tier,
                     capability_tags=capability_tags,
                 )
                 self._persist()
-            return stored.intention_id
+            return intention.intention_id
 
     def _intention_diffs(self, tenant_id: str, identifier: str, op: str) -> list[dict[str, Any]]:
         return [
@@ -2773,68 +2917,68 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             trigger_context=trigger_context,
             operating_point=operating_point,
         )
-        with self._lock:
-            tenant_items = [
-                item
-                for key, item in self.intentions.items()
-                if key[0] == tenant_id
-            ]
-            with self._memory_write() as stage:
-                batch_ids = None
+        with self._lock, self._memory_write() as stage:
+            batch_ids = None
 
-                def _apply_fire(
-                    _fired_occurrence: Intention,
-                    stored: Intention,
-                    _occurrence: int,
-                    fire_diff: dict[str, Any],
-                    event_id: str,
-                    trust_tier: int,
-                    capability_tags: list[str],
-                ) -> bool:
-                    nonlocal batch_ids
-                    if batch_ids is None and len(tenant_items) > 1:
-                        batch_ids = self._receipt_ids()
-                    stage(self.intentions, (tenant_id, stored.intention_id), stored)
-                    if not self._audit(
-                        tenant_id,
-                        stored.agent_id,
-                        "fire_intention",
-                        stored.intention_id,
-                        fire_diff,
-                        source="prospective_memory",
-                        trust_tier=trust_tier,
-                        capability_tags=capability_tags,
-                        event_id=event_id,
-                        occurred_at=evaluated_utc, batch_ids=batch_ids,
-                    ):
-                        raise RuntimeError("intention firing has a conflicting audit receipt")
-                    return True
-
-                fired = evaluate_due_intentions_core(
+            def _apply_fire(
+                _fired_occurrence: Intention,
+                stored: Intention,
+                _occurrence: int,
+                fire_diff: dict[str, Any],
+                event_id: str,
+                trust_tier: int,
+                capability_tags: list[str],
+            ) -> bool:
+                nonlocal batch_ids
+                if batch_ids is None and len(self.intentions) > 1:
+                    batch_ids = self._receipt_ids()
+                stage(self.intentions, (tenant_id, stored.intention_id), stored)
+                if not self._audit(
                     tenant_id,
-                    evaluated_at_utc=evaluated_utc,
-                    trigger_context=trigger_context,
-                    operating_point=operating_point,
-                    candidates=tenant_items,
-                    # The core selects every candidate before applying any fire.
-                    tenant_intentions=self.intentions,
-                    load_sources=lambda ids: self._main_sources(tenant_id, ids, INTENTION_SOURCE_FIELDS),
-                    max_trust_tier=self.policy.max_trust_tier,
-                    apply_fire=_apply_fire,
-                )
-                if fired:
-                    self._persist()
-            return fired
+                    stored.agent_id,
+                    "fire_intention",
+                    stored.intention_id,
+                    fire_diff,
+                    source="prospective_memory",
+                    trust_tier=trust_tier,
+                    capability_tags=capability_tags,
+                    event_id=event_id,
+                    occurred_at=evaluated_utc, batch_ids=batch_ids,
+                ):
+                    raise RuntimeError("intention firing has a conflicting audit receipt")
+                return True
 
-    def list_intentions(self, tenant_id: str, *, _identifier: str | None = None) -> list[Intention]:
+            fired = evaluate_due_intentions_core(
+                tenant_id,
+                evaluated_at_utc=evaluated_utc,
+                trigger_context=trigger_context,
+                operating_point=operating_point,
+                # The core selects every candidate before applying any fire.
+                tenant_intentions=self.intentions,
+                load_sources=lambda ids: self._main_sources(tenant_id, ids, INTENTION_SOURCE_FIELDS),
+                max_trust_tier=self.policy.max_trust_tier,
+                apply_fire=_apply_fire,
+            )
+            if fired:
+                self._persist()
+        return fired
+
+    def list_intentions(
+        self, tenant_id: str, *, _identifier: str | None = None,
+        _user_id: str | None = None, _due_at: datetime | None = None,
+    ) -> list[Intention]:
         with self._lock:
             if _identifier is not None:
                 item = self.intentions.get((tenant_id, _identifier))
                 rows = [item] if item is not None else []
             else:
-                rows = sorted((i for (t, _), i in self.intentions.items() if t == tenant_id),
-                              key=lambda i: i.intention_id)
-            return [clone_record(i) for i in rows if not self._has_retired_sources(tenant_id, i.evidence_ids)]
+                rows = (i for (t, _), i in self.intentions.items() if t == tenant_id)
+            if _user_id is not None:
+                rows = (i for i in rows if i.user_id == _user_id)
+            if _due_at is not None:
+                rows = (i for i in rows if i.status == "scheduled" and i.due_at <= _due_at)
+            return [clone_record(i) for i in sorted(rows, key=lambda i: i.intention_id)
+                    if not self._has_retired_sources(tenant_id, i.evidence_ids)]
 
     def _has_retired_sources(
         self, tenant_id: str, cids: Sequence[str], branch: str = "main"
@@ -2903,40 +3047,22 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 self._persist()
             return superseded
 
-    def touch_working(
-        self,
-        tenant_id: str,
-        session_id: str,
-        item_id: str,
-        *,
-        accessed_at: datetime | None = None,
-        touched_at: datetime | None = None,
-        salience: float | None = None,
-        salience_delta: float | None = None,
-        extend_ttl_seconds: float = 0.0,
+    def _touch_working(
+        self, tenant_id, session_id, item_id, clock, salience, salience_delta, extend_ttl_seconds,
     ) -> WorkingMemoryItem | None:
-        """Rehearse an active working item, incrementing access_count and updating last_accessed_at."""
-        clock_arg = accessed_at if accessed_at is not None else touched_at
-        clock = working_datetime(clock_arg, "accessed_at") if clock_arg is not None else utc_now()
         with self._lock:
             key = self._working_key(tenant_id, session_id, item_id)
             item = self.working_memory.get(key)
             if item is None or item.status != "active":
                 return None
-            updates = working_touch(item, clock, salience, salience_delta, extend_ttl_seconds)
-            if updates is None:
-                return None
             updated = _shallow_record(item)
+            if not working_touch(updated, clock, salience, salience_delta, extend_ttl_seconds):
+                return None
             if not self._working_sources(tenant_id, (item,)).refresh(updated):
                 return None
-            for field, value in updates.items():
-                setattr(updated, field, value)
-            diff, event_id = working_touch_audit(item, updates)
             with self._memory_write() as stage:
                 stage(self.working_memory, key, updated)
-                if not self._audit(tenant_id, item.agent_id, "touch_working", item.item_id, diff,
-                            source="working_memory", trust_tier=updated.trust_tier,
-                            capability_tags=updated.capability_tags, event_id=event_id, occurred_at=clock):
+                if not self._audit(tenant_id, **working_touch_receipt(updated, clock)):
                     raise ValueError("working item has an existing audit lifecycle")
                 self._persist()
             return clone_record(updated)
@@ -3015,22 +3141,21 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         finally:
             self._source_change_hint = previous
 
-    def _persist(self) -> None:
+    def _persist(self, *, receipt_only: bool = False) -> None:
         state = self._source_transaction_state
         if state is not None and not state["operation_depth"]:
             state["failed"] = True
             raise RuntimeError(
                 "only source operations are allowed in source_transaction"
             )
-        # Every mutator funnels through here; bump BEFORE the store_path early
-        # return so in-memory engines invalidate the candidate memo too.
-        self._store_version += 1
-        source_change, inserted = getattr(self, "_source_change_hint", (True, False))
-        if source_change:
-            self._record_source_change(source_change)
-        # A new row can extend the index. Reads recheck the entire authorized prefix first.
-        if not inserted:
-            self._passage_bm25_index = None
+        if not receipt_only:
+            self._store_version += 1
+            source_change, inserted = getattr(self, "_source_change_hint", (True, False))
+            if source_change:
+                self._record_source_change(source_change)
+            # A new row can extend the index. Reads recheck the authorized prefix first.
+            if not inserted:
+                self._passage_bm25_index = None
         if self._persistence_aborted:
             raise RuntimeError("deferred persistence transaction was aborted")
         if self._read_only:
@@ -3056,27 +3181,25 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         parent.mkdir(parents=True, exist_ok=True)
         if parent_created:
             parent.chmod(0o700)
-        encoder = _SharedValueEncoder()
         data = {
-            "format_version": STORE_FORMAT_VERSION,
             "policy": self.policy.to_dict(),
             "learning_state": getattr(self, "_learning_data", {}),
             "branches": self.branches,
             # Same JSON as each row's to_dict(), without deep-copying shared source lists.
-            "evidence": encoder.encode([_store_row(item) for item in self.evidence.values()]),
-            "assertions": encoder.encode([_store_row(item) for item in self.assertions.values()]),
-            "relations": encoder.encode([_store_row(item) for item in self.relations.values()]),
+            "evidence": [_store_row(item) for item in self.evidence.values()],
+            "assertions": [_store_row(item) for item in self.assertions.values()],
+            "relations": [_store_row(item) for item in self.relations.values()],
             "preferences": [item.to_dict() for item in self.preferences.values()],
             "justifications": [item.to_dict() for item in self.justifications.values()],
             "contradictions": [item.to_dict() for item in self.contradictions.values()],
             "calibrations": [item.to_dict() for item in self.calibrations.values()],
             # An entity named by every fact of a batch cites the batch's whole shared list.
-            "entities": encoder.encode(list(self.entities.values())),
+            "entities": list(self.entities.values()),
             "intentions": [item.to_dict() for item in self.intentions.values()],
             "working_memory": [item.to_dict() for item in self.working_memory.values()],
-            "audit_log": encoder.encode(self.audit_log),
-            "deletion_log": encoder.encode(self.deletion_log),
-            "merge_log": encoder.encode(self.merge_log),
+            "audit_log": self.audit_log,
+            "deletion_log": self.deletion_log,
+            "merge_log": self.merge_log,
         }
         if self.mental_models:
             # Preserve the legacy store bytes when this optional feature is unused.
@@ -3100,36 +3223,14 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 }
                 for (tenant_id, memory_type), calibrator in sorted(isotonic_store.items())
             ]
-        if encoder.lists or encoder.maps:
-            # Large shared source lists and per-source maps are written once (see
-            # _SharedValueEncoder); a store without any keeps the exact former layout.
-            data[_SHARED_VALUES_KEY] = {
-                "cid_lists": encoder.lists,
-                "maps": encoder.maps,
-            }
-        tmp = self.store_path.with_suffix(self.store_path.suffix + ".tmp")
-        payload = json.dumps(data, indent=2, sort_keys=True)
+        payload = json.dumps(_encode_local_store(data), indent=2, sort_keys=True)
         with self.store_lock(self.store_path), self._lock:
             # Writing over a file another process saved after this engine loaded it would erase its writes.
             if _file_stamp(self.store_path) != self._disk_stamp:
                 raise RuntimeError(
                     "local memory store was changed by another process; write inside store_operation()"
                 )
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    fh.write(payload)
-                    fh.flush()
-                    os.fsync(fh.fileno())
-            except Exception:
-                tmp.unlink(missing_ok=True)
-                raise
-            try:
-                tmp.chmod(0o600)
-                tmp.replace(self.store_path)
-            except BaseException:
-                tmp.unlink(missing_ok=True)
-                raise
+            publish_locked_text(self.store_path, payload)
             self._disk_stamp = _file_stamp(self.store_path)
             self._access_marks_dirty = False
 
@@ -3162,27 +3263,9 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         try:
             with self.store_path.open(encoding="utf-8") as handle:
                 disk_stamp = _file_stamp(handle.fileno())  # of the bytes read, even if replaced since
-                data = json.loads(handle.read())
+                data = _decode_local_store(handle.read(), self.store_path)
         except FileNotFoundError:
             disk_stamp, data = None, {}  # deleted by another process: start empty, never write it back
-        found = data.pop("format_version", 0) if isinstance(data, dict) else 0
-        if type(found) is not int or found > STORE_FORMAT_VERSION:
-            # Older code could drop or misread newer erasure, trust or history fields.
-            raise RuntimeError(
-                f"local memory store {self.store_path} was written by a newer Mnemosyne "
-                f"(format {found!r} > {STORE_FORMAT_VERSION}); upgrade or restore a backup"
-            )
-        shared = data.pop(_SHARED_VALUES_KEY, None) if isinstance(data, dict) else None
-        # Advisory records are plain JSON, never shared-value encoded. Keep
-        # arbitrary scope/answer keys out of the core ledger's marker decoder.
-        mental_models = data.pop("mental_models", [])
-        documents = data.pop("documents", [])
-        observations = data.pop("observations", [])
-        knowledge_pages = data.pop("knowledge_pages", [])
-        isotonic_calibrators = data.pop("isotonic_calibrators", [])
-        # Always decoded, even with no shared table: a store with no large shared value can
-        # still carry an escaped user dict that merely looks like a reference (see encode).
-        data = _decode_shared_values(data, shared if isinstance(shared, dict) else {})
         self.policy = OperatingPolicy.from_dict(data.get("policy"))
         self._learning_data = data.get("learning_state", {})
         branches = data.get("branches")
@@ -3203,7 +3286,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             restore_branch_scopes(self.branches, data.get("audit_log", ()))
         loaded = {
             self._evidence_key(ev.tenant_id, ev.branch, ev.cid or ""): ev
-            for ev in (Evidence.from_dict(item) for item in data.get("evidence", []))
+            for ev in (Evidence.from_dict(item) for item in data.pop("evidence", ()))
         }
         # A different writer can replace a vector with another of exactly the same width.
         for segment_key in tuple(self._segment_vectors):
@@ -3216,36 +3299,36 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         self.evidence = loaded
         self.assertions = {
             self._branch_key(item.tenant_id, item.branch, item.id): _share_sources(item)
-            for item in (Assertion.from_dict(row) for row in data.get("assertions", []))
+            for item in (Assertion.from_dict(row) for row in data.pop("assertions", ()))
         }
         self.relations = {
             self._branch_key(item.tenant_id, item.branch, item.id): _share_sources(item)
-            for item in (Relation.from_dict(row) for row in data.get("relations", []))
+            for item in (Relation.from_dict(row) for row in data.pop("relations", ()))
         }
         self.preferences = {
             item.id: item
             for item in (
-                Preference.from_dict(row) for row in data.get("preferences", [])
+                Preference.from_dict(row) for row in data.pop("preferences", ())
             )
         }
         self.justifications = {
             item.id: item
             for item in (
-                Justification.from_dict(row) for row in data.get("justifications", [])
+                Justification.from_dict(row) for row in data.pop("justifications", ())
             )
         }
         self.contradictions = {
             item.id: item
             for item in (
-                Contradiction.from_dict(row) for row in data.get("contradictions", [])
+                Contradiction.from_dict(row) for row in data.pop("contradictions", ())
             )
         }
         self.calibrations = {
             (item.tenant_id, item.memory_type): item
-            for item in (CalibrationSet(**row) for row in data.get("calibrations", []))
+            for item in (CalibrationSet(**row) for row in data.pop("calibrations", ()))
         }
         self._isotonic_calibrators = {}
-        for row in isotonic_calibrators:
+        for row in data.pop("isotonic_calibrators", ()):
             if isinstance(row, Mapping) and row.get("tenant_id"):
                 mt = str(row.get("memory_type") or "fact")
                 self._isotonic_calibrators[(str(row["tenant_id"]), mt)] = (
@@ -3253,15 +3336,15 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 )
         self.entities = {
             (str(row["tenant_id"]), str(row["canonical"])): dict(row)
-            for row in data.get("entities", [])
+            for row in data.pop("entities", ())
             if row.get("tenant_id") and row.get("canonical")
         }
         self.intentions = {
             (item.tenant_id, item.intention_id): item
-            for item in (Intention.from_dict(row) for row in data.get("intentions", []))
+            for item in (Intention.from_dict(row) for row in data.pop("intentions", ()))
         }
         self.mental_models = {}
-        for row in mental_models:
+        for row in data.pop("mental_models", ()):
             item = validate_model_record(
                 row["tenant_id"], row["model_id"], row, row["branch"]
             )
@@ -3280,7 +3363,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             self._source_change_events = [(self._source_change_revision, "*", "*", "*", "*")]
             self._source_change_epoch = evidence_epoch()
         self.document_records = {}
-        for row in documents:
+        for row in data.pop("documents", ()):
             item = validate_document_record(row)
             key = document_key(
                 item["tenant_id"], item["owner_id"], item["document_id"], item["branch"]
@@ -3292,7 +3375,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             self._working_key(item.tenant_id, item.session_id, item.item_id): item
             for item in (
                 WorkingMemoryItem.from_dict(row)
-                for row in data.get("working_memory", [])
+                for row in data.pop("working_memory", ())
             )
         }
         self._projection_order.clear()
@@ -3302,7 +3385,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 str(row["observation_id"]),
                 str(row.get("branch", "main")),
             ): dict(row)
-            for row in observations
+            for row in data.pop("observations", ())
             if isinstance(row, dict) and "tenant_id" in row and "observation_id" in row
         }
         self.knowledge_pages = {
@@ -3311,7 +3394,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 str(row["page_id"]),
                 str(row.get("branch", "main")),
             ): dict(row)
-            for row in knowledge_pages
+            for row in data.pop("knowledge_pages", ())
             if isinstance(row, dict) and "tenant_id" in row and "page_id" in row
         }
         self.audit_log = list(data.get("audit_log", []))
@@ -3687,8 +3770,11 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                         existing = Observation.from_dict(row)
                         break
             items, conflict = observation_changes(
-                obs, existing, lambda ids: {cid: self._evidence_row(tenant, branch, cid) for cid in ids},
+                obs, existing, lambda ids: {cid: self._evidence_row(tenant, branch, cid) for cid in ids}, reconcile,
+                lambda ids: self._observation_records(tenant, branch, ids),
             )
+            if not items:
+                return existing, False
             index = self._projection_order.get("observations")
             order = index.setdefault((tenant, branch), []) if index is not None else None
             added = []
@@ -3720,6 +3806,10 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 else:
                     insort(order, key, key=self._observation_sort_key)
             return saved, conflict
+
+    def _observation_records(self, tenant, branch, ids):
+        with self._lock:
+            return {key: row for key in ids if (row := self.observations.get((tenant, key, branch)))}
 
     def _read_observation(self, tenant, key, branch):
         with self._lock:
@@ -3879,6 +3969,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                             r.predicate, r.status, r.calibration)))
             return [r.to_dict() for r in islice(selected, limit)]
 
+    _source_batch_orig = knowledge_source_batch
+
     def _page_parents(self, tenant, branch, observations, assertions):
         with self._lock:
             obs = {i: self.observations.get((tenant, i, branch)) for i in observations}
@@ -3944,37 +4036,35 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             return page
 
     @contextmanager
-    def _evidence_mutation_guard(self, key: str, *, append=False):
-        """Roll back an immediate source write, including its derived indexes.
+    def _append_batch(self, tenant_id):
+        """An append needs only the inserted rows for rollback. Journals publish after commit."""
+        with self._lock:
+            if (self._journal_dir is not None or self._source_transaction_state is not None
+                    or self._read_only or self._mental_model_guard_depth):
+                with self.source_transaction(tenant_id):
+                    yield
+                return
+            try:
+                with self._memory_write(batch=True):
+                    yield
+            except BaseException:
+                self._discard_search_caches()
+                raise
 
-        Fields, vectors and pages are replaced wholesale. Post-commit journal writes
-        stay outside this guard. A surrounding source transaction owns its rollback.
-        """
+    @contextmanager
+    def _evidence_mutation_guard(self, key=None):
+        """Watch existing fields before an update. An insert stages each new entry instead."""
         if self._source_transaction_state is not None:
-            if not append:
+            if key is not None:
                 self._preserve_source(key)
             yield _set_entry
             return
-        previous = self.evidence.get(key)
-        if previous is not None and not append:
-            previous = _shallow_record(previous)
-            segment_key = previous.tenant_id, previous.branch, previous.cid
-            segments = self._segment_vectors.get(segment_key)
-        try:
-            with self._memory_write() as stage:
-                yield stage
-        except BaseException:
-            if previous is None:
-                self.evidence.pop(key, None)
-                self._temporal_anchors_cache().pop(key, None)
-                self._temporal_intervals_cache().pop(key, None)
-            elif not append:
-                self.evidence[key] = previous
-                if segments is None:
-                    self._segment_vectors.pop(segment_key, None)
-                else:
-                    self._segment_vectors[segment_key] = segments
-            raise
+        with self._memory_write() as stage:
+            if key is not None:
+                row = self.evidence[key]
+                stage.remember(self.evidence, key, mutable=True)
+                stage.remember(self._segment_vectors, (row.tenant_id, row.branch, row.cid))
+            yield stage
 
     def _admit_evidence(self, ev: Evidence, branch: str, fresh_capture: bool) -> tuple[str, bool]:
         with self._source_operation(ev.tenant_id, branch):
@@ -4011,7 +4101,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     user_id=ev.user_id, document_segment_id=ev.document_segment_id,
                 ) or cid
             key = self._evidence_key(ev.tenant_id, branch, cid)
-            with self._evidence_mutation_guard(key, append=True):
+            with self._evidence_mutation_guard() as stage:
                 existing = self.evidence.get(key)
                 reality_class = self._classify_evidence_reality(ev)
                 budget_report = None if existing else self._generation_budget(ev, branch, reality_class)
@@ -4027,10 +4117,10 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     self._persist_source_change((ev.tenant_id, "evidence", branch, cid))
                     return cid, False
                 stored = self._stored_evidence(ev, cid, branch, access_policy, reality_class, budget_report)
-                self.evidence[key] = stored
+                stage(self.evidence, key, stored)
                 anchors, intervals = _evidence_dates(stored)
-                self._temporal_anchors_cache()[key] = anchors
-                self._temporal_intervals_cache()[key] = intervals
+                stage(self._temporal_anchors_cache(), key, anchors)
+                stage(self._temporal_intervals_cache(), key, intervals)
                 self._audit(ev.tenant_id, ev.actor, "append_evidence", cid, diff, source=ev.source_type,
                             trust_tier=ev.trust_tier, capability_tags=ev.capability_tags)
                 self._persist_source_change((ev.tenant_id, "evidence", branch, cid), inserted=True)
@@ -4053,7 +4143,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         def grounded(ids):
             return {cid for cid in ids if (row := self._get_evidence_readonly(tenant_id, cid, branch))
                     and row.tenant_id == tenant_id and row.branch == branch
-                    and self._classify_evidence_reality(row) == "grounded"}
+                    and not corroboration_rejection(row, self._classify_evidence_reality(row))}
 
         def rows():
             for r in reversed(self.evidence.in_branch(tenant_id, branch).values()):
@@ -4081,16 +4171,19 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         self, tenant_id: str, cid: str, branch: str = "main"
     ) -> Evidence | None:
         with self._source_operation(tenant_id, branch):
-            # A deep copy, so reading the row directly is safe; a thin canary's row is its
-            # parent's, and the copy a full branch would hand out carries the canary's name.
-            ev = self._evidence_row(tenant_id, branch, cid)
-            if ev and not ev.erased:
-                clone = clone_record(ev)
-                clone.branch = branch
-                return clone
-            return None
+            return self._scoped_evidence(tenant_id, cid, branch, detached=True)
 
     _get_evidence_orig = get_evidence
+
+    def _scoped_evidence(self, tenant_id, cid, branch, *, detached=False):
+        """Caller holds the source scope. A thin canary can borrow its parent's row."""
+        row = self._evidence_row(tenant_id, branch, cid)
+        if row is None or row.erased:
+            return None
+        if detached or row.branch != branch:
+            row = clone_record(row) if detached else _shallow_record(row)
+            row.branch = branch
+        return row
 
     def _evidence_column(
         self, tenant_id: str, cids: Sequence[str], branch: str, field: str
@@ -4116,10 +4209,13 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     found[cid] = ev.created_at
         return found
 
-    def _citation_rows(self, tenant: str, branch: str, ids, *, dialogue=False, host_turns=False):
+    def _citation_rows(self, tenant: str, branch: str, ids, *, dialogue=False, host_turns=False, dated=False):
         # A page never leaves the reader or persists beyond this operation.
         with self._source_operation(tenant, branch):
-            return {cid: ev for cid in ids if (ev := self._get_evidence_readonly(tenant, cid, branch))
+            read = self._get_evidence_readonly
+            if getattr(read, "__func__", None) is LocalMemoryEngine._readonly_orig:
+                read = self._scoped_evidence
+            return {cid: ev for cid in ids if (ev := read(tenant, cid, branch))
                     and (not host_turns or ev.actor == "user" and ev.source_type == "learning_turn")}
 
     def _get_evidence_readonly(
@@ -4127,14 +4223,9 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
     ) -> Evidence | None:
         """Read-only view of an evidence row for internal custody checks (no deep copy)."""
         with self._source_operation(tenant_id, branch):
-            ev = self._evidence_row(tenant_id, branch, cid)
-            if ev and not ev.erased:
-                if ev.branch == branch:
-                    return ev
-                clone = _shallow_record(ev)
-                clone.branch = branch
-                return clone
-            return None
+            return self._scoped_evidence(tenant_id, cid, branch)
+
+    _readonly_orig = _get_evidence_readonly
 
     def _citing(self, tenant_id, cids, branch, *, listing):
         wanted = set(cids)
@@ -4151,7 +4242,10 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 rows = combined.values()
             found, matched = {}, {}
             statuses = {"active", "contested", "candidate" if listing else "superseded"}
-            for item in rows:
+            candidates = rows if overlay is not None else self._assertion_items.citation_candidates(
+                (tenant_id, branch), rows, wanted
+            )
+            for item in candidates:
                 if item.status not in statuses:
                     continue
                 sources = item.source_evidence_cids
@@ -4170,9 +4264,17 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             if listing:
                 return set(found)
             chain = [item.superseded_by for item in found.values() if item.status == "superseded" and item.superseded_by]
-            by_id = {item.id: item for item in rows} if chain else {}
+            # Usually there is a single, recent successor. Preserve last-ID-wins for unusual keys.
+            by_id = None
             while chain:
-                successor = by_id.get(chain.pop())
+                target = chain.pop()
+                if by_id is None and not chain:
+                    successor = next((item for item in reversed(rows) if item.id == target), None)
+                    by_id = {}
+                else:
+                    if not by_id:
+                        by_id = {item.id: item for item in rows}
+                    successor = by_id.get(target)
                 if successor is not None and successor.id not in found:
                     found[successor.id] = successor
                     if successor.status == "superseded" and successor.superseded_by:
@@ -4489,16 +4591,9 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         replay=None,
     ) -> str:
         """The body of ``upsert_assertion``."""
-        access_policy = validate_access_policy(
-            assertion.access_policy,
-            tenant_id=assertion.tenant_id,
-            location="assertion.access_policy",
-        )
         with self._lock, self._memory_write() as stage:
             self._require_branch(branch, assertion.tenant_id)
-            incoming = _share_sources(clone_record(assertion))
-            incoming.access_policy = access_policy
-            incoming.branch = branch
+            incoming = _share_sources(prepare_write(assertion, "assertion", branch))
             hold_assertion_closure(incoming, self.assertions.get(
                 self._branch_key(incoming.tenant_id, branch, incoming.id)), reopen=reopen, replay=replay)
             cited = {cid: self._evidence_row(incoming.tenant_id, branch, cid) for cid in incoming.source_evidence_cids}
@@ -4697,7 +4792,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
 
     def add_preference(self, preference: Preference) -> str:
         with self._lock, self._memory_write() as stage:
-            pref = prepare_preference(preference)
+            pref = prepare_write(preference, "preference")
             check_preference_owner(pref, self.preferences.get(pref.id))
             strip_erased_preference_sources(pref, self._erased_on(pref.tenant_id, "main", pref.source_evidence_cids))
             # Build the replay index on the first local write. Read-only scan oracles stay lean.
@@ -4719,9 +4814,30 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             self._persist()
             return pref.id
 
-    def _indexed_hashing_hits(
+    def _hash_projection(self, native, templates, dims):
+        series = getattr(self, "_trial_indexes", None)
+        if series is None or templates.evidence_count < 128:
+            return native(text_kernels.hashing_index_rows(templates, dims), dims)
+        # Trials authorize fresh rows before this point. Keep numeric postings
+        # only for the exact ordered evidence texts and their opt-out mask.
+        at = templates.evidence_count
+        sources = templates[:at]
+        keys = [text_sha(value) if value is not None else None
+                for value in map(text_kernels.hashing_text, sources)]
+        cached = series.get("hashing")
+        if cached and cached[:2] == (dims, keys):
+            prefix = cached[2]
+        else:
+            prefix = native(text_kernels.hashing_index_rows(sources, dims), dims)
+            series["hashing"] = dims, keys, prefix
+        if at == len(templates):
+            return prefix
+        tail = native(text_kernels.hashing_index_rows(templates[at:], dims), dims)
+        return _TrialHashes(prefix, tail, at)
+
+    def _indexed_hashing_rows(
         self, query: list[float], templates: _ScanRows, k: int, filt: dict[str, Any],
-    ) -> list[Hit] | None:
+    ) -> Iterator[tuple[float, Hit, bool]] | None:
         """Index only a complete, reusable projection with no stored vectors to override."""
         native = getattr(text_kernels.NATIVE, "NativeHashingIndex", None)
         if native is None or k < 0 or len(templates) < 128 or not _candidate_memo_enabled():
@@ -4732,12 +4848,11 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             index = cached[2]
         else:
             stored = reuse and any(self._stored_embedding_value(hit, filt) is not None for hit in templates)
-            index = None if stored else native(text_kernels.hashing_index_rows(templates, dims), dims)
+            index = None if stored else self._hash_projection(native, templates, dims)
             templates.hashing_index = dims, reuse, index
         if index is None:
             return None
-        rows = ((score, templates[i], False) for i, score in index.top_k(query, min(k, len(templates))))
-        return _ranked_template_hits(rows, None, getattr(templates, "finish", None))
+        return ((score, templates[i], False) for i, score in index.top_k(query, min(k, len(templates))))
 
     def _hashing_scores(
         self, query_vec: list[float], templates: Sequence[Hit], filt: dict[str, Any],
@@ -4756,32 +4871,22 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 yield score, template, stored is not None
 
     def vector_search(self, query: str, k: int, filt: dict[str, Any]) -> list[Hit]:
-        query_vec = embed_query(self.adapters.embedding, query)
-        hits: list[Hit] = []
-        # Hashing uses projected text and only clones winners. Segments, stored vectors,
-        # older wheels and Python-only installs retain the scalar sparse path.
-        hashing_provider = type(self.adapters.embedding) is HashingEmbeddingProvider
-        # (passage id, cosine) of every scored row: the query's background (semantic embedders only).
-        background: list[tuple[str, float]] = []
-        # Wrapped or subclassed hashing providers have no model background either (PostgreSQL's rule).
-        semantic_bg = not is_hashing_embedding_provider(self.adapters.embedding)
+        adapters = self.adapters
+        if k == 0 or not (adapters.reuse_stored_embeddings or adapters.embed_missing_on_read):
+            return []
+        query_vec = embed_query(adapters.embedding, query)
         templates = self._candidate_templates(filt)
-        if hashing_provider:
-            final = not self._segment_vectors and self.adapters.embed_missing_on_read
-            if final:
-                indexed = self._indexed_hashing_hits(query_vec, templates, k, filt)
+        background = None if is_hashing_embedding_provider(adapters.embedding) else []
+        mode = None
+        if type(adapters.embedding) is HashingEmbeddingProvider:
+            if not self._segment_vectors and adapters.embed_missing_on_read:
+                indexed = self._indexed_hashing_rows(query_vec, templates, k, filt)
                 if indexed is not None:
-                    return self._mark_retrieved_text_as_data(indexed)
-            hits = _ranked_template_hits(
-                self._hashing_scores(query_vec, templates, filt),
-                k if final else None, getattr(templates, "finish", None),
-            )
-            if final:
-                return self._mark_retrieved_text_as_data(hits)
+                    hits = _ranked_template_hits(indexed, None, getattr(templates, "finish", None))
+                    return self._mark_retrieved_text_as_data(hits)
+            rows = self._hashing_scores(query_vec, templates, filt)
         else:
-            # Bind every index to the exact readable rows. Their existing
-            # policy key and expiry also govern cached vectors.
-            adapters = self.adapters
+            # Scope the index to the exact readable rows and their authorization deadline.
             quantize = len(templates) >= 64 and (
                 filt.get("quantized_prefilter") or getattr(self.policy, "quantized_prefilter", False)
             )
@@ -4789,133 +4894,74 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             projection = templates.quantized if quantize else None
             if (projection is None or projection.adapters is not adapters
                     or projection.space != space or projection.index.dims != len(query_vec)):
-                candidates = [templates.clone(row) for row in templates]
-                vectors = self._embeddings_for_hits(candidates, filt)
-                projection = templates.index_vectors(adapters, space, len(query_vec), candidates, vectors) if quantize else None
-            if projection is not None:
+                # A thin canary applies its child branch before looking up stored vectors.
+                candidates = [templates.clone(row) for row in templates] if hasattr(templates, "finish") else templates
+                vectors, stored = self._resolve_vectors(candidates, filt)
+                projection = templates.index_vectors(adapters, space, len(query_vec), stored, vectors) if quantize else None
+            if projection is None:
+                rows = _score_vectors(query_vec, templates, vectors, stored, background)
+            else:
                 mode = filt.get("quantized_mode")
                 if mode not in {"exact", "int8_rescore", "binary_int8_rescore"}:
                     mode = "auto"
-                for key, score in projection.index.search(query_vec, k=k, mode=mode):
-                    i = int(key)
-                    hit = templates.clone(templates[i])
-                    hit.metadata["stored_embedding_used"] = bool(projection.stored[i])
-                    _apply_dense_channel(hit, score)
-                    hit.metadata["quantized_prefilter"] = mode
-                    hits.append(hit)
-                if semantic_bg:
+                rows = projection.search(query_vec, templates, k, mode, self._segment_vectors)
+                if background is not None:
                     background = [(cid, cosine(query_vec, v)) for cid, v in projection.background]
-            else:
-                scores = (text_kernels.NATIVE.dense_scan(query_vec, vectors) if text_kernels.NATIVE is not None
-                          else (cosine(query_vec, v) if v is not None else None for v in vectors))
-                for hit, score in zip(candidates, scores, strict=True):
-                    if score is None:
-                        continue
-                    if semantic_bg and hit.kind == "evidence":
-                        background.append((hit.id, score))
-                    if score > 0:
-                        _apply_dense_channel(hit, score)
-                        hits.append(hit)
-        hits = self._merge_dense_segments(query_vec, hits, filt, self._segment_vectors, templates)
+        best = self._segment_matches(query_vec, filt, self._segment_vectors, templates) if self._segment_vectors else None
+        return self._finish_dense_search(query, templates, rows, k, filt, best, background, quantized=mode)
+
+    def _finish_dense_search(self, query, templates, rows, k, filt, best, background, *, sqlite=None, quantized=None):
+        hits = _ranked_template_hits(rows, k, getattr(templates, "finish", None), segments=best, quantized=quantized)
         if not self.adapters.embed_missing_on_read:
             from .dense_projection import expand_source_vectors
-            hits = self._dedup_expanded_hits(
-                expand_source_vectors(self, query, hits, self._candidate_hits(filt), k, filt)
+
+            hits = expand_source_vectors(
+                self if sqlite is None else sqlite, query, hits, templates, k, filt,
+                oracle=self if sqlite is not None else None,
             )
-        kept = sorted(hits, key=lambda item: item.score, reverse=True)[:k]
-        bg = dense_background(background) if semantic_bg else {}
-        for hit in kept:
-            hit.metadata.update(bg)
-        return self._mark_retrieved_text_as_data(kept)
+        if background is not None:
+            bg = dense_background(background)
+            for hit in hits:
+                hit.metadata.update(bg)
+        return self._mark_retrieved_text_as_data(hits)
 
-    def _merge_dense_segments(
-        self,
-        query_vec: list[float],
-        hits: list[Hit],
-        filt: dict[str, Any],
-        segments: Mapping[tuple[str, str, str], Sequence[DenseSegment]],
-        templates: Sequence[Hit] | None = None,
-    ) -> list[Hit]:
-        """Score each long evidence row as max(its own vector, its best segment vector).
-
-        The row stays the hit (segments are never cited or returned on their own), and
-        ``metadata["dense_segment"]`` says where its best segment sits.
-        """
-        if not segments or not self.adapters.reuse_stored_embeddings:
-            return hits
-        templates = self._candidate_templates(filt) if templates is None else templates
-        finish = getattr(templates, "finish", None)
-        scored: list[tuple[Hit, DenseSegment]] = []
-        for template in templates:
-            rows = (
-                segments.get((template.tenant_id, template.branch, template.id))
-                if template.kind == "evidence"
-                else None
-            )
-            if rows and self._segment_vectors_usable(template, filt):
-                scored.extend((template, row) for row in rows if len(row[3]) == len(query_vec))
-        if not scored:
-            return hits
-        vectors = [row[3] for _, row in scored]
-        native = text_kernels.NATIVE
-        if native is None:
-            scores = (cosine(query_vec, vector) for vector in vectors)
-        elif isinstance(vectors[0], memoryview):
-            # SQLite already has contiguous little-endian doubles. Pack only
-            # readable segments, after applying the parent row's access checks.
-            import struct
-
-            dims = len(query_vec)
-            scores = native.dense_scan_packed(
-                struct.pack(f"<{dims}d", *query_vec), b"".join(vectors), dims, b"\x01" * len(vectors)
-            )
-        else:
-            scores = native.dense_scan(query_vec, vectors)
-        best: dict[tuple[str, str, str], tuple[float, Hit, DenseSegment]] = {}
-        for (template, row), score in zip(scored, scores, strict=True):
-            key = (template.tenant_id, template.branch, template.id)
-            if score > 0 and score > best.get(key, (0.0,))[0]:
-                best[key] = (score, template, row)
-        kept = {(hit.tenant_id, hit.branch, hit.id): hit for hit in hits if hit.kind == "evidence"}
-        merged = list(hits)
-        for key, (score, template, (index, start, end, _)) in best.items():
-            hit = kept.get(key)
-            if hit is None:
-                hit = _clone_candidate_hit(template)
-                if finish is not None:
-                    hit = finish(hit, template)
-                hit.metadata["stored_embedding_used"] = True
-                hit.score = 0.0
-                hit.channel = scored_channel_for_hit(kind=hit.kind, base_channel="dense_hash")
-                merged.append(hit)
-            hit.score = max(hit.score, score)
-            hit.metadata["dense_segment"] = dense_segment_metadata(index, start, end, score)
-        return merged
-
-    def _segment_vectors_usable(self, hit: Hit, filt: dict[str, Any]) -> bool:
-        """Segment vectors rank only where the row's own stored vector may, and never for a
-        caller who reads the row redacted (a segment would point at the hidden text)."""
-        ev = self._evidence_row(hit.tenant_id, hit.branch, hit.id)
-        if not (ev and ev.embedding and evidence_current_for_context(ev, filt)
-                and stored_vector_in_space(ev.metadata.get("embedding_space"), embedding_space_id(self.adapters.embedding))):
-            return False
-        decision = may_read_item(
-            item_tenant_id=ev.tenant_id,
-            sensitivity=int(ev.sensitivity),
-            access_policy=ev.access_policy,
-            context=filt,
-            policy_max_sensitivity=self.policy.max_sensitivity,
-            status="active",
-            erased=ev.erased,
-        )
-        return not decision.redacted and may_use_stored_embedding(
-            decision=decision,
-            sensitivity=int(ev.sensitivity),
-            access_policy=ev.access_policy,
-            embedding_partition=ev.metadata.get("embedding_partition"),
-        )
+    def _segment_matches(
+        self, query_vec, filt, segments: Mapping[tuple[str, str, str], Sequence[DenseSegment]], templates, packed=None,
+    ):
+        if not self.adapters.reuse_stored_embeddings:
+            return None
+        candidates = range(len(templates))
+        if type(templates) is _ScanRows and len(segments) * 2 < len(templates):
+            # Restore scan order on ties even when SQLite returned segments by CID.
+            positions = templates.evidence_positions
+            candidates = sorted({positions[cid] for _, _, cid in segments if cid in positions})
+        groups = []
+        for index in candidates:
+            template = templates[index]
+            if template.kind != "evidence":
+                continue
+            rows = segments.get((template.tenant_id, template.branch, template.id))
+            if not rows:
+                continue
+            # A stored parent in this exact packed projection already passed
+            # the same access and space checks. Never infer that from a vector
+            # generated on read, or from the existence of segment rows alone.
+            if packed is not None and (pos := packed.position(index)) is not None and packed.stored[pos]:
+                groups.append((template, rows))
+                continue
+            ev = self._evidence_row(template.tenant_id, template.branch, template.id)
+            if ev and stored_embedding_from_record(
+                template, ev, ev.embedding, filt, self.adapters, self.policy.max_sensitivity,
+                segment_dims=len(query_vec),
+            ) is not None:
+                groups.append((template, rows))
+        return _best_segments(query_vec, groups) if groups else None
 
     def _passage_rows(self, filt: dict[str, Any]) -> list[Hit]:
+        # On an evidence-only store, dense and passage reads can share the
+        # authorized rows. Both passage consumers still apply is_passage.
+        if not (self._overlays or self.assertions or self.preferences or self.observations or self.knowledge_pages):
+            filt = {key: value for key, value in filt.items() if key != "query_mode"}
         templates = self._candidate_templates(filt)
         return self._candidate_hits(filt) if hasattr(templates, "finish") else templates
 
@@ -4970,17 +5016,45 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         templates = self._candidate_templates(filt)
         return self._mark_retrieved_text_as_data(templates.lexical_hits(query, k, stats))
 
-    def _compute_graph_ppr(self, seeds, k, *, as_of, tenant_id, branch, filt, limit=None):
+    def _statement_candidates(self, source, previous, lookup):
+        # Cache only identifiers. Mutation of a stored row invalidates this
+        # shortlist. The caller rechecks custody, expiry and dates each time.
+        tenant, branch = source.tenant_id, source.branch
+        key = evidence_epoch(), tenant, branch, source.user_id, lookup
+        cached, ids = getattr(self, "_statement_ids", (None, None))
+        if cached != key or not evidence_caching_safe():
+            import re
+
+            possible = re.compile("|".join(lookup.prefixes())).search
+            match = lookup.match
+            ids = sorted((row.created_at, row.cid) for row in self.evidence.in_branch(tenant, branch).values()
+                         if row.actor == "user" and row.user_id == source.user_id and not row.erased
+                         and len(row.content) <= 256 and possible(row.content.lower()) and match(row.content))
+            if evidence_caching_safe() and evidence_epoch() == key[0]:
+                self._statement_ids = key, ids
+        for at, cid in reversed(ids):
+            if at <= previous.created_at:
+                break
+            if at < source.created_at and (row := self._evidence_row(tenant, branch, cid)) and row.content != source.content:
+                yield cid, row.content
+
+    def _owner_candidates(self, lookup, k, filt):
+        rows = self._candidate_templates(filt)
+        return [rows.clone(rows[i]) for i in lookup.positions(rows, self, filt)[:k]]
+
+    def _compute_graph_ppr(self, seeds, k, *, as_of, tenant_id, branch, filt, limit=None, snapshot=False):
         graph_filter = filt
         moment = parse_dt(as_of) or utc_now()
         if self.adapters.graph_retriever is not None and tenant_id:
             return self._graph_adapter_hits(seeds, k, moment, graph_filter)
         seed_set = {seed.lower() for seed in seeds}
-        include_quarantined, max_trust, max_sensitivity = search_limits(graph_filter, self.policy)
+        limits = search_limits(graph_filter, self.policy)
+        include_quarantined, max_trust, max_sensitivity = limits
         security_context_key = _access_context_key(graph_filter)
         graph_memo = (
             None
-            if getattr(self, "_overlays", None) or security_context_key is None or not evidence_caching_safe()
+            if (getattr(self, "_overlays", None) or security_context_key is None
+                or not evidence_caching_safe() or not _native_evidence_reader(self))
             else getattr(self, "_graph_ppr_auth_memo", None)
         )
         # Bind the scratch space to this traversal and this authority only.
@@ -4990,13 +5064,14 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             max_sensitivity=max_sensitivity,
             access_context=graph_filter,
             context_key=security_context_key,
-            graph_sources=_GraphSources(self) if graph_memo is not None and _native_evidence_reader(self) else None,
+            graph_sources=_GraphSources(self) if graph_memo is not None else None,
         )
         graph_memo_key = None if graph_memo is None else (
-            getattr(self, "_store_version", 0),
-            evidence_epoch(),
-            len(self.relations),
-            len(self.evidence),
+            # SQLite replaces this private oracle on every graph or custody
+            # change. Building unrelated lexical and vector snapshots also
+            # advances the process-wide evidence epoch, even on a plain read.
+            self._read_version(),
+            None if snapshot else evidence_epoch(),
             tenant_id,
             branch,
             include_quarantined,
@@ -5018,6 +5093,12 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             graph = RelationGraph()
             validity = GraphWindow(moment)
             authorization = GraphWindow(utc_now())
+            if snapshot and graph_memo is not None:
+                # SQLite hydrates only the complete graph ancestry and replaces
+                # this private snapshot on custody changes. A grandparent can
+                # expire without a write and disconnect an otherwise readable edge.
+                for source in self.evidence.values():
+                    authorization.cut(evidence_expiry_deadline(source.access_policy, source.metadata))
             # (relation, its branch): a thin canary lists its parent's relations as its own.
             for rel, rel_branch in self._graph_relation_rows(tenant_id, branch):
                 if tenant_id is not None and rel.tenant_id != tenant_id:
@@ -5033,6 +5114,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     continue
                 if graph_memo is not None:
                     authorization.cut(evidence_expiry_deadline(rel.access_policy))
+                if graph_memo is not None and not snapshot:
                     for cid in rel.source_evidence_cids:
                         source = self._evidence_row(rel.tenant_id, rel_branch, cid)
                         if source is None:
@@ -5080,95 +5162,16 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     if not cid or cid in seen_evidence_cids:
                         continue
                     ev = self._evidence_row(rel.tenant_id, rel_branch, cid)
-                    if (
-                        ev is None
-                        or ev.erased
-                        or ev.tenant_id != rel.tenant_id
-                        or ev.branch != rel_branch
-                    ):
+                    if ev is None or ev.erased or ev.tenant_id != rel.tenant_id or ev.branch != rel_branch:
                         continue
                     if not include_operational and ev.source_type in OPERATIONAL_SOURCE_TYPES:
                         continue
-                    if not evidence_current_for_context(ev, graph_filter):
+                    hit = self._project_evidence(ev, graph_filter, limits, source_id=cid, relation_id=rel.id)
+                    if hit is None:
                         continue
-                    if ev.trust_tier > max_trust or ev.sensitivity > max_sensitivity:
-                        continue
-                    if not include_quarantined and ev.metadata.get("quarantine_reason"):
-                        continue
-                    if is_retired_summary_metadata(ev.metadata):
-                        continue
-                    ev_decision = may_read_item(
-                        item_tenant_id=ev.tenant_id,
-                        sensitivity=int(ev.sensitivity),
-                        access_policy=ev.access_policy,
-                        context=graph_filter,
-                        policy_max_sensitivity=self.policy.max_sensitivity,
-                        status="active",
-                        erased=ev.erased,
-                    )
-                    if not ev_decision.allowed:
-                        continue
-                    if not derived_evidence_readable(
-                        self,
-                        ev,
-                        tenant_id=rel.tenant_id,
-                        branch=rel_branch,
-                        filt=graph_filter,
-                        policy=self.policy,
-                    ):
-                        continue
-                    ev_text, ev_privacy = apply_text_redactions(
-                        evidence_hit_text(ev.content, ev.content_pointer, ev.modality, ev.metadata),
-                        ev.access_policy,
-                        ev_decision,
-                    )
-                    visible = _hit_annotations(ev.metadata, ev_privacy)
-                    if visible is None:
-                        continue
-                    ev_meta: dict[str, Any] = {
-                        "actor": ev.actor,
-                        "source_type": ev.source_type,
-                        "modality": ev.modality,
-                        "content_pointer": None if ev_decision.redacted else ev.content_pointer,
-                        "reality_class": self._classify_evidence_reality(ev),
-                        "graph_lifted_from_relation": rel.id,
-                        "privacy": ev_privacy,
-                        **writer_metadata(visible),
-                        **_candidate_time_metadata(
-                            ev.created_at,
-                            ev.metadata,
-                            redacted=ev_decision.redacted,
-                            text=ev_text,
-                            actor=ev.actor,
-                            source_type=ev.source_type,
-                            precomputed_anchors=None
-                            if ev_decision.redacted
-                            else self._temporal_anchors_cache().get(
-                                self._evidence_key(ev.tenant_id, ev.branch, ev.cid or "")
-                            ),
-                            precomputed_intervals=None
-                            if ev_decision.redacted
-                            else self._temporal_intervals_cache().get(
-                                self._evidence_key(ev.tenant_id, ev.branch, ev.cid or "")
-                            ),
-                        ),
-                    }
                     seen_evidence_cids.add(cid)
-                    hits.append(
-                        Hit(
-                            id=ev.cid or cid,
-                            kind="evidence",
-                            tenant_id=ev.tenant_id,
-                            branch=ev.branch,
-                            text=ev_text,
-                            score=float(rel_score) * 0.90,
-                            channel="graph_ppr",
-                            provenance=[ev.cid] if ev.cid else [cid],
-                            trust_tier=ev.trust_tier,
-                            sensitivity=ev.sensitivity,
-                            metadata=ev_meta,
-                        )
-                    )
+                    hit.score = float(rel_score) * 0.90
+                    hits.append(hit)
                     if len(hits) >= k:
                         break
                 if len(hits) >= k:
@@ -5584,27 +5587,10 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             "reality_class": reality_class,
             "access_policy_enforced": True,
         }
-        # As _independent_corroboration_report_from_evidence classifies one row.
         cid = ev.cid or ""
-        metadata = ev.metadata if isinstance(ev.metadata, dict) else {}
-        reason = None
-        if ev.erased:
-            reason = "erased"
-        elif metadata.get("quarantine_reason"):
-            reason = "quarantined"
-        elif is_retired_summary_metadata(metadata):
-            reason = "retired"
-        elif is_write_tainted(ev.capability_tags):
-            reason = "sanitized_data_only"
-        if reason is None and reality_class != "grounded":
-            reason = f"not_grounded:{reality_class}"
-            facts.counts_self_generated = reality_class in {
-                "self_generated",
-                "simulated",
-            }
-        if reason is None and self._has_self_generated_ancestor(metadata):
-            reason = "shares_self_generated_ancestor"
-        root = self._independent_source_key(ev)
+        reason = corroboration_rejection(ev, reality_class)
+        facts.counts_self_generated = reason in {"not_grounded:self_generated", "not_grounded:simulated"}
+        root = independent_source_key_from_evidence(ev)
         facts.root = root
         facts.rejected = (
             None
@@ -5616,14 +5602,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             "reason": "duplicate_source_root",
             "reality_class": reality_class,
         }
-        weight = trust_weight(facts.trust_tier)
-        facts.weight = weight
-        facts.accepted = {
-            "cid": cid,
-            "root": root,
-            "trust_tier": facts.trust_tier,
-            "weight": round(weight, 6),
-        }
+        facts.weight, facts.accepted = source_vote(cid, root, facts.trust_tier)
         return facts
 
     def _evidence_resolution_branch(self, tenant_id: str, branch: str) -> str:
@@ -5655,61 +5634,36 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         source_evidence_cids: list[str],
     ) -> dict[str, Any]:
         """Independent-corroboration report over the evidence rows the CIDs resolve to."""
-        if not evidence_caching_safe():
-            return self._independent_corroboration_report_compute(
-                tenant_id=tenant_id,
-                branch=branch,
-                source_evidence_cids=source_evidence_cids,
-            )
-        key = (
-            _source_set(source_evidence_cids),
-            tenant_id,
-            self._evidence_resolution_branch(tenant_id, branch),
-        )
+        ids = _source_set(source_evidence_cids)
+        key = ids, tenant_id, self._evidence_resolution_branch(tenant_id, branch)
         epoch = evidence_epoch()
-        entry = self._corroboration_memo.get(key)
-        if entry is not None and entry[1] == epoch:
-            report = entry[2]
+        memo = self._corroboration_memo if evidence_caching_safe() else None
+        entry = memo.get(key) if memo is not None else None
+        if entry is not None and entry[0] == epoch:
+            report = entry[1]
         else:
-            report = self._independent_corroboration_report_compute(
-                tenant_id=tenant_id,
-                branch=branch,
-                source_evidence_cids=source_evidence_cids,
-            )
-            if evidence_epoch() == epoch:
-                memo = self._corroboration_memo
-                memo.pop(key, None)
-                memo[key] = (None, epoch, report)
-                while len(memo) > _SET_MEMO_SIZE:
-                    del memo[next(iter(memo))]
+            rows, missing = [], []
+            for cid in sorted(ids):
+                ev = self._evidence_row(tenant_id, branch, cid)
+                if ev is None:
+                    missing.append(cid)
+                else:
+                    rows.append(ev)
+                    # A clock boundary can change this vote without a store mutation.
+                    if memo is not None and _policy_expires(ev.access_policy, ev.metadata):
+                        memo = None
+            report = self._independent_corroboration_report_from_evidence(rows, missing_cids=missing)
+            if memo is None or evidence_epoch() != epoch:
+                return report
+            memo.pop(key, None)
+            memo[key] = epoch, report
+            while len(memo) > _SET_MEMO_SIZE:
+                del memo[next(iter(memo))]
         return {
             **report,
-            "accepted_corroborators": list(report["accepted_corroborators"]),
-            "rejected_corroborators": list(report["rejected_corroborators"]),
+            "accepted_corroborators": [row.copy() for row in report["accepted_corroborators"]],
+            "rejected_corroborators": [row.copy() for row in report["rejected_corroborators"]],
         }
-
-    def _independent_corroboration_report_compute(
-        self,
-        *,
-        tenant_id: str,
-        branch: str,
-        source_evidence_cids: list[str],
-    ) -> dict[str, Any]:
-        rows: list[Evidence] = []
-        missing: list[str] = []
-        for cid in sorted({str(item) for item in source_evidence_cids if item}):
-            ev = self._evidence_row(tenant_id, branch, cid)
-            if ev is None:
-                missing.append(cid)
-            else:
-                rows.append(ev)
-        return self._independent_corroboration_report_from_evidence(
-            rows, missing_cids=missing
-        )
-
-    @classmethod
-    def _independent_source_key(cls, ev: Evidence) -> str:
-        return cls._independent_source_key_from_evidence(ev)
 
     def as_of(
         self,
@@ -5821,14 +5775,30 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                         self.document_records[document_id] = scrubbed
             self._scrub_automatic_knowledge(tenant_id, branch, affected_cids, models=True)
             retracted_observations: list[str] = []
-            for obs_key, obs_row in list(self.observations.items()):
+            histories = []
+            predecessors = []
+            for obs_key, row in self.observations.items():
                 if obs_key[0] != tenant_id or obs_key[2] != branch:
                     continue
-                obs = Observation.from_dict(obs_row)
-                if erase_observation_for_sources(obs, affected_cids):
-                    self.observations[obs_key] = obs.to_dict()
-                    self._replace_item_vector(("observation", tenant_id, branch, obs_key[1]), None)
-                    retracted_observations.append(obs_key[1])
+                if not affected_cids.isdisjoint(direct_citations(row)):
+                    obs = Observation.from_dict(row)
+                    if erase_observation_for_sources(obs, affected_cids):
+                        self.observations[obs_key] = obs.to_dict()
+                        self._replace_item_vector(("observation", tenant_id, branch, obs_key[1]), None)
+                        retracted_observations.append(obs_key[1])
+                        continue
+                if row.get("superseded_by"):
+                    predecessors.append((obs_key[1], row["superseded_by"]))
+                if row.get("contradiction_history"):
+                    histories.append((obs_key, row))
+            removed = set(retracted_observations)
+            blocked = removed | {oid for oid, target in predecessors if target in removed}
+            for obs_key, row in histories:
+                history = row["contradiction_history"]
+                kept = remaining_snapshots(history, blocked, affected_cids)
+                if len(kept) != len(history):
+                    self.observations[obs_key] = {**row, "contradiction_history": kept,
+                                                  "version": row["version"] + 1, "updated_at": dt_to_json(utc_now())}
             working_removals: list[tuple[tuple[str, str, str], dict[str, str]]] = []
             working_trims: list[tuple[tuple[str, str, str], list[str]]] = []
             for working_key, item in sorted(self.working_memory.items()):
@@ -6357,10 +6327,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         return (
             filt.get("tenant_id"),
             filt.get("branch", "main"),
-            self._store_version,
-            visibility_epoch(),
-            len(self.evidence),
-            len(self.assertions),
+            *self._read_version(),
             len(self.preferences),
             len(obs_store) if obs_store is not None else 0,
             len(kp_store) if kp_store is not None else 0,
@@ -6458,6 +6425,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     break
             if wait_event is not None:
                 wait_event.wait()
+                key = self._candidate_memo_key(filt)
                 now = utc_now()
         if cached is None:
             try:
@@ -6466,11 +6434,12 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     deadline, cached = updated
                 else:
                     cached = self._candidate_hits_uncached(filt)
-                    # Use the pre-scan clock so any expiry crossing during
-                    # projection forces a rescan at the next lookup.
                     deadline = self._candidate_memo_deadline(key[0], key[1], now)
+                # A revocation or expiry during this scan also affects its first reader.
+                if (deadline is not None and utc_now() >= deadline) or key != self._candidate_memo_key(filt):
+                    return self._candidate_hits_uncached(filt)
                 with self._candidate_memo_lock:
-                    if memo is not self._candidate_memo or key[2] != self._store_version:
+                    if memo is not self._candidate_memo:
                         return cached
                     self._candidate_memo[key] = (deadline, cached)
                     self._candidate_memo_filts[key] = dict(filt)
@@ -6532,6 +6501,99 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     deadline = candidate
         return deadline
 
+    def _project_evidence(
+        self, ev: Evidence, filt: dict[str, Any], limits: tuple[bool, int, int],
+        *, candidates: _ScanRows | None = None, source_id: str = "", relation_id: str = "",
+    ) -> Hit | None:
+        """Project an in-scope row for a candidate scan or a live graph citation."""
+        include_quarantined, max_trust, max_sensitivity = limits
+        if ev.trust_tier > max_trust or ev.sensitivity > max_sensitivity:
+            return None
+        decision = may_read_item(
+            item_tenant_id=ev.tenant_id,
+            sensitivity=int(ev.sensitivity),
+            access_policy=ev.access_policy,
+            context=filt,
+            policy_max_sensitivity=self.policy.max_sensitivity,
+            status="active",
+            erased=ev.erased,
+        )
+        if not decision.allowed:
+            return None
+        if not include_quarantined and ev.metadata.get("quarantine_reason"):
+            return None
+        if is_retired_summary_metadata(ev.metadata):
+            return None
+        if candidates is not None and is_textless_media_without_vector(ev.content, ev.modality, ev.metadata):
+            return None
+        scope = EmbeddingScope() if candidates is not None else None
+        if not derived_evidence_readable(
+            self,
+            ev,
+            tenant_id=ev.tenant_id,
+            branch=ev.branch,
+            filt=filt,
+            policy=self.policy,
+            embedding=scope,
+        ):
+            if candidates is not None:
+                candidates.unresolved_sources = True
+            return None
+        text, privacy_metadata = apply_text_redactions(
+            evidence_hit_text(ev.content, ev.content_pointer, ev.modality, ev.metadata),
+            ev.access_policy,
+            decision,
+        )
+        visible = _hit_annotations(ev.metadata, privacy_metadata)
+        if visible is None:
+            return None
+        precomputed_anchors: list[str] | None = None
+        precomputed_intervals: list[dict[str, str]] | None = None
+        if not decision.redacted and ev.cid and ev.source_type not in OPERATIONAL_SOURCE_TYPES:
+            ev_key = self._evidence_key(ev.tenant_id, ev.branch, ev.cid)
+            anchors_cache = self._temporal_anchors_cache()
+            intervals_cache = self._temporal_intervals_cache()
+            if ev_key not in anchors_cache or ev_key not in intervals_cache:
+                anchors, intervals = _evidence_dates(ev, text)
+                anchors_cache.setdefault(ev_key, anchors)
+                intervals_cache.setdefault(ev_key, intervals)
+            precomputed_anchors = anchors_cache[ev_key]
+            precomputed_intervals = intervals_cache[ev_key]
+        metadata = {
+            "actor": ev.actor,
+            "source_type": ev.source_type,
+            "modality": ev.modality,
+            "content_pointer": None if decision.redacted else ev.content_pointer,
+            "reality_class": self._classify_evidence_reality(ev),
+        }
+        if scope is None:
+            metadata["graph_lifted_from_relation"] = relation_id
+        else:
+            metadata["stored_media_embedding"] = bool(ev.embedding and ev.modality != "text")
+            metadata["embedding_partition"] = scope.for_item(ev.sensitivity, ev.access_policy)
+        metadata["privacy"] = privacy_metadata
+        metadata.update(writer_metadata(visible))
+        metadata.update(_candidate_time_metadata(
+            ev.created_at, ev.metadata, redacted=decision.redacted, text=text,
+            actor=ev.actor, source_type=ev.source_type,
+            precomputed_anchors=precomputed_anchors, precomputed_intervals=precomputed_intervals,
+        ))
+        if candidates is not None:
+            if isinstance(visible.get("media_embedding"), dict):
+                metadata["media_embedding"] = dict(visible["media_embedding"])
+            metadata.update({key: visible[key] for key in MEDIA_LINEAGE_KEYS if key in visible})
+            _copy_evidence_metadata(visible, metadata)
+        if ((reader := filt.get("user_id")) and ev.user_id and ev.user_id != reader
+                and ev.source_type in PERSONAL_SOURCE_TYPES):
+            metadata["shared_turn"] = True
+        cid = ev.cid or source_id
+        return Hit(
+            id=cid, kind="evidence", tenant_id=ev.tenant_id, branch=ev.branch, text=text,
+            score=0.0, channel="candidate" if candidates is not None else "graph_ppr",
+            provenance=[cid] if cid else [], trust_tier=ev.trust_tier,
+            sensitivity=ev.sensitivity, metadata=metadata,
+        )
+
     def _candidate_hits_uncached(
         self,
         filt: dict[str, Any],
@@ -6548,7 +6610,8 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         """
         tenant_id = filt.get("tenant_id")
         branch = filt.get("branch", "main")
-        include_quarantined, max_trust, max_sensitivity = search_limits(filt, self.policy)
+        limits = search_limits(filt, self.policy)
+        include_quarantined, max_trust, max_sensitivity = limits
         hits = _ScanRows()
         for ev in (
             self.evidence.in_branch(tenant_id, branch).values()
@@ -6562,102 +6625,13 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 # Relevance-only pushdown: retain the source in the ledger and
                 # oracle so assertions may still prove their custody against it.
                 continue
-            if not evidence_current_for_context(ev, filt):
-                continue
-            if ev.trust_tier > max_trust or ev.sensitivity > max_sensitivity:
-                continue
-            decision = may_read_item(
-                item_tenant_id=ev.tenant_id,
-                sensitivity=int(ev.sensitivity),
-                access_policy=ev.access_policy,
-                context=filt,
-                policy_max_sensitivity=self.policy.max_sensitivity,
-                status="active",
-                erased=ev.erased,
-            )
-            if not decision.allowed:
-                continue
-            if not include_quarantined and ev.metadata.get("quarantine_reason"):
-                continue
-            if is_retired_summary_metadata(ev.metadata):
-                continue
-            if is_textless_media_without_vector(ev.content, ev.modality, ev.metadata):
-                continue
-            scope = EmbeddingScope()
-            if not derived_evidence_readable(
-                self,
-                ev,
-                tenant_id=tenant_id,
-                branch=branch,
-                filt=filt,
-                policy=self.policy,
-                embedding=scope,
-            ):
-                hits.unresolved_sources = True
-                continue
-            text, privacy_metadata = apply_text_redactions(
-                evidence_hit_text(ev.content, ev.content_pointer, ev.modality, ev.metadata),
-                ev.access_policy,
-                decision,
-            )
-            visible = _hit_annotations(ev.metadata, privacy_metadata)
-            if visible is None:
-                continue
-            ev_key = self._evidence_key(ev.tenant_id, ev.branch, ev.cid or "")
-            precomputed_anchors: list[str] | None = None
-            precomputed_intervals: list[dict[str, str]] | None = None
-            if not decision.redacted and ev.source_type not in OPERATIONAL_SOURCE_TYPES:
-                anchors_cache = self._temporal_anchors_cache()
-                intervals_cache = self._temporal_intervals_cache()
-                if ev_key not in anchors_cache or ev_key not in intervals_cache:
-                    anchors, intervals = _evidence_dates(ev, text)
-                    anchors_cache.setdefault(ev_key, anchors)
-                    intervals_cache.setdefault(ev_key, intervals)
-                precomputed_anchors = anchors_cache[ev_key]
-                precomputed_intervals = intervals_cache[ev_key]
-            metadata = {
-                "actor": ev.actor,
-                "source_type": ev.source_type,
-                "modality": ev.modality,
-                "content_pointer": None if decision.redacted else ev.content_pointer,
-                "reality_class": self._classify_evidence_reality(ev),
-                "stored_media_embedding": bool(ev.embedding and ev.modality != "text"),
-                "embedding_partition": scope.for_item(ev.sensitivity, ev.access_policy),
-                "privacy": privacy_metadata,
-                **writer_metadata(visible),
-                **_candidate_time_metadata(
-                    ev.created_at,
-                    ev.metadata,
-                    redacted=decision.redacted,
-                    text=text,
-                    actor=ev.actor,
-                    source_type=ev.source_type,
-                    precomputed_anchors=precomputed_anchors,
-                    precomputed_intervals=precomputed_intervals,
-                ),
-            }
-            if isinstance(visible.get("media_embedding"), dict):
-                metadata["media_embedding"] = dict(visible["media_embedding"])
-            metadata.update({key: visible[key] for key in MEDIA_LINEAGE_KEYS if key in visible})
-            _copy_evidence_metadata(visible, metadata)
-            hits.append(
-                Hit(
-                    id=ev.cid or "",
-                    kind="evidence",
-                    tenant_id=ev.tenant_id,
-                    branch=ev.branch,
-                    text=text,
-                    score=0.0,
-                    channel="candidate",
-                    provenance=[ev.cid] if ev.cid else [],
-                    trust_tier=ev.trust_tier,
-                    sensitivity=ev.sensitivity,
-                    metadata=metadata,
-                )
-            )
+            hit = self._project_evidence(ev, filt, limits, candidates=hits)
+            if hit is not None:
+                hits.append(hit)
         if filt.get("query_mode") == "passages":
             hits[:] = [hit for hit in hits if is_passage(hit)]
             return hits
+        hits.evidence_count = len(hits)
         # Consolidation interns a batch's source list across many projections.
         # Validate each actual list once per scan, retaining it to avoid id reuse.
         # This cache never survives a scan, so ACL expiry and writes still use

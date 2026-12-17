@@ -103,6 +103,14 @@ def test_sqlite_recomputes_stale_anchor_text_once(tmp_path):
     # Rows at the current version: a later open leaves them alone.
     engine = reopen(engine, "kept", stale=False)
     assert stored(engine, cid) == "kept"
+    # A previous writer can append another stale row after startup. A newer
+    # writer may already have derived facts that this version must not replace.
+    with engine._connect("t") as conn:
+        conn.execute("UPDATE evidence SET anchor_version=?, temporal_anchors='newer' WHERE cid=?",
+                     (TEMPORAL_ANCHOR_VERSION + 1, cid))
+        conn.execute("UPDATE evidence SET anchor_version=0, temporal_anchors='removed' WHERE cid=?", (gone,))
+    engine.backfill_temporal_anchors("t")
+    assert stored(engine, cid) == "newer" and stored(engine, gone) == ""
     engine.close()
 
 

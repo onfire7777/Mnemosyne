@@ -65,6 +65,24 @@ def test_sparse_cosine_equals_the_pure_dot_product(seed: int, dims: int) -> None
                 assert actual == expected
 
 
+def test_multilingual_hashing_folds_once_and_keeps_exact_weights(monkeypatch):
+    from types import SimpleNamespace
+    from mnemosyne import text
+
+    value = "Résumé API_λογος, e\u0301cole 東京. سؤال Йога " * 25
+    exact = list(_hashing_embedding_pure(value, 64))
+    fold = text._fold
+    seen = []
+    monkeypatch.setattr(text, "_fold", lambda word: seen.append(word) or fold(word))
+    assert text._hashing_vector(value, 64) == exact
+    assert seen.count(value) == 1
+    seen.clear()
+    row = SimpleNamespace(text=value, metadata={})
+    weights, = text.hashing_index_rows([row], 64)
+    assert weights == {i: x for i, x in enumerate(exact) if x}
+    assert seen.count(value) == 1
+
+
 def test_tokenize_non_latin_scripts_and_accents() -> None:
     assert tokenize("我住在上海") == ["我", "住", "在", "上", "海"]
     assert tokenize("Pythonが好き・") == ["python", "が", "好", "き"]

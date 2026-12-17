@@ -32,10 +32,34 @@ def test_one_cli_invocation_does_not_build_every_other_command(monkeypatch):
     calls = []
     monkeypatch.setattr(argparse.ArgumentParser, "__init__", count)
     monkeypatch.setattr(cli, "cmd_tools", lambda args: calls.append((args.command, args.store)))
+    # An invalid default for a separate command must not disable offline tools.
+    monkeypatch.setenv("MNEMOSYNE_IDP_TIMEOUT", "bad-timeout")
     assert cli.main(["--store", "search", "tools"]) == 0
     assert calls == [("tools", "search")]
     # A value may also be a command name. It must never select the handler.
     assert set(created) <= {"mneme", "mneme tools", "mneme search"}
+
+
+def test_idp_commands_share_settings_but_keep_separate_mutable_defaults(monkeypatch):
+    from mnemosyne.cli import build_parser
+
+    monkeypatch.setenv("MNEMOSYNE_IDP_TIMEOUT", "3.5")
+    monkeypatch.setenv("MNEMOSYNE_IDP_EXPECTED_KID_SHA256", "one,two")
+    parser = build_parser(learning_commands=False)
+    claims = ["--idp-issuer", "issuer", "--idp-audience", "audience"]
+    exchange = parser.parse_args(["session-exchange", *claims])
+    exchange.idp_expected_kid_sha256.append("third")
+    live = parser.parse_args(["idp-jwks-live-check", *claims])
+    assert live.idp_expected_kid_sha256 == ["one", "two"]
+    assert live.idp_timeout == exchange.idp_timeout == 3.5
+    assert hasattr(exchange, "session_max_ttl_seconds") and not hasattr(live, "session_max_ttl_seconds")
+
+    monkeypatch.setenv("MNEMOSYNE_IDP_TIMEOUT", "bad-timeout")
+    parser = build_parser(learning_commands=False)
+    with pytest.raises(SystemExit) as exc:
+        parser.parse_args(["session-exchange", *claims])
+    assert exc.value.code == 2
+    assert parser.parse_args(["session-exchange", *claims, "--idp-timeout", "4"]).idp_timeout == 4
 
 
 @pytest.mark.parametrize("tokens", [
@@ -63,6 +87,30 @@ def test_shared_read_options_do_not_carry_capability_tags_across_commands():
     first = parser.parse_args(["search", "--tenant", "one", "--query", "example"])
     first.capability_tag.append("example-access")
     assert parser.parse_args(["get", "--tenant", "two", "--id", "test"]).capability_tag == []
+
+
+def test_provider_manifest_nested_settings_keep_their_scope_and_precedence(tmp_path, monkeypatch):
+    from mnemosyne.cli import apply_provider_manifest
+
+    path = tmp_path / "providers.json"
+    path.write_text(json.dumps({"providers": {
+        "retrieval": {
+            "lexical_backend": "legacy", "graph_backend": "retained",
+            "embedding": {"timeout_seconds": 10, "tenant": "ignored"},
+            "lexical": {"backend": "nested", "timeout_seconds": 7},
+            "graph": {"timeout_seconds": None},
+        },
+        "entity_resolver": {"command": {"env": "TEST_RESOLVER"}, "timeout_seconds": 3},
+        "object_key": {"required": True},
+    }}))
+    monkeypatch.setenv("TEST_RESOLVER", "configured")
+    args = Namespace(provider_manifest=str(path))
+    apply_provider_manifest(args)
+    assert vars(args) == {
+        "provider_manifest": str(path), "lexical_backend": "nested", "graph_backend": "retained",
+        "retrieval_timeout": 7, "entity_resolver_command": "configured", "entity_resolver_timeout": 3,
+        "object_store_encryption": "aesgcm",
+    }
 
 
 def test_evaluation_read_only_disables_http_cache_and_command_retrievers(

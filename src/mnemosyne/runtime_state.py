@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import logging
 import weakref
 import threading
@@ -14,7 +13,7 @@ from math import ceil
 from pathlib import Path
 from typing import Any
 
-from mnemosyne._file_lock import exclusive_file_lock, file_stamp
+from mnemosyne._file_lock import exclusive_file_lock, file_stamp, publish_locked_text
 from mnemosyne.gate import RegressionCase
 from mnemosyne.learning import LearningSystem
 from mnemosyne.models import snapshot_value
@@ -211,19 +210,7 @@ class RuntimeState:
         return merged
 
     def _publish(self, data) -> None:
-        """Publish under the caller's file lock, leaving an intact prior file on failure."""
-        # A fixed name is safe because every caller holds the state's .lock; a kill leaves at most one copy.
-        temporary = self.path.with_suffix(self.path.suffix + ".tmp")
-        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            with os.fdopen(descriptor, "w") as stream:
-                stream.write(json.dumps(data, indent=2, sort_keys=True))
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, self.path)
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
+        publish_locked_text(self.path, json.dumps(data, indent=2, sort_keys=True))
 
     def load_user_model(self) -> UserModel:
         return user_model_from_payload(vars(self).get("data", self._baseline).get("user_model", {}))

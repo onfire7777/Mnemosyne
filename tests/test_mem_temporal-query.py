@@ -5,10 +5,13 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from mnemosyne.answering import AnswerReadContext
+from mnemosyne._temporal_anchors import extract_write_time_temporal_anchors
+from mnemosyne.commitment_memory import resolve_commitment_time
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.mental_models import _question_clock
 from mnemosyne.models import Evidence
 from mnemosyne.retrieval import query_support, query_time_window, window_support_query
+from tests.records import seed_evidence
 
 NOW = datetime(2026, 12, 3, 15, 0, tzinfo=UTC)  # Thursday
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
@@ -30,6 +33,11 @@ def _d(day: int, month: int = 12) -> datetime:
         ("What happened after 2026-11-30?", _d(1), NOW),
         ("What did I say before yesterday?", EPOCH, _d(2)),
         ("What did I note until last week?", EPOCH, _d(30, 11)),
+        ("What did I do since twenty-one days ago?", _d(12, 11), NOW),
+        ("Where have I been since twenty-one days ago?", _d(12, 11), NOW),
+        ("What did I sign before thirteen days ago?", EPOCH, _d(20, 11)),
+        ("When did I check in with Ana—two days ago?", _d(1), _d(2)),
+        ("Where did I see Ana-a month ago?", _d(19, 10), _d(18, 11)),
         ("What did I do the day before yesterday?", _d(1), _d(2)),
         ("Since I moved yesterday, what did I unpack?", _d(2), _d(3)),
         ("What do you remember from last week?", _d(23, 11), _d(30, 11)),
@@ -138,6 +146,36 @@ def test_topical_or_unrepresentable_dates_get_no_window(query: str) -> None:
     assert query_time_window(query, NOW, query_timezone="UTC") is None
 
 
+@pytest.mark.parametrize("wording,count", [
+    ("thirteen", 13), ("twenty-one", 21), ("ninety nine", 99), ("one hundred and two", 102),
+])
+def test_relative_day_count_agrees_in_notes_plans_and_recall(wording, count):
+    delta = timedelta(days=count)
+    past, future = _d(3) - delta, _d(3) + delta
+    plan = f"I will meet Ana in {wording} days."
+    assert extract_write_time_temporal_anchors(plan, created_at=NOW) == [future.date().isoformat()]
+    assert resolve_commitment_time(plan, NOW, "UTC")["date"] == future.date().isoformat()
+    when = f"{wording} days ago"
+    note = f"I met Ana {when}."
+    assert extract_write_time_temporal_anchors(note, created_at=NOW) == [past.date().isoformat()]
+    window = query_time_window(f"Where did I meet İpek {when}?", NOW, query_timezone="UTC")
+    assert window and (window.start, window.end) == (past, past + timedelta(days=1))
+    assert (window.label, window.cased_rest) == (when, "Where did I meet İpek?")
+
+
+@pytest.mark.parametrize("amount", ["2.5", "5-9", "1– 3", "3/4", "4½", "-2", "two or three", "1,002,04"])
+def test_incomplete_day_counts_do_not_invent_a_date(amount):
+    when = f"{amount} days ago"
+    assert not extract_write_time_temporal_anchors(f"I left {when}.", created_at=NOW)
+    assert query_time_window(f"Who did I see {when}?", NOW, query_timezone="UTC") is None
+
+
+def test_attached_time_phrase_keeps_the_name_in_the_search():
+    window = query_time_window("Why did I call Ana-two days ago?", NOW, query_timezone="UTC")
+    assert window and window.start == _d(1)
+    assert (window.rest, window.cased_rest) == ("why did i call ana", "Why did I call Ana?")
+
+
 def test_months_ago_outranks_recency() -> None:
     engine = LocalMemoryEngine()
     try:
@@ -219,6 +257,7 @@ def test_ids_between_and_cue_free_past_phrases_keep_their_window(query: str, lab
     "query",
     [
         "the build has been failing since yesterday, fix it",
+        "What changed between a couple of weeks ago and yesterday?",
         "plan next week",
         "What happened on 2026-10-07-extra yesterday?",
         "the difference between React and Vue that we discussed yesterday",
@@ -255,10 +294,7 @@ def test_recap_framing_is_not_a_topic(query: str, topical: bool) -> None:
 def _engine_with(memories: dict[datetime, str]) -> LocalMemoryEngine:
     engine = LocalMemoryEngine()
     for created, text in memories.items():
-        engine.append_evidence(
-            Evidence(tenant_id="t", branch="main", user_id="u", actor="user",
-                     source_type="conversation", content=text, created_at=created)
-        )
+        seed_evidence(engine, "t", "u", text, branch="main", source_type="conversation", created_at=created)
     return engine
 
 

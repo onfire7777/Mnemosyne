@@ -9,6 +9,7 @@ import pytest
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.models import Assertion, Evidence, parse_dt
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.records import seed_evidence
 
 T1 = parse_dt("2026-02-01T00:00:00Z")
 T2 = parse_dt("2026-03-01T00:00:00Z")
@@ -21,10 +22,7 @@ def engine(request, tmp_path: Path):
 
 
 def _cid(engine, content: str = "Grounded note about the beacon.") -> str:
-    return engine.append_evidence(Evidence(
-        tenant_id=TENANT, user_id="u", actor="user", source_type="chat", content=content,
-        access_policy={"tenant": TENANT}, created_at=T1,
-    ))
+    return seed_evidence(engine, TENANT, "u", content, access_policy={"tenant": TENANT}, created_at=T1)
 
 
 def _assertion(*, id: str, object: str, valid_from, cids, trust_tier: int = 1,

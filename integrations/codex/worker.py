@@ -4,12 +4,12 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 from datetime import datetime, timezone
 
 from runtime import ROOT, STATE, TENANT, USER, open_facade
 from hook import adapter
 from automatic_learning import advance
+from mnemosyne._file_lock import write_private_json
 from mnemosyne.jobs import RuntimeJobHandlers
 from mnemosyne.media import CommandMediaTextExtractor, EmbeddedMediaTextExtractor
 from mnemosyne.mental_model_refresh import MentalModelRefreshWorker
@@ -172,30 +172,7 @@ def main():
         except Exception as error:
             report["wal_checkpoint"] = {"error": type(error).__name__}
         STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
-        destination = STATE / "worker-status.json"
-        tmp_path: str | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=destination.parent,
-                prefix=f".{destination.stem}.{os.getpid()}.",
-                suffix=".tmp",
-                delete=False,
-            ) as stream:
-                tmp_path = stream.name
-                os.chmod(tmp_path, 0o600)
-                json.dump(report, stream, default=str)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(tmp_path, destination)
-            tmp_path = None
-        finally:
-            if tmp_path is not None:
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
+        write_private_json(STATE / "worker-status.json", report, default=str)
 
 
 if __name__ == "__main__":

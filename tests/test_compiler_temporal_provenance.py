@@ -201,13 +201,15 @@ def test_event_relative_date_uses_explicit_event_not_session_date():
             date(2025, 2, 15),
         ),
         ("I arrived yesterday. In two days I leave.", "In two days", date(2025, 2, 22)),
+        ("I left on 2024-02-29. A year later I returned.", "A year later", date(2025, 2, 28)),
+        ("I left on 2025-01-08. Twenty-one days later I returned.", "Twenty-one days later", date(2025, 1, 29)),
+        ("I left on May 19, 2024 and three days later I returned.", "three days later", date(2024, 5, 22)),
     ],
 )
 def test_event_relative_chains_and_deictic_offsets(text, expression, expected):
-    anchors = _resolve(text)
-    assert (
-        next(a.resolved_date for a in anchors if a.expression == expression) == expected
-    )
+    anchor, = (a for a in _resolve(text) if a.expression == expression)
+    assert anchor.resolved_date == expected
+    assert text[anchor.source_start : anchor.source_end] == expression
 
 
 @pytest.mark.parametrize(
@@ -228,6 +230,9 @@ def test_event_relative_ambiguous_antecedents_remain_unresolved(text):
     "text",
     [
         "I did not sign yesterday or on 2025-02-03.",
+        "Yesterday I didn’t sign the lease.",
+        "I didn’t sign the lease on\nFebruary 16, 2025.",
+        "I won't sign the lease tomorrow.",
         "On 2025-02-03 I did not sign. Two days later I collected the keys.",
         "I signed on 2025-02-03. Two days later I did not collect the keys.",
     ],
@@ -238,6 +243,19 @@ def test_negated_dates_are_not_asserted_event_dates(text):
         assert [a.expression for a in anchors] == ["2025-02-03"]
     else:
         assert not anchors
+
+
+def test_only_asserted_dates_in_neighboring_clauses_can_seed_a_timeline():
+    text = "明天not today, but I left on 02/18/2025. Two days later I arrived. I never left yesterday."
+    assert [(text[a.source_start : a.source_end], a.resolved_date) for a in _resolve(text)] == [
+        ("on 02/18/2025", date(2025, 2, 18)),
+        ("Two days later", date(2025, 2, 20)),
+    ]
+
+
+def test_negation_in_a_separate_field_does_not_erase_a_dated_fact():
+    text = "Reviewed on February 16, 2025\nStatus: We haven’t signed yet.\nI won’t forget our meeting tomorrow."
+    assert [a.resolved_date for a in _resolve(text)] == [date(2025, 2, 16), date(2025, 2, 21)]
 
 
 def test_ambiguous_numeric_dates_are_labeled_not_compiled_as_facts():

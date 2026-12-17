@@ -9,8 +9,8 @@ from fractions import Fraction
 from functools import reduce
 from operator import add, mul, sub
 
-_ARITHMETIC = {"add", "subtract", "multiply", "divide"}
-_OPERATIONS = _ARITHMETIC | {"compose_date", "count", "date_diff"}
+ARITHMETIC_OPERATIONS = frozenset({"add", "subtract", "multiply", "divide"})
+_OPERATIONS = ARITHMETIC_OPERATIONS | {"compose_date", "count", "date_diff"}
 _ISO_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 # A plain decimal, or the strict comma-grouped form 1,234,567(.89); either may carry one
 # leading currency symbol after the sign. '1,00', '1,0000', '1, 000' and '1.000,5' stay ambiguous.
@@ -174,7 +174,7 @@ class DeterministicSynthesizer:
         if not isinstance(operation, str) or operation not in _OPERATIONS:
             raise _fail()
         spans = _validate_spans(payload["spans"])
-        if operation in _ARITHMETIC:
+        if operation in ARITHMETIC_OPERATIONS:
             answer = _arithmetic(operation, spans)
         elif operation == "count":
             # Spans are already distinct (cid, quote) pairs: one per counted instance.

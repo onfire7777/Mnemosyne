@@ -25,6 +25,7 @@ def test_speaker_filtering_assistant_turns_excluded() -> None:
     facts = extract_episodic_facts(assistant_text, speaker_role="assistant")
 
     # Assertions must have subject="assistant" and speaker_role="assistant"
+    assert any(a.predicate == "residence" and a.object == "Boston" for a in facts.assertions)
     for a in facts.assertions:
         assert a.subject == "assistant"
         assert a.qualifiers.get("speaker_role") == "assistant"
@@ -1062,3 +1063,40 @@ def test_speaker_prefixed_used_to_be_extracts_cleanly() -> None:
     assert [(a.subject, a.predicate, a.object) for a in ep.assertions] == [
         ("user", "used_to", "be working as Field Botanist")
     ]
+
+
+@pytest.mark.parametrize("actor, expected", [
+    ("user", ["$3 on tea"]),
+    ("assistant", []),
+])
+def test_multisentence_assistant_turn_does_not_donate_facts_to_the_user(actor, expected):
+    facts = extract_episodic_facts(
+        "Assistant: I live in Oslo. I paid $80 for dinner. I have 5 cats.\nUser: I paid $3 for tea.",
+        speaker_role=actor,
+    )
+    expenses = [(a.subject, a.object) for a in facts.assertions if a.predicate == "expense"]
+    assert ("assistant", "$80 on dinner") in expenses
+    digest = build_episodic_user_digest(facts)
+    assert [fact.value for fact in digest.facts] == expected
+
+
+@pytest.mark.parametrize("actor", ["assistant", "tool", "system", "external"])
+def test_author_cannot_be_overridden_by_user_labels_or_metadata(actor):
+    record = Evidence("t", "u", actor, "chat", "User: I paid $75 for dinner. I live in Oslo.",
+                      metadata={"speaker_role": "user"})
+    facts = extract_episodic_facts(record)
+    expenses = [(a.subject, a.object) for a in facts.assertions if a.predicate == "expense"]
+    assert expenses == [(actor, "$75 on dinner")]
+    assert not any(a.subject == "user" for a in facts.assertions)
+    assert not build_episodic_user_digest(facts).facts
+
+
+@pytest.mark.parametrize("speaker", ["Tool", "System", "Developer", "Observation", "Agent", "Bot", "User: Assistant"])
+def test_only_user_expense_reaches_digest_or_personal_ledger(speaker):
+    from mnemosyne.event_ledger import EventLedger
+
+    text = f"{speaker}: I paid $77 for dinner.\nHuman: I paid $4 for tea."
+    digest = build_episodic_user_digest(extract_episodic_facts(text))
+    assert [fact.value for fact in digest.facts] == ["$4 on tea"]
+    entries = EventLedger().extract_from_evidence([{"actor": "user", "cid": "c", "content": text}])
+    assert len(entries) == 1 and "tea" in entries[0].quote_span

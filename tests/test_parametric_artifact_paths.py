@@ -1,10 +1,28 @@
 """Artifact IDs must identify ordinary files, never named file streams."""
 
 import json
+import os
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
 from mnemosyne.parametric import ParametricArtifact, ParametricArtifactStore
+
+
+def test_independent_updates_to_one_artifact_survive_concurrent_writes(tmp_path):
+    artifact = ParametricArtifact("tenant", [], "test")
+    store = ParametricArtifactStore(tmp_path)
+    uri = store.write(artifact)
+    fields = {str(i): i for i in range(16)}
+
+    def publish(key):
+        store.write(store.load_artifact(uri), {key: fields[key]})
+
+    with ThreadPoolExecutor(4) as workers:
+        list(workers.map(publish, fields))
+    assert store.read(uri)["payload"] == fields
+    if os.name != "nt":
+        assert not store._path_for("tenant", artifact.id).stat().st_mode & 0o077
 
 
 @pytest.mark.parametrize("tenant,artifact_id", [("tenant", "base:hidden"), ("tenant:hidden", "model")])

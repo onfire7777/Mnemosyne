@@ -1,37 +1,13 @@
-"""Engine-agnostic retrieve() orchestration (spec §4.0/§4.1, Phase-2 Task 1).
+"""Rank and combine authorized memory across the local, SQLite and PostgreSQL engines.
 
-Before this module existed, ``LocalMemoryEngine.retrieve`` (engine.py) and
-``PostgresEngine.retrieve`` (postgres_engine.py) carried two near-identical
-~130-line copies of the retrieval pipeline. ``run_retrieval_pipeline`` is
-LocalMemoryEngine's body moved verbatim (``self.`` -> ``ops.``,
-``self.policy`` -> ``policy``); both engines now delegate to it, and future
-engines (SqliteEngine) implement :class:`RetrievalPipelineOps` instead of
-growing a third copy.
-
-The Protocol was built by INVENTORY of every ``self.*`` call in the two
-shipped retrieve() bodies (grounding R7's 13-helper inventory plus the three
-channel searches and the ``adapters`` attribute). Divergences between the two
-shipped bodies, from a line diff at extraction time:
-
-* explain ``channels`` key names — Local reports ``dense_hash``/``lexical``/
-  ``graph_ppr``, Postgres reports ``postgres_dense``/``postgres_lexical``/
-  ``postgres_graph_ppr``. Parameterized as the ``retrieval_explain_channel_keys``
-  ops attribute; every other difference was behavior-neutral (a local variable
-  name, a no-op statement reorder of the calibration reads, and the placement
-  of ``note = None``), so Local's ordering is the canonical body.
-
-Workspace-broadcast filter handling (``workspace_broadcast_from_context`` ->
-``strip_workspace_broadcast_filter``), activation, u-curve ordering, budget
-fitting, calibration/abstention, and the full explain-dict assembly (incl.
-read_marks, standing, reality_monitoring, schema_fast_path,
-workspace_broadcast, workspace_retrieval_advisory, adapters, rails) live here;
-engine-specific storage access stays behind the ops members.
+The engines provide storage and channel operations through RetrievalPipelineOps.
+This module owns time and workspace scoping, fusion, ranking, token budgets,
+confidence, abstention and explanations.
 """
 
 from __future__ import annotations
 
 import atexit
-import copy
 import json
 import math
 import os
@@ -46,6 +22,7 @@ from typing import Any, Protocol
 
 from mnemosyne._callables import accepts_keywords
 from mnemosyne._measurements import as_float
+from mnemosyne.cid_lists import copy_field
 from mnemosyne._temporal_anchors import anchor_reference_time, normalize_temporal_anchors, normalize_temporal_intervals
 from mnemosyne.algorithms import fit_budget, hit_identity, interleave_hits, normalized_mmr_context
 from mnemosyne.assertion_semantics import assertion_is_additive
@@ -58,15 +35,23 @@ from mnemosyne.calibration import (
     valid_conformal_threshold,
 )
 from mnemosyne.context_composer import _history_request, _words, is_conversational_request
-from mnemosyne.access_policy import allowed_owner_ids, effective_max_sensitivity
+from mnemosyne.access_policy import effective_max_sensitivity
 from mnemosyne.local_paths import normalize_workspace, same_workspace
 from mnemosyne.models import (
-    OPERATIONAL_SOURCE_TYPES, Hit, RetrievalResult, is_passage, optional_dt, parse_dt, record_dict,
+    OPERATIONAL_SOURCE_TYPES, PERSONAL_SOURCE_TYPES, TURN_SOURCE_TYPES,
+    Hit, RetrievalResult, is_passage, optional_dt, parse_dt, record_dict,
     snapshot_value, utc_now, visible_tie_break,
 )
+from mnemosyne.knowledge_pages import page_visible_to
 from mnemosyne.policy import OperatingPolicy
 from mnemosyne.premise_verifier import PremiseConsistencyVerifier
 from mnemosyne.retrieval import (
+    _citation_page,
+    classify_scoped_evidence,
+    projection_sources_readable,
+    _dialogue_rows,
+    _evidence_sources_readable,
+    _item_field,
     GLOBAL_SENSEMAKING_CHANNEL,
     GLOBAL_SENSEMAKING_MODE,
     HashingEmbeddingProvider,
@@ -78,6 +63,12 @@ from mnemosyne.retrieval import (
     WORKING_MEMORY_CHANNEL,
     WORKSPACE_SCOPE_FILTER_KEY,
     _extract_user_grounding_text,
+    _native_evidence_reader,
+    _PRODUCT_FIELDS,
+    _asked_attribute,
+    _asked_speaker,
+    _USER_SPEECH,
+    _REFERENCED_EXCHANGE,
     DENSE_BACKGROUND_KEYS,
     activation_explain,
     answer_grounding_floor_report,
@@ -107,13 +98,10 @@ from mnemosyne.retrieval import (
     working_memory_route_hits,
 )
 from mnemosyne.security import TrustTier
-from mnemosyne.text import BUDGET_MARKER, approx_tokens, tokenize
+from mnemosyne.text import BUDGET_MARKER, approx_tokens, lexical_score, tokenize
 
-#: Capability-tier default to overlap the dense/lexical/graph channel calls on
-#: a 3-worker thread pool (registered in CONFIG-DRIFT-CHECKS.md). Operators can
-#: still force the knob on/off explicitly. Channel identity and the RRF input
-#: order stay exactly [dense, lexical, graph, prospective, working]; parallel results are
-#: byte-identical (tests/test_engine_perf_lanes.py).
+# An operator override takes precedence over the capability tier.
+# Serial and parallel retrieval must feed fusion in the same channel order.
 _PARALLEL_CHANNELS_ENV = "MNEMOSYNE_PARALLEL_CHANNELS"
 _PARALLEL_CHANNELS_TRUTHY = {"1", "true", "yes", "on"}
 _PARALLEL_CHANNELS_DEFAULT_CACHE: tuple[str | None, bool] | None = None
@@ -162,18 +150,21 @@ def _get_channel_executor() -> ThreadPoolExecutor:
     return _CHANNEL_EXECUTOR
 
 
-def _submit_in_channel_pool(
-    pool: ThreadPoolExecutor, fn: Callable[..., Any], *args: Any, **kwargs: Any
-) -> Any:
-    def _runner() -> Any:
-        prev = getattr(_IN_CHANNEL_EXECUTOR, "active", False)
+def _read_channels(parallel: bool, *channels: Callable[[], Any] | None) -> list[Any]:
+    """Keep each route in its fusion slot without scheduling disabled channels."""
+    if not parallel:
+        return [read() if read else None for read in channels]
+
+    def run(read):
         _IN_CHANNEL_EXECUTOR.active = True
         try:
-            return fn(*args, **kwargs)
+            return read()
         finally:
-            _IN_CHANNEL_EXECUTOR.active = prev
+            _IN_CHANNEL_EXECUTOR.active = False
 
-    return pool.submit(_runner)
+    pool = _get_channel_executor()
+    futures = [pool.submit(run, read) if read else None for read in channels]
+    return [future.result() if future else None for future in futures]
 
 
 def _query_intent_route_weights(
@@ -239,13 +230,14 @@ def parallel_channels_enabled() -> bool:
     return _parallel_channels_default_enabled()
 
 
-def _parallel_for_retrieval(ops, width: int) -> bool:
+def _parallel_for_retrieval(ops) -> bool:
     if getattr(_IN_CHANNEL_EXECUTOR, "active", False):
         return False
-    if os.environ.get(_PARALLEL_CHANNELS_ENV) is None and _is_default_local_adapters(ops.adapters):
-        fits_batch = getattr(ops, "retrieval_channels_fit_one_batch", None)
-        if fits_batch is not None and fits_batch(width):
-            return False
+    # The built-in CPU routes share a local scan. Their native kernels already
+    # parallelize large batches. Keep overlap for remote and custom readers.
+    if (_PARALLEL_CHANNELS_ENV not in os.environ and _is_default_local_adapters(ops.adapters)
+            and ops.adapters.lexical_backend in {"local-bm25-lite", "sqlite-fts5"}):
+        return False
     return parallel_channels_enabled()
 
 
@@ -265,19 +257,13 @@ def _cache_fingerprint(value: Any) -> str:
 
 
 def _clone_hit(hit: Hit) -> Hit:
-    return hit.with_metadata(copy.deepcopy(hit.metadata))
+    return hit.with_metadata(copy_field(hit.metadata, {}))
 
 
 def _clone_result(result: RetrievalResult) -> RetrievalResult:
     return RetrievalResult(
-        query=result.query,
-        hits=[_clone_hit(hit) for hit in result.hits],
-        confidence=result.confidence,
-        abstained=result.abstained,
-        uncertainty_note=result.uncertainty_note,
-        token_budget=result.token_budget,
-        used_tokens=result.used_tokens,
-        explain=copy.deepcopy(result.explain),
+        result.query, [_clone_hit(hit) for hit in result.hits], result.confidence, result.abstained,
+        result.uncertainty_note, result.token_budget, result.used_tokens, copy_field(result.explain, {}),
     )
 
 
@@ -331,10 +317,11 @@ def _result_cache_key(
     )
     if implicit_clock and (
         _working_route_requested(effective_filter)
+        or isinstance(effective_filter.get("prospective_owner"), Mapping)
         or query_time_window(query, utc_now(), query_timezone=effective_filter.get("query_timezone")) is not None
     ):
         # A session read that names no instant is evaluated at the clock, and
-        # an item leaves working memory when its TTL runs out without anything
+        # a reminder can become due or a working item expire without anything
         # in the store changing. Cached, the answer would keep serving the item
         # after it expired. Relative calendar windows likewise change at midnight
         # without a store mutation. A read that names its instant carries it in
@@ -623,12 +610,6 @@ def requested_token_budget(effective_filter: Mapping[str, Any], policy: Operatin
     return min(policy.token_budget, raw)
 
 
-def _item_field(item: Any, name: str) -> Any:
-    if isinstance(item, Mapping):
-        return item.get(name)
-    return getattr(item, name, None)
-
-
 def _scope_working_items(items: list[Any], effective_filter: Mapping[str, Any]) -> list[Any]:
     """Narrow a session's working items to the authenticated subject, when one is named.
 
@@ -690,10 +671,6 @@ def _same_words(first: str, second: str, *, spoken: bool = False) -> bool:
     return not _line_readings(first, spoken=spoken).isdisjoint(_line_readings(second, spoken=spoken))
 
 
-_SPEAKER_VERBS_USER = frozenset({"ask", "asked", "say", "said", "tell", "told", "mention", "mentioned", "want", "wanted", "request", "requested"})
-_SPEAKER_VERBS_ASSISTANT = frozenset({"say", "said", "tell", "told", "answer", "answered", "reply", "replied", "suggest", "suggested"})
-
-
 _SCHEDULE_QUERY = re.compile(
     r"\bhow (?:many (?:days|times) (?:a|per|each) week|often) do I "
     r"(?:attend|take|go to|practice|train|visit)\s+(.+?)[?.!]*$", re.I,
@@ -744,26 +721,6 @@ def _rank_quantified_self_reports(query: str, hits: list[Hit]) -> None:
     # Preserve the admitted set, relevance order within each group, and all
     # positions outside the five-source grounding window.
     hits[:5] = sorted(hits[:5], key=measured, reverse=True)
-
-
-def _asked_speaker(question: str) -> str | None:
-    """'user' for "what did I ask / say", 'assistant' for "what did you say", else None."""
-    text = question.lower()
-    # Recipients and possessives do not identify a speaker: "you told me"
-    # and "you said about my project" are both about the assistant. Ambiguous
-    # joint subjects or two speaking subjects keep the existing ranking.
-    if re.search(r"\b(?:you\s+and\s+i|i\s+and\s+you)\b", text):
-        return None
-    modifiers = r"(?:(?:first|last|just|previously|originally|recently|already|ever|actually|initially|have|had|did)\s+)*"
-    speakers = [
-        speaker
-        for pronoun, speaker, verbs in (
-            ("i", "user", _SPEAKER_VERBS_USER),
-            ("you", "assistant", _SPEAKER_VERBS_ASSISTANT),
-        )
-        if re.search(rf"\b{pronoun}\s+{modifiers}(?:{'|'.join(sorted(verbs))})\b", text)
-    ]
-    return speakers[0] if len(speakers) == 1 else None
 
 
 # Enumeration questions ("how many", "list every") need coverage beyond the top-k prose hits.
@@ -1149,34 +1106,51 @@ def _attach_paired_turns(
     budget: int,
     used: int,
     query: str = "",
+    rows=None,
 ) -> int:
     """Attach a turn hit's linked question or reply as data; it never ranks or supports.
 
     The partner passes the same read gate as a cited source (trust ceiling,
     sensitivity, access policy, erasure, quarantine) and counts against the budget.
     """
-    from mnemosyne.retrieval import _item_field, projection_sources_readable
-
+    turns = [h for h in hits if h.kind == "evidence" and h.metadata.get("source_type") == "learning_turn"]
+    if not turns or used >= budget:
+        return used
     present = {hit.id for hit in hits if hit.kind == "evidence"}
-    for hit in hits:
-        if hit.kind != "evidence" or hit.metadata.get("source_type") != "learning_turn":
+    if rows is None:
+        rows = _dialogue_rows(ops, tenant_id, branch, (h.id for h in turns))
+
+    def turn_scope(row):
+        if (getattr(row, "source_type", None) == "learning_turn" and getattr(row, "user_id", None)
+                and getattr(row, "actor", None) in ("user", "assistant") and isinstance(getattr(row, "metadata", None), dict)):
+            return row.user_id, getattr(row, "session_id", None), row.metadata.get("workspace")
+        return None
+
+    links = []
+    for hit in turns:
+        row = rows.get(hit.id)
+        if (scope := turn_scope(row)) is None:
             continue
-        row = ops.get_evidence(tenant_id, hit.id, branch)
-        meta = (_item_field(row, "metadata") or {}) if row is not None else {}
-        partner_cid = meta.get("reply_cid") or meta.get("reply_to_cid")
-        if not isinstance(partner_cid, str) or partner_cid in present:
+        # A reused turn can have a one-way link. Never infer the direction
+        # or the speaker from a different, merely readable conversation.
+        key = "reply_cid" if row.actor == "user" else "reply_to_cid"
+        cid = row.metadata.get(key)
+        if isinstance(cid, str) and cid and cid not in present:
+            links.append((cid, hit, row, scope))
+    partners = _dialogue_rows(ops, tenant_id, branch, (link[0] for link in links))
+    for partner_cid, hit, row, scope in links:
+        partner = partners.get(partner_cid)
+        if turn_scope(partner) != scope or partner.actor == row.actor:
             continue
-        if not projection_sources_readable(
-            ops, [partner_cid], tenant_id=tenant_id, branch=branch, filt=filt, policy=policy
+        if not _evidence_sources_readable(
+            ops, [(hit.id, row, False), (partner_cid, partner, False)],
+            tenant_id=tenant_id, branch=branch, filt=filt, policy=policy,
         ):
             continue
-        partner = ops.get_evidence(tenant_id, partner_cid, branch)
-        if partner is None:
-            continue
-        trust_tier = int(_item_field(partner, "trust_tier") or 0)
+        trust_tier = int(getattr(partner, "trust_tier", 0) or 0)
         text = _trim_hit_window(
             Hit(id=partner_cid, kind="evidence", tenant_id=tenant_id, branch=branch,
-                text=str(_item_field(partner, "content") or ""), score=0.0, channel="paired_turn",
+                text=str(getattr(partner, "content", None) or ""), score=0.0, channel="paired_turn",
                 trust_tier=trust_tier),
             query,
             max_tokens=PAIRED_TURN_MAX_TOKENS,
@@ -1189,8 +1163,8 @@ def _attach_paired_turns(
             **hit.metadata,
             "paired_turn": {
                 "cid": partner_cid,
-                "actor": _item_field(partner, "actor"),
-                "reality_class": (_item_field(partner, "metadata") or {}).get("reality_class"),
+                "actor": partner.actor,
+                "reality_class": partner.metadata.get("reality_class"),
                 "trust_tier": trust_tier,
                 "text": text,
             },
@@ -1635,7 +1609,7 @@ def _dated_setting(
     question = " " + " ".join(tokenize(query)) + " "
     versions: dict[date, Hit] = {}
     historical = set()
-    subject = owners = None
+    subject = None
     for hit in hits:
         if (hit.kind != "evidence" or hit.metadata.get("actor") != "user"
                 or hit.metadata.get("superseded_by") or hit.metadata.get("contested")):
@@ -1662,10 +1636,8 @@ def _dated_setting(
         except ValueError:
             continue
         # A public note from someone else is readable, but cannot revise this owner's setting.
-        if owners is None:
-            owners = allowed_owner_ids(owner)
         row = ops.get_evidence(hit.tenant_id, hit.id, hit.branch)
-        if row is None or row.user_id not in owners or row.retired_at is not None:
+        if row is None or row.user_id != owner or row.retired_at is not None:
             continue
         if (subject is not None and subject != key) or day in versions:
             return [], []  # Multiple subjects or a same-day conflict need the normal grounding checks.
@@ -1694,13 +1666,26 @@ def _dated_setting(
     return holding, siblings
 
 
+def _readable_history(ops, rows, filt):
+    """A readable source alone does not authorize its inferred dates or corrections."""
+    if not rows:
+        return []
+    tenant, branch = filt["tenant_id"], filt["branch"]
+    scope = dict(tenant_id=tenant, branch=branch, filt=filt, policy=ops.policy)
+    allowed = [
+        row for row in rows
+        if page_visible_to(row.user_id, filt.get("user_id"))
+        and classify_scoped_evidence(row, **scope, allow_redacted=False)[0]
+    ]
+    page = _citation_page(ops, tenant, branch, (row.source_evidence_cids for row in allowed))
+    return [row for row in allowed if projection_sources_readable(page, row.source_evidence_cids, **scope)]
+
+
 def _state_in_force_hits(
     ops: RetrievalPipelineOps,
     window: TimeWindow,
     ranked: list[Hit],
-    *,
-    tenant_id: str,
-    branch: str,
+    filt: dict[str, Any],
     k: int,
 ) -> tuple[list[Hit], list[Hit]]:
     """Top topical memories whose stated fact held during ``window`` by assertion validity,
@@ -1710,13 +1695,18 @@ def _state_in_force_hits(
     ("I adopted a cat") does not.
     """
     lookup = getattr(ops, "assertions_citing", None)
-    top_ids = {hit.id for hit in ranked[:k] if hit.kind == "evidence"}
-    if lookup is None or not top_ids:
+    if lookup is None or not ranked:
+        return [], []
+    # Even a one-result request must compare the current value with earlier versions.
+    top = ranked[:max(k, ops.policy.rerank_width)]
+    top_ids = {hit.id for hit in top if hit.kind == "evidence"}
+    if not top_ids:
         return [], []
     start, end = window.start.astimezone(timezone.utc), window.end.astimezone(timezone.utc)
     in_force: dict[str, Any] = {}
     other: dict[str, Any] = {}
-    for item in lookup(tenant_id, sorted(top_ids), branch):
+    rows = lookup(filt["tenant_id"], sorted(top_ids), filt["branch"])
+    for item in _readable_history(ops, rows, filt):
         if assertion_is_additive(item.predicate, item.subject, getattr(item, "calibration", None)):
             continue
         valid_from, valid_to = optional_dt(item.valid_from), optional_dt(item.valid_to)
@@ -1728,11 +1718,18 @@ def _state_in_force_hits(
                 in_force.setdefault(cid, item)
             elif not holds:
                 other.setdefault(cid, item)
-    keys = {(str(a.subject).casefold(), str(a.predicate).casefold()) for a in in_force.values()}
+    if not in_force:
+        return [], []
 
-    def stamp(hit: Hit, item: Any, fallback: bool, factor: float) -> Hit:
+    def key(item):
+        return item.user_id, str(item.subject).casefold(), str(item.predicate).casefold()
+
+    # A present value may support its past counterpart, never a different fact.
+    floors = dict.fromkeys(map(key, in_force.values()), 0.0)
+
+    def stamp(hit: Hit, item: Any, fallback: bool, score: float) -> Hit:
         valid_to = optional_dt(item.valid_to)
-        return replace(hit, score=float(hit.score or 0.0) * factor, metadata={
+        return replace(hit, score=score, metadata={
             **hit.metadata,
             "temporal_fallback": fallback,
             "temporal_match": {
@@ -1742,16 +1739,17 @@ def _state_in_force_hits(
             },
         })
 
-    siblings = [
-        stamp(hit, other[hit.id], True, 0.65)
-        for hit in ranked
-        if hit.id in other and hit.id not in in_force
-        and (str(other[hit.id].subject).casefold(), str(other[hit.id].predicate).casefold()) in keys
+    siblings = []
+    for hit in ranked:
+        item = other.get(hit.id)
+        if item is not None and hit.id not in in_force and (fact := key(item)) in floors:
+            score = float(hit.score or 0.0) * 0.65
+            floors[fact] = max(floors[fact], score)
+            siblings.append(stamp(hit, item, True, score))
+    holding = [
+        stamp(hit, item, False, max(float(hit.score or 0.0) * 1.35, floors[key(item)]))
+        for hit in top if (item := in_force.get(hit.id)) is not None
     ]
-    # The value in force outranks the same fact's other values, however it is worded.
-    floor = max((float(hit.score or 0.0) for hit in siblings), default=0.0)
-    holding = [stamp(hit, in_force[hit.id], False, 1.35) for hit in ranked if hit.id in in_force]
-    holding = [replace(hit, score=max(float(hit.score or 0.0), floor)) for hit in holding]
     return holding, siblings
 
 
@@ -1815,6 +1813,12 @@ def _last_session_window(
     return TimeWindow(start=group[-1], end=group[0] + timedelta(microseconds=1), label="last session", rest="")
 
 
+def _bare_happen(question: str) -> bool:
+    return bool(re.search(r"\bhappen(?:ed|s)?\b", question, re.I)) and not re.search(
+        r"\bhappen(?:ed|s)?\s+(?:to|with)\b", question, re.I
+    )
+
+
 def _time_window_route(
     ops: RetrievalPipelineOps,
     window: TimeWindow,
@@ -1831,8 +1835,6 @@ def _time_window_route(
     intervals; missing/invalid dates stay unknown. Nonzero intervals are half-open,
     while a start without an end (or an equal end) is a point event.
     """
-    from dataclasses import replace
-
     from mnemosyne.passages import rank_passages
 
     include_operational = bool(effective_filter.get("include_operational"))
@@ -1854,8 +1856,7 @@ def _time_window_route(
     times = _resolve_candidate_times(ops, candidates, tenant_id, branch)
     start, end = window.start.astimezone(timezone.utc), window.end.astimezone(timezone.utc)
     unknown = 0
-    is_happen_to = bool(re.search(r"\bhappen(?:ed|s)?\s+(?:to|with)\b", question, re.I))
-    bare_happen = bool(re.search(r"\bhappen(?:ed|s)?\b", question, re.I)) and not is_happen_to
+    bare_happen = _bare_happen(question)
 
     # Prefilter hard-window candidates BEFORE building/scoring BM25 so dated queries
     # only score the full corpus if soft temporal fallback is genuinely needed.
@@ -1938,9 +1939,7 @@ def _time_window_route(
         # A state asserted before the span and still valid during it answers the span;
         # "as of <date>" asks for exactly that state, ahead of anything else said that day.
         ranked_all = _rank_subset(candidates)
-        holding, state_siblings = _state_in_force_hits(
-            ops, window, ranked_all, tenant_id=tenant_id, branch=branch, k=k
-        )
+        holding, state_siblings = _state_in_force_hits(ops, window, ranked_all, effective_filter, k)
         if not holding and window.axis == "state" and effective_filter.get("user_id"):
             holding, state_siblings = _dated_setting(
                 ops, effective_filter["user_id"], question, ranked_all, window.start,
@@ -2187,11 +2186,13 @@ def _diverse_learning_search(
     filt: dict[str, Any],
     source_scope: Callable[[list[Hit]], list[tuple[Any, ...]]],
     include_operational: bool = False,
+    request_cache=None,
+    attributed=None,
 ) -> list[Hit]:
-    """Refill slots consumed by repeated turns, with bounded backend work.
+    """Refill slots consumed by other speakers or repeated turns, with bounded backend work.
 
     Ordinary searches still perform exactly one backend call. Widen only when
-    duplicate captured turns have crowded a full candidate page. All reads use
+    repeated or misattributed turns have crowded a full candidate page. All reads use
     the same authorization filter; no raw corpus or private text is consulted.
     """
     if not include_operational:
@@ -2199,11 +2200,13 @@ def _diverse_learning_search(
         # Tool transcripts remain available for source custody and explicit
         # history; ordinary recall must not tokenize them only to discard them.
         filt = {**filt, "_exclude_operational_evidence": True}
+    if request_cache is None and filt.get("_exclude_request_echoes"):
+        request_cache = {}
     width = k
     while True:
         hits = search(query, width, filt)
         distinct = _distinct_learning_turns(
-            _relevant_memory_hits(hits, include_operational, bool(filt.get("_exclude_request_echoes"))),
+            _relevant_memory_hits(attributed(hits) if attributed else hits, include_operational, request_cache),
             source_scope)
         if len(distinct) >= k or len(hits) < width or width >= 4096:
             return distinct[:k]
@@ -2212,22 +2215,27 @@ def _diverse_learning_search(
         width = min(4096, width * 2)
 
 
-def _relevant_memory_hits(
-    hits: list[Hit], include_operational: bool, drop_requests: bool = False,
-) -> list[Hit]:
+def _request_echo(hit, cache):
+    # A refill or another channel can return the same text. Reuse only this
+    # retrieval's classification, including the role bit for pre-tagged rows.
+    key = hit.text, hit.metadata.get("memory_role") == "conversational_request"
+    if key not in cache:
+        cache[key] = is_conversational_request(hit.text, hit.metadata)
+    return cache[key]
+
+
+def _relevant_memory_hits(hits: list[Hit], include_operational: bool, request_cache=None) -> list[Hit]:
     """Keep audit traces in the ledger and explicit history, outside ordinary recall.
 
     This is relevance selection, not source authorization: learned artifacts can
     still prove their provenance against the retained original tool output.
     """
-    if drop_requests:
+    if request_cache is not None:
         # Context composition discards past request echoes after top-k; dropping
         # them here lets the refill loop give their slots to answering memory.
-        from mnemosyne.context_composer import is_conversational_request
-
         hits = [hit for hit in hits if not (
             hit.kind == "evidence" and not hit.metadata.get("required")
-            and is_conversational_request(hit.text, hit.metadata)
+            and _request_echo(hit, request_cache)
         )]
     if include_operational:
         return hits
@@ -2240,7 +2248,7 @@ def _relevant_memory_hits(
     )]
 
 
-_TURN_SOURCE_TYPES = frozenset({"learning_turn", "conversation", "chat", "message"})
+_PERSONAL_VOICE = re.compile(r"\b(?:I|me|mine|my|myself|our|ours|we|us|your|you|yours)\b", re.I)
 
 
 # Function words only: content words (drink, travel, use...) must stay in the channel query.
@@ -2258,6 +2266,16 @@ _PHATIC_WORDS = frozenset(
 def is_low_information_turn(text: str) -> bool:
     """A short turn with no token beyond function words and phatic interjections."""
     return len(text) <= 80 and not set(tokenize(text)) - _FUNCTION_WORDS - _PHATIC_WORDS
+
+
+def _content_words(query: str) -> str:
+    # The local channels score term overlap without IDF: function words would outvote the one
+    # rare word. A real embedding model or cross-encoder still gets the full question.
+    # "What's" / "Where's" count as their function word.
+    return " ".join(
+        w for w in query.split()
+        if w.strip("?!.,;:\"'()").lower().replace("’", "'").partition("'")[0] not in _FUNCTION_WORDS
+    ) or query
 
 
 def _is_default_local_adapters(adapters: RetrievalAdapters) -> bool:
@@ -2724,6 +2742,7 @@ class RetrievalPipelineOps(Protocol):
     """
 
     # -- per-engine attributes ------------------------------------------------
+    policy: OperatingPolicy
     adapters: RetrievalAdapters
     #: explain["channels"] key names for (dense, lexical, graph) counts.
     retrieval_explain_channel_keys: tuple[str, str, str]
@@ -2835,7 +2854,7 @@ def _retrieval_decision(
     ungrounded = bool(standing["abstention_gate"]["active"])
     if ungrounded != bool(reality["ungrounded_only"]):
         raise AssertionError("Standing P1 mirror diverged from reality-monitoring abstention gate")
-    floor = answer_grounding_floor_report(hits, policy)
+    floor = answer_grounding_floor_report(hits, policy, standing_rows=standing["hits"])
     reason = note = None
     if nonfinite_rerank:
         reason = "nonfinite_rerank"
@@ -3042,7 +3061,7 @@ def _run_global_sensemaking(
 
 
 def _lift_current_over_superseded(
-    ops: RetrievalPipelineOps, ordered: list[Hit], filt: dict[str, Any], limit: int
+    ops: RetrievalPipelineOps, ordered: list[Hit], filt: dict[str, Any], limit: int | None
 ) -> list[Hit]:
     """Rank current statements directly above superseded ones and surface active conflicts.
 
@@ -3064,21 +3083,19 @@ def _lift_current_over_superseded(
     observation_cids = {str(cid) for hit in observation_hits for cid in hit.provenance}
     live = {"active", "contested"}
 
-    citing_all: list[Any] = (
-        list(lookup(tenant_id, sorted(wanted_evidence | observation_cids), branch))
-        if (lookup is not None and (wanted_evidence or observation_cids))
-        else []
-    )
+    ids = wanted_evidence | observation_cids
+    rows = lookup(tenant_id, sorted(ids), branch) if lookup is not None and ids else ()
+    if not assertion_hits and all(row.status == "active" for row in rows):
+        return ordered
+    citing_all = _readable_history(ops, rows, filt)
     citing = [item for item in citing_all if wanted_evidence.intersection(item.source_evidence_cids)]
     by_id: dict[str, Any] = {item.id: item for item in citing_all}
 
     def _resolve_assertion(aid: str) -> Any | None:
-        found = by_id.get(aid)
-        if found is None and callable(get_proj):
-            found = get_proj(tenant_id, branch, "assertion", aid)
-            if found is not None:
-                by_id[aid] = found
-        return found
+        if aid not in by_id and callable(get_proj):
+            item = get_proj(tenant_id, branch, "assertion", aid)
+            by_id[aid] = item if item and _readable_history(ops, [item], filt) else None
+        return by_id.get(aid)
 
     def _walk_to_live_successor(old: Any) -> Any | None:
         item, seen = old, {old.id}
@@ -3287,11 +3304,12 @@ def _lift_current_over_superseded(
                     above_as.add(sib_id)
                     moved_as.add(sib_id)
                     lifted.append(sib)
-    return lifted[: max(limit, len(ordered))]
+    return lifted if limit is None else lifted[: max(limit, len(ordered))]
 
 
 _STATE_CHANGE_CUE = re.compile(
     r"\b(?:now|instead|no longer|anymore|switched|changed|moved|cancell?ed|replaced"
+    r"|(?:went|has gone) (?:up|down) to(?= [$£€]?\d)"
     r"|(?:raised|lowered|increased|decreased|cut|bumped)\b[^.;]{0,40}?\bto)\b",
     re.IGNORECASE,
 )
@@ -3300,7 +3318,7 @@ _HISTORY_INTENT = re.compile(r"\b(?:before|previous(?:ly)?|used to|originally|fo
 
 
 def _order_restated_statements(
-    ops: RetrievalPipelineOps, ordered: list[Hit], filt: dict[str, Any], query: str
+    ops: RetrievalPipelineOps, ordered: list[Hit], filt: dict[str, Any], query: str, direct=None, lookup=None,
 ) -> list[Hit]:
     """Serve a plain-language restatement above the statement it replaces.
 
@@ -3314,43 +3332,92 @@ def _order_restated_statements(
     """
     if len(ordered) < 2 or _HISTORY_INTENT.search(query):
         return ordered
-    terms = {normalise_query_term(t) for t in tokenize(query)} - set(QUERY_SUPPORT_STOPWORDS)
-    top = max((float(h.score or 0.0) for h in ordered), default=0.0)
-    if not terms or top <= 0.0:
+    from mnemosyne._personal_lookup import (
+        denial, ongoing, qualified, schedule_statement, statements, vehicle_change,
+    )
+
+    direct = direct or {}
+    if direct:
+        if len(direct) < 2 or not lookup.single:
+            return ordered
+        terms = {"@personal"}
+    else:
+        terms = {normalise_query_term(t) for t in tokenize(query)} - QUERY_SUPPORT_STOPWORDS
+        if not terms:
+            return ordered
+    band = []
+    cutoff = 0 if direct else 0.55 * max(float(h.score or 0) for h in ordered)
+    for hit in ordered:
+        if hit.kind == "evidence" and hit.metadata.get("actor") == "user":
+            cid = hit.id
+        elif hit.kind == "assertion" and len(hit.provenance) == 1 and hit.metadata.get("status", "active") == "active":
+            cid = hit.provenance[0]
+        else:
+            continue
+        # A projection of a verified statement needs the same label at any score.
+        if cid in direct or (0 < cutoff <= float(hit.score or 0)
+                             and not hit.metadata.get("supersedes") and not hit.metadata.get("superseded_by")):
+            band.append((hit, cid))
+
+    def changed(cid, text):
+        transition = cid in direct and (
+            re.match(r"(?:after|following|since|these days)\b", text, re.I) or vehicle_change(text)
+            or ongoing(text) or denial(text)
+        )
+        return (transition or _STATE_CHANGE_CUE.search(text)) and not _ADDITIVE_CUE.search(text)
+
+    if not any(_STATE_CHANGE_CUE.search(h.text) or (cid in direct and changed(cid, h.text)) for h, cid in band):
         return ordered
-    band = [
-        h for h in ordered
-        if ((h.kind == "evidence" and h.metadata.get("actor") == "user")
-            or (h.kind == "assertion" and len(h.provenance) == 1 and h.metadata.get("status", "active") == "active"))
-        and not h.metadata.get("supersedes") and not h.metadata.get("superseded_by")
-        and float(h.score or 0.0) >= top * 0.55
-    ]
-    if not any(_STATE_CHANGE_CUE.search(h.text) and not _ADDITIVE_CUE.search(h.text) for h in band):
-        return ordered
-    tenant_id, branch = filt["tenant_id"], filt["branch"]
-    cands: list[tuple[Hit, Any, set[str]]] = []
-    for h in band:
-        row = ops.get_evidence(tenant_id, h.id if h.kind == "evidence" else h.provenance[0], branch)
+    schedule = schedule_statement(query) if not direct and any(":" in h.text for h, _ in band) else None
+    sources = direct or _dialogue_rows(ops, filt["tenant_id"], filt["branch"], (cid for _, cid in band))
+    cands = []
+    for h, cid in band:
+        row = sources.get(cid)
         if row is None or getattr(row, "created_at", None) is None or row.actor != "user":
             continue
-        shared = {normalise_query_term(t) for t in tokenize(row.content)} & terms
+        if direct:
+            # A keyword in a note about a different person or property cannot
+            # supersede a verified statement about the requested relationship.
+            if qualified(row.content):
+                continue
+            shared = terms
+            updates = terms if changed(cid, row.content) else ()
+        else:
+            # An update must come from the same speaker, subject and turn as the matching words.
+            shared, updates = set(), set()
+            for line, subject in statements(row.content):
+                matches = {(subject, t) for t in terms.intersection(map(normalise_query_term, tokenize(line)))}
+                shared.update(matches)
+                if matches and changed(cid, line):
+                    updates.update(matches)
         if shared:
-            cands.append((h, row, shared))
+            cands.append((h, row, shared, anchor_reference_time(row.created_at, row.metadata), updates))
     earlier_of: dict[str, list[str]] = {}
     later_of: dict[str, list[str]] = {}
-    for later, lrow, lterms in cands:
-        if not _STATE_CHANGE_CUE.search(lrow.content) or _ADDITIVE_CUE.search(lrow.content):
+    # A newer exception is relevant, but it does not cancel the usual time.
+    scopes = {h.id: (m[1] or "").casefold() for h, row, *_ in cands
+              if (m := schedule.fullmatch(row.content.strip()))} if schedule else {}
+    promote = {} if schedule else later_of
+    for later, lrow, _, later_at, updates in cands:
+        if not updates or later.metadata.get("superseded_by"):
             continue
-        for earlier, erow, eterms in cands:
+        negative = direct and denial(lrow.content)
+        for earlier, erow, eterms, earlier_at, _ in cands:
             # A less-trusted (higher tier) statement never demotes a more-trusted one.
             if (earlier.id != later.id
-                    and anchor_reference_time(erow.created_at, erow.metadata)
-                    < anchor_reference_time(lrow.created_at, lrow.metadata)
-                    and erow.user_id == lrow.user_id and eterms & lterms
+                    and earlier_at < later_at
+                    and erow.user_id == lrow.user_id and not eterms.isdisjoint(updates)
+                    and (not negative or lookup.retracts(erow.content, lrow.content))
                     and int(getattr(lrow, "trust_tier", 0) or 0) <= int(getattr(erow, "trust_tier", 0) or 0)):
+                if schedule:
+                    if later.id not in scopes:
+                        continue
+                    promote.setdefault(later.id, []).append(earlier.id)
+                    if scopes.get(earlier.id) != scopes[later.id]:
+                        continue
                 earlier_of.setdefault(earlier.id, []).append(later.id)
                 later_of.setdefault(later.id, []).append(earlier.id)
-    if not later_of:
+    if not promote:
         return ordered
     result = [
         replace(h, metadata={**h.metadata,
@@ -3359,7 +3426,7 @@ def _order_restated_statements(
         if h.id in earlier_of or h.id in later_of else h
         for h in ordered
     ]
-    for later_id, earlier_ids in later_of.items():
+    for later_id, earlier_ids in promote.items():
         pos = {h.id: i for i, h in enumerate(result)}
         first = min(pos[e] for e in earlier_ids)
         if pos[later_id] > first:
@@ -3379,7 +3446,7 @@ def run_retrieval_pipeline(
     policy: OperatingPolicy,
     record_access: bool = True,
 ) -> RetrievalResult:
-    """The shared retrieve() orchestration — LocalMemoryEngine's body verbatim."""
+    """Run eligible search routes and return one authorized, budgeted result."""
 
     overrides = (filt or {}).get("_learning_policy_overrides")
     if overrides is not None:
@@ -3414,7 +3481,7 @@ def run_retrieval_pipeline(
     query_zone = resolve_query_timezone(effective_filter.get("query_timezone"))
     passage_mode = query_mode == "passages"
     retrieval_instant = read_instant(effective_filter)
-    prospective_requested = isinstance(effective_filter.get("prospective_owner"), dict)
+    prospective_requested = isinstance(effective_filter.get("prospective_owner"), Mapping)
     working_requested = _working_route_requested(effective_filter)
     k = policy.deep_top_k if deep else policy.top_k
     graph_k = max(k, policy.rerank_width)
@@ -3524,14 +3591,14 @@ def run_retrieval_pipeline(
         window is None and not deep and not passage_mode and passage_graph is None
         and not effective_filter.get("as_of") and not _SEQUENCE_ORDER_RE.search(query)
     )
+    request_cache = {} if effective_filter.get("_exclude_request_echoes") else None
     source_scopes = {}
 
-    def source_scope(group):
-        # Each collision group shares a tenant and branch. Never copy private
-        # owner IDs onto hits. Keep the cache local to this retrieval.
-        tenant, branch = group[0].tenant_id, group[0].branch
+    # Collision checks and first-person attribution share the same private
+    # source rows. Never put owner identifiers on a returned hit.
+    def turn_rows(tenant, branch, cids):
         cache = source_scopes.setdefault((tenant, branch), {})
-        missing = list(dict.fromkeys(h.id for h in group if h.id not in cache))
+        missing = list(dict.fromkeys(cid for cid in cids if cid not in cache))
         if missing:
             bulk = getattr(ops, "evidence_turn_scopes", None)
             if callable(bulk):
@@ -3544,38 +3611,74 @@ def run_retrieval_pipeline(
                         rows[cid] = single(tenant, cid, branch)
                     elif (ev := ops.get_evidence(tenant, cid, branch=branch)) is not None:
                         rows[cid] = (ev.user_id, ev.actor, ev.content_pointer, ev.source_type, ev.modality)
-            for cid in missing:
-                row = rows.get(cid)
-                cache[cid] = (
-                    ("owner", *row[:3]) if row and row[0] and row[3:] == ("learning_turn", "text")
-                    else ("item", cid)
-                )
-        # Some search projections omit modality. The source row must still confirm text.
-        return [cache[h.id] if h.metadata.get("modality", "text") == "text"
-                else ("item", h.id) for h in group]
+            cache.update((cid, rows.get(cid)) for cid in missing)
+        return cache
 
-    # The local channels score term overlap without IDF: function words would outvote the one
-    # rare word. A real embedding model or cross-encoder still gets the full question.
-    # "What's" / "Where's" count as their function word.
-    content_query = " ".join(
-        w for w in query.split()
-        if re.split("['’]", w.strip("?!.,;:\"'()").lower())[0] not in _FUNCTION_WORDS
-    ) or query
+    def source_scope(group, keep_changes=True):
+        rows = turn_rows(group[0].tenant_id, group[0].branch, (h.id for h in group))
+        return [
+            ("owner", *row[:3]) if h.metadata.get("modality", "text") == "text"
+            and (row := rows[h.id]) and row[0] and row[3:] == ("learning_turn", "text")
+            and not (keep_changes and lookup and lookup.single and row[0] == effective_filter["user_id"]
+                     and len(h.text) <= 256 and lookup.match(h.text))
+            else ("item", h.id) for h in group
+        ]
+
+    speaker = _asked_speaker(query, grounding=True)
+    exchange = _REFERENCED_EXCHANGE.search(query)
+    account = effective_filter.get("user_id")
+    property_request = _asked_attribute(query.strip().lower()) if account else None
+    if property_request and property_request["attr"] not in _PRODUCT_FIELDS:
+        property_request = None
+    if speaker != "user" and not exchange and not (property_request and property_request["rest"].startswith("our ")):
+        account = property_request = None
+    own_words = exchange or property_request or (account and _USER_SPEECH.search(query))
+
+    def attributed(hits):
+        if not account or not hits:
+            return hits
+        # A public turn may describe the author's own life. The native
+        # projection already knows its speaker. Resolve indirect citations in bulk.
+        cited = {cid for h in hits if h.kind != "evidence" for cid in h.provenance}
+        foreign = set()
+        if cited:
+            rows = turn_rows(tenant_id, branch, cited)
+            foreign = {cid for cid in cited if (row := rows.get(cid)) and row[0] and row[0] != account
+                       and row[3] in PERSONAL_SOURCE_TYPES}
+        return [
+            h for h in hits if not (
+                h.metadata.get("shared_turn") and (own_words or _PERSONAL_VOICE.search(h.text))
+            ) and (not foreign or foreign.isdisjoint(h.provenance))
+        ]
+
+    content_query = _content_words(query)
+    from mnemosyne._personal_lookup import event_answers, named_property, role_evidence, personal_lookup, rank_role
+
+    personal = (
+        effective_filter.get("user_id") and window is None and query_mode is None
+        and ops.adapters.lexical_retriever is None and not passage_graph and not effective_filter.get("as_of")
+    )
+    lookup = personal_lookup(query) if personal else None
+    probe = getattr(ops, "_owner_candidates", None) if lookup else None
+    lexical_query = f"{content_query} {lookup.terms}" if lookup and not probe else content_query
     hash_query = content_query if type(ops.adapters.embedding) is HashingEmbeddingProvider else query
     rerank_query = (
         content_query
         if type(getattr(ops.adapters.reranker, "embedding_provider", None)) is HashingEmbeddingProvider else query
     )
 
-    def search_relevance(search, count, filt, channel_query=query):
-        if diversify_learning:
-            hits = _diverse_learning_search(search, channel_query, count, filt, source_scope,
-                                            include_operational=bool(effective_filter.get("include_operational")))
-        else:
-            hits = search(channel_query, count, filt if include_operational
-                          else {**filt, "_exclude_operational_evidence": True})
-        # No content word matched: ask the old way, so the BM25 source route can still match synonyms.
-        return hits if hits or channel_query == query else search_relevance(search, count, filt)
+    def search_relevance(search, count, filt, channel_query):
+        # Retry with the original wording for synonyms. Direct iteration
+        # avoids retaining the engine through a recursive closure.
+        for text in (channel_query, query):
+            if diversify_learning:
+                hits = _diverse_learning_search(search, text, count, filt, source_scope,
+                                                include_operational, request_cache, attributed if account else None)
+            else:
+                hits = search(text, count, filt if include_operational
+                              else {**filt, "_exclude_operational_evidence": True})
+            if hits or text == query:
+                return hits
 
     if window is not None:
         window_hits, window_explain = _time_window_route(
@@ -3599,271 +3702,99 @@ def run_retrieval_pipeline(
                 # if none were configured, so the scores stay on the scale callers know.
                 semantic = False
                 passage_graph_explain["fallback"] = "default"
+    semantic_sources = not is_hashing_embedding_provider(ops.adapters.embedding)
     window_dense_aux: list[Hit] = []
     mixed_temporal_fusion = False
     if window is not None:
         dense = ops._mark_retrieved_text_as_data(window_hits)
-        date_only_win = bool((window_explain or {}).get("date_only"))
         win_q = window.rest or "what happened"
-        is_happen_to_win = bool(re.search(r"\bhappen(?:ed|s)?\s+(?:to|with)\b", win_q, re.I))
-        bare_happen_win = bool(re.search(r"\bhappen(?:ed|s)?\b", win_q, re.I)) and not is_happen_to_win
-        win_soft_fallback = bool(
-            (window_explain or {}).get("fallback") == "soft_temporal_proximity"
-            or (window_explain or {}).get("relative_backfill")
+        soft = (window_explain or {}).get("fallback") == "soft_temporal_proximity" or bool(
+            (window_explain or {}).get("relative_backfill")
         )
-        if date_only_win or passage_mode or bare_happen_win:
-            lexical, graph, prospective, working, working_explain = [], [], [], [], {}
-        else:
-            win_content_q = " ".join(
-                w for w in win_q.split()
-                if re.split("['’]", w.strip("?!.,;:\"'()").lower())[0] not in _FUNCTION_WORDS
-            ) or win_q
-            win_filt = (
-                effective_filter
-                if include_operational
-                else {**effective_filter, "_exclude_operational_evidence": True}
-            )
-            use_dense_win = not is_hashing_embedding_provider(ops.adapters.embedding)
 
-            def _win_vector() -> list[Hit]:
-                if not use_dense_win:
-                    return []
-                try:
-                    raw = ops.vector_search(win_q, policy.rerank_width, win_filt)
-                except (ValueError, OSError, TimeoutError):
-                    return []
-                if not include_operational:
-                    raw = _relevant_memory_hits(raw, False)
-                return _filter_aux_hits_for_window(
-                    ops, raw, window, tenant_id=tenant_id, branch=branch,
-                    bare_happen=bare_happen_win, allow_fallback=win_soft_fallback,
-                )
-
-            def _win_lexical() -> list[Hit]:
-                raw = ops.lexical_search(win_content_q, policy.rerank_width, win_filt)
-                if not include_operational:
-                    raw = _relevant_memory_hits(raw, False)
-                return _filter_aux_hits_for_window(
-                    ops, raw, window, tenant_id=tenant_id, branch=branch,
-                    bare_happen=bare_happen_win, allow_fallback=win_soft_fallback,
-                )
-
-            def _win_graph() -> list[Hit]:
-                raw = _fast_graph_hits(
-                    ops.graph_ppr(
-                        tokenize(win_content_q),
-                        graph_k,
-                        as_of=effective_filter.get("as_of"),
-                        tenant_id=tenant_id,
-                        branch=branch,
-                        use_cache=not deep,
-                        filt=effective_filter,
-                    ),
-                    deep=deep,
-                )
-                return _filter_aux_hits_for_window(
-                    ops, raw, window, tenant_id=tenant_id, branch=branch,
-                    bare_happen=bare_happen_win, allow_fallback=win_soft_fallback,
-                )
-
-            def _win_prospective() -> list[Hit]:
-                if not prospective_requested:
-                    return []
-                raw = prospective_memory_hits(
-                    ops, query, policy.rerank_width, effective_filter, as_of=retrieval_instant
-                )
-                return [
-                    replace(
-                        hit,
-                        metadata={
-                            **hit.metadata,
-                            "temporal_match": {
-                                "axis": window.axis,
-                                "start": window.start.astimezone(timezone.utc).isoformat(),
-                                "end": window.end.astimezone(timezone.utc).isoformat(),
-                            },
-                        },
-                    )
-                    for hit in raw
-                ]
-
-            def _win_working() -> tuple[list[Hit], dict[str, Any]]:
-                if not working_requested:
-                    return [], {}
-                raw, report = _working_memory_route(
-                    ops,
-                    query=query,
-                    tenant_id=tenant_id,
-                    branch=branch,
-                    k=policy.rerank_width,
-                    effective_filter=effective_filter,
-                    policy=policy,
-                    evaluated_at=retrieval_instant,
-                )
-                scoped = _filter_aux_hits_for_window(
-                    ops, raw, window, tenant_id=tenant_id, branch=branch,
-                    bare_happen=bare_happen_win, allow_fallback=win_soft_fallback,
-                )
-                return scoped, report
-
-            if parallel_channels_enabled() and not getattr(_IN_CHANNEL_EXECUTOR, "active", False):
-                pool = _get_channel_executor()
-                f_vec = _submit_in_channel_pool(pool, _win_vector)
-                f_lex = _submit_in_channel_pool(pool, _win_lexical)
-                f_graph = _submit_in_channel_pool(pool, _win_graph)
-                f_prosp = _submit_in_channel_pool(pool, _win_prospective)
-                f_work = _submit_in_channel_pool(pool, _win_working)
-                window_dense_aux = f_vec.result()
-                lexical = f_lex.result()
-                graph = f_graph.result()
-                prospective = f_prosp.result()
-                working, working_explain = f_work.result()
-            else:
-                window_dense_aux = _win_vector()
-                lexical = _win_lexical()
-                graph = _win_graph()
-                prospective = _win_prospective()
-                working, working_explain = _win_working()
-    elif semantic:
-
-        dense = (
-            ops._mark_retrieved_text_as_data(graph_ranked)
-            if graph_ranked is not None
-            else ops.lexical_search(query, width, {**effective_filter, "query_mode": "passages"})
-        )
-        # Passages come from the graph; lexical keeps facts, preferences and summaries,
-        # and graph_ppr preserves structured relation traversal alongside the passage graph.
-        lexical = [
-            hit for hit in ops.lexical_search(query, policy.rerank_width, effective_filter)
-            if not is_passage(hit)
-        ]
-        graph = _fast_graph_hits(
-            ops.graph_ppr(
-                tokenize(content_query),
-                graph_k,
-                as_of=effective_filter.get("as_of"),
-                tenant_id=tenant_id,
-                branch=branch,
-                use_cache=not deep,
-                filt=effective_filter,
-            ),
-            deep=deep,
-        )
-        prospective = prospective_memory_hits(
-            ops, query, policy.rerank_width, effective_filter, as_of=retrieval_instant
-        )
-        working, working_explain = (
-            _working_memory_route(
-                ops,
-                query=query,
-                tenant_id=tenant_id,
-                branch=branch,
-                k=policy.rerank_width,
-                effective_filter=effective_filter,
-                policy=policy,
-                evaluated_at=retrieval_instant,
-            )
-            if working_requested
-            else ([], {})
-        )
+    if window is not None and (passage_mode or (window_explain or {}).get("date_only") or _bare_happen(win_q)):
+        lexical, graph, prospective, working, working_explain = [], [], [], [], {}
     elif passage_mode:
-
-        width = max(100, policy.rerank_width, k * 4)
         if graph_ranked is not None:
-            # The graph ranking is final in passage mode, not one channel to fuse.
+            # A passage graph has the final ranking in passage mode.
             lexical, dense = [], ops._mark_retrieved_text_as_data(graph_ranked)
         else:
-            # Hashing is a lexical fallback, not an independent semantic channel.
-            # Give passage search a useful candidate pool before the final cutoff.
             lexical = ops.lexical_search(query, width, effective_filter)
             dense = (
                 ops.vector_search(query, width, effective_filter)
-                if not is_hashing_embedding_provider(ops.adapters.embedding) else []
+                if semantic_sources else []
             )
             lexical = [hit for hit in lexical if is_passage(hit)]
             dense = [hit for hit in dense if is_passage(hit)]
         graph, prospective, working, working_explain = [], [], [], {}
-    elif _parallel_for_retrieval(ops, policy.rerank_width):
-        pool = _get_channel_executor()
-        dense_future = _submit_in_channel_pool(
-            pool, search_relevance, ops.vector_search, policy.rerank_width, effective_filter, hash_query
-        )
-        lexical_future = _submit_in_channel_pool(
-            pool, search_relevance, ops.lexical_search, policy.rerank_width, effective_filter, content_query
-        )
-        graph_future = _submit_in_channel_pool(
-            pool,
-            ops.graph_ppr,
-            tokenize(content_query),
-            graph_k,
-            as_of=effective_filter.get("as_of"),
-            tenant_id=tenant_id,
-            branch=branch,
-            use_cache=not deep,
-            filt=effective_filter,
-        )
-        prospective_future = _submit_in_channel_pool(
-            pool,
-            prospective_memory_hits,
-            ops,
-            query,
-            policy.rerank_width,
-            effective_filter,
-            as_of=retrieval_instant,
-        )
-        working_future = (
-            _submit_in_channel_pool(
-                pool,
-                _working_memory_route,
-                ops,
-                query=query,
-                tenant_id=tenant_id,
-                branch=branch,
-                k=policy.rerank_width,
-                effective_filter=effective_filter,
-                policy=policy,
-                evaluated_at=retrieval_instant,
-            )
-            if working_requested
-            else None
-        )
-        dense = dense_future.result()
-        lexical = lexical_future.result()
-        graph = _fast_graph_hits(graph_future.result(), deep=deep)
-        prospective = prospective_future.result()
-        working, working_explain = working_future.result() if working_future is not None else ([], {})
     else:
-        dense = search_relevance(ops.vector_search, policy.rerank_width, effective_filter, hash_query)
-        lexical = search_relevance(ops.lexical_search, policy.rerank_width, effective_filter, content_query)
-        graph = _fast_graph_hits(
-            ops.graph_ppr(
-                tokenize(content_query),
-                graph_k,
-                as_of=effective_filter.get("as_of"),
-                tenant_id=tenant_id,
-                branch=branch,
-                use_cache=not deep,
-                filt=effective_filter,
-            ),
-            deep=deep,
-        )
-        prospective = prospective_memory_hits(
-            ops, query, policy.rerank_width, effective_filter, as_of=retrieval_instant
-        )
-        working, working_explain = (
-            _working_memory_route(
-                ops,
-                query=query,
-                tenant_id=tenant_id,
-                branch=branch,
-                k=policy.rerank_width,
-                effective_filter=effective_filter,
-                policy=policy,
-                evaluated_at=retrieval_instant,
+        count = policy.rerank_width
+        graph_query = _content_words(win_q) if window is not None else content_query
+        if window is not None:
+            win_filt = (effective_filter if include_operational
+                        else {**effective_filter, "_exclude_operational_evidence": True})
+
+        def scoped(hits, *, filter_operational=False):
+            if window is None:
+                return hits
+            if filter_operational and not include_operational:
+                hits = _relevant_memory_hits(hits, False)
+            return _filter_aux_hits_for_window(
+                ops, hits, window, tenant_id=tenant_id, branch=branch, bare_happen=False, allow_fallback=soft,
             )
-            if working_requested
-            else ([], {})
+
+        def read_dense():
+            if window is not None:
+                try:
+                    raw = ops.vector_search(win_q, count, win_filt)
+                except (ValueError, OSError, TimeoutError):
+                    return []
+                return scoped(raw, filter_operational=True)
+            if semantic:
+                if graph_ranked is not None:
+                    return ops._mark_retrieved_text_as_data(graph_ranked)
+                return ops.lexical_search(query, width, {**effective_filter, "query_mode": "passages"})
+            return search_relevance(ops.vector_search, count, effective_filter, hash_query)
+
+        def read_lexical():
+            if window is not None:
+                return scoped(ops.lexical_search(graph_query, count, win_filt), filter_operational=True)
+            if semantic:
+                # The passage graph already supplies passages. Keep facts and summaries.
+                return [h for h in ops.lexical_search(query, count, effective_filter) if not is_passage(h)]
+            return search_relevance(ops.lexical_search, count, effective_filter, lexical_query)
+
+        def read_graph():
+            hits = ops.graph_ppr(
+                tokenize(graph_query), graph_k, as_of=effective_filter.get("as_of"),
+                tenant_id=tenant_id, branch=branch, use_cache=not deep, filt=effective_filter,
+            )
+            return scoped(_fast_graph_hits(hits, deep=deep))
+
+        def read_prospective():
+            return prospective_memory_hits(ops, query, count, effective_filter, as_of=retrieval_instant, window=window)
+
+        def read_working():
+            hits, report = _working_memory_route(
+                ops, query=query, tenant_id=tenant_id, branch=branch, k=count,
+                effective_filter=effective_filter, policy=policy, evaluated_at=retrieval_instant,
+            )
+            return scoped(hits), report
+
+        # A semantic passage graph has already run. For a window, the
+        # primary ranking is time-scoped and a real vector scan is auxiliary.
+        use_dense = window is None or semantic_sources
+        overlap = (window is not None or not semantic) and _parallel_for_retrieval(ops)
+        vectors, lexical, graph, reminders, work = _read_channels(
+            overlap, read_dense if use_dense else None, read_lexical, read_graph,
+            read_prospective if prospective_requested else None, read_working if working_requested else None,
         )
+        if window is not None:
+            window_dense_aux = vectors or []
+        else:
+            dense = vectors
+        prospective = reminders or []
+        working, working_explain = work or ([], {})
     dense_cosines: dict[tuple[str, str], float] = (
         {
             (hit.kind, hit.id): float(hit.score)
@@ -3878,7 +3809,7 @@ def run_retrieval_pipeline(
                 and math.isfinite(float(hit.score))
             )
         }
-        if not is_hashing_embedding_provider(ops.adapters.embedding)
+        if semantic_sources
         and (passage_graph is None or window is not None)
         else {}
     )
@@ -3922,7 +3853,6 @@ def run_retrieval_pipeline(
             window_dense_aux = _stamp_dense_scores(window_dense_aux)
     ranked_routes = [dense, lexical, graph, prospective, working]
     source_ranked: list[Hit] | None = None
-    semantic_sources = not is_hashing_embedding_provider(ops.adapters.embedding)
     semantic_fusion = False
     bridge_report: dict[str, Any] | None = None
     empty_local_passage_probe = False
@@ -3943,7 +3873,8 @@ def run_retrieval_pipeline(
     ):
         # Reauthorize the complete source corpus, not only the first channel's top
         # hits. The passage route builds BM25 solely from readable, redacted text.
-        sources = search_relevance(ops.lexical_search, width, {**effective_filter, "query_mode": "passages"})
+        sources = search_relevance(ops.lexical_search, width, {**effective_filter, "query_mode": "passages"},
+                                   f"{query} {lookup.terms}" if lookup and not probe else query)
         sources = [
             hit for hit in sources
             if hit.trust_tier <= max_trust
@@ -4142,13 +4073,28 @@ def run_retrieval_pipeline(
             fuse(ranked_routes, k=max(k * 2, policy.rerank_width, 100 if passage_mode else 0))
             if not passage_mode or dense else lexical
         )
+    roles, direct = None, {}
+    if personal and (lookup or len(query) < 120):
+        scoped = {**effective_filter, "_exclude_operational_evidence": True}
+        if not lookup:
+            roles = role_evidence(ops, fused, scoped, query)
+    if probe or roles:
+        candidates = roles or probe(lookup, max(8, k), scoped)
+        if probe:
+            direct = lookup.verified(candidates, ops, scoped)
+        seen_ids = {h.id for h in fused if h.kind == "evidence"}
+        extra = [replace(h, channel="lexical", score=0.0) for h in candidates
+                 if (roles or h.id in direct) and h.id not in seen_ids
+                 and h.trust_tier <= max_trust and h.sensitivity <= max_sensitivity
+                 and (include_quarantined or not h.metadata.get("quarantine_reason"))]
+        if extra:
+            fused = [*fused, *ops._mark_retrieved_text_as_data(extra)]
     if dense_cosines:
         fused = _stamp_dense_scores(fused)
     collapsed_turns = 0
     if diversify_learning:
         fused = _distinct_learning_turns(
-            _relevant_memory_hits(
-                fused, include_operational, bool(effective_filter.get("_exclude_request_echoes"))),
+            _relevant_memory_hits(fused, include_operational, request_cache),
             source_scope)
     elif not include_operational:
         # Deep, windowed, as_of, passage and sequence-order reads skip turn diversity, not this relevance exclusion.
@@ -4222,14 +4168,13 @@ def run_retrieval_pipeline(
                 ][:2])
             fused_keys = {(h.kind, h.id) for h in fused}
             bridge_added: list[Hit] = []
-            use_dense_bridge = not is_hashing_embedding_provider(ops.adapters.embedding)
             for entity, seed in bridges_p.values():
                 terms = set(tokenize(entity))
                 uncovered_for_seed = salient_p - set(tokenize(seed.text))
                 cand_hits: list[Hit] = list(
                     ops.lexical_search(entity, max(k, 8), {**bridge_filt, "query_mode": "passages"})
                 )
-                if use_dense_bridge:
+                if semantic_sources:
                     try:
                         cand_hits.extend(ops.vector_search(entity, max(k, 8), bridge_filt))
                     except (ValueError, OSError, TimeoutError):
@@ -4242,7 +4187,7 @@ def run_retrieval_pipeline(
                     if admissible(hit)
                     and hit.id != seed.id
                     and (hit.kind, hit.id) not in already_seated
-                    and (terms.issubset(set(tokenize(hit.text))) or use_dense_bridge)
+                    and (semantic_sources or terms.issubset(tokenize(hit.text)))
                 ]
                 if uncovered_for_seed and len(filtered_bridge) > 1:
                     filtered_bridge.sort(
@@ -4340,6 +4285,21 @@ def run_retrieval_pipeline(
         else fused
     )
     reranked = fused
+    if lookup and not probe:
+        direct = lookup.verified(rerank_input, ops, effective_filter)
+    anchors = [h.id for h in roles] if roles else lookup.ranked(direct)[:2] if direct else []
+    previous_value = bool(lookup and lookup.history == "previous")
+    if lookup and lookup.before:
+        anchors = lookup.stated_history(rerank_input, ops, effective_filter, direct, anchors)
+    property_pair = []
+    answers, withdrawn = {}, {}
+    if personal and not (roles or chronological_window or cosine_ranked or working or prospective):
+        if property_request and not (anchors or previous_value):
+            anchors = property_pair = named_property(ops, rerank_input, effective_filter, property_request)
+        elif not lookup:
+            answers, withdrawn = event_answers(ops, rerank_input, effective_filter, query)
+    paired = previous_value or bool(property_pair)
+    boundary = None
     rerank_skipped: str | None = None
     if not (
         chronological_window
@@ -4348,7 +4308,8 @@ def run_retrieval_pipeline(
     ):
         try:
             reranked = _rerank_seating_bridges(
-                ops.adapters.reranker, rerank_query, rerank_input, k=k, bridge_after=bridge_after,
+                ops.adapters.reranker, rerank_query, rerank_input,
+                k=len(rerank_input) if anchors or answers else k, bridge_after=bridge_after,
             )
         except PermissionError:
             raise
@@ -4373,7 +4334,7 @@ def run_retrieval_pipeline(
             else {**effective_filter, "_exclude_operational_evidence": True}
         )
         use_dense_facet = (
-            not is_hashing_embedding_provider(ops.adapters.embedding)
+            semantic_sources
             and not passage_mode
             and window is None
         )
@@ -4453,8 +4414,7 @@ def run_retrieval_pipeline(
             else:
                 adjusted_win.append(hit)
         reranked = adjusted_win
-        # Within the requested interval, freshness only breaks relevance ties.
-        # It must not make an unrelated recent item outrank an older exact match.
+        # Prefer an in-window source over a newer fallback at equal relevance.
         asked_speaker = (window_explain or {}).get("speaker")
         def speaker_priority(hit: Hit) -> int:
             actor = hit.metadata.get("actor")
@@ -4471,12 +4431,12 @@ def run_retrieval_pipeline(
             return fallback_start_ts
 
         reranked.sort(key=lambda hit: (
-            speaker_priority(hit), -hit.score,
+            speaker_priority(hit), -hit.score, bool(hit.metadata.get("temporal_fallback")),
             -_window_start_ts(hit),
         ))
     else:
         reranked, schema_fast_path = schema_fast_path_rerank(query, reranked, policy)
-    reranked = drop_session_digests_with_sources(reranked)
+    reranked = drop_session_digests_with_sources(attributed(reranked))
     workspace_affinity: dict[str, Any] | None = None
     # Not on an embeddings-only index: its cosine order and score scale are final.
     if workspace_scope and window is None and not chronological_window and not cosine_ranked:
@@ -4489,7 +4449,7 @@ def run_retrieval_pipeline(
         diversified = reranked[:k]
     else:
         is_provider_backed = (
-            not is_hashing_embedding_provider(ops.adapters.embedding)
+            semantic_sources
             or (
                 ops.adapters.reranker is not None
                 and ops.adapters.reranker.name != "local-similarity"
@@ -4506,6 +4466,26 @@ def run_retrieval_pipeline(
                 diversified + [h for h in reranked if (h.kind, h.id) not in div_ids],
                 k=max(k, 1),
             )[:k]
+    # Keep a direct statement in contention even when a general-purpose
+    # reranker or diversity penalty favors the literal, outdated wording.
+    if answers and diversified and diversified[0].kind == "evidence" and diversified[0].id in answers:
+        anchors = [answers[diversified[0].id]]
+    if anchors and not chronological_window and not working and not prospective:
+        by_id = {h.id: h for h in reranked if h.kind == "evidence" and h.id in anchors}
+        present = {h.id for h in diversified}
+        # Resolve the two people and their respective locations together,
+        # even if only one row will fit. Keep MMR at the requested width.
+        pinned = anchors if roles or paired else anchors[:k]
+        for cid in pinned:
+            if cid in by_id and cid not in present:
+                if (roles or paired) and len(diversified) < len(pinned):
+                    diversified.append(by_id[cid])
+                    continue
+                for i in range(len(diversified) - 1, -1, -1):
+                    hit = diversified[i]
+                    if hit.id not in pinned and not hit.metadata.get("required"):
+                        diversified[i] = by_id[cid]
+                        break
     pre_activation_neural_signal = neural_rerank_margin_signal(diversified)
     activated = (
         diversified if relevance_order else ops._apply_standing_scores(
@@ -4564,8 +4544,54 @@ def run_retrieval_pipeline(
             workspace_retrieval_advisory["ranking_preserved"] = "explicit_temporal_order"
     # Questions about a past time or an explicit first/last order want the old statement.
     if window is None and not chronological_order and historical_time is None:
-        ordered = _lift_current_over_superseded(ops, ordered, effective_filter, k)
-        ordered = _order_restated_statements(ops, ordered, effective_filter, query)
+        # An unrelated supersession can add a row. Rank a complete role pair
+        # before cutting back to the requested width.
+        # One historical source can have several live successors. Keep it
+        # until the requested point in time has been restored below.
+        ordered = _lift_current_over_superseded(ops, ordered, effective_filter, None if anchors else k)
+        if lookup:
+            direct.update(lookup.verified((h for h in ordered if h.id not in direct), ops, effective_filter))
+        if roles:
+            ordered = rank_role(ordered, roles, k, query)
+        elif paired:
+            pair = {h.id: h for h in ordered if h.kind == "evidence" and h.id in anchors
+                    and not h.metadata.get("contested")}
+            if pair and len(pair) == len(anchors):
+                # The current value often has the entire lexical score. Use
+                # that rank for the answer it led us to, keeping both scores.
+                scores = sorted((h.score for h in pair.values()), reverse=True)
+                selected = [replace(pair[cid], score=score) for cid, score in zip(anchors, scores, strict=True)]
+                boundary = selected[-1]
+                ordered = selected + [h for h in ordered if h.id not in pair]
+        elif lookup and lookup.history and anchors:
+            # Current-state lifting still supplies supersession and conflict
+            # labels. Restore the requested historical source before truncation.
+            ordered.sort(key=lambda h: h.id != anchors[0])
+        else:
+            ordered = _order_restated_statements(ops, ordered, effective_filter, query, direct, lookup)
+            if withdrawn:
+                ordered = [replace(h, metadata={**h.metadata, "earlier_statement_of": [withdrawn[h.id]]})
+                           if h.kind == "evidence" and h.id in withdrawn else h for h in ordered]
+            preferred = direct
+            if answers and ordered and ordered[0].kind == "evidence" and (answer := answers.get(ordered[0].id)):
+                preferred = (answer,)
+            if preferred:
+                def priority(h):
+                    if (h.kind == "evidence" and h.id in preferred and not h.metadata.get("contested")
+                            and not h.metadata.get("superseded_by") and not h.metadata.get("earlier_statement_of")):
+                        # Several answers can coexist. Only a single-valued
+                        # relationship gives one statement priority over its peers.
+                        return int(bool(lookup and lookup.single and anchors) and h.id != anchors[0])
+                    return 2
+
+                ordered.sort(key=priority)
+        # A return to an earlier value can use exactly the same words.
+        # Keep the occurrence selected by the timeline, not the first lexical match.
+        if diversify_learning and lookup and lookup.single and direct:
+            ordered = _distinct_learning_turns(ordered, lambda group: source_scope(group, False))
+        # Context needs both citations. Search still returns at most k hits.
+        include_pair = property_pair and boundary and effective_filter.get("_include_property_source")
+        ordered = ordered[:max(2, k) if include_pair else k]
         if effective_filter.get("user_id") and _CURRENCY_QUESTION_RE.search(query) and not _HISTORY_INTENT.search(query):
             holding, siblings = _dated_setting(
                 ops, effective_filter["user_id"], query, ordered, retrieval_instant.astimezone(query_zone),
@@ -4579,6 +4605,7 @@ def run_retrieval_pipeline(
                     *(older.get(h.id, h) if h.kind == "evidence" else h
                       for h in ordered if (h.kind, h.id) != (current.kind, current.id)),
                 ]
+    ordered = attributed(ordered)
     priority_sub_budget = 0
     priority_tokens_used = 0
     priority_items_retained = 0
@@ -4648,7 +4675,7 @@ def run_retrieval_pipeline(
     # Shadow here; the cut itself waits for the abstention decision below, made on every hit.
     cliff_kept, score_cliff = _score_cliff(
         budgeted, policy.relative_score_cutoff,
-        "deep" if deep else "passage_mode" if passage_mode else "time_window" if window is not None
+        "linked_property" if property_pair else "deep" if deep else "passage_mode" if passage_mode else "time_window" if window is not None
         else "chronological_order" if chronological_order else "facet_expansion" if query_facets
         else "temporal_bucket_spread" if temporal_spread_explain else None,
     )
@@ -4663,8 +4690,11 @@ def run_retrieval_pipeline(
             and not chronological_order and not (window_explain or {}).get("order")
             and workspace_retrieval_advisory.get("status") != "applied"):
         _rank_quantified_self_reports(window_support_query(window) if window else query, budgeted)
+    dialogue = None
+    if exchange and len(budgeted) > 1 and _native_evidence_reader(ops):
+        dialogue = _dialogue_rows(ops, tenant_id, branch, (h.id for h in budgeted if h.kind == "evidence"))
     used = _attach_paired_turns(
-        ops, budgeted, tenant_id=tenant_id, branch=branch, filt=effective_filter,
+        ops, budgeted, tenant_id=tenant_id, branch=branch, filt=effective_filter, rows=dialogue,
         policy=policy, budget=token_budget, used=used, query=query,
     )
     budgeted = ops._mark_retrieved_text_as_data(budgeted)
@@ -4700,25 +4730,52 @@ def run_retrieval_pipeline(
         for h in budgeted
     ]
     support_truncated = any(s is not h for s, h in zip(support_hits, budgeted))
+    # Private conversation keys only belong on the temporary grounding copies.
+    if dialogue:
+        for i, hit in enumerate(support_hits):
+            row = dialogue.get(hit.id)
+            privacy = hit.metadata.get("privacy")
+            if (hit.kind == "evidence" and row and row.session_id and not row.erased and not row.retired_at
+                    and (privacy is None or isinstance(privacy, Mapping)
+                         and not (privacy.get("redacted") or privacy.get("redacted_record")))):
+                support_hits[i] = hit.with_metadata({
+                    **hit.metadata, "user_id": row.user_id, "session_id": row.session_id,
+                    "workspace": (row.metadata or {}).get("workspace"),
+                })
     # A stored copy of this question can be returned but cannot support its own answer.
-    echo_keys = set()
+    excluded_support = set()
     if not _history_request(query.lower()):
         query_words = None
         for h in support_hits:
             # An instruction in a skill or document is content, not a copy of the ask.
             if (h.kind != "evidence" or (h.metadata.get("memory_role") != "conversational_request"
-                    and h.metadata.get("source_type") not in _TURN_SOURCE_TYPES)
+                    and h.metadata.get("source_type") not in TURN_SOURCE_TYPES)
                     or not is_conversational_request(h.text, h.metadata)):
                 continue
             if query_words is None:
                 query_words = _words(query)
             words = _words(h.text)
             if words and len(words & query_words) / len(words | query_words) >= 0.75:
-                echo_keys.add((h.kind, h.id))
-    unechoed = budgeted
-    if echo_keys:
-        support_hits = [h for h in support_hits if (h.kind, h.id) not in echo_keys]
-        unechoed = [h for h in budgeted if (h.kind, h.id) not in echo_keys]
+                excluded_support.add((h.kind, h.id))
+    echo_count = len(excluded_support)
+    nonanswers = None
+    if lookup:
+        unsupported, nonanswers = lookup.nonanswers(support_hits, query, direct, ops, effective_filter, anchors)
+        excluded_support.update((h.kind, h.id) for h in support_hits if h.id in unsupported)
+    answer_hits = budgeted
+    if withdrawn:
+        excluded_support.update(("evidence", cid) for cid in withdrawn)
+    if excluded_support:
+        support_hits = [h for h in support_hits if (h.kind, h.id) not in excluded_support]
+        answer_hits = [h for h in budgeted if (h.kind, h.id) not in excluded_support]
+    # A two-source answer needs its supporting statement even at a limit of one.
+    pair_answered = bool(boundary and support_hits and support_hits[0].id == anchors[0])
+    if pair_answered:
+        if property_pair:
+            # Ground this answer only against its two verified statements.
+            support_hits, linked_facts = support_hits[:1], [boundary.text]
+        elif not any(h.id == boundary.id for h in support_hits):
+            support_hits.insert(1, boundary)
     support_report = query_support(
         window_support_query(window) if use_stripped_window_query else query, support_hits, linked_facts
     )
@@ -4742,6 +4799,8 @@ def run_retrieval_pipeline(
         _ground_recap(query, recap, support_hits, support_report)
     support_report["evaluated_on"] = "untrimmed_hit_text"
     support_report["truncated"] = support_truncated
+    if nonanswers:
+        support_report["nonanswer_ids"] = sorted(nonanswers)
     support_score = support_report["score"]
     neural_signal = neural_rerank_margin_signal(budgeted)
     nonfinite_rerank = bool(
@@ -4802,7 +4861,7 @@ def run_retrieval_pipeline(
             # 1. Cross-encoder logit / probability rescue (calibrated margin)
             ce_logits: list[float] = []
             ce_sims: list[float] = []
-            for h in unechoed:
+            for h in answer_hits:
                 val_ce = resolve_neural_rerank_logit(h.metadata, hit_score=h.score)
                 if val_ce is not None:
                     ce_logits.append(val_ce)
@@ -4823,14 +4882,14 @@ def run_retrieval_pipeline(
                             "content": h.text,
                             "created_at": (h.metadata or {}).get("created_at"),
                         }
-                        for h in unechoed[:5]
+                        for h in answer_hits[:5]
                     ]
                     if PremiseConsistencyVerifier().verify(query, evidence_rows=pv_rows).is_consistent:
                         sem_source = "cross_encoder_logit"
                         sem_top = top_logit
                         sem_floor = 3.0
             elif anchor_ok:
-                for h in unechoed[:3]:
+                for h in answer_hits[:3]:
                     if not is_neural_rerank_metadata(h.metadata):
                         continue
                     if str((h.metadata or {}).get("rerank_score_kind") or "similarity").strip().lower() == "logit":
@@ -4850,10 +4909,10 @@ def run_retrieval_pipeline(
                 and sem_source is None
                 and not ce_logits
                 and not ce_sims
-                and not any(is_neural_rerank_metadata(h.metadata) for h in unechoed)
+                and not any(is_neural_rerank_metadata(h.metadata) for h in answer_hits)
             ):
                 merged_cosines: dict[tuple[str, str], float] = dict(dense_cosines)
-                for h in unechoed:
+                for h in answer_hits:
                     key_h = (h.kind, h.id)
                     if key_h in merged_cosines:
                         continue
@@ -4865,7 +4924,7 @@ def run_retrieval_pipeline(
                 if merged_cosines:
                     top_dense_scores = [
                         merged_cosines[(h.kind, h.id)]
-                        for h in unechoed[:3]
+                        for h in answer_hits[:3]
                         if (h.kind, h.id) in merged_cosines
                     ]
                     if top_dense_scores:
@@ -4886,19 +4945,40 @@ def run_retrieval_pipeline(
                     "anchor_ok": anchor_ok,
                 }
                 support_score = max(support_score, QUERY_SUPPORT_THRESHOLD)
+    if (lookup and support_score < QUERY_SUPPORT_THRESHOLD and not nonfinite_rerank
+            and _is_default_local_adapters(ops.adapters)
+            and (not previous_value or pair_answered) and not support_truncated and support_hits
+            and support_report.get("anchor_grounding", {}).get("satisfied")
+            and support_report.get("date_specs_matched")):
+        first = support_hits[0]
+        if (first.kind == "evidence" and first.id in direct and first.text == direct[first.id].content
+                and not first.metadata.get("contested")
+                and (lookup.history or not (first.metadata.get("superseded_by") or first.metadata.get("earlier_statement_of")))
+                and lookup.named_answer(query, first.text, boundary.text if pair_answered and len(anchors) == 2 else "")):
+            # A direct statement may have been added after lexical search or
+            # scored against the literal question. Score only a zero-overlap
+            # local packet against the verified relation's own vocabulary.
+            if answer_hits[0] is budgeted[0] and not any(h.score for h in answer_hits):
+                score = lexical_score(lookup.terms, first.text)
+                budgeted[0] = answer_hits[0] = replace(budgeted[0], score=score)
+            support_report["direct_statement"] = {"relation": lookup.relation, "source": first.id}
+            support_score = QUERY_SUPPORT_THRESHOLD
     insufficient_support = support_score < QUERY_SUPPORT_THRESHOLD
+    if paired:
+        support_report["property_sources" if property_pair else "history_sources"] = anchors if pair_answered else []
+        insufficient_support |= not pair_answered
     # The workspace boost orders hits; confidence is judged on their own scores, best first.
     boosted_ids = set((workspace_affinity or {}).get("boosted_ids", ()))
     confidence = ops._confidence(
         query,
         sorted(
-            (replace(h, score=h.score / WORKSPACE_AFFINITY_FACTOR) if h.id in boosted_ids else h for h in unechoed),
+            (replace(h, score=h.score / WORKSPACE_AFFINITY_FACTOR) if h.id in boosted_ids else h for h in answer_hits),
             key=lambda h: -h.score,
-        ) if boosted_ids else unechoed,
+        ) if boosted_ids else answer_hits,
         support_score=support_score,
     )
     # Removing an echo can bring a different neural score into the five-hit margin.
-    answer_signal = neural_rerank_margin_signal(unechoed) if echo_keys else neural_signal
+    answer_signal = neural_rerank_margin_signal(answer_hits) if excluded_support else neural_signal
     isotonic = None
     if answer_signal["has_neural"] and hasattr(ops, "_isotonic_for"):
         isotonic = ops._isotonic_for(tenant_id, "fact")
@@ -4927,7 +5007,7 @@ def run_retrieval_pipeline(
     if working_requested:
         channels[WORKING_MEMORY_CHANNEL] = len(working)
     confidence_explain = decision["confidence"]
-    confidence_explain["query_echo_excluded"] = len(echo_keys)
+    confidence_explain["query_echo_excluded"] = echo_count
     if neural_signal["has_neural"]:
         confidence_explain["neural_margin"] = neural_cal_info
     explain = {
@@ -4991,6 +5071,8 @@ def run_retrieval_pipeline(
     if observation_dedup_report is not None:
         explain["observation_dedup"] = observation_dedup_report
     explain["score_cliff"] = score_cliff
+    if direct or roles:
+        explain["owner_statements"] = [h.id for h in budgeted if h.kind == "evidence" and h.id in (direct or anchors)]
     if workspace_affinity is not None:
         explain["workspace_affinity"] = workspace_affinity
     if enumeration is not None:

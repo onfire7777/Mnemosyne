@@ -531,117 +531,37 @@ def test_capture_production_evidence_rejects_existing_output_root(
     assert not (out_root / "redaction-scan.json").exists()
 
 
-def test_capture_production_evidence_preflight_rejects_secret_option_name(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
-
-    def add_secret_option(payload: dict[str, Any]) -> None:
-        payload["checks"][0]["args"] = ["--access-token", "from-env-instead"]
-
-    _minimal_production_manifest(manifest, mutate=add_secret_option)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "secret-bearing option --access-token" in proc.stderr
-    assert not out_root.exists()
+def _reject_preflight(tmp_path, mutate, *diagnostics):
+    """Run the real capture script. A rejected manifest must leave no bundle behind."""
+    manifest, output = tmp_path / "production-soak.json", tmp_path / "capture"
+    _minimal_production_manifest(manifest, mutate=mutate)
+    proc = _capture("--preflight-only", manifest, output)
+    assert proc.returncode == 65, proc.stderr
+    assert "Traceback" not in proc.stderr
+    for message in diagnostics:
+        assert message in proc.stderr
+    assert not output.exists()
 
 
-def test_capture_production_evidence_preflight_rejects_secret_option_equals_form(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
+def _reject_check(tmp_path, *diagnostics, command=None, **fields):
+    def edit(payload):
+        check = _manifest_check(payload, command) if command else payload["checks"][0]
+        check.update(fields)
 
-    def add_secret_option(payload: dict[str, Any]) -> None:
-        payload["checks"][0]["args"] = ["--api-token=from-env-instead"]
-
-    _minimal_production_manifest(manifest, mutate=add_secret_option)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "secret-bearing option --api-token" in proc.stderr
-    assert not out_root.exists()
+    _reject_preflight(tmp_path, edit, *diagnostics)
 
 
-def test_capture_production_evidence_preflight_rejects_dsn_secret_option(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
-
-    def add_secret_option(payload: dict[str, Any]) -> None:
-        payload["checks"][0]["global_args"] = ["--postgres-dsn=from-env-instead"]
-
-    _minimal_production_manifest(manifest, mutate=add_secret_option)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "secret-bearing option --postgres-dsn" in proc.stderr
-    assert not out_root.exists()
-
-
-def test_capture_production_evidence_preflight_rejects_url_userinfo(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
-
-    def add_url_userinfo(payload: dict[str, Any]) -> None:
-        payload["checks"][0]["args"] = [
-            "--cases=https://operator:secret@example.invalid/cases.json"
-        ]
-
-    _minimal_production_manifest(manifest, mutate=add_url_userinfo)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "url_userinfo" in proc.stderr
-    assert not out_root.exists()
-
-
-def test_capture_production_evidence_preflight_rejects_repo_local_artifact_path(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
-
-    def add_repo_local_artifact_path(payload: dict[str, Any]) -> None:
-        payload["checks"][0]["args"] = [
-            "--cases",
-            str(REPO / "tests" / "fixtures" / "production-cases.json"),
-        ]
-
-    _minimal_production_manifest(manifest, mutate=add_repo_local_artifact_path)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "points inside the repository" in proc.stderr
-    assert not out_root.exists()
-
-
-def test_capture_production_evidence_preflight_rejects_relative_artifact_path(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
-
-    def add_relative_artifact_path(payload: dict[str, Any]) -> None:
-        payload["checks"][0]["args"] = ["--cases", "production-cases.json"]
-
-    _minimal_production_manifest(manifest, mutate=add_relative_artifact_path)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "contains relative production artifact path" in proc.stderr
-    assert not out_root.exists()
+@pytest.mark.parametrize("field, args, message", [
+    ("args", ["--access-token", "from-env-instead"], "secret-bearing option --access-token"),
+    ("args", ["--api-token=from-env-instead"], "secret-bearing option --api-token"),
+    ("global_args", ["--postgres-dsn=from-env-instead"], "secret-bearing option --postgres-dsn"),
+    ("args", ["--cases=https://operator:secret@example.invalid/cases.json"], "url_userinfo"),
+    ("args", ["--cases", str(REPO / "tests" / "fixtures" / "production-cases.json")],
+     "points inside the repository"),
+    ("args", ["--cases", "production-cases.json"], "contains relative production artifact path"),
+], ids=["secret", "secret-equals", "dsn", "url-credentials", "internal-artifact", "relative-artifact"])
+def test_preflight_rejects_unsafe_arguments(tmp_path, field, args, message):
+    _reject_check(tmp_path, message, **{field: args})
 
 
 def test_capture_production_evidence_preflight_records_input_artifacts(
@@ -722,11 +642,7 @@ def test_capture_production_evidence_preflight_records_input_artifacts(
     assert rows["B10"]["input_artifacts_complete"] is True
 
 
-def test_capture_production_evidence_preflight_rejects_symlinked_argument_artifact(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
+def test_capture_production_evidence_preflight_rejects_symlinked_argument_artifact(tmp_path: Path) -> None:
     artifact = tmp_path / "production-inputs" / "cases.json"
     linked_artifact = tmp_path / "production-inputs" / "linked-cases.json"
     artifact.parent.mkdir()
@@ -735,24 +651,10 @@ def test_capture_production_evidence_preflight_rejects_symlinked_argument_artifa
         linked_artifact.symlink_to(artifact)
     except OSError as exc:
         pytest.skip(f"symlink setup unavailable: {exc}")
-
-    def add_external_artifact_path(payload: dict[str, Any]) -> None:
-        payload["checks"][0]["args"] = ["--cases", str(linked_artifact)]
-
-    _minimal_production_manifest(manifest, mutate=add_external_artifact_path)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "symlinked input artifact path" in proc.stderr
-    assert not out_root.exists()
+    _reject_check(tmp_path, "symlinked input artifact path", args=["--cases", str(linked_artifact)])
 
 
-def test_capture_production_evidence_preflight_rejects_symlinked_manifest_artifact(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
+def test_capture_production_evidence_preflight_rejects_symlinked_manifest_artifact(tmp_path: Path) -> None:
     artifact_dir = tmp_path / "production-inputs" / "gate-suite"
     linked_dir = tmp_path / "production-inputs" / "linked-gate-suite"
     artifact_dir.mkdir(parents=True)
@@ -761,67 +663,19 @@ def test_capture_production_evidence_preflight_rejects_symlinked_manifest_artifa
         linked_dir.symlink_to(artifact_dir, target_is_directory=True)
     except OSError as exc:
         pytest.skip(f"symlink setup unavailable: {exc}")
-
-    def add_manifest_input_artifact(payload: dict[str, Any]) -> None:
-        payload["checks"][0]["input_artifacts"] = [str(linked_dir)]
-
-    _minimal_production_manifest(manifest, mutate=add_manifest_input_artifact)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "symlinked input artifact path" in proc.stderr
-    assert not out_root.exists()
+    _reject_check(tmp_path, "symlinked input artifact path", input_artifacts=[str(linked_dir)])
 
 
-def test_capture_production_evidence_preflight_rejects_ops_report_package_output(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
-
-    def add_ops_report_package_output(payload: dict[str, Any]) -> None:
-        check = _manifest_check(payload, "ops-report")
-        check["args"] = [
-            "--tenant",
-            "tenant-prod",
-            "--dashboard-package-dir",
-            str(tmp_path / "production-inputs" / "dashboard-package"),
-        ]
-
-    _minimal_production_manifest(manifest, mutate=add_ops_report_package_output)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "ops-report output option --dashboard-package-dir" in proc.stderr
-    assert not out_root.exists()
-
-
-@pytest.mark.parametrize("option_style", ["split", "equals"])
-def test_capture_production_evidence_preflight_rejects_ops_report_html_output(
-    tmp_path: Path,
-    option_style: str,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
-    dashboard_html = tmp_path / "production-inputs" / "ops-dashboard.html"
-
-    def add_ops_report_html_output(payload: dict[str, Any]) -> None:
-        check = _manifest_check(payload, "ops-report")
-        check["args"] = ["--tenant", "tenant-prod"]
-        if option_style == "split":
-            check["args"].extend(["--dashboard-html", str(dashboard_html)])
-        else:
-            check["args"].append(f"--dashboard-html={dashboard_html}")
-
-    _minimal_production_manifest(manifest, mutate=add_ops_report_html_output)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "ops-report output option --dashboard-html" in proc.stderr
-    assert not out_root.exists()
+@pytest.mark.parametrize("option, path, equals", [
+    ("--dashboard-package-dir", "dashboard-package", False),
+    ("--dashboard-html", "ops-dashboard.html", False),
+    ("--dashboard-html", "ops-dashboard.html", True),
+], ids=["package", "html", "html-equals"])
+def test_preflight_rejects_ops_output_options(tmp_path, option, path, equals):
+    destination = tmp_path / "production-inputs" / path
+    flags = [f"{option}={destination}"] if equals else [option, str(destination)]
+    _reject_check(tmp_path, f"ops-report output option {option}", command="ops-report",
+                  args=["--tenant", "tenant-prod", *flags])
 
 
 def test_capture_production_evidence_preflight_records_manifest_input_artifacts(
@@ -1267,30 +1121,19 @@ def test_capture_production_evidence_preflight_rejects_provider_manifest_check_d
     )
 
 
-def test_capture_production_evidence_preflight_rejects_relative_tool_executable(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
-
-    def add_relative_tool_path(payload: dict[str, Any]) -> None:
-        check = _manifest_check(payload, "provenance-trust-check")
-        check["args"] = ["--c2pa-tool", "c2patool"]
-
-    _minimal_production_manifest(manifest, mutate=add_relative_tool_path)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "relative executable path for --c2pa-tool" in proc.stderr
-    assert not out_root.exists()
+@pytest.mark.parametrize("args, messages", [
+    (["--c2pa-tool", "c2patool"], ["relative executable path for --c2pa-tool"]),
+    (["--c2pa-tool", str(REPO / "infra" / "c2pa" / "c2pa-verify-host.sh")],
+     ["executable path points inside the repository"]),
+    (["--c2pa-tool=https://tools.example.invalid/c2patool"], ["URL executable path for --c2pa-tool"]),
+    (["--suite-json", '{"cases": []}'], ["uses --suite-json"]),
+    (["--suite-json"], ["option --suite-json requires a non-empty value", "uses --suite-json"]),
+], ids=["relative", "internal", "url", "inline-suite", "missing-suite-value"])
+def test_preflight_rejects_unsafe_provenance_arguments(tmp_path, args, messages):
+    _reject_check(tmp_path, *messages, command="provenance-trust-check", args=args)
 
 
-def test_capture_production_evidence_preflight_rejects_symlinked_tool_executable(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
+def test_capture_production_evidence_preflight_rejects_symlinked_tool_executable(tmp_path: Path) -> None:
     tool = tmp_path / "bin" / "c2patool-real"
     link = tmp_path / "bin" / "c2patool-link"
     tool.parent.mkdir()
@@ -1300,101 +1143,28 @@ def test_capture_production_evidence_preflight_rejects_symlinked_tool_executable
         link.symlink_to(tool)
     except OSError as exc:
         pytest.skip(f"symlink setup unavailable: {exc}")
-
-    def add_symlinked_tool_path(payload: dict[str, Any]) -> None:
-        check = _manifest_check(payload, "provenance-trust-check")
-        check["args"] = ["--c2pa-tool", str(link)]
-
-    _minimal_production_manifest(manifest, mutate=add_symlinked_tool_path)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "points through a symlink or non-canonical path" in proc.stderr
-    assert not out_root.exists()
+    _reject_check(
+        tmp_path, "points through a symlink or non-canonical path",
+        command="provenance-trust-check", args=["--c2pa-tool", str(link)],
+    )
 
 
-def test_capture_production_evidence_preflight_rejects_non_executable_tool(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
+def test_capture_production_evidence_preflight_rejects_non_executable_tool(tmp_path: Path) -> None:
     tool = tmp_path / "bin" / "c2patool"
     tool.parent.mkdir()
     tool.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8", newline="\n")
-
-    def add_non_executable_tool_path(payload: dict[str, Any]) -> None:
-        check = _manifest_check(payload, "provenance-trust-check")
-        check["args"] = [f"--c2pa-tool={tool}"]
-
-    _minimal_production_manifest(manifest, mutate=add_non_executable_tool_path)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "executable path for --c2pa-tool is not executable" in proc.stderr
-    assert not out_root.exists()
+    _reject_check(
+        tmp_path, "executable path for --c2pa-tool is not executable",
+        command="provenance-trust-check", args=[f"--c2pa-tool={tool}"],
+    )
 
 
-def test_capture_production_evidence_preflight_rejects_missing_tool_executable(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
+def test_capture_production_evidence_preflight_rejects_missing_tool_executable(tmp_path: Path) -> None:
     tool = tmp_path / "bin" / "missing-c2patool"
-
-    def add_missing_tool_path(payload: dict[str, Any]) -> None:
-        check = _manifest_check(payload, "provenance-trust-check")
-        check["args"] = ["--c2pa-tool", str(tool)]
-
-    _minimal_production_manifest(manifest, mutate=add_missing_tool_path)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "executable path for --c2pa-tool does not exist" in proc.stderr
-    assert not out_root.exists()
-
-
-def test_capture_production_evidence_preflight_rejects_repo_local_tool_executable(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
-
-    def add_repo_local_tool_path(payload: dict[str, Any]) -> None:
-        check = _manifest_check(payload, "provenance-trust-check")
-        check["args"] = [
-            "--c2pa-tool",
-            str(REPO / "infra" / "c2pa" / "c2pa-verify-host.sh"),
-        ]
-
-    _minimal_production_manifest(manifest, mutate=add_repo_local_tool_path)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "executable path points inside the repository" in proc.stderr
-    assert not out_root.exists()
-
-
-def test_capture_production_evidence_preflight_rejects_url_tool_executable(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
-
-    def add_url_tool_path(payload: dict[str, Any]) -> None:
-        check = _manifest_check(payload, "provenance-trust-check")
-        check["args"] = ["--c2pa-tool=https://tools.example.invalid/c2patool"]
-
-    _minimal_production_manifest(manifest, mutate=add_url_tool_path)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "URL executable path for --c2pa-tool" in proc.stderr
-    assert not out_root.exists()
+    _reject_check(
+        tmp_path, "executable path for --c2pa-tool does not exist",
+        command="provenance-trust-check", args=["--c2pa-tool", str(tool)],
+    )
 
 
 def test_capture_production_evidence_preflight_snapshots_provenance_suite_assets(
@@ -1512,11 +1282,7 @@ def test_capture_production_evidence_preflight_snapshots_provenance_suite_assets
     assert rows["B5"]["input_artifacts_complete"] is True
 
 
-def test_capture_production_evidence_preflight_rejects_symlinked_provenance_suite(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
+def test_capture_production_evidence_preflight_rejects_symlinked_provenance_suite(tmp_path: Path) -> None:
     suite = tmp_path / "production-inputs" / "provenance-trust-suite.json"
     linked_suite = tmp_path / "production-inputs" / "linked-suite.json"
     suite.parent.mkdir()
@@ -1525,25 +1291,13 @@ def test_capture_production_evidence_preflight_rejects_symlinked_provenance_suit
         linked_suite.symlink_to(suite)
     except OSError as exc:
         pytest.skip(f"symlink setup unavailable: {exc}")
-
-    def add_suite_path(payload: dict[str, Any]) -> None:
-        check = _manifest_check(payload, "provenance-trust-check")
-        check["args"] = ["--suite", str(linked_suite)]
-
-    _minimal_production_manifest(manifest, mutate=add_suite_path)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "symlinked input artifact path" in proc.stderr
-    assert not out_root.exists()
+    _reject_check(
+        tmp_path, "symlinked input artifact path",
+        command="provenance-trust-check", args=["--suite", str(linked_suite)],
+    )
 
 
-def test_capture_production_evidence_preflight_rejects_symlinked_suite_asset(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
+def test_capture_production_evidence_preflight_rejects_symlinked_suite_asset(tmp_path: Path) -> None:
     tool = tmp_path / "bin" / "c2patool"
     asset = tmp_path / "production-inputs" / "asset.json"
     linked_asset = tmp_path / "production-inputs" / "linked-asset.json"
@@ -1567,18 +1321,10 @@ def test_capture_production_evidence_preflight_rejects_symlinked_suite_asset(
         ),
         encoding="utf-8",
      newline="\n")
-
-    def add_suite_path(payload: dict[str, Any]) -> None:
-        check = _manifest_check(payload, "provenance-trust-check")
-        check["args"] = ["--suite", str(suite)]
-
-    _minimal_production_manifest(manifest, mutate=add_suite_path)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "symlinked input artifact path" in proc.stderr
-    assert not out_root.exists()
+    _reject_check(
+        tmp_path, "symlinked input artifact path",
+        command="provenance-trust-check", args=["--suite", str(suite)],
+    )
 
 
 def test_capture_production_evidence_preflight_rewrites_equals_form_suite_path(
@@ -1652,137 +1398,43 @@ def test_capture_production_evidence_preflight_rewrites_equals_form_suite_path(
     )
 
 
-def test_capture_production_evidence_preflight_rejects_suite_json(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
-
-    def add_suite_json(payload: dict[str, Any]) -> None:
-        check = _manifest_check(payload, "provenance-trust-check")
-        check["args"] = ["--suite-json", '{"cases": []}']
-
-    _minimal_production_manifest(manifest, mutate=add_suite_json)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "uses --suite-json" in proc.stderr
-    assert not out_root.exists()
-
-
-def test_capture_production_evidence_preflight_rejects_bare_suite_json(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
-
-    def add_bare_suite_json(payload: dict[str, Any]) -> None:
-        check = _manifest_check(payload, "provenance-trust-check")
-        check["args"] = ["--suite-json"]
-
-    _minimal_production_manifest(manifest, mutate=add_bare_suite_json)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "option --suite-json requires a non-empty value" in proc.stderr
-    assert "uses --suite-json" in proc.stderr
-    assert not out_root.exists()
-
-
-def test_capture_production_evidence_preflight_rejects_bare_suite_option(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
+def test_capture_production_evidence_preflight_rejects_bare_suite_option(tmp_path: Path) -> None:
     tool = tmp_path / "bin" / "c2patool"
     tool.parent.mkdir()
     tool.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8", newline="\n")
     tool.chmod(0o755)
-
-    def add_bare_suite(payload: dict[str, Any]) -> None:
-        check = _manifest_check(payload, "provenance-trust-check")
-        check["args"] = ["--suite", "--c2pa-tool", str(tool)]
-
-    _minimal_production_manifest(manifest, mutate=add_bare_suite)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "option --suite requires a non-empty value" in proc.stderr
-    assert "must include exactly one --suite path" in proc.stderr
-    assert not out_root.exists()
+    _reject_check(
+        tmp_path, "option --suite requires a non-empty value", "must include exactly one --suite path",
+        command="provenance-trust-check", args=["--suite", "--c2pa-tool", str(tool)],
+    )
 
 
-def test_capture_production_evidence_preflight_rejects_relative_suite_path(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
+def test_capture_production_evidence_preflight_rejects_relative_suite_path(tmp_path: Path) -> None:
     tool = tmp_path / "bin" / "c2patool"
     tool.parent.mkdir()
     tool.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8", newline="\n")
     tool.chmod(0o755)
-
-    def add_relative_suite(payload: dict[str, Any]) -> None:
-        check = _manifest_check(payload, "provenance-trust-check")
-        check["args"] = ["--suite", "suite", "--c2pa-tool", str(tool)]
-
-    _minimal_production_manifest(manifest, mutate=add_relative_suite)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "contains relative provenance trust suite path suite" in proc.stderr
-    assert not out_root.exists()
+    _reject_check(
+        tmp_path, "contains relative provenance trust suite path suite",
+        command="provenance-trust-check", args=["--suite", "suite", "--c2pa-tool", str(tool)],
+    )
 
 
-def test_capture_production_evidence_preflight_rejects_invalid_suite_path_bytes(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
-
-    def add_invalid_suite_path(payload: dict[str, Any]) -> None:
-        check = _manifest_check(payload, "provenance-trust-check")
-        check["args"] = ["--suite", f"{tmp_path}\u0000suite.json"]
-
-    _minimal_production_manifest(manifest, mutate=add_invalid_suite_path)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "contains invalid path" in proc.stderr
-    assert "Traceback" not in proc.stderr
-    assert not out_root.exists()
+def test_capture_production_evidence_preflight_rejects_invalid_suite_path_bytes(tmp_path: Path) -> None:
+    _reject_check(
+        tmp_path, "contains invalid path",
+        command="provenance-trust-check", args=["--suite", f"{tmp_path}\u0000suite.json"],
+    )
 
 
-def test_capture_production_evidence_preflight_rejects_invalid_direct_tool_path_bytes(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
-
-    def add_invalid_tool_path(payload: dict[str, Any]) -> None:
-        check = _manifest_check(payload, "provenance-trust-check")
-        check["args"] = ["--c2pa-tool", f"{tmp_path}\u0000c2patool"]
-
-    _minimal_production_manifest(manifest, mutate=add_invalid_tool_path)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "contains invalid path" in proc.stderr
-    assert "Traceback" not in proc.stderr
-    assert not out_root.exists()
+def test_capture_production_evidence_preflight_rejects_invalid_direct_tool_path_bytes(tmp_path: Path) -> None:
+    _reject_check(
+        tmp_path, "contains invalid path",
+        command="provenance-trust-check", args=["--c2pa-tool", f"{tmp_path}\u0000c2patool"],
+    )
 
 
-def test_capture_production_evidence_preflight_rejects_suite_repo_local_tool(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
+def test_capture_production_evidence_preflight_rejects_suite_repo_local_tool(tmp_path: Path) -> None:
     asset = tmp_path / "production-inputs" / "asset.json"
     suite = tmp_path / "production-inputs" / "provenance-trust-suite.json"
     asset.parent.mkdir()
@@ -1797,25 +1449,13 @@ def test_capture_production_evidence_preflight_rejects_suite_repo_local_tool(
         ),
         encoding="utf-8",
      newline="\n")
-
-    def add_suite_path(payload: dict[str, Any]) -> None:
-        check = _manifest_check(payload, "provenance-trust-check")
-        check["args"] = ["--suite", str(suite)]
-
-    _minimal_production_manifest(manifest, mutate=add_suite_path)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "executable path points inside the repository" in proc.stderr
-    assert not out_root.exists()
+    _reject_check(
+        tmp_path, "executable path points inside the repository",
+        command="provenance-trust-check", args=["--suite", str(suite)],
+    )
 
 
-def test_capture_production_evidence_preflight_rejects_suite_repo_local_asset(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
+def test_capture_production_evidence_preflight_rejects_suite_repo_local_asset(tmp_path: Path) -> None:
     tool = tmp_path / "bin" / "c2patool"
     suite = tmp_path / "production-inputs" / "provenance-trust-suite.json"
     tool.parent.mkdir()
@@ -1837,25 +1477,13 @@ def test_capture_production_evidence_preflight_rejects_suite_repo_local_asset(
         ),
         encoding="utf-8",
      newline="\n")
-
-    def add_suite_path(payload: dict[str, Any]) -> None:
-        check = _manifest_check(payload, "provenance-trust-check")
-        check["args"] = ["--suite", str(suite)]
-
-    _minimal_production_manifest(manifest, mutate=add_suite_path)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "suite cases[0].asset_path points inside the repository" in proc.stderr
-    assert not out_root.exists()
+    _reject_check(
+        tmp_path, "suite cases[0].asset_path points inside the repository",
+        command="provenance-trust-check", args=["--suite", str(suite)],
+    )
 
 
-def test_capture_production_evidence_preflight_rejects_invalid_suite_tool_path_bytes(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
+def test_capture_production_evidence_preflight_rejects_invalid_suite_tool_path_bytes(tmp_path: Path) -> None:
     asset = tmp_path / "production-inputs" / "asset.json"
     suite = tmp_path / "production-inputs" / "provenance-trust-suite.json"
     asset.parent.mkdir()
@@ -1870,26 +1498,13 @@ def test_capture_production_evidence_preflight_rejects_invalid_suite_tool_path_b
         ),
         encoding="utf-8",
      newline="\n")
-
-    def add_suite_path(payload: dict[str, Any]) -> None:
-        check = _manifest_check(payload, "provenance-trust-check")
-        check["args"] = ["--suite", str(suite)]
-
-    _minimal_production_manifest(manifest, mutate=add_suite_path)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "contains invalid path" in proc.stderr
-    assert "Traceback" not in proc.stderr
-    assert not out_root.exists()
+    _reject_check(
+        tmp_path, "contains invalid path",
+        command="provenance-trust-check", args=["--suite", str(suite)],
+    )
 
 
-def test_capture_production_evidence_preflight_rejects_invalid_suite_asset_path_bytes(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
+def test_capture_production_evidence_preflight_rejects_invalid_suite_asset_path_bytes(tmp_path: Path) -> None:
     tool = tmp_path / "bin" / "c2patool"
     suite = tmp_path / "production-inputs" / "provenance-trust-suite.json"
     tool.parent.mkdir()
@@ -1908,26 +1523,13 @@ def test_capture_production_evidence_preflight_rejects_invalid_suite_asset_path_
         ),
         encoding="utf-8",
      newline="\n")
-
-    def add_suite_path(payload: dict[str, Any]) -> None:
-        check = _manifest_check(payload, "provenance-trust-check")
-        check["args"] = ["--suite", str(suite)]
-
-    _minimal_production_manifest(manifest, mutate=add_suite_path)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "contains invalid path" in proc.stderr
-    assert "Traceback" not in proc.stderr
-    assert not out_root.exists()
+    _reject_check(
+        tmp_path, "contains invalid path",
+        command="provenance-trust-check", args=["--suite", str(suite)],
+    )
 
 
-def test_capture_production_evidence_preflight_rejects_suite_in_global_args(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
+def test_capture_production_evidence_preflight_rejects_suite_in_global_args(tmp_path: Path) -> None:
     suite = tmp_path / "production-inputs" / "provenance-trust-suite.json"
     suite.parent.mkdir()
     suite.write_text(
@@ -1939,25 +1541,13 @@ def test_capture_production_evidence_preflight_rejects_suite_in_global_args(
         ),
         encoding="utf-8",
      newline="\n")
-
-    def add_suite_global_args(payload: dict[str, Any]) -> None:
-        check = _manifest_check(payload, "provenance-trust-check")
-        check["global_args"] = ["--suite", str(suite)]
-
-    _minimal_production_manifest(manifest, mutate=add_suite_global_args)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "global_args contains provenance-trust-check command options" in proc.stderr
-    assert not out_root.exists()
+    _reject_check(
+        tmp_path, "global_args contains provenance-trust-check command options",
+        command="provenance-trust-check", global_args=["--suite", str(suite)],
+    )
 
 
-def test_capture_production_evidence_preflight_rejects_c2pa_tool_in_global_args(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
+def test_capture_production_evidence_preflight_rejects_c2pa_tool_in_global_args(tmp_path: Path) -> None:
     tool = tmp_path / "bin" / "c2patool"
     suite = tmp_path / "production-inputs" / "provenance-trust-suite.json"
     tool.parent.mkdir()
@@ -1968,145 +1558,64 @@ def test_capture_production_evidence_preflight_rejects_c2pa_tool_in_global_args(
         json.dumps({"name": "production-c2pa", "cases": []}),
         encoding="utf-8",
      newline="\n")
-
-    def add_global_tool(payload: dict[str, Any]) -> None:
-        check = _manifest_check(payload, "provenance-trust-check")
-        check["args"] = ["--suite", str(suite)]
-        check["global_args"] = ["--c2pa-tool", str(tool)]
-
-    _minimal_production_manifest(manifest, mutate=add_global_tool)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "global_args contains provenance-trust-check command options" in proc.stderr
-    assert not out_root.exists()
+    _reject_check(
+        tmp_path, "global_args contains provenance-trust-check command options",
+        command="provenance-trust-check", args=["--suite", str(suite)], global_args=["--c2pa-tool", str(tool)],
+    )
 
 
-def test_capture_production_evidence_preflight_rejects_missing_input_artifact(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
+def test_capture_production_evidence_preflight_rejects_missing_input_artifact(tmp_path: Path) -> None:
     artifact = tmp_path / "production-inputs" / "missing.json"
-
-    def add_missing_artifact_path(payload: dict[str, Any]) -> None:
-        payload["checks"][0]["args"] = ["--cases", str(artifact)]
-
-    _minimal_production_manifest(manifest, mutate=add_missing_artifact_path)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "required production input artifact does not exist" in proc.stderr
-    assert str(artifact) in proc.stderr
-    assert not out_root.exists()
+    _reject_check(
+        tmp_path, "required production input artifact does not exist", str(artifact),
+        args=["--cases", str(artifact)],
+    )
 
 
-def test_capture_production_evidence_preflight_rejects_secret_input_artifact(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
+def test_capture_production_evidence_preflight_rejects_secret_input_artifact(tmp_path: Path) -> None:
     artifact = tmp_path / "production-inputs" / "cases.json"
     artifact.parent.mkdir()
     artifact.write_text(json.dumps({"token": DUMMY_JWT}), encoding="utf-8")
-
-    def add_secret_artifact_path(payload: dict[str, Any]) -> None:
-        payload["checks"][0]["args"] = ["--cases", str(artifact)]
-
-    _minimal_production_manifest(manifest, mutate=add_secret_artifact_path)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "production input artifacts" in proc.stderr
-    assert "jwt" in proc.stderr
-    assert not out_root.exists()
+    _reject_check(tmp_path, "production input artifacts", "jwt", args=["--cases", str(artifact)])
 
 
-def test_capture_production_evidence_preflight_rejects_unscanned_input_artifact(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
+def test_capture_production_evidence_preflight_rejects_unscanned_input_artifact(tmp_path: Path) -> None:
     artifact = tmp_path / "production-inputs" / "cases.json"
     artifact.parent.mkdir()
     artifact.write_bytes(b"\xff\xfe")
-
-    def add_binary_artifact_path(payload: dict[str, Any]) -> None:
-        payload["checks"][0]["args"] = ["--cases", str(artifact)]
-
-    _minimal_production_manifest(manifest, mutate=add_binary_artifact_path)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "production input artifacts include unscanned files" in proc.stderr
-    assert "not utf-8 text" in proc.stderr
-    assert not out_root.exists()
+    _reject_check(
+        tmp_path, "production input artifacts include unscanned files", "not utf-8 text",
+        args=["--cases", str(artifact)],
+    )
 
 
-def test_capture_production_evidence_preflight_rejects_empty_input_directory(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
+def test_capture_production_evidence_preflight_rejects_empty_input_directory(tmp_path: Path) -> None:
     artifact_dir = tmp_path / "production-inputs" / "dashboard-package"
     artifact_dir.mkdir(parents=True)
-
-    def add_empty_artifact_dir(payload: dict[str, Any]) -> None:
-        payload["checks"][0]["args"] = ["--package-dir", str(artifact_dir)]
-
-    _minimal_production_manifest(manifest, mutate=add_empty_artifact_dir)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "production input artifacts include unscanned files" in proc.stderr
-    assert "empty directory" in proc.stderr
-    assert not out_root.exists()
+    _reject_check(
+        tmp_path, "production input artifacts include unscanned files", "empty directory",
+        args=["--package-dir", str(artifact_dir)],
+    )
 
 
-def test_capture_production_evidence_preflight_rejects_symlinked_input_artifact(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
+def test_capture_production_evidence_preflight_rejects_symlinked_input_artifact(tmp_path: Path) -> None:
     artifact_dir = tmp_path / "production-inputs" / "dashboard-package"
     artifact_dir.mkdir(parents=True)
     (artifact_dir / "repo-roadmap.md").symlink_to(REPO / "docs" / "ROADMAP-TO-100.md")
-
-    def add_symlinked_artifact_dir(payload: dict[str, Any]) -> None:
-        payload["checks"][0]["args"] = ["--package-dir", str(artifact_dir)]
-
-    _minimal_production_manifest(manifest, mutate=add_symlinked_artifact_dir)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "production input artifacts include unscanned files" in proc.stderr
-    assert "symlink not allowed" in proc.stderr
-    assert not out_root.exists()
+    _reject_check(
+        tmp_path, "production input artifacts include unscanned files", "symlink not allowed",
+        args=["--package-dir", str(artifact_dir)],
+    )
 
 
-def test_capture_production_evidence_preflight_rejects_duplicate_commands(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
-
+def test_capture_production_evidence_preflight_rejects_duplicate_commands(tmp_path: Path) -> None:
     def duplicate_command(payload: dict[str, Any]) -> None:
         payload["checks"].append(dict(payload["checks"][0]))
 
-    _minimal_production_manifest(manifest, mutate=duplicate_command)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "duplicate production release commands" in proc.stderr
-    assert PRODUCTION_RELEASE_REQUIRED_COMMANDS[0] in proc.stderr
-    assert not out_root.exists()
+    _reject_preflight(
+        tmp_path, duplicate_command, "duplicate production release commands",
+        PRODUCTION_RELEASE_REQUIRED_COMMANDS[0],
+    )
 
 
 def test_capture_production_evidence_uses_staged_input_snapshot_after_source_mutation(
@@ -2163,12 +1672,7 @@ def test_capture_production_evidence_uses_staged_input_snapshot_after_source_mut
     assert source_artifact.read_text(encoding="utf-8") == '{"value": "mutated"}\n'
 
 
-def test_capture_production_evidence_preflight_rejects_unknown_commands(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
-
+def test_capture_production_evidence_preflight_rejects_unknown_commands(tmp_path: Path) -> None:
     def add_unknown_command(payload: dict[str, Any]) -> None:
         payload["checks"].append(
             {
@@ -2178,55 +1682,24 @@ def test_capture_production_evidence_preflight_rejects_unknown_commands(
             }
         )
 
-    _minimal_production_manifest(manifest, mutate=add_unknown_command)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "unknown production release commands" in proc.stderr
-    assert "custom-ops-check" in proc.stderr
-    assert not out_root.exists()
+    _reject_preflight(tmp_path, add_unknown_command, "unknown production release commands", "custom-ops-check")
 
 
-def test_capture_production_evidence_preflight_rejects_jwt_in_manifest_args(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
-
-    def add_jwt_argument(payload: dict[str, Any]) -> None:
-        payload["checks"][0]["args"] = ["--operator-evidence-token", DUMMY_JWT]
-
-    _minimal_production_manifest(manifest, mutate=add_jwt_argument)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "high-confidence secret material" in proc.stderr
-    assert "jwt" in proc.stderr
-    assert not out_root.exists()
+def test_capture_production_evidence_preflight_rejects_jwt_in_manifest_args(tmp_path: Path) -> None:
+    _reject_check(
+        tmp_path, "high-confidence secret material", "jwt",
+        args=["--operator-evidence-token", DUMMY_JWT],
+    )
 
 
-def test_capture_production_evidence_preflight_rejects_private_key_in_manifest_args(
-    tmp_path: Path,
-) -> None:
-    manifest = tmp_path / "production-soak.json"
-    out_root = tmp_path / "capture"
-
-    def add_private_key_argument(payload: dict[str, Any]) -> None:
-        payload["checks"][0]["global_args"] = [
+def test_capture_production_evidence_preflight_rejects_private_key_in_manifest_args(tmp_path: Path) -> None:
+    _reject_check(
+        tmp_path, "high-confidence secret material", "private_key_block",
+        global_args=[
             "--operator-proof-file",
             "-----BEGIN OPENSSH PRIVATE KEY-----\nredacted-test\n-----END OPENSSH PRIVATE KEY-----",
-        ]
-
-    _minimal_production_manifest(manifest, mutate=add_private_key_argument)
-
-    proc = _capture("--preflight-only", manifest, out_root)
-
-    assert proc.returncode == 65
-    assert "high-confidence secret material" in proc.stderr
-    assert "private_key_block" in proc.stderr
-    assert not out_root.exists()
+        ],
+    )
 
 
 def test_capture_production_evidence_fails_if_generated_bundle_contains_secret(

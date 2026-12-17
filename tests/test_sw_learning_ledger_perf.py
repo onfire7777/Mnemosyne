@@ -93,6 +93,30 @@ def test_guard_work_per_write_follows_changed_rows_not_ledger_size(tmp_path, mon
         assert checks_for_one_write(make("small"), 10) == checks_for_one_write(make("large"), 2000)
 
 
+def test_one_nested_edit_does_not_revisit_every_prior_episode():
+    from mnemosyne.experience.store import _CowDict, _to_plain
+
+    class Key(str):
+        reads = 0
+
+        def __hash__(self):
+            Key.reads += 1
+            return super().__hash__()
+
+    original = {Key(str(i)): {"signals": []} for i in range(2048)}
+    view = _CowDict(original)
+    Key.reads = 0
+    view["9"]["signals"].append("verified")
+    view["new"] = {"signals": ["pending"]}
+    assert guards.changed_records({"episodes": original}, {"episodes": view})["episodes"] == {"9", "new"}
+    saved = _to_plain(view, original)
+    assert Key.reads < 100
+    view["9"]["signals"].clear()
+    view["new"]["signals"].clear()
+    assert saved["9"]["signals"] == ["verified"] and saved["new"]["signals"] == ["pending"]
+    assert original["9"]["signals"] == [] and "new" not in original
+
+
 def test_full_audit_still_rejects_an_unchanged_bad_row_that_incremental_skips():
     from copy import deepcopy
 
@@ -197,7 +221,11 @@ def test_another_connections_learning_writes_patch_the_cached_snapshot(tmp_path,
     assert "new" in patched["episodes"] and ("gone" in patched["defects"]) == (backend == "postgres")
     assert dict.get(patched["episodes"], "e2") is cached["e2"]  # patched, not reloaded
     here.apply(tenant, "observe", lambda state: state["episodes"].update(last=_episode("last")))
-    fresh = LearningWriter(engine()).read(tenant)
+    reader = LearningWriter(engine())
+    latest = here.store.history(tenant)[-1]
+    assert there.store.history(tenant, target="last") == [latest]
+    assert reader.store.history(tenant, audit_id=latest["id"]) == [latest]
+    fresh = reader.read(tenant)
     assert {name: dict(rows) for name, rows in here.read(tenant).items()} == {
         name: dict(rows) for name, rows in fresh.items()}
 

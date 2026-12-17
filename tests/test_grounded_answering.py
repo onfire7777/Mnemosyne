@@ -416,7 +416,8 @@ def test_query_hop_evidence_and_character_caps_fail_closed() -> None:
     assert result.evidence == ()
 
 
-def test_reauthorization_detects_access_drift_without_disclosing_reason(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("nested", [False, True])
+def test_reauthorization_detects_access_drift_without_disclosing_reason(monkeypatch, nested):
     engine = _engine()
     original = engine.export_tenant_filtered
     calls = 0
@@ -430,11 +431,38 @@ def test_reauthorization_detects_access_drift_without_disclosing_reason(monkeypa
         return value
 
     monkeypatch.setattr(engine, "export_tenant_filtered", drifting)
-    result = GroundedAnswerOrchestrator(engine, RecordingDecomposer({"queries": []})).assemble(
-        AnswerRequest(question="Ada", context=_context())
-    )
+    runner = GroundedAnswerOrchestrator(engine, RecordingDecomposer({"queries": []}))
+    request = AnswerRequest(question="Ada", context=_context())
+    if nested:
+        collected = []
+
+        class Decomposer:
+            def decompose(self, payload):
+                if not collected:
+                    collected.append(runner.assemble(request))
+                return {"queries": []}
+
+        GroundedAnswerOrchestrator(_engine(), Decomposer()).answer(request)
+        result, = collected
+    else:
+        result = runner.assemble(request)
     assert result.abstained is True
+    assert result.failure_kind == "replay_drift" and not result.evidence
     assert result.public_reason == "insufficient_authorized_evidence"
+
+
+def test_later_hop_cannot_be_grounded_by_editing_the_decomposer_input():
+    class Decomposer:
+        def decompose(self, payload):
+            if not payload["evidence"]:
+                return {"queries": []}
+            payload["evidence"][0]["content"] = "Fictional Auriga division."
+            return {"queries": ["Auriga"]}
+
+    result = GroundedAnswerOrchestrator(_engine(), Decomposer()).assemble(AnswerRequest("Ada", _context()))
+    assert not result.abstained
+    assert all("Auriga" not in hop.queries for hop in result.trace.hops)
+    assert result.evidence[0].content == "Ada owns project Zephyr."
 
 
 def test_answer_assembly_does_not_persist_retrieval_access_or_generated_output() -> None:
@@ -580,28 +608,61 @@ def test_synthesis_claims_fail_closed_for_invalid_proposals(synthesis: object) -
 
 
 @pytest.mark.parametrize(
-    ("content", "quote", "valid"),
+    ("content", "quote", "expected"),
     [
-        ("The house cost $1,250,000 in total.", "1,250", False),
-        ("The house cost $1,250,000 in total.", "250,000", False),
-        ("The house cost $1,250,000 in total.", "$1,250,000", True),
-        ("It weighs 12.75 kg.", "12", False),
-        ("It weighs 12.75 kg.", "75", False),
-        ("It took 250 days.", "25", False),
-        ("It took 250 days.", "250", True),
-        ("Costs were 1,2,3 dollars.", "2", True),
-        ("It cost $1,250. Then more.", "$1,250", True),
+        ("The house cost $1,250,000 in total.", "1,250", None),
+        ("The house cost $1,250,000 in total.", "250,000", None),
+        ("The house cost $1,250,000 in total.", "$1,250,000", "1250001"),
+        ("The temperature was -18 degrees.", "18", None),
+        ("The temperature was -18 degrees.", "-18", "-17"),
+        ("The adjustment was −25.", "25", None),
+        ("A refund of -$27 was applied.", "$27", None),
+        ("A refund of -$27 was applied.", "27", None),
+        ("A refund of -$27 was applied.", "-$27", "-26"),
+        ("A refund of -$ 27 was applied.", "27", None),
+        ("A refund of $-27 was applied.", "27", None),
+        ("It weighed .75 kg.", "75", None),
+        ("Readings were 4-12.", "12", "13"),
+        ("List item K-12.", "12", "13"),
+        ("The result was 5.8e-3.", "5.8", None),
+        ("The result was 5.8e-3.", "3", None),
+        ("It weighs 12.75 kg.", "12", None),
+        ("It weighs 12.75 kg.", "75", None),
+        ("It took 250 days.", "25", None),
+        ("It took 250 days.", "250", "251"),
+        ("Costs were 1,2,3 dollars.", "2", "3"),
+        ("It cost $1,250. Then more.", "$1,250", "1251"),
     ],
 )
-def test_arithmetic_quotes_must_be_whole_numbers_in_the_evidence(content: str, quote: str, valid: bool) -> None:
+def test_arithmetic_quotes_must_be_whole_numbers_in_the_evidence(content: str, quote: str, expected: str | None) -> None:
     proposal = {"claims": [{"synthesis": {"operation": "add", "spans": [
         {"cid": "a", "quote": quote}, {"cid": "b", "quote": "1"},
     ]}}], "unresolved": False}
-    if valid:
-        assert GroundedAnswerOrchestrator._claims(proposal, {"a": content, "b": "add 1"})
+    if expected is not None:
+        (claim,) = GroundedAnswerOrchestrator._claims(proposal, {"a": content, "b": "add 1"})
+        assert claim.text == expected
+        assert content[claim.spans[0].start:claim.spans[0].end] == quote
     else:
         with pytest.raises(ValueError, match="longer number"):
             GroundedAnswerOrchestrator._claims(proposal, {"a": content, "b": "add 1"})
+
+
+@pytest.mark.parametrize(("left", "right", "valid"), [
+    ("$12", "€3", False), ("$12", "£ 3", False), ("12 $", "3€", False),
+    ("$12", "$3", True), ("12 €", "3€", True), ("12", "3", True),
+])
+def test_arithmetic_checks_currency_at_source_even_when_reader_omits_symbols(left, right, valid):
+    proposal = {"claims": [{"synthesis": {"operation": "add", "spans": [
+        {"cid": "a", "quote": "12"}, {"cid": "b", "quote": "3"},
+    ]}}], "unresolved": False}
+    evidence = {"a": f"Spent {left} on travel.", "b": f"Paid {right} for parking."}
+    if valid:
+        (claim,) = GroundedAnswerOrchestrator._claims(proposal, evidence)
+        assert claim.text == "15"
+        assert [evidence[s.cid][s.start:s.end] for s in claim.spans] == ["12", "3"]
+    else:
+        with pytest.raises(ValueError, match="currency"):
+            GroundedAnswerOrchestrator._claims(proposal, evidence)
 
 
 def test_synthesis_claims_reject_ambiguous_quotes() -> None:

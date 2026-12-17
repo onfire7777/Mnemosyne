@@ -29,7 +29,6 @@ from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.gate import RegressionCase
 from mnemosyne.ids import evidence_cid
 from mnemosyne.jobs import RuntimeJobHandlers
-from mnemosyne.models import Evidence
 from mnemosyne.policy import CONSOLIDATION_CADENCE_TIERS, OperatingPolicy
 from mnemosyne.queue import InProcessQueue, QueueWorker
 from tests.records import seed_assertion, seed_evidence
@@ -72,18 +71,10 @@ def _append(
     access_policy: dict[str, object] | None = None,
     sensitivity: int = 0,
 ) -> str:
-    return engine.append_evidence(
-        Evidence(
-            tenant_id=tenant,
-            user_id=USER,
-            actor="user",
-            source_type=source_type,
-            content=content,
-            trust_tier=0,
-            sensitivity=sensitivity,
-            access_policy=access_policy or {"tenant": tenant},
-        ),
-        branch=branch,
+    return seed_evidence(
+        engine, tenant, USER, content,
+        source_type=source_type, trust_tier=0, sensitivity=sensitivity,
+        access_policy=access_policy or {"tenant": tenant}, store_branch=branch,
     )
 
 
@@ -934,11 +925,7 @@ def test_sleep_cannot_revive_erased_superseded_unauthorized_or_stale_data() -> N
     assert engine.get_evidence(TENANT, live, "main") is None
     assert engine.get_evidence(TENANT, live_summary, "main") is None
     assert engine.evidence_is_erased(TENANT, live, "main") is True
-    assert all(
-        engine.get_evidence(TENANT, str(row.get("cid") or ""), "main") is None
-        for row in _summaries(engine)
-        if row.get("cid")
-    )
+    assert _summaries(engine) == []
     assert _active_assertions_for(engine) == []
 
 
@@ -1316,3 +1303,15 @@ def test_sleep_rejects_user_mismatch_without_allow_principals_and_isolates_memo(
             assert res_alice_repeat.sleep_receipt["input_cids"] == [cid_alice]
         finally:
             engine.close()
+
+
+def test_sleep_excludes_expired_capture_metadata_alongside_live_turns() -> None:
+    engine = _engine()
+    live = _append(engine, "Keep this turn.")
+    stale = _append(engine, "An old meeting location.")
+    engine.update_evidence_metadata(TENANT, stale, {"valid_until": NOW.isoformat()})
+    result = _worker(engine, clock=lambda: NOW).run_sleep_payload(_sleep_payload([live, stale]))
+    receipt = _sleep_receipt(result)
+    assert receipt["input_cids"] == [live]
+    assert receipt["exclusions"] == {stale: "access_policy_expired"}
+    assert result.evidence_seen == 1

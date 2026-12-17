@@ -8,6 +8,7 @@ import pytest
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.frameworks import AutoMemorySession
 from mnemosyne.skills import SkillStore
+from tests.records import seed_evidence
 
 
 def imported(
@@ -157,18 +158,11 @@ def test_stream_contextvars_apply_during_iteration_without_leaking():
 
 def test_skill_candidates_enter_real_runtime_before_receipt(tmp_path):
     from mnemosyne.mcp_tools import MemoryTools
-    from mnemosyne.models import Evidence
 
     engine = LocalMemoryEngine(store_path=tmp_path / "memory.json")
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id="t",
-            user_id="u",
-            actor="user",
-            source_type="import",
-            content="Read the release checklist.",
-            access_policy={"tenant": "t"},
-        )
+    cid = seed_evidence(
+        engine, "t", "u", "Read the release checklist.",
+        source_type="import", access_policy={"tenant": "t"},
     )
     store, result = imported(tmp_path)
     with store._sql() as conn:

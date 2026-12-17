@@ -191,7 +191,9 @@ def warm_prepare(arguments, session_id, *, tool="prepare_context", timeout=WARM_
 
 
 def warm_invoke(facade, name, arguments, session_id=None):
-    if (name == "prepare_context" and isinstance(facade, LazyFacade) and facade._real is None
+    # Validating a capability refresh opens the facade to check the original
+    # receipt. Its read is complete before we request the replacement context.
+    if (name == "prepare_context" and isinstance(facade, LazyFacade)
             and os.environ.get("MNEMOSYNE_LOCAL_RECALL") != "1"
             and os.environ.get("MNEMOSYNE_DEDICATED_PROMPT") != "1"):
         reply = warm_prepare(arguments, session_id)

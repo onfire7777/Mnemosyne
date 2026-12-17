@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import copy
 from contextlib import ExitStack
-import os
 from pathlib import Path
 import hashlib
 import json
@@ -23,13 +22,13 @@ from datetime import timedelta
 from time import monotonic
 from typing import Any
 
-from mnemosyne._file_lock import exclusive_file_lock
-from mnemosyne.access_policy import may_read_item, merge_access_policies, vector_partition_for_item
+from mnemosyne._file_lock import exclusive_file_lock, write_private_json
+from mnemosyne.access_policy import may_read_item, merge_access_policies, valid_citations, vector_partition_for_item
 from mnemosyne.answering import AnswerReadContext
 from mnemosyne.knowledge_pages import KnowledgePage, KnowledgePageConflict, scrub_automatic_pages
 from mnemosyne.local_paths import is_raw_repo_path as _is_raw_repo_path
 from mnemosyne.models import OPERATIONAL_SOURCE_TYPES, parse_dt, utc_now
-from mnemosyne.retrieval import HashingEmbeddingProvider, projection_sources_readable
+from mnemosyne.retrieval import HashingEmbeddingProvider, _citation_reader, _raw_evidence_rows, projection_sources_readable
 from mnemosyne.security import SecurityPolicy
 
 SCHEMA = "mnemosyne.automatic-knowledge/v1"
@@ -239,12 +238,16 @@ def _claim(engine: Any, context: AnswerReadContext, row: dict[str, Any], *, prio
     epistemic = meta.get("epistemic_class", "direct_user" if meta.get("projection_kind") == "direct_user" else "")
     if epistemic not in {"direct_user", "reported_belief", "observed_tool", "consolidated_evidence"}:
         return None
-    cids = list(dict.fromkeys(row.get("source_evidence_cids") or []))
-    if not cids or not projection_sources_readable(engine, cids, tenant_id=context.tenant_id,
-                                                   branch=context.branch, filt=filt, policy=engine.policy):
+    cids = row.get("source_evidence_cids")
+    if not cids or not valid_citations(cids):
         return None
-    sources = {cid: engine.get_evidence(context.tenant_id, cid, context.branch) for cid in cids}
+    cids = list(dict.fromkeys(cids))
+    sources = dict(_raw_evidence_rows(engine, context.tenant_id, context.branch, cids))
     if any(source is None or source.user_id != context.user_id for source in sources.values()):
+        return None
+    reader = _citation_reader(engine, context.tenant_id, context.branch, sources)
+    if not projection_sources_readable(reader, cids, tenant_id=context.tenant_id, branch=context.branch,
+                                       filt=filt, policy=engine.policy):
         return None
     spans = []
     supplied = meta.get("source_spans") or []
@@ -326,6 +329,8 @@ def _claim(engine: Any, context: AnswerReadContext, row: dict[str, Any], *, prio
 
 def automatic_page_current(engine: Any, page: KnowledgePage, context: AnswerReadContext | None = None) -> bool:
     """Fail closed for invalidated, corrected, expired, or differently scoped views."""
+    from mnemosyne._engine_custody import projection_readable
+
     meta = page.maintenance
     if meta.get("schema") != SCHEMA:
         return True
@@ -338,8 +343,8 @@ def automatic_page_current(engine: Any, page: KnowledgePage, context: AnswerRead
         claims = meta.get("claims") or []
         if not claims:
             return False
-        if not projection_sources_readable(engine, page.source_evidence_cids, tenant_id=context.tenant_id,
-                branch=context.branch, filt=context.to_filter(), policy=engine.policy):
+        filt = context.to_filter()
+        if not projection_readable(engine, page, filt, context.branch):
             return False
         rows = {row["id"]: row for row in _source_rows(engine, context, [c["assertion_id"] for c in claims])}
         for old in claims:
@@ -359,9 +364,7 @@ def automatic_page_current(engine: Any, page: KnowledgePage, context: AnswerRead
                                                path=link["path"], validate_custody=False,
                                                user_id=context.user_id or None)
             if (target is None or target.status != "active" or target.user_id != context.user_id
-                    or target.title != link["title"] or not projection_sources_readable(engine,
-                        target.source_evidence_cids, tenant_id=context.tenant_id, branch=context.branch,
-                        filt=context.to_filter(), policy=engine.policy)):
+                    or target.title != link["title"] or not projection_readable(engine, target, filt, context.branch)):
                 return False
         return True
     except (KeyError, ValueError, TypeError, AttributeError):
@@ -455,11 +458,14 @@ def read_knowledge_context(engine: Any, context: AnswerReadContext, query: str, 
     terms = _terms(query)
     if not terms:
         return []
+    from mnemosyne._engine_custody import _visible_projection
+
+    filt = context.to_filter()
     prepared = _cached_knowledge_pages(engine, context.tenant_id, context.branch)
     active = [
         (page, page_terms, title_terms)
         for page, page_terms, title_terms in prepared
-        if page.user_id == context.user_id and page.status == "active"
+        if page.user_id == context.user_id and _visible_projection(engine, page, filt)
     ]
     if not active:
         return []
@@ -637,16 +643,7 @@ class KnowledgeMaintenanceWorker:
                      "dirty_revision"):
             data[name] = getattr(self, "_" + name)
         self._checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self._checkpoint_path.with_suffix(self._checkpoint_path.suffix + f".{os.getpid()}.tmp")
-        try:
-            with temporary.open("w") as stream:
-                os.chmod(temporary, 0o600)
-                json.dump(data, stream, separators=(",", ":"))
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, self._checkpoint_path)
-        finally:
-            temporary.unlink(missing_ok=True)
+        write_private_json(self._checkpoint_path, data, separators=(",", ":"))
 
     def _revision(self) -> Any:
         method = getattr(self.engine, "mental_model_source_revision", None)
@@ -807,14 +804,18 @@ class KnowledgeMaintenanceWorker:
                       or isinstance(inner_provider, HashingEmbeddingProvider)
                       or getattr(inner_provider, "name", None) == "local-hashing")
             own_identity = _embedding_identity(self.engine)
+            from mnemosyne._engine_custody import _visible_projection, projection_readable
+
+            filt = self.context.to_filter()
             for key in ordered:
                 if processed >= self.max_batch or monotonic() >= deadline or report["tokens"] >= self.max_tokens:
                     break
                 pending.discard(key)
                 visited += key not in dirty
                 previous = existing.get(key)
-                if previous and previous.status in {"archived", "retired"}:
-                    continue  # An explicit deletion is a regeneration tombstone.
+                if previous and (previous.status in {"archived", "retired"}
+                                 or not _visible_projection(self.engine, previous, filt, management=True)):
+                    continue  # Refresh must not undo deletion or restore access withdrawn by an editor.
                 if yields and previous and previous.maintenance.get("embedding_identity") not in {None, own_identity}:
                     report["yielded"] = report.get("yielded", 0) + 1
                     continue
@@ -829,12 +830,15 @@ class KnowledgeMaintenanceWorker:
                 if canonical_key is None:
                     continue
                 demand_terms = set()
-                for cid in self._requests.get(key, [])[-32:]:
-                    source = self.engine.get_evidence(self.context.tenant_id, cid, self.context.branch)
-                    if source is not None and source.user_id == self.context.user_id and projection_sources_readable(
-                            self.engine, [cid], tenant_id=self.context.tenant_id, branch=self.context.branch,
-                            filt=self.context.to_filter(), policy=self.engine.policy):
-                        demand_terms.update(_terms(source.content[:4000]) - _terms(titles[key]))
+                if requests := self._requests.get(key):
+                    tenant, branch = self.context.tenant_id, self.context.branch
+                    sources = dict(_raw_evidence_rows(self.engine, tenant, branch, requests[-32:]))
+                    reader = _citation_reader(self.engine, tenant, branch, sources)
+                    for cid, source in sources.items():
+                        if source is not None and source.user_id == self.context.user_id and projection_sources_readable(
+                                reader, [cid], tenant_id=tenant, branch=branch,
+                                filt=self.context.to_filter(), policy=self.engine.policy):
+                            demand_terms.update(_terms(source.content[:4000]) - _terms(titles[key]))
                 seen = set()
                 page_tokens = 0
                 observed_counts: dict[str, int] = defaultdict(int)
@@ -889,9 +893,7 @@ class KnowledgeMaintenanceWorker:
                 neighbors = {other for aid in topics[key] for other in self._index.get(aid, {}) if other != key}
                 links = [{"path": existing[n].path, "title": existing[n].title,
                           "source_evidence_cids": existing[n].source_evidence_cids} for n in sorted(neighbors)
-                         if n in existing and existing[n].status == "active" and projection_sources_readable(
-                             self.engine, existing[n].source_evidence_cids, tenant_id=self.context.tenant_id,
-                             branch=self.context.branch, filt=self.context.to_filter(), policy=self.engine.policy)][:12]
+                         if n in existing and projection_readable(self.engine, existing[n], filt, self.context.branch)][:12]
                 cids = sorted(set(cids).union(*(link["source_evidence_cids"] for link in links)))
                 identity = _embedding_identity(self.engine)
                 fingerprint = _digest([[c["fingerprint"] for c in claims], links, identity, 4])

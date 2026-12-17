@@ -5,8 +5,9 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
-from numbers import Real
 from typing import Any
+
+from mnemosyne._measurements import bounded_unit as _bounded_unit, is_finite_number as _is_finite_number
 
 
 def wilson_bounds(successes: float, total: float, z: float = 1.96) -> tuple[float, float]:
@@ -87,18 +88,6 @@ class CalibrationTuneResult:
             "metrics": dict(self.metrics),
             "failures": list(self.failures),
         }
-
-
-def _is_finite_number(value: Any) -> bool:
-    """Reject booleans and nonnumeric/nonfinite values before any clipping."""
-    if type(value) is float:
-        return math.isfinite(value)
-    if isinstance(value, bool) or not isinstance(value, Real):
-        return False
-    try:
-        return math.isfinite(value)
-    except (OverflowError, TypeError, ValueError):
-        return False
 
 
 def valid_conformal_threshold(calibration: CalibrationSet) -> float | None:
@@ -473,26 +462,6 @@ FUSE_WEIGHT_PROVENANCE = 0.15
 FUSE_WEIGHT_FIDELITY = 0.10
 
 
-def _bounded_unit(value: Any, *, default: float) -> float:
-    if value is None:
-        return default
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return default
-    if not math.isfinite(number):
-        return default
-    return max(0.0, min(1.0, number))
-
-
-def _first_present(mapping: Mapping[str, Any], *keys: str) -> Any:
-    """Return the first non-None value among keys (None aliases treated as absent)."""
-    for key in keys:
-        if key in mapping and mapping[key] is not None:
-            return mapping[key]
-    return None
-
-
 def _fidelity_from_reality_class(reality_class: str) -> float:
     reality = str(reality_class or "").strip().lower().replace("-", "_")
     if reality in {"grounded", "evidence_grounded"}:
@@ -520,20 +489,23 @@ def fuse_calibrated_confidence(
     (no uncertainty evidence). Identity alias ``fused == raw`` is *not*
     guaranteed once non-raw signals diverge.
     """
-    raw = _bounded_unit(raw_confidence, default=0.0)
-    entropy = _bounded_unit(semantic_entropy, default=0.0)
-    certainty = 1.0 - entropy
-    agreement = _bounded_unit(retrieval_agreement, default=1.0)
-    provenance = _bounded_unit(provenance_strength, default=0.0)
-    fidelity = _bounded_unit(fidelity_score, default=0.0)
-    fused = (
-        FUSE_WEIGHT_RAW * raw
-        + FUSE_WEIGHT_CERTAINTY * certainty
-        + FUSE_WEIGHT_AGREEMENT * agreement
-        + FUSE_WEIGHT_PROVENANCE * provenance
-        + FUSE_WEIGHT_FIDELITY * fidelity
+    return _fuse_units(
+        _bounded_unit(raw_confidence), _bounded_unit(semantic_entropy),
+        _bounded_unit(retrieval_agreement, default=1.0), _bounded_unit(provenance_strength),
+        _bounded_unit(fidelity_score),
     )
-    return max(0.0, min(1.0, float(fused)))
+
+
+def _fuse_units(raw_confidence, semantic_entropy, retrieval_agreement, provenance_strength, fidelity_score):
+    """Combine signals already validated by the caller."""
+    fused = (
+        FUSE_WEIGHT_RAW * raw_confidence
+        + FUSE_WEIGHT_CERTAINTY * (1.0 - semantic_entropy)
+        + FUSE_WEIGHT_AGREEMENT * retrieval_agreement
+        + FUSE_WEIGHT_PROVENANCE * provenance_strength
+        + FUSE_WEIGHT_FIDELITY * fidelity_score
+    )
+    return min(1.0, fused)
 
 
 def explain_calibrated_confidence(
@@ -545,19 +517,13 @@ def explain_calibrated_confidence(
     fidelity_score: float = 0.0,
 ) -> dict[str, Any]:
     """Attribution companion for fuse_calibrated_confidence (standing/packet)."""
-    raw = _bounded_unit(raw_confidence, default=0.0)
-    entropy = _bounded_unit(semantic_entropy, default=0.0)
+    raw = _bounded_unit(raw_confidence)
+    entropy = _bounded_unit(semantic_entropy)
     certainty = 1.0 - entropy
     agreement = _bounded_unit(retrieval_agreement, default=1.0)
-    provenance = _bounded_unit(provenance_strength, default=0.0)
-    fidelity = _bounded_unit(fidelity_score, default=0.0)
-    fused = fuse_calibrated_confidence(
-        raw_confidence=raw,
-        semantic_entropy=entropy,
-        retrieval_agreement=agreement,
-        provenance_strength=provenance,
-        fidelity_score=fidelity,
-    )
+    provenance = _bounded_unit(provenance_strength)
+    fidelity = _bounded_unit(fidelity_score)
+    fused = _fuse_units(raw, entropy, agreement, provenance, fidelity)
     return {
         "calibrated_confidence": fused,
         "raw_confidence": raw,
@@ -576,6 +542,50 @@ def explain_calibrated_confidence(
     }
 
 
+_CONFIDENCE_KEYS = ("raw_confidence", "semantic_entropy", "retrieval_agreement", "provenance_strength", "fidelity_score")
+
+
+def _hit_units(metadata, reality_class, trust_tier, corroboration=None):
+    # Read in place on the retrieval path. Other mappings retain dictionary semantics.
+    meta = metadata if type(metadata) is dict else dict(metadata) if isinstance(metadata, Mapping) else {}
+    raw = meta.get("verbalized_confidence")
+    if raw is None:
+        raw = meta.get("confidence")
+    if raw is None:
+        raw = meta.get("calibrated_confidence")
+    entropy = meta.get("semantic_entropy")
+    if entropy is None:
+        entropy = meta.get("entropy")
+    agreement = meta.get("retrieval_agreement")
+    if agreement is None:
+        agreement = meta.get("channel_agreement")
+    if agreement is None and isinstance(activation := meta.get("activation"), Mapping):
+        agreement = activation.get("score")
+
+    provenance = meta.get("provenance_strength")
+    if provenance is None:
+        ic = corroboration if corroboration is not None else meta.get("independent_corroboration")
+        if isinstance(ic, Mapping):
+            provenance = ic.get("independent_corroboration_weight")
+    if provenance is None:
+        try:
+            tier = int(trust_tier)
+            provenance = 1.0 - tier / 5.0
+        except (TypeError, ValueError, OverflowError):
+            provenance = 0.0
+
+    fidelity = meta.get("fidelity")
+    if fidelity is None:
+        fidelity = meta.get("fidelity_score")
+    if fidelity is None and isinstance(lifecycle := meta.get("lifecycle"), Mapping):
+        fidelity = lifecycle.get("fidelity_score")
+    if fidelity is None:
+        fidelity = _fidelity_from_reality_class(reality_class or str(meta.get("reality_class") or ""))
+
+    return (_bounded_unit(raw), _bounded_unit(entropy), _bounded_unit(agreement, default=1.0),
+            _bounded_unit(provenance), _bounded_unit(fidelity))
+
+
 def calibrated_confidence_signals_from_hit(
     *,
     metadata: Mapping[str, Any] | None,
@@ -583,69 +593,15 @@ def calibrated_confidence_signals_from_hit(
     trust_tier: int = 5,
 ) -> dict[str, float]:
     """Collect fuse kwargs from a retrieval hit's metadata envelope (§19/§26)."""
-    meta = dict(metadata) if isinstance(metadata, Mapping) else {}
-    raw = _first_present(meta, "verbalized_confidence", "confidence", "calibrated_confidence")
-    if raw is None:
-        raw = 0.0
-
-    entropy = _first_present(meta, "semantic_entropy", "entropy")
-    if entropy is None:
-        entropy = 0.0
-
-    agreement = _first_present(meta, "retrieval_agreement", "channel_agreement")
-    if agreement is None:
-        activation = meta.get("activation")
-        if isinstance(activation, Mapping) and activation.get("score") is not None:
-            agreement = activation.get("score")
-        else:
-            agreement = 1.0
-
-    # Prefer explicit key when non-None; else independent_corroboration; else trust tier.
-    provenance = _first_present(meta, "provenance_strength")
-    if provenance is None:
-        ic = meta.get("independent_corroboration")
-        if isinstance(ic, Mapping) and ic.get("independent_corroboration_weight") is not None:
-            provenance = ic.get("independent_corroboration_weight")
-        else:
-            try:
-                tier = int(trust_tier)
-            except (TypeError, ValueError):
-                tier = 5
-            # trust_tier 0 is strongest external; map to provenance strength [0,1]
-            provenance = max(0.0, min(1.0, 1.0 - (tier / 5.0)))
-
-    fidelity = _first_present(meta, "fidelity", "fidelity_score")
-    if fidelity is None:
-        lifecycle = meta.get("lifecycle")
-        if isinstance(lifecycle, Mapping) and lifecycle.get("fidelity_score") is not None:
-            fidelity = lifecycle.get("fidelity_score")
-        if fidelity is None:
-            fidelity = _fidelity_from_reality_class(
-                reality_class or str(meta.get("reality_class") or "")
-            )
-
-    return {
-        "raw_confidence": _bounded_unit(raw, default=0.0),
-        "semantic_entropy": _bounded_unit(entropy, default=0.0),
-        "retrieval_agreement": _bounded_unit(agreement, default=1.0),
-        "provenance_strength": _bounded_unit(provenance, default=0.0),
-        "fidelity_score": _bounded_unit(fidelity, default=0.0),
-    }
+    return dict(zip(_CONFIDENCE_KEYS, _hit_units(metadata, reality_class, trust_tier), strict=True))
 
 
 def fuse_calibrated_confidence_from_hit(
-    *,
-    metadata: Mapping[str, Any] | None,
-    reality_class: str = "",
-    trust_tier: int = 5,
+    *, metadata: Mapping[str, Any] | None, reality_class: str = "", trust_tier: int = 5,
+    corroboration: Mapping[str, Any] | None = None,
 ) -> float:
-    """Standing-path helper: collect hit signals then fuse (shared Local/Postgres)."""
-    signals = calibrated_confidence_signals_from_hit(
-        metadata=metadata,
-        reality_class=reality_class,
-        trust_tier=trust_tier,
-    )
-    return fuse_calibrated_confidence(**signals)
+    """Use fresh corroboration when available without copying or mutating hit metadata."""
+    return _fuse_units(*_hit_units(metadata, reality_class, trust_tier, corroboration))
 
 
 @dataclass(slots=True, frozen=True)
@@ -766,8 +722,8 @@ def calibrate_retrieval_decision_confidence(
     the five-percent abstention ceiling. Above it, confidence increases with
     quality, excess coverage and top-hit strength and approaches 0.95 smoothly.
     """
-    eq = _bounded_unit(evidence_quality, default=0.0)
-    qs = _bounded_unit(query_support_score, default=0.0)
+    eq = _bounded_unit(evidence_quality)
+    qs = _bounded_unit(query_support_score)
     strength = _bounded_unit(top_score_strength, default=1.0)
     thresh = max(0.05, min(0.95, float(support_threshold)))
 
@@ -919,7 +875,7 @@ def apply_neural_margin(
     """Apply an already computed margin without rescanning the hit list."""
     if signal["has_nonfinite"]:
         return 0.0, {**signal, "calibrated_applied": True, "reason": "nonfinite_neural_score"}
-    base = _bounded_unit(base_confidence, default=0.0)
+    base = _bounded_unit(base_confidence)
     logit, sim, raw = signal["top_logit"], signal["top_sim"], signal["top_raw"]
     if logit is not None and logit < 0.0:
         score, reason = signal["p_ce"], "negative_logit"

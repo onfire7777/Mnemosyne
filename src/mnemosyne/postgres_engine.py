@@ -13,7 +13,7 @@ import time
 from collections import defaultdict
 from contextlib import contextmanager, nullcontext, suppress
 from datetime import UTC, datetime
-from functools import cache
+from functools import cache, lru_cache
 from hashlib import md5, sha256
 from itertools import batched
 from typing import Any, Iterable, Mapping, Sequence
@@ -37,6 +37,7 @@ from mnemosyne.access_policy import (
 )
 from mnemosyne.algorithms import (
     mmr_from_vectors,
+    mmr_uses_query,
 )
 from mnemosyne.calibration import (
     CalibrationSet,
@@ -50,9 +51,9 @@ from mnemosyne._temporal_anchors import (
     format_temporal_anchor_index_text,
     lexical_index_text_for_hit,
 )
-from mnemosyne._assertion_sources import AssertionSources, pg_source
+from mnemosyne._assertion_sources import AssertionSources, TEXT_EVIDENCE_FIELDS, pg_source
 from mnemosyne.engine import (
-    _candidate_time_metadata,
+    _candidate_memo_enabled, _candidate_time_metadata,
     _copy_evidence_metadata,
     _hit_annotations,
     _check_knowledge_source_scan, _SOURCE_FIELDS, _store_row,
@@ -67,7 +68,7 @@ from mnemosyne._engine_common import (
     EvidenceReview,
     hit_embedding_partition,
     hit_is_redacted,
-    clone_record, prepare_preference, preference_audit,
+    prepare_write, preference_audit,
     search_limits,
     retrieval_access_refs,
     remap_assertion_links,
@@ -94,6 +95,8 @@ from mnemosyne._engine_common import (
     writer_metadata,
 )
 from mnemosyne._engine_custody import (
+    observation_records_sql,
+    observation_window,
     EmbeddingTargets,
     format_unembedded_target,
     _EngineCustodyMixin,
@@ -147,13 +150,13 @@ from mnemosyne._engine_working_memory import (
     working_values,
     working_audit_diff,
     working_touch,
-    working_touch_audit,
+    working_touch_receipt,
     working_datetime as _working_datetime,
     working_event_id as _working_event_id,  # noqa: F401
     working_payload as _working_payload,  # noqa: F401
     working_snapshot as _working_snapshot,  # noqa: F401
 )
-from mnemosyne.ids import erased_replay_cid
+from mnemosyne.ids import REPLAY_PREFIX, erased_replay_cid
 from mnemosyne.ids import stable_uuid as _stable_uuid, uuid_or_none as _uuid_or_none
 from mnemosyne.document_storage import (
     DocumentConflict,
@@ -164,6 +167,7 @@ from mnemosyne.document_storage import (
     validate_document_sources,
 )
 from mnemosyne.mental_model_storage import (
+    read_source_changes,
     MentalModelConflict,
     expected_version as validate_model_version,
     json_copy as copy_model_json,
@@ -181,6 +185,7 @@ from mnemosyne.models import (
     Justification,
     MergeReport,
     OPERATIONAL_SOURCE_TYPES,
+    PERSONAL_SOURCE_TYPES,
     OPERATIONAL_SOURCE_TYPES_SQL,
     Preference,
     RELATION_COLUMNS,
@@ -223,7 +228,7 @@ from mnemosyne.retrieval import (
     DENSE_BACKGROUND_ROWS,
     dense_background,
     is_hashing_embedding_provider,
-    derived_evidence_readable,
+    derived_evidence_readable, is_derived_evidence,
     projection_sources_readable,
     read_evidence_for_context,
     HashingEmbeddingProvider,
@@ -492,6 +497,15 @@ _ASSERTION_RECORD = f"""{_ASSERTION_FIELDS}, tenant_id, user_id, valid_from, val
     justification_id, version, superseded_by, embedding_partition"""
 
 
+def _temporal_anchor_text(content, created_at, actor, metadata) -> str | None:
+    if not content:
+        return None
+    dates = extract_write_time_temporal_anchors(
+        content, created_at=anchor_reference_time(created_at, metadata), actor=actor, tz=metadata.get("source_timezone")
+    )
+    return format_temporal_anchor_index_text(dates) or None
+
+
 def _owner_sql(alias: str, labelled: bool) -> str:
     """Prefer the recorded name. Infer a legacy name only from evidence belonging to the same UUID."""
     legacy = f"""(SELECT ev.metadata->>'_external_user_id' FROM evidence ev
@@ -545,7 +559,7 @@ def _preference_insert(available: frozenset[str], *, mirror: bool = False) -> st
         AND preferences.source_evidence_cids @> EXCLUDED.source_evidence_cids
         AND preferences.source_evidence_cids <@ EXCLUDED.source_evidence_cids"""
     if not mirror:
-        keep += " AND preferences.access_policy = EXCLUDED.access_policy"
+        keep += " AND preferences.access_policy::text = EXCLUDED.access_policy::text"
     resets = {key: f"CASE WHEN {keep} THEN preferences.{key} END"
               for key in ("embedding", "embedding_space") if key in available}
     return _upsert_sql("preferences", columns, {}, resets)
@@ -586,6 +600,7 @@ def _relation_values(rel, tenant, jsonb):
 _ASSERTION_SEARCH = """
     tenant_id = %s AND branch = %s AND status IN ('active', 'contested')
     AND trust_tier <= %s AND sensitivity <= %s"""
+_PASSAGE_LIMIT = 8192
 _EVIDENCE_FIELDS = """
     cid, branch, content, metadata, trust_tier, sensitivity, access_policy, actor, source_type,
     document_segment_id, retired_at, created_at, metadata->>'_external_user_id' AS user_id"""
@@ -872,12 +887,8 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
     @staticmethod
     def _set_pgvector_hnsw_query_settings(cur: Any, filt: dict[str, Any]) -> None:
         cur.execute(
-            "SELECT set_config('hnsw.ef_search', %s, true)",
-            (str(_pgvector_hnsw_ef_search(filt)),),
-        )
-        cur.execute(
-            "SELECT set_config('hnsw.iterative_scan', %s, true)",
-            (_PGVECTOR_HNSW_ITERATIVE_SCAN,),
+            "SELECT set_config('hnsw.ef_search', %s, true), set_config('hnsw.iterative_scan', %s, true)",
+            (str(_pgvector_hnsw_ef_search(filt)), _PGVECTOR_HNSW_ITERATIVE_SCAN),
         )
 
     def _execute_hot_query(self, cur: Any, sql: str, params: tuple[Any, ...]) -> None:
@@ -1458,7 +1469,7 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
         cur.execute(
             """
             CREATE TRIGGER evidence_segment_vectors_drop
-              AFTER UPDATE OF embedding, content, erased ON evidence
+              AFTER UPDATE OF embedding, content, erased, metadata ON evidence
               FOR EACH ROW
               WHEN (OLD.embedding IS DISTINCT FROM NEW.embedding OR OLD.content IS DISTINCT FROM NEW.content
                     OR OLD.metadata->>'embedding_space' IS DISTINCT FROM NEW.metadata->>'embedding_space' OR NEW.erased)
@@ -1697,21 +1708,9 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
                 raise ValueError(f"working item {item.item_id!r} has an existing audit lifecycle")
             return superseded
 
-    def touch_working(
-        self,
-        tenant_id: str,
-        session_id: str,
-        item_id: str,
-        *,
-        accessed_at: datetime | None = None,
-        touched_at: datetime | None = None,
-        salience: float | None = None,
-        salience_delta: float | None = None,
-        extend_ttl_seconds: float = 0.0,
+    def _touch_working(
+        self, tenant_id, session_id, item_id, clock, salience, salience_delta, extend_ttl_seconds,
     ) -> WorkingMemoryItem | None:
-        """Rehearse an active working item, incrementing access_count and updating last_accessed_at."""
-        clock_arg = accessed_at if accessed_at is not None else touched_at
-        clock = _working_datetime(clock_arg, "accessed_at") if clock_arg is not None else utc_now()
         session = _stable_uuid("session", session_id)
         with self._working_cursor(tenant_id, write=True) as (cur, db_tenant):
             cur.execute(_WORKING_SESSION + " AND w.item_id = %s AND w.created_at <= %s FOR UPDATE OF w",
@@ -1720,8 +1719,7 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
             if row is None:
                 return None
             item = self._working_from_row(row)
-            updates = working_touch(item, clock, salience, salience_delta, extend_ttl_seconds)
-            if updates is None:
+            if not working_touch(item, clock, salience, salience_delta, extend_ttl_seconds):
                 return None
             sources = self._working_sources(cur, tenant_id, (item,))
             try:
@@ -1729,18 +1727,12 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
                     return None
             except (PermissionError, ValueError):
                 return None
-            for name, value in updates.items():
-                setattr(item, name, value)
             cur.execute(
                 "UPDATE working_memory SET access_count = %s, last_accessed_at = %s, salience = %s, expires_at = %s "
                 "WHERE tenant_id = %s AND session_id = %s AND item_id = %s AND status = 'active'",
                 (item.access_count, item.last_accessed_at, item.salience, item.expires_at, db_tenant, session, item_id),
             )
-            diff, event_id = working_touch_audit(item, updates, include_clock=True)
-            inserted = self._audit(cur, db_tenant, item.agent_id, "touch_working", item_id, diff,
-                                   source="working_memory", trust_tier=item.trust_tier,
-                                   capability_tags=item.capability_tags, event_id=event_id, occurred_at=clock)
-            if not inserted:
+            if not self._audit(cur, db_tenant, **working_touch_receipt(item, clock, include_clock=True)):
                 raise ValueError(f"working item {item_id!r} has an existing audit lifecycle")
             return item
 
@@ -2371,21 +2363,9 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
                         metadata["embedding_space"] = embedding_space_id(self.adapters.embedding)
                 else:
                     embedding = None
-                temporal_anchor_text: str | None = None
-                if (
-                    ev.source_type not in OPERATIONAL_SOURCE_TYPES
-                    and not ev.erased
-                    and ev.content
-                ):
-                    temporal_anchors = extract_write_time_temporal_anchors(
-                        ev.content,
-                        created_at=anchor_reference_time(ev.created_at, ev.metadata),
-                        actor=ev.actor,
-                        tz=ev.metadata.get("source_timezone"),
-                    )
-                    temporal_anchor_text = (
-                        format_temporal_anchor_index_text(temporal_anchors) or None
-                    )
+                temporal_anchor_text = None if ev.erased or ev.source_type in OPERATIONAL_SOURCE_TYPES else (
+                    _temporal_anchor_text(ev.content, ev.created_at, ev.actor, ev.metadata)
+                )
                 cur.execute(
                     """
                     INSERT INTO evidence (
@@ -2452,7 +2432,7 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
 
         Freshness is per row (``anchor_version``), as on SQLite: rows a newer
         release stamped are never touched, each batch commits on its own, and
-        the UPDATE re-checks ``NOT erased`` so a concurrent forget always wins.
+        busy rows are skipped so a concurrent forget always wins.
         """
         if self._source_transaction_state() is not None:
             return 0
@@ -2474,48 +2454,41 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
                         )
                         if cur.fetchone()["stale"]:
                             return stamped
+                        # Resolve the original writing day, even on a later import.
+                        # Keep the source stable through the update and leave busy rows for the next pass.
                         cur.execute(
-                            "SELECT cid, branch, content, created_at, actor, source_type, erased, "
-                            "metadata->>'source_timezone' AS source_timezone FROM evidence "
-                            "WHERE tenant_id = %s AND anchor_version < %s LIMIT %s",
+                            f"""SELECT cid, branch, created_at, actor,
+                              CASE WHEN NOT erased AND source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL}
+                                   THEN content END AS content,
+                              jsonb_build_object('source_timezone', metadata->'source_timezone',
+                                                 'mentioned_at', metadata->'mentioned_at') AS metadata
+                            FROM evidence WHERE tenant_id = %s AND anchor_version < %s
+                            LIMIT %s FOR UPDATE SKIP LOCKED""",
                             (db_tenant_id, version, batch),
                         )
                         rows = cur.fetchall()
-                        updates = [
-                            (
-                                format_temporal_anchor_index_text(
-                                    extract_write_time_temporal_anchors(
-                                        row["content"],
-                                        created_at=row["created_at"],
-                                        actor=row["actor"] or "user",
-                                        tz=row["source_timezone"],
-                                    )
-                                ),
-                                version, db_tenant_id, row["branch"], row["cid"], version,
-                            )
+                        if not rows:
+                            return stamped
+                        anchors = [
+                            _temporal_anchor_text(row["content"], row["created_at"], row["actor"] or "user", row["metadata"])
                             for row in rows
-                            if not row["erased"] and row["content"]
-                            and row["source_type"] not in OPERATIONAL_SOURCE_TYPES
                         ]
-                        if updates:
-                            cur.executemany(
-                                "UPDATE evidence SET temporal_lexeme = to_tsvector('english', NULLIF(%s, '')), "
-                                "anchor_version = %s WHERE tenant_id = %s AND branch = %s AND cid = %s "
-                                "AND NOT erased AND anchor_version < %s",
-                                updates,
-                            )
-                        # Erased, operational and empty rows only get the stamp.
-                        cur.executemany(
-                            "UPDATE evidence SET anchor_version = %s "
-                            "WHERE tenant_id = %s AND branch = %s AND cid = %s AND anchor_version < %s",
-                            [(version, db_tenant_id, row["branch"], row["cid"], version) for row in rows],
+                        cur.execute(
+                            """UPDATE evidence e SET anchor_version = %s,
+                               temporal_lexeme = CASE WHEN NOT e.erased THEN to_tsvector('english', d.dates) END
+                               FROM unnest(%s::text[], %s::bytea[], %s::text[]) AS d(branch, cid, dates)
+                               WHERE e.tenant_id = %s AND e.anchor_version < %s
+                               AND e.branch = d.branch AND e.cid = d.cid""",
+                            (version, [row["branch"] for row in rows], [row["cid"] for row in rows],
+                             anchors, db_tenant_id, version),
                         )
+                        count = cur.rowcount
             except Exception as exc:
                 # A read-only role keeps serving; a writer's next maintenance tick resumes.
-                if _is_insufficient_privilege(exc):
+                if _is_insufficient_privilege(exc) or getattr(exc, "sqlstate", None) == "25006":
                     return stamped
                 raise
-            stamped += len(rows)
+            stamped += count
             if len(rows) < batch or time.monotonic() >= deadline:
                 return stamped
 
@@ -2534,17 +2507,18 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
         document_segment_id: str | None = None,
     ) -> str | None:
         cur.execute(
-            """
+            f"""
             SELECT cid, sensitivity, metadata, document_segment_id
             FROM evidence
             WHERE tenant_id = %s
               AND branch = %s
               AND erased = true
               AND source_type = %s
+              AND left(coalesce(document_segment_id, ''), {REPLAY_PREFIX}) IN ('', %s)
               AND content_pointer IS NOT DISTINCT FROM %s
               AND modality = %s
             """,
-            (tenant_id, branch, source_type, content_pointer, modality),
+            (tenant_id, branch, source_type, (document_segment_id or "")[:REPLAY_PREFIX], content_pointer, modality),
         )
         return erased_replay_cid(
             ((_bytes_to_cid(cid), (metadata or {}).get("_external_user_id"), sensitivity, segment)
@@ -2626,15 +2600,7 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
                 cur.execute("SELECT revision FROM memory_source_revisions WHERE tenant_id = %s", (db_tenant,))
                 head = cur.fetchone()
                 current = int(head[0]) if head else 0
-                cur.execute(
-                    "SELECT collection, branch, item_id FROM memory_source_changes "
-                    "WHERE tenant_id = %s AND revision > %s AND revision <= %s ORDER BY revision LIMIT 4097",
-                    (db_tenant, after, current),
-                )
-                rows = cur.fetchall()
-                if len(rows) != current - after or len(rows) > 4096:
-                    return [("*", "*", "*")]
-                return list(dict.fromkeys(tuple(row) for row in rows if row[1] in {branch, "*"}))
+                return read_source_changes(cur, db_tenant, branch, after, current, postgres=True)
 
     def prune_source_changes(self, tenant_id: str, keep: int = 4096) -> int:
         """Drop change rows older than the newest ``keep`` revisions; no reader looks further back."""
@@ -2835,51 +2801,40 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
     def get_evidence(
         self, tenant_id: str, cid: str, branch: str = "main"
     ) -> Evidence | None:
-        with self._source_operation(tenant_id, branch):
-            return self._get_evidence(tenant_id, cid, branch)
+        return self._evidence_page(tenant_id, branch, (cid,), vectors=True)[0]
 
     _get_evidence_orig = get_evidence
 
-    def _get_evidence(self, tenant_id: str, cid: str, branch: str) -> Evidence | None:
-        cid_bytes = _cid_bytes_or_none(cid)
-        if cid_bytes is None:
-            return None
-        db_tenant_id = _stable_uuid("tenant", tenant_id)
-        with self._source_connection(tenant_id, branch, read=True) as conn:
-            with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
-                bind_tenant(cur, tenant_id, db_tenant_id)
-                return self._get_evidence_with_cursor(
-                    cur, tenant_id, cid, branch, db_tenant_id=db_tenant_id, cid_bytes=cid_bytes
-                )
-
-    def _get_evidence_with_cursor(
-        self,
-        cur: Any,
-        tenant_id: str,
-        cid: str,
-        branch: str = "main",
-        *,
-        db_tenant_id: UUID | None = None,
-        cid_bytes: bytes | None = None,
-    ) -> Evidence | None:
-        if cid_bytes is None:
-            cid_bytes = _cid_bytes_or_none(cid)
-            if cid_bytes is None:
-                return None
-        if db_tenant_id is None:
-            db_tenant_id = _stable_uuid("tenant", tenant_id)
-        cur.execute(
-            f"""
-            SELECT e.*, t.name AS tenant_name
-            FROM evidence e
-            JOIN tenants t ON t.id = e.tenant_id
-            WHERE e.tenant_id = %s AND e.branch = %s AND e.cid = %s AND e.erased = false
-            {"FOR SHARE OF e" if self._source_transaction_state() is not None else ""}
-            """,
-            (db_tenant_id, branch, cid_bytes),
-        )
-        row = cur.fetchone()
-        return _row_to_evidence(row, cid) if row else None
+    def _evidence_page(self, tenant_id, branch, cids, *, vectors):
+        """Preserve input order and CID spelling. Lock every source in a write transaction."""
+        fields = "e.*" if vectors else TEXT_EVIDENCE_FIELDS + ", e.created_at"
+        with self._source_operation(tenant_id, branch):
+            keys = [_cid_bytes_or_none(cid) for cid in cids]
+            if not any(keys):
+                return [None] * len(keys)
+            single = len(keys) == 1
+            if not single and len(set(keys)) != len(keys):
+                # A repeated CID must yield independent metadata and embeddings.
+                return [self.get_evidence(tenant_id, cid, branch) for cid in cids]
+            tenant = _stable_uuid("tenant", tenant_id)
+            with self._source_connection(tenant_id, branch, read=True) as conn:
+                with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
+                    bind_tenant(cur, tenant_id, tenant)
+                    cur.execute(
+                        f"""
+                        SELECT {fields}, t.name AS tenant_name
+                        FROM evidence e JOIN tenants t ON t.id = e.tenant_id
+                        WHERE e.tenant_id = %s AND e.branch = %s AND e.erased = false
+                          AND e.cid {"= %s" if single else "= ANY(%s::bytea[])"}
+                        {"FOR SHARE OF e" if self._source_transaction_state() is not None else ""}
+                        """,
+                        (tenant, branch, keys[0] if single else keys),
+                    )
+                    if single:
+                        row = cur.fetchone()
+                        return [_row_to_evidence(row, cids[0]) if row else None]
+                    rows = {bytes(row["cid"]): row for row in cur}
+            return [_row_to_evidence(rows[k], cid) if k in rows else None for k, cid in zip(keys, cids)]
 
     def evidence_metadata_values(
         self, tenant_id: str, user_id: str, fields: Sequence[str], branch: str = "main"
@@ -2990,6 +2945,8 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
                 )
                 row = cur.fetchone()
         return bool(row) and bool(row[0])
+
+    _erased_probe_orig = evidence_is_erased
 
     def has_live_pointer_reference(self, content_pointer: str) -> bool:
         """See ``MemoryEngine.has_live_pointer_reference``; RLS forces a per-tenant pass."""
@@ -3390,16 +3347,9 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
             return self._write_assertion(cur, assertion, branch, _db_user_id, reopen=reopen)
 
     def _write_assertion(self, cur, assertion, branch, _db_user_id, *, reopen=False, replay=None, source_space=None):
-        access_policy = validate_access_policy(
-            assertion.access_policy,
-            tenant_id=assertion.tenant_id,
-            location="assertion.access_policy",
-        )
-        incoming = clone_record(assertion)
+        incoming = prepare_write(assertion, "assertion", branch)
         # Compare citations in their stored form before testing tombstones or merging roots.
         incoming.source_evidence_cids = [_cid_to_bytes(cid).hex() for cid in incoming.source_evidence_cids]
-        incoming.access_policy = access_policy
-        incoming.branch = branch
         db_tenant_id = _stable_uuid("tenant", incoming.tenant_id)
         if _db_user_id is _DB_USER_ID_UNSET:
             db_user_id = (
@@ -3693,7 +3643,7 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
             return [str(key) for key, text in cur if text.strip().casefold() == norm]
 
     def add_preference(self, preference: Preference) -> str:
-        pref = prepare_preference(preference)
+        pref = prepare_write(preference, "preference")
         db_user_id = _stable_uuid("user", pref.user_id)
         with self.connect() as conn:
             with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
@@ -3713,7 +3663,7 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
                         f"""SELECT id, explicit, valid_from FROM preferences s
                         WHERE tenant_id = %s AND user_id = %s AND category = %s
                           AND scope = %s AND status = 'active' AND statement = %s
-                          AND exceptions = %s AND access_policy = %s AND id <> %s
+                          AND exceptions = %s AND access_policy::text = %s::jsonb::text AND id <> %s
                           AND ({owner} = %s) IS NOT FALSE
                           AND NOT EXISTS (SELECT 1 FROM preferences s WHERE id = %s
                                           AND (user_id <> %s OR {owner} <> %s))
@@ -3756,25 +3706,82 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
         return pref.id
 
     def passage_candidates(self, filt: dict[str, Any]) -> list[Hit]:
-        """Read only the fields needed to authorize, redact and rank source text."""
-        tenant = str(filt["tenant_id"])
-        branch = str(filt.get("branch", "main"))
+        """Read independent, authorized records. Only internal ranking shares read-only hits."""
+        return self._passage_rows(filt, reuse=False)
+
+    def _unchanged_passages(self, cur, sql, args, cached, context):
+        """Recheck visibility on every scan. Reuse an authorization only within this request."""
+        cur.execute(f"SELECT cid, stamp, access_policy::text FROM ({sql}) s LIMIT {_PASSAGE_LIMIT + 1}",
+                    args, binary=True)
+        if cur.rowcount > _PASSAGE_LIMIT:
+            return {}, None  # the branch grew, read it in full
+
+        @lru_cache(32)
+        def readable(acl, level):
+            return may_read_item(
+                item_tenant_id=context["tenant_id"], sensitivity=level, access_policy=json.loads(acl or "null") or {},
+                context=context, policy_max_sensitivity=self.policy.max_sensitivity,
+            ).allowed
+
+        fresh, needed = {}, []
+        for cid, stamp, acl in cur:
+            hit = cached.get(stamp)
+            if hit is None:
+                needed.append(cid)
+            elif readable(acl, hit.sensitivity):
+                fresh[stamp] = hit
+        return fresh, needed
+
+    def _passage_rows(self, filt, *, reuse=True):
+        tenant, branch = str(filt["tenant_id"]), str(filt.get("branch", "main"))
         context = {**filt, "tenant_id": tenant, "branch": branch}
         db_tenant = _stable_uuid("tenant", tenant)
         quarantine, trust, sensitivity = search_limits(context, self.policy)
-        hits = []
-        with self.connect() as conn, conn.cursor() as scope:
-            bind_tenant(scope, tenant, db_tenant)
-            with conn.cursor(name="mnemosyne_passages", row_factory=self._psycopg.rows.dict_row) as rows:
-                rows.itersize = 256
-                rows.execute(
-                    f"SELECT {_EVIDENCE_FIELDS}, embedding_partition FROM evidence WHERE {_EVIDENCE_SEARCH} ORDER BY cid",
-                    (db_tenant, branch, trust, sensitivity, quarantine, bool(context.get("_exclude_operational_evidence"))),
-                )
-                for row in rows:
+        args = (db_tenant, branch, trust, sensitivity, quarantine, bool(context.get("_exclude_operational_evidence")))
+        sql = f"SELECT {_EVIDENCE_FIELDS}, embedding_partition FROM evidence WHERE {_EVIDENCE_SEARCH}"
+        epoch, scope = self._passage_epoch, (tenant, branch, context.get("user_id"))
+        prior, cached = getattr(self, "_passage_projections", (None, {}))
+        reuse = reuse and _candidate_memo_enabled()
+        if reuse and (prior != scope or cached is not None):
+            # Include every projected field and the access policy. A CID alone
+            # does not identify a visible version. Leave large rows uncached.
+            sql = f"""SELECT p.*, CASE WHEN octet_length(sig.bytes) <= 6144
+                       THEN sha256(sig.bytes) END AS stamp FROM ({sql}) p
+                       CROSS JOIN LATERAL (SELECT CASE WHEN octet_length(content) <= 6144
+                           THEN record_send(p) END AS bytes OFFSET 0) sig"""
+        warm = reuse and cached and prior == scope
+        fresh, needed = {}, None
+        with self.connect() as conn, conn.cursor() as cursor:
+            if warm:
+                conn.rollback()  # The role probe can start a transaction.
+                cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            bind_tenant(cursor, tenant, db_tenant)
+            if warm:
+                # Check versions and load changed rows from one RLS-filtered snapshot.
+                fresh, needed = self._unchanged_passages(cursor, sql, args, cached, context)
+            hits = list(fresh.values())
+            if needed is None or needed:
+                if fresh:
+                    sql += " WHERE cid = ANY(%s::bytea[])"
+                    args += (needed,)
+                cursor.row_factory = self._psycopg.rows.dict_row
+                size = 256 if self._psycopg.capabilities.has_stream_chunked() else 1
+                for row in cursor.stream(sql, args, size=size, binary=True):
                     hit = self._search_evidence_hit(row, context, "candidate")
-                    if hit is not None and is_passage(hit):
-                        hits.append(hit)
+                    if hit is None or not is_passage(hit):
+                        continue
+                    hits.append(hit)
+                    policy = row["access_policy"] or {}
+                    # Always recheck redaction, expiry and transitive custody from storage.
+                    if (row.get("stamp") and len(hits) <= _PASSAGE_LIMIT and "min_role_for_raw" not in policy
+                            and not is_derived_evidence(row)
+                            and evidence_expiry_deadline(policy, row["metadata"]) is None):
+                        fresh[row["stamp"]] = hit
+        if reuse:
+            with self._passage_cache_lock:
+                if epoch == self._passage_epoch:
+                    self._passage_projections = scope, fresh if len(hits) <= _PASSAGE_LIMIT else None
+        hits.sort(key=lambda hit: hit.id)
         return hits
 
     def _get_projection_for_adapter(
@@ -3911,6 +3918,10 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
                 "privacy": privacy, **extra, **writer_metadata(visible_metadata),
             }
             _copy_evidence_metadata(visible_metadata, attributes)
+        attributes.pop("shared_turn", None)
+        if ((reader := filt.get("user_id")) and (author := metadata.get("_external_user_id"))
+                and author != reader and row["source_type"] in PERSONAL_SOURCE_TYPES):
+            attributes["shared_turn"] = True
         attributes.update(source_type=row["source_type"], actor=row["actor"])
         attributes.update(time_meta)
         return Hit(
@@ -3919,23 +3930,26 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
             metadata=attributes,
         )
 
-    def _citation_rows(self, tenant: str, branch: str, ids, *, cur=None, dialogue=False, host_turns=False):
+    def _citation_rows(self, tenant: str, branch: str, ids, *, cur=None, dialogue=False, host_turns=False, dated=False):
         """Read access controls and lineage. Only turn readers request text."""
         if cur is None:
             with self._source_connection(tenant, branch, read=True) as conn:
                 with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cursor:
                     bind_tenant(cursor, tenant)
                     return self._citation_rows(tenant, branch, ids, cur=cursor,
-                                               dialogue=dialogue, host_turns=host_turns)
-        turns = """ , e.actor, e.created_at, CASE WHEN e.actor IN ('user','assistant') THEN e.content END AS content,
+                                               dialogue=dialogue, host_turns=host_turns, dated=dated)
+        turns = """ , e.actor, CASE WHEN e.actor IN ('user','assistant') THEN e.content END AS content,
                      CASE WHEN e.session_id IS NOT NULL THEN
                        COALESCE(NULLIF(e.metadata->>'_external_session_id',''), e.session_id::text) END AS session_id"""
+        if dialogue == "user":
+            turns = ", e.actor, CASE WHEN e.actor = 'user' THEN e.content END AS content"
         wanted = {cid: key for cid in ids if (key := _cid_bytes_or_none(cid)) is not None}
         cur.execute(
             f"""
             SELECT e.cid, t.name AS tenant_id, e.branch, e.trust_tier, e.sensitivity, e.capability_tags,
                    e.access_policy, e.source_type, e.metadata, e.document_segment_id,
                    COALESCE(NULLIF(e.metadata->>'_external_user_id',''), e.user_id::text) AS user_id
+                   {", e.created_at" if dialogue is True or dated else ""}
                    {turns if dialogue else ", e.actor, e.content" if host_turns else ""}
             FROM evidence e JOIN tenants t ON t.id = e.tenant_id
             WHERE e.tenant_id = %s AND e.branch = %s AND e.cid = ANY(%s)
@@ -4031,7 +4045,7 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
             filt.get("query_mode") == "passages"
             and self.adapters.lexical_retriever is None
         ):
-            return self._rank_passages(query, k, lambda: self.passage_candidates(filt))
+            return self._rank_passages(query, k, lambda: self._passage_rows(filt))
         if self.adapters.lexical_retriever is not None:
             return self._lexical_adapter_hits(query, k, filt, tenant_id, branch)
         db_tenant_id = _stable_uuid("tenant", tenant_id)
@@ -4394,11 +4408,17 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
                 """,
                 (db_tenant_id, branch, max_trust, max_sensitivity),
             )
-            for row in cur.fetchall():
+            rows = cur.fetchall()
+            for row in rows:
                 for field in ("proof_quotes", "contradiction_history", "tags", "maintenance"):
                     if isinstance(row.get(field), str):
                         row[field] = json.loads(row[field])
-                candidate = synthesized_candidate(self, row, kind, filt, branch, max_trust, max_sensitivity)
+            if kind == "observation":
+                rows, reader = observation_window(self, rows, filt, branch, cur=cur, db_tenant=db_tenant_id)
+            else:
+                reader = _citation_page(self, filt["tenant_id"], branch, (r["source_evidence_cids"] for r in rows), cur=cur)
+            for row in rows:
+                candidate = synthesized_candidate(self, row, kind, filt, branch, max_trust, max_sensitivity, reader=reader)
                 if candidate is None:
                     continue
                 hit, decision = candidate
@@ -4679,23 +4699,19 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
                     yield row
 
     def main_evidence(self, tenant_id: str) -> list[Evidence]:
+        return self._read_main_evidence(tenant_id)
+
+    def _read_main_evidence(self, tenant_id, *, witnesses=False):
+        fields = TEXT_EVIDENCE_FIELDS + ", e.created_at" if witnesses else "e.*"
+        scope = f"AND e.source_type NOT IN {OPERATIONAL_SOURCE_TYPES_SQL} " if witnesses else ""
         with self._mental_model_connection(tenant_id) as conn:
             with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
-                db_tenant_id = bind_tenant(cur, tenant_id)
                 cur.execute(
-                    """
-                    SELECT e.*, t.name AS tenant_name
-                    FROM evidence e
-                    JOIN tenants t ON t.id = e.tenant_id
-                    WHERE e.tenant_id = %s AND e.branch = 'main' AND e.erased = false AND e.retired_at IS NULL
-                    ORDER BY e.created_at, e.cid
-                    """,
-                    (db_tenant_id,),
+                    f"SELECT {fields}, t.name AS tenant_name FROM evidence e JOIN tenants t ON t.id = e.tenant_id "
+                    "WHERE e.tenant_id = %s AND e.branch = 'main' AND NOT e.erased AND e.retired_at IS NULL "
+                    f"{scope}ORDER BY e.created_at, e.cid", (bind_tenant(cur, tenant_id),),
                 )
-                return [
-                    _row_to_evidence(row, _bytes_to_cid(row["cid"]))
-                    for row in cur.fetchall()
-                ]
+                return [_row_to_evidence(row, _bytes_to_cid(row["cid"])) for row in cur]
 
     def set_calibration(self, calibration: CalibrationSet) -> None:
         db_tenant_id = _stable_uuid("tenant", calibration.tenant_id)
@@ -5104,7 +5120,7 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
         if any(groups):
             try:
                 with self.connect() as conn:
-                    with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
+                    with conn.cursor() as cur:
                         tenant = bind_tenant(cur, tenant_id)
                         return AssertionSources(cur, tenant, branch, postgres=True).standing_reports(groups)
             except Exception:
@@ -5545,7 +5561,7 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
                     query += " AND s.source_evidence_cids && %s::bytea[]"
                     args += ([raw for cid in cids if (raw := _cid_bytes_or_none(cid)) is not None],)
                 cur.execute(query, args)
-                return [_row_to_assertion(row).to_dict() for row in cur]
+                return [_store_row(_row_to_assertion(row)) for row in cur]
 
     def _mutation_scope(self, tenant_id, branch):
         with self._tenant_cursor(tenant_id) as (cur, tenant):
@@ -5560,8 +5576,12 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
 
     def superseded_fact_ids_on_branch(self, tenant_id, branch, fact_ids):
         with self._tenant_cursor(tenant_id) as (cur, tenant):
-            cur.execute("SELECT id FROM assertions WHERE tenant_id=%s AND branch=%s AND status='superseded' "
-                        "AND id = ANY(%s::uuid[])", (tenant, branch, list(fact_ids)))
+            # Match the direct fork even on schemas without branch_origin_id or when
+            # that column records an older ancestor from a previous merge.
+            cur.execute(f"WITH budget AS (SELECT id, {_BRANCH_COPY_ID_SQL} AS copy FROM unnest(%s::uuid[]) AS b(id)) "
+                        "SELECT b.id FROM budget b JOIN assertions a ON a.id IN (b.id, b.copy) "
+                        "WHERE a.tenant_id=%s AND a.branch=%s AND a.status='superseded'",
+                        (branch, list(fact_ids), tenant, branch))
             return {str(row[0]) for row in cur}
 
     def export_tenant(self, tenant_id: str, ids: set[str] | None = None) -> dict[str, Any]:
@@ -5594,9 +5614,7 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
                     WHERE s.tenant_id = %s""" + by_id.format("s."),
                     (db_tenant_id, *id_args),
                 )
-                assertions = [
-                    _row_to_assertion(row).to_dict() for row in cur.fetchall()
-                ]
+                assertions = [_store_row(_row_to_assertion(row)) for row in cur]
                 cur.execute(
                     "SELECT * FROM relations WHERE tenant_id = %s" + by_id.format(""),
                     (db_tenant_id, *id_args),
@@ -6330,40 +6348,21 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
     def _row_to_intention(row: dict[str, Any], tenant_id: str) -> Intention:
         """Convert an intentions table row through canonical deserialization."""
 
-        due_at_val = row["due_at"]
-        if hasattr(due_at_val, "isoformat"):
-            due_at_str = due_at_val.isoformat()
-        else:
-            due_at_str = str(due_at_val)
-        return Intention.from_dict(
-            {
-                "intention_id": row["intention_id"],
-                "tenant_id": tenant_id,
-                "user_id": str(row.get("external_user_id") or row["user_id"]),
-                "agent_id": row["agent_id"],
-                "trigger_type": row["trigger_type"],
-                "trigger_expression": dict(row["trigger_expression"] or {}),
-                "action": dict(row["action"] or {}),
-                "due_at": due_at_str,
-                "status": row["status"],
-                "priority": row["priority"],
-                "dependencies": list(row["dependencies"] or []),
-                "reschedule_history": list(row["reschedule_history"] or []),
-                "cancellation_state": (
-                    dict(row["cancellation_state"])
-                    if row.get("cancellation_state")
-                    else None
-                ),
-                "evidence_ids": _bytes_list_to_cids(list(row["evidence_ids"] or [])),
-                "session_id": row.get("session_id"),
-                "recurrence_policy": dict(
-                    row.get("recurrence_policy") or {"type": "none"}
-                ),
-                "recurrence_state": dict(
-                    row.get("recurrence_state") or {"occurrence": 0}
-                ),
-            }
-        )
+        stamp = row["due_at"]
+        return Intention.from_dict({
+            **row,
+            "tenant_id": tenant_id,
+            "user_id": str(row.get("external_user_id") or row["user_id"]),
+            "due_at": stamp.isoformat() if hasattr(stamp, "isoformat") else str(stamp),
+            "trigger_expression": row["trigger_expression"] or {},
+            "action": row["action"] or {},
+            "dependencies": list(row["dependencies"] or ()),
+            "reschedule_history": list(row["reschedule_history"] or ()),
+            "cancellation_state": row.get("cancellation_state") or None,
+            "evidence_ids": _bytes_list_to_cids(row["evidence_ids"] or []),
+            "recurrence_policy": row.get("recurrence_policy") or {"type": "none"},
+            "recurrence_state": row.get("recurrence_state") or {"occurrence": 0},
+        })
 
     def _retry_scheduled_intention(
         self, cur: Any, db_tenant_id: Any, intention: Intention
@@ -6608,11 +6607,20 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
             )
             return updated
 
-    def list_intentions(self, tenant_id: str, *, _identifier: str | None = None) -> list[Intention]:
+    def list_intentions(
+        self, tenant_id: str, *, _identifier: str | None = None,
+        _user_id: str | None = None, _due_at: datetime | None = None,
+    ) -> list[Intention]:
         """Withhold retired or foreign document sources in the same snapshot as the reminder."""
         tenant = _stable_uuid("tenant", tenant_id)
         where = "" if _identifier is None else "AND i.intention_id = %s"
         args = (tenant,) if _identifier is None else (tenant, _identifier)
+        if _due_at is not None:
+            where += " AND i.status = 'scheduled' AND i.due_at <= %s"
+            args += (_due_at,)
+        if _user_id is not None:
+            where += " AND COALESCE(NULLIF(i.external_user_id, ''), i.user_id::text) = %s"
+            args += (_user_id,)
         with self._mental_model_connection(tenant_id) as conn:
             with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
                 bind_tenant(cur, tenant_id, tenant)
@@ -6647,6 +6655,8 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
         with self.connect() as conn:
             with conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
                 db_tenant_id = bind_tenant(cur, tenant_id)
+                # Lock candidates and their dependencies in one order. Retain
+                # future recurrence clocks for replay and rollback detection.
                 cur.execute(
                     """
                     SELECT intention_id, user_id, external_user_id, agent_id, trigger_type,
@@ -6654,45 +6664,25 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
                            dependencies, reschedule_history, cancellation_state,
                            evidence_ids, session_id, recurrence_policy, recurrence_state
                     FROM intentions
-                    WHERE tenant_id = %s AND status = 'scheduled'
+                    WHERE tenant_id = %s AND (
+                        (status = 'scheduled' AND (
+                            due_at <= %s OR trigger_type = 'dependency_completion'
+                            OR recurrence_state ->> 'last_evaluated_at' IS NOT NULL
+                        )) OR intention_id IN (
+                            SELECT unnest(dependencies) FROM intentions
+                            WHERE tenant_id = %s AND status = 'scheduled'
+                              AND trigger_type = 'dependency_completion'
+                        )
+                    )
                     ORDER BY due_at, intention_id
                     FOR UPDATE
                     """,
-                    (db_tenant_id,),
+                    (db_tenant_id, evaluated_at_utc, db_tenant_id),
                 )
-                candidates = [
-                    self._row_to_intention(row, tenant_id) for row in cur.fetchall()
-                ]
                 tenant_intentions = {
-                    (tenant_id, intention.intention_id): intention
-                    for intention in candidates
+                    (tenant_id, row["intention_id"]): self._row_to_intention(row, tenant_id)
+                    for row in cur
                 }
-                dependency_ids = sorted(
-                    {
-                        dependency_id
-                        for intention in candidates
-                        for dependency_id in intention.dependencies
-                    }
-                )
-                if dependency_ids:
-                    cur.execute(
-                        """
-                        SELECT intention_id, user_id, external_user_id, agent_id, trigger_type,
-                               trigger_expression, action, due_at, status, priority,
-                               dependencies, reschedule_history, cancellation_state,
-                               evidence_ids, session_id, recurrence_policy, recurrence_state
-                        FROM intentions
-                        WHERE tenant_id = %s AND intention_id = ANY(%s)
-                        ORDER BY intention_id
-                        FOR SHARE
-                        """,
-                        (db_tenant_id, dependency_ids),
-                    )
-                    for row in cur.fetchall():
-                        dependency = self._row_to_intention(row, tenant_id)
-                        tenant_intentions[(tenant_id, dependency.intention_id)] = (
-                            dependency
-                        )
 
                 def _apply_fire(
                     fired_occurrence: Intention,
@@ -6765,7 +6755,6 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
                     evaluated_at_utc=evaluated_at_utc,
                     trigger_context=trigger_context,
                     operating_point=operating_point,
-                    candidates=candidates,
                     tenant_intentions=tenant_intentions,
                     load_sources=lambda ids: self._intention_sources(cur, db_tenant_id, ids),
                     max_trust_tier=self.policy.max_trust_tier,
@@ -6786,7 +6775,7 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
             if not self.adapters.reuse_stored_embeddings:
                 return super()._mmr(query, hits, k, filt)
             vectors = self._stored_hit_vectors(hits)
-            query_vec = embed_query(self.adapters.embedding, query)
+            query_vec = embed_query(self.adapters.embedding, query) if mmr_uses_query() else []
         else:
             # The default space is always local 256-dimensional hashing.
             # Hash a private projection once without retaining its text.
@@ -6798,7 +6787,7 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
                 else:
                     embed = _hashing_embedding_cached if partition == "public" else _hashing_vector
                     vectors.append(embed(hit.text, 256))
-            query_vec = _hashing_embedding_cached(query, 256)
+            query_vec = _hashing_embedding_cached(query, 256) if mmr_uses_query() else []
         return mmr_from_vectors(hits, k, query_vec, vectors, self.policy.mmr_lambda)
 
     def _stored_hit_vectors(self, hits: list[Hit]) -> list[list[float] | None]:
@@ -6995,6 +6984,11 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
                 decode=lambda row: _row_to_observation(row, tenant), encode=self._jsonb, audit=self._audit,
             )
 
+    def _observation_records(self, tenant, branch, ids):
+        with self._mental_model_connection(tenant) as conn, conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
+            db_tenant = bind_tenant(cur, tenant)
+            return observation_records_sql(cur, db_tenant, branch, ids, postgres=True, external=tenant)
+
     def _read_observation(self, tenant, key, branch):
         with self._mental_model_connection(tenant) as conn, conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
             db_tenant = bind_tenant(cur, tenant)
@@ -7025,7 +7019,8 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
                 db_tenant_id = bind_tenant(cur, tenant_id)
                 self._ensure_observations_schema(cur)
                 cur.execute(
-                    "SELECT COUNT(*), COALESCE(SUM(version), 0), MAX(updated_at) "
+                    # External edits can leave both the application version and timestamp intact.
+                    "SELECT COUNT(*), SUM(version), MAX(updated_at), SUM(xmin::text::bigint) "
                     "FROM observations WHERE tenant_id = %s AND branch = %s",
                     (db_tenant_id, branch),
                 )
@@ -7117,6 +7112,8 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
                             args)
                 return [_store_row(parser(row)) for row in cur]
 
+    _source_batch_orig = knowledge_source_batch
+
     def scoped_relation_ids(self, tenant_id: str, branch: str) -> set[str]:
         """Branch relation ids for capture-time formation, without a tenant export."""
         with self._mental_model_connection(tenant_id) as conn:
@@ -7128,22 +7125,78 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
                 )
                 return {row[0] for row in cur.fetchall()}
 
+    @staticmethod
+    def _user_turn_filter(cur, tenant, branch, user, session_only, session_id, actor="user"):
+        where = ("e.tenant_id = %s AND e.branch = %s AND e.user_id = %s "
+                 "AND (e.metadata->>'_external_user_id' = %s) IS NOT FALSE "
+                 "AND e.actor = %s AND e.erased = false")
+        args = [bind_tenant(cur, tenant), branch, _stable_uuid("user", user), user, actor]
+        if session_only:
+            where += (" AND e.session_id = %s::uuid" if session_id else " AND e.session_id IS NOT DISTINCT FROM %s::uuid")
+            where += " AND (e.metadata->>'_external_session_id' = %s) IS NOT FALSE"
+            args.extend((_stable_uuid("session", session_id) if session_id else None, session_id))
+        return where, args
+
+    def _statement_candidates(self, source, previous, lookup):
+        with self._mental_model_connection(source.tenant_id) as conn, conn.cursor() as cur:
+            where, args = self._user_turn_filter(cur, source.tenant_id, source.branch, source.user_id, False, None)
+            cur.execute(
+                f"SELECT e.cid, e.content FROM evidence e WHERE {where} AND e.lexeme @@ %s::tsquery "
+                "AND e.content<>%s AND e.created_at>%s AND e.created_at<%s ORDER BY e.created_at DESC, e.cid DESC",
+                [*args, " | ".join(t + ":*" for t in lookup.prefixes()), source.content, previous.created_at, source.created_at],
+            )
+            return [(_bytes_to_cid(cid), text) for cid, text in cur]
+
+    def _matching_turn_ids(self, tenant, user, session, actor, tier, text):
+        with self._mental_model_connection(tenant) as conn, conn.cursor() as cur:
+            where, args = self._user_turn_filter(cur, tenant, "main", user, True, session, actor)
+            cur.execute(
+                f"SELECT e.cid FROM evidence e WHERE {where} AND e.source_type='learning_turn' "
+                "AND e.retired_at IS NULL AND e.trust_tier=%s AND e.content=%s ORDER BY e.created_at DESC, e.cid DESC",
+                [*args, tier, text],
+            )
+            return [_bytes_to_cid(cid) for cid, in cur]
+
+    def _repeated_template(self, tenant, user, session, prefix):
+        with self._mental_model_connection(tenant) as conn, conn.cursor() as cur:
+            where, args = self._user_turn_filter(cur, tenant, "main", user, False, None)
+            sid = "COALESCE(NULLIF(e.metadata->>'_external_session_id',''),e.session_id::text)"
+            cur.execute(
+                f"SELECT DISTINCT {sid} FROM evidence e WHERE {where} AND e.source_type='learning_turn' "
+                f"AND e.retired_at IS NULL AND e.session_id IS NOT NULL AND {sid} <> %s "
+                "AND length(e.metadata->>'prefix_hash')=64 AND e.metadata->>'prefix_hash'=%s LIMIT 2",
+                [*args, session, prefix],
+            )
+            return len(cur.fetchall()) == 2
+
+    def _prior_user_turns(self, source, *, session_only):
+        with self._mental_model_connection(source.tenant_id) as conn, conn.cursor() as cur:
+            where, args = self._user_turn_filter(
+                cur, source.tenant_id, source.branch, source.user_id, session_only, source.session_id,
+            )
+            with conn.cursor(name="mnemosyne_user_turns", row_factory=self._psycopg.rows.dict_row) as rows:
+                rows.itersize = 16
+                rows.execute(
+                    "SELECT e.cid, e.session_id, e.metadata, e.created_at, e.content FROM evidence e "
+                    f"WHERE {where} AND e.created_at < %s ORDER BY e.created_at DESC, e.cid DESC",
+                    [*args, source.created_at],
+                )
+                for row in rows:
+                    meta = _evidence_metadata(row["metadata"])
+                    sid = row["session_id"]
+                    yield {**row, "cid": _bytes_to_cid(row["cid"]), "user_id": source.user_id, "branch": source.branch,
+                           "actor": "user", "content": row["content"] or "", "metadata": _public_evidence_metadata(meta),
+                           "session_id": str(meta.get("_external_session_id") or sid) if sid else None}
+
     def scoped_user_evidence(self, tenant_id: str, branch: str, user_id: str, *,
                              session_only: bool = False, session_id: str | None = None) -> list[dict[str, Any]]:
         """Unerased user-actor evidence of one user (of one session with ``session_only``),
         same row shape as the export."""
         with self._mental_model_connection(tenant_id) as conn, conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
-            args = [bind_tenant(cur, tenant_id), branch, _stable_uuid("user", user_id), user_id]
-            session = ""
-            if session_only:
-                session = (" AND e.session_id IS NOT DISTINCT FROM %s::uuid"
-                           " AND (e.metadata->>'_external_session_id' = %s) IS NOT FALSE")
-                args.extend((_stable_uuid("session", session_id) if session_id else None, session_id))
+            where, args = self._user_turn_filter(cur, tenant_id, branch, user_id, session_only, session_id)
             cur.execute(
-                "SELECT e.*, t.name AS tenant_name FROM evidence e "
-                "JOIN tenants t ON t.id = e.tenant_id WHERE e.tenant_id = %s AND e.branch = %s "
-                "AND e.user_id = %s AND (e.metadata->>'_external_user_id' = %s) IS NOT FALSE "
-                "AND e.actor = 'user' AND e.erased = false" + session, args,
+                "SELECT e.*, t.name AS tenant_name FROM evidence e JOIN tenants t ON t.id = e.tenant_id "
+                f"WHERE {where}", args,
             )
             return [_row_to_evidence(row, _bytes_to_cid(row["cid"])).to_dict() for row in cur]
 
@@ -7319,8 +7372,7 @@ def _row_to_audit_log(row: Any) -> dict[str, Any]:
 
 
 def _bytes_to_cid(value: bytes | memoryview) -> str:
-    raw = value.tobytes() if isinstance(value, memoryview) else value
-    return raw.hex()
+    return value.hex()
 
 
 def _cid_list_to_bytes(cids: list[str]) -> list[bytes]:

@@ -121,7 +121,7 @@ def test_persist_is_private_atomic_and_cleans_failed_temporary(tmp_path, monkeyp
     def failed_replace(*args):
         raise OSError('simulated interrupted publication')
 
-    monkeypatch.setattr('mnemosyne.runtime_state.os.replace', failed_replace)
+    monkeypatch.setattr(os, 'replace', failed_replace)
     with pytest.raises(OSError, match='interrupted'):
         state.save()
     assert path.read_bytes() == original

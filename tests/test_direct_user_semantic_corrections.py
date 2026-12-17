@@ -78,7 +78,7 @@ def test_opposite_polarity_preserves_other_values_and_owners(engine):
 
 
 def test_historical_state_is_attested_only_in_reported_interval(engine):
-    capture(engine, "I live in Berlin.", day=0)
+    current, _ = capture(engine, "I live in Berlin.", day=0)
     cid, result = capture(engine, "I lived in Paris in 2020.", day=1)
     state = {r["id"]: r for r in assertions(engine)}
     old = state[result["assertion_ids"][0]]
@@ -88,9 +88,53 @@ def test_historical_state_is_attested_only_in_reported_interval(engine):
     assert old["calibration"]["qualifiers"]["current_state"] == "unknown"
     assert old["calibration"]["source_quote"] == "I lived in Paris in 2020."
     assert [r["object"] for r in state.values() if r["status"] == "active"] == ["Berlin"]
-    assert all(r["valid_to"] for r in engine.export_tenant("t")["relations"] if cid in r["source_evidence_cids"])
-    hits = engine.retrieve("Paris residence", "t", filt={"user_id": "alice", "principal": "alice"}).hits
-    assert old["id"] not in {h.id for h in hits if h.kind == "assertion"}
+    assert {r["target"] for r in engine.export_tenant("t")["relations"] if not r["valid_to"]} == {"Berlin"}
+
+    def ask(question):
+        return engine.retrieve(question, "t", filt={"user_id": "alice", "principal": "alice"}, record_access=False)
+
+    assert old["id"] not in {h.id for h in ask("Paris residence").hits if h.kind == "assertion"}
+    then = ask("Where did I live in 2020?")
+    assert not then.abstained
+    assert [(h.id, h.metadata["temporal_fallback"]) for h in then.hits] == [(cid, False), (current, True)]
+    assert ask("Where did I live in 2018?").abstained
+    assert ask("Where do I currently live?").hits[0].id == current
+    job, _ = capture(engine, "I worked at Acme in 2020.", day=2)
+    # The score of the current address must not promote an unrelated job in the same year.
+    mixed = ask("Where did I live in 2020?")
+    assert mixed.hits[0].id == cid
+    assert ask("Where did I work in 2020?").hits[0].id == job
+    assert all(h.id != job or h.score < mixed.hits[0].score for h in mixed.hits)
+    engine.policy.top_k = 1
+    brief = ask("Where did I live in 2020?")
+    assert not brief.abstained and [h.id for h in brief.hits] == [cid]
+
+
+@pytest.mark.parametrize("restriction", ["none", "policy", "owner", "source"])
+def test_historical_dates_require_permission_to_read_the_fact_and_each_source(engine, restriction):
+    # The source is public and was recorded much later. Only the assertion supplies a date.
+    cid = engine.append_evidence(Evidence(
+        tenant_id="t", user_id="alice", actor="user", source_type="chat", content="I live in Paris.",
+        created_at=START, access_policy={"tenant": "t"},
+    ))
+    sources = [cid]
+    if restriction == "source":
+        sources.append(capture(engine, "Move documented.", user="bob")[0])
+    engine.upsert_assertion(Assertion(
+        tenant_id="t", user_id="bob" if restriction == "owner" else "alice",
+        subject="alice", predicate="lives_in", object="Paris", status="active",
+        valid_from=datetime(2020, 1, 2, tzinfo=UTC), source_evidence_cids=sources,
+        access_policy={"tenant": "t", "allow_principals": ["bob" if restriction == "policy" else "alice"]},
+    ))
+    result = engine.retrieve("Where did I live in 2020?", "t", record_access=False,
+                             filt={"user_id": "alice", "principal": "alice"})
+    if restriction == "none":
+        assert not result.abstained and result.hits[0].id == cid
+        assert result.hits[0].metadata["temporal_match"]["start"].startswith("2020-01-02")
+    else:
+        assert result.abstained
+        assert "2020-01-02" not in str(result.hits)
+        assert "state_in_force" not in result.explain["time_window"]
 
 
 @pytest.mark.parametrize("text", ["I lived in Paris.", "I lived in Paris since 2020.", "I was a software engineer.", "I used to live in Paris."])

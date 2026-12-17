@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import os
 import subprocess
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, Sequence
 
+from mnemosyne._file_lock import exclusive_file_lock, publish_locked_text
+from mnemosyne._measurements import is_finite_number
 from mnemosyne.command_line import split_command
-
 from mnemosyne.gate import GATING_CASE_ORIGINS, GateResult, RegressionCase
 from mnemosyne.ids import new_id
 from mnemosyne.learning import Lesson, Procedure
@@ -89,7 +89,12 @@ def protected_suite_report(cases: Sequence[RegressionCase]) -> dict[str, Any]:
 
 def protected_suite_is_gating(cases: Sequence[RegressionCase]) -> bool:
     protected = [case for case in cases if case.protected]
-    return bool(protected) and all(case.origin in GATING_CASE_ORIGINS and case.mode == "active" for case in protected)
+    # Gate results refer to cases by ID. One result cannot stand for two tests.
+    return bool(protected) and all(
+        case.origin in GATING_CASE_ORIGINS and case.mode == "active"
+        and all(isinstance(s, str) and s.strip() for s in (case.id, case.query, case.expected_substring))
+        for case in protected
+    ) and len({case.id for case in cases}) == len(cases)
 
 
 class ParametricTrainer(Protocol):
@@ -147,15 +152,15 @@ class ParametricInvariantRails:
         reward_signal = str(metadata.get("reward_signal", self.reward_signal))
         if reward_signal != self.reward_signal:
             raise ValueError("parametric invariant rail violated: reward_signal must be external_only")
-        if metadata.get("monotonic_trust") is False:
+        if metadata.get("monotonic_trust", True) is not True:
             raise ValueError("parametric invariant rail violated: monotonic_trust cannot be disabled")
-        trust_delta = metadata.get("trust_tier_delta")
-        if isinstance(trust_delta, (int, float)) and not isinstance(trust_delta, bool) and trust_delta < 0:
+        trust_delta = metadata.get("trust_tier_delta", 0)
+        if not is_finite_number(trust_delta) or trust_delta < 0:
             raise ValueError("parametric invariant rail violated: trust tier cannot be widened")
         target_sink = str(metadata.get("target_sink", "")).strip().lower()
-        if target_sink in INSTRUCTION_SINKS or metadata.get("untrusted_to_system_prompt") is True:
+        if target_sink in INSTRUCTION_SINKS or metadata.get("untrusted_to_system_prompt", False) is not False:
             raise ValueError("parametric invariant rail violated: untrusted_to_system_prompt is forbidden")
-        if metadata.get("eval_source_overlap") is True:
+        if metadata.get("eval_source_overlap", False) is not False:
             raise ValueError("parametric invariant rail violated: source data overlaps evaluation suite")
 
         return {
@@ -179,13 +184,15 @@ class ParametricInvariantRails:
     ) -> dict[str, Any]:
         if gate_result.candidate_id != artifact.id:
             raise ValueError("parametric invariant rail violated: gate candidate must match artifact")
-        if gate_result.margin <= self.min_gate_margin:
+        if type(gate_result.promoted) is not bool:
+            raise ValueError("parametric invariant rail violated: gate decision must be boolean")
+        if not is_finite_number(gate_result.margin) or gate_result.margin <= self.min_gate_margin:
             raise ValueError("parametric invariant rail violated: gate margin below noise rail")
         if gate_result.rollback_branch is not None and gate_result.promoted:
             raise ValueError("parametric invariant rail violated: promoted gate cannot carry rollback branch")
         protected_ids = {case.id for case in protected_cases if case.protected}
         passed_ids = set(gate_result.passed_cases)
-        if protected_ids - passed_ids:
+        if protected_ids - passed_ids or not protected_ids.isdisjoint(gate_result.failed_cases):
             raise ValueError("parametric invariant rail violated: all protected cases must pass")
         return {
             **artifact.rail_report,
@@ -202,6 +209,8 @@ class ParametricInvariantRails:
     def _check_rate(metrics: dict[str, float], key: str, limit: float) -> None:
         if key not in metrics:
             return
+        if not is_finite_number(metrics[key]) or metrics[key] < 0:
+            raise ValueError(f"parametric invariant rail violated: {key} must be finite and nonnegative")
         if metrics[key] > limit:
             raise ValueError(f"parametric invariant rail violated: {key} exceeds {limit}")
 
@@ -393,98 +402,103 @@ class ParametricTier:
         if not all(rail in artifact.immutable_rails for rail in self.required_rails):
             artifact.status = "rejected"
             return ParametricPromotionDecision(False, "immutable rails missing", artifact)
+        gate = gate_result.to_dict()
         try:
             artifact.rail_report = self.rails.gate_report(artifact, gate_result, protected_cases)
         except ValueError as exc:
-            artifact.status = "rejected"
-            if self.artifact_store:
-                self.artifact_store.write(
-                    artifact,
-                    {"phase": "rejected", "reason": str(exc), "gate": gate_result.to_dict(), "rail_report": artifact.rail_report},
-                )
-            return ParametricPromotionDecision(False, str(exc), artifact, gate_result.to_dict())
-        if not gate_result.promoted or gate_result.protected_regressions:
-            artifact.status = "shadow"
-            if self.artifact_store:
-                self.artifact_store.write(
-                    artifact,
-                    {"phase": "shadow", "gate": gate_result.to_dict(), "rail_report": artifact.rail_report},
-                )
-            return ParametricPromotionDecision(False, "promotion gate did not clear protected cases", artifact, gate_result.to_dict())
-        artifact.status = "promoted"
-        artifact.metrics["protected_cases"] = float(len(protected_cases))
+            artifact.status, reason = "rejected", str(exc)
+            if not is_finite_number(gate_result.margin):
+                gate["margin"] = None  # An invalid measurement cannot enter the JSON report.
+        else:
+            if gate_result.promoted and not gate_result.protected_regressions:
+                artifact.status, reason = "promoted", "parametric artifact promoted in isolated tier"
+                artifact.metrics["protected_cases"] = float(len(protected_cases))
+            else:
+                artifact.status, reason = "shadow", "promotion gate did not clear protected cases"
+        return self._record_decision(artifact, reason, gate)
+
+    def _record_decision(self, artifact, reason, gate):
+        if gate is None or artifact.status == "rejected":
+            artifact.rail_report.pop("gate", None)
+            artifact.rail_report.pop("protected_suite", None)
         if self.artifact_store:
-            self.artifact_store.write(
-                artifact,
-                {"phase": "promoted", "gate": gate_result.to_dict(), "rail_report": artifact.rail_report},
-            )
-        return ParametricPromotionDecision(True, "parametric artifact promoted in isolated tier", artifact, gate_result.to_dict())
+            self.artifact_store.write(artifact, {
+                "phase": artifact.status, "reason": reason, "gate": gate, "rail_report": artifact.rail_report,
+            })
+        return ParametricPromotionDecision(artifact.status == "promoted", reason, artifact, gate)
 
     def evaluate_measured(self, artifact, protected_cases, *, allow_activation=True):
-        """Run a configured evaluator; a caller flag can veto, never grant, promotion."""
-        # Providers activate only promoted artifacts, so only those can need deactivating.
-        was_promoted = artifact.status == "promoted"
+        """Run a configured evaluator. A caller flag can veto, never grant, promotion."""
+        store = self.artifact_store
+        stored = store.read(artifact.artifact_uri) if store and artifact.artifact_uri else None
+        if stored:
+            for key in ("id", "tenant_id", "source_ids", "adapter_kind", "immutable_rails"):
+                if stored["artifact"][key] != getattr(artifact, key):
+                    raise ValueError("parametric proposal identity changed before evaluation")
+        # Another caller may have activated this proposal since we loaded it.
+        was_promoted = (stored["artifact"]["status"] if stored else artifact.status) == "promoted"
 
         def deactivate():
             rollback = getattr(self.trainer, "rollback", None)
             if rollback and was_promoted:
                 rollback(artifact, "measured reevaluation did not pass", protected_cases=protected_cases)
+
+        def shadow(reason):
+            deactivate()
+            artifact.status = "shadow"
+            return self._record_decision(artifact, reason, None)
+
         if not protected_suite_is_gating(protected_cases):
-            deactivate()
-            artifact.status = "shadow"
-            if self.artifact_store:
-                self.artifact_store.write(artifact, {"phase": "shadow", "reason": "non-gating protected suite"})
-            return ParametricPromotionDecision(False, "active non-synthetic protected regression suite required", artifact)
+            return shadow("active non-synthetic protected regression suite required")
         evaluator = getattr(self.trainer, "evaluate", None)
-        if not self.artifact_store or not evaluator:
-            deactivate()
-            artifact.status = "shadow"
-            if self.artifact_store:
-                self.artifact_store.write(artifact, {"phase": "shadow", "reason": "measured evaluator unavailable"})
-            return ParametricPromotionDecision(False, "measured adapter evaluator required", artifact)
-        stored = self.artifact_store.read(artifact.artifact_uri)
-        for key in ("id", "tenant_id", "source_ids", "adapter_kind", "immutable_rails"):
-            if stored["artifact"][key] != getattr(artifact, key):
-                raise ValueError("parametric proposal identity changed before evaluation")
+        if not stored or not evaluator:
+            return shadow("measured adapter evaluator required")
         provider = stored["payload"].get("provider", {})
         try:
             gate = evaluator(artifact, provider, protected_cases)
+            if not isinstance(gate, GateResult):
+                raise ValueError("adapter evaluator must return a measured GateResult")
+            if not allow_activation:
+                gate.promoted = False
+            decision = self.evaluate(artifact, gate, protected_cases)
         except Exception:
-            deactivate()
+            if was_promoted:
+                shadow("measured reevaluation failed")
             raise
-        if not isinstance(gate, GateResult):
-            raise ValueError("adapter evaluator must return a measured GateResult")
-        if not allow_activation:
-            gate.promoted = False
-        decision = self.evaluate(artifact, gate, protected_cases)
         if not decision.promoted:
             deactivate()
-        if decision.promoted:
-            activate = getattr(self.trainer, "activate", None)
-            if activate:
-                try:
-                    activate(artifact, provider)
-                except Exception:
-                    self.rollback(artifact, "activation failed", protected_cases)
-                    raise
+        elif activate := getattr(self.trainer, "activate", None):
+            try:
+                activate(artifact, provider)
+            except Exception:
+                self.rollback(artifact, "activation failed", protected_cases)
+                raise
         return decision
 
     def predict(self, tenant, user, query, baseline, *, state=None):
         predictor = getattr(self.trainer, "predict", None)
         result = predictor(tenant, user, query, baseline, state=state) if predictor else None
-        if result and self.artifact_store:
-            try:
-                artifact = self.artifact_store.load_artifact(
-                    f"{self.artifact_store.uri_prefix}{tenant}/{result['artifact_id']}.json")
-                if artifact.status != "promoted":
-                    return None
-            except (OSError, ValueError, KeyError):
-                return None
+        if result and not self._approved(tenant, result):
+            return None
         return result
+
+    def _approved(self, tenant, prediction):
+        store = self.artifact_store
+        if not store:
+            return True
+        try:
+            uri = f"{store.uri_prefix}{tenant}/{prediction['artifact_id']}.json"
+            if "artifact_ref" not in prediction:
+                return store.load_artifact(uri).status == "promoted"
+            record = store.read(uri)
+            return (ParametricArtifact.from_dict(record["artifact"]).status == "promoted"
+                    and prediction["artifact_ref"] == record["payload"]["provider"]["artifact_ref"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
 
     def prediction_is_current(self, tenant, user, prediction, state):
         validate = getattr(self.trainer, "prediction_is_current", None)
-        return bool(validate and validate(tenant, user, prediction, state))
+        return bool(validate and validate(tenant, user, prediction, state) and self._approved(tenant, prediction))
 
     def rollback(
         self,
@@ -549,25 +563,20 @@ class ParametricArtifactStore:
 
     def write(self, artifact: ParametricArtifact, payload: dict[str, Any] | None = None) -> str:
         path = self._path_for(artifact.tenant_id, artifact.id)
-        path.parent.mkdir(parents=True, exist_ok=True)
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         artifact.artifact_uri = f"{self.uri_prefix}{artifact.tenant_id}/{artifact.id}.json"
-        previous_payload = {}
-        if path.exists():
-            previous_payload = self.read(artifact.artifact_uri).get("payload", {})
-        body = {
-            "artifact": artifact.to_dict(),
-            "payload": {**previous_payload, **(payload or {})},
-        }
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(json.dumps(body, indent=2, sort_keys=True), encoding="utf-8", newline="\n")
-        tmp.replace(path)
+        # A partial update must see every previous update to this tenant's file.
+        with exclusive_file_lock(path.parent / ".publish.lock"):
+            previous = self.read(artifact.artifact_uri).get("payload", {}) if path.exists() else {}
+            body = {"artifact": artifact.to_dict(), "payload": {**previous, **(payload or {})}}
+            publish_locked_text(path, json.dumps(body, indent=2, sort_keys=True))
         return artifact.artifact_uri
 
     def read(self, artifact_uri: str) -> dict[str, Any]:
         tenant_id, artifact_id = self._parse_uri(artifact_uri)
         path = self._path_for(tenant_id, artifact_id)
         try:
-            raw = path.read_text(encoding="utf-8")
+            raw = path.read_bytes().decode()
         except FileNotFoundError:
             # Legacy artifacts are read-only here: never migrate or overwrite
             # an aliased legacy path as a side effect of loading or updating.
@@ -663,10 +672,9 @@ def _provider_metrics(raw: Any) -> dict[str, float]:
     for key, value in raw.items():
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ValueError("parametric provider metric values must be numeric")
-        number = float(value)
-        if not math.isfinite(number):
+        if not is_finite_number(value):
             raise ValueError("parametric provider metric values must be finite")
-        metrics[str(key)] = number
+        metrics[str(key)] = float(value)
     return metrics
 
 

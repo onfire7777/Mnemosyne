@@ -258,8 +258,9 @@ def test_legacy_schema_and_old_row_decoder_keep_existing_cid(tmp_path):
     engine.close()
     with sqlite3.connect(path) as conn:
         conn.row_factory = sqlite3.Row
-        # Legacy stores predate the column-filtered source update trigger too.
+        # Recreate the schema before either the change feed or replay index used this column.
         conn.execute("DROP TRIGGER IF EXISTS memory_source_evidence_update")
+        conn.execute("DROP INDEX IF EXISTS evidence_erased_source")
         conn.execute("ALTER TABLE evidence DROP COLUMN document_segment_id")
         old = _evidence_from_row(conn.execute("SELECT * FROM evidence").fetchone())
         assert old.cid == cid and old.document_segment_id is None

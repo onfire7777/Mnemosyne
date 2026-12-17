@@ -341,6 +341,19 @@ def synthetic_growth() -> dict[str, Any]:
              f"golden:t{i:03d}")
         for i in range(22, 25)
     ]
+    # A second report supports only a subset. Entities sharing a color or city
+    # must not count as one another's witnesses, even across the two tenants.
+    for batch, tenant, numbers in (
+        (batch1, a, range(12)), (growth, a, range(14, 19)), (growth, b, range(6)),
+    ):
+        claims = [
+            f"Entity {i} is {COLOURS[i % 7]}. Entity {i} lives in {CITIES[(i + (3 if i >= 14 else 0)) % 7]}."
+            for i in numbers
+        ]
+        batch.append(_row(tenant, "Second report\n" + " ".join(claims), f"cities:{numbers.start}", "note"))
+    conflict.append(_row(a, "Second update\n" + " ".join(
+        f"Entity {i} is {COLOURS[(i + 3) % 7]}." for i in range(0, 14, 2)
+    ), "updates", "note"))
     queries = [{"question_id": f"q{i}", "tenant": a, "query": q} for i, q in enumerate([
         "What colour is Entity 3?", "Where does Entity 5 live?", "Who works with Entity 7?",
         "Which city did Entity 4 visit in 2024?", "Entity 10 colour", "When is the Archive open?",
@@ -405,6 +418,11 @@ def synthetic_conflicts() -> dict[str, Any]:
         _row(t, f"Later {i}\nThing {i} is {COLOURS[(i + 4) % 7]}.", f"conf:l{i}", trust_tier=[0, 2, 1][i % 3])
         for i in range(6)
     ]
+    # Seed actual revisions for the first four subjects. The last two
+    # remain single-source, despite using some of the very same colors.
+    for batch, offsets in ((chains, range(3)), (later, (4,))):
+        statements = [f"Thing {i} is {COLOURS[(i + offset) % 7]}." for i in range(4) for offset in offsets]
+        batch.append(_row(t, "Second report\n" + " ".join(statements), f"chain:{offsets[0]}", "note"))
     # Two independent sources (the gate's corroboration floor), both forgotten later, so their
     # facts end up retracted while newer facts about the same subjects arrive.
     solo = [

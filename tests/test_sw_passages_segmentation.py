@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import types
 import unicodedata
 
 import pytest
@@ -68,43 +67,54 @@ def test_log_query_resolves_to_its_line_block():
     assert len(receipt["best_round_text"]) <= passages._LINE_BLOCK_MAX_CHARS < len(log)
 
 
-def test_native_segmentation_matches_python():
+def test_native_segmentation_matches_python(monkeypatch):
     if text_mod.NATIVE is None or passages._stem_fn_native_cls(text_mod.NATIVE.NativePassageIndex) is None:
         pytest.skip("current native build not available")
     unicode_log = _log(80).replace("worker", "wörker-é") + "\n\t\n" + _log(40)
     # Decomposed accents change char counts under index normalization; blocks must not drift.
     folded_log = unicodedata.normalize("NFD", _log(needle_at=100).replace("worker", "café-zoé"))
     docs = [_log(), _log(needle_at=5), unicode_log, folded_log, _PROSE, _SENTENCES, _DIALOGUE, "one line", _log(10)]
+    docs += [sep.join(("User: harbor", "Assistant: river", "Human: fridge"))
+             for sep in ("\r", "\r\n", "\x0b", "\x0c", "\x1c", "\x85", "\u2028", "\u2029")]
+    docs += ["Harbor.\u00a0River.\u2003Fridge.\u2028Router.", "Usér: river\nAssistant: harbor",
+             "User: harbor\nÂssistant: river"]
+    docs += ["Assistant: harbor in the fridge", "harbor river", _DIALOGUE, "harbor, river."]
     native_idx = PassageIndex(docs)
-    saved = text_mod.NATIVE
-    text_mod.NATIVE = None
-    try:
-        pure_idx = PassageIndex(docs)
-    finally:
-        text_mod.NATIVE = saved
-    assert native_idx._native is not None and pure_idx._native is None
-    assert native_idx.round_lengths == pure_idx.round_lengths
-    assert native_idx.turn_lengths == pure_idx.turn_lengths
-    for query in ("zookeeper quorum lost", "status latency items", "router fridge", "harbor river"):
-        got = native_idx.multi_granularity_scores_nonzero(query)
-        expected = pure_idx.multi_granularity_scores_nonzero(query)
-        assert set(got) == set(expected)
-        for k, receipt in expected.items():
-            assert got[k]["fused_score"] == pytest.approx(receipt["fused_score"], rel=1e-9)
-            assert got[k]["best_round_text"] == receipt["best_round_text"]
+    assert native_idx._native is not None
+    saved = type(native_idx._native).from_bytes(native_idx._native.to_bytes())
+    loaded = PassageIndex(docs, _native_override=saved)
+    with monkeypatch.context() as pure:
+        pure.setattr(text_mod, "NATIVE", None)
+        reference = PassageIndex(docs)
+        assert reference._native is None
+        reference.add_text("Harbor.\n\nRiver and fridge.")
+    for index in (native_idx, loaded):
+        index.add_text("Harbor.\n\nRiver and fridge.")
+        for field in ("round_lengths", "turn_lengths", "user_stem_postings", "round_postings",
+                      "turn_postings", "round_stem_postings", "turn_stem_postings"):
+            assert getattr(index, field) == getattr(reference, field), field
+        for query in ("zookeeper quorum lost", "status latency items", "router fridge", "harbor river"):
+            got = index.multi_granularity_scores_nonzero(query)
+            expected = reference.multi_granularity_scores_nonzero(query)
+            assert got.keys() == expected.keys()
+            for k, receipt in expected.items():
+                assert got[k] == pytest.approx(receipt, rel=1e-12)
 
 
-def test_native_build_without_line_blocks_falls_back_to_pure(monkeypatch):
-    class StaleNative:
-        __text_signature__ = "(raw_texts, norm_texts, session_ids, stem_fn)"
-
-        def __init__(self, *args):
-            raise AssertionError("native build that segments differently must not be used")
-
-    real = text_mod.NATIVE
-    if real is None:
+@pytest.mark.parametrize("missing", ["stemmer", "line_blocks", "speaker_boundaries"])
+def test_stale_passage_index_falls_back_to_python(monkeypatch, missing):
+    if text_mod.NATIVE is None:
         pytest.skip("native kernels not available")
-    kernels = {k: getattr(real, k) for k in dir(real) if not k.startswith("__")}
-    monkeypatch.setattr(text_mod, "NATIVE", types.SimpleNamespace(**{**kernels, "NativePassageIndex": StaleNative}))
+
+    def stale(*args):
+        pytest.fail("a stale native index would segment or stem differently")
+
+    # Python's type descriptor hides __text_signature__ on a mock class.
+    stale.__text_signature__ = "(raw_texts, norm_texts, session_ids" + (")" if missing == "stemmer" else ", stem_fn)")
+    if missing != "line_blocks":
+        stale.LINE_BLOCK_MAX_CHARS = passages._LINE_BLOCK_MAX_CHARS
+    if missing != "speaker_boundaries":
+        stale.SEGMENTATION_VERSION = 2
+    monkeypatch.setattr(text_mod.NATIVE, "NativePassageIndex", stale, raising=False)
     idx = PassageIndex([_log(needle_at=3)])
     assert idx._native is None and idx.scores("zookeeper quorum")

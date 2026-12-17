@@ -12,7 +12,6 @@ MNEMOSYNE_POSTGRES_DSN is set, matching tests/test_postgres_engine_live.py.
 
 from __future__ import annotations
 
-import inspect
 import os
 import threading
 import types
@@ -31,7 +30,6 @@ from eval.scale.bench_100k import (
     POSTGRES_HYGIENE_SNAPSHOT,
     SCALE_INDEX_IDENTITY,
     SECOND_BACKFILL_PATH,
-    production_backfill_gate,
 )
 from mnemosyne import cli
 from mnemosyne.algorithms import mmr_select
@@ -326,7 +324,7 @@ def test_lease_commits_on_clean_exit_and_rolls_back_on_error(
     with pytest.raises(RuntimeError, match="caller boom"):
         with engine.connect() as conn:
             raise RuntimeError("caller boom")
-    assert created[0].commits == commits_after_clean + 1  # +1 from acquire clear only
+    assert created[0].commits == commits_after_clean
     assert created[0].rollbacks >= 1
     assert not created[0].closed, "rolled-back connection returns to the pool"
 
@@ -690,12 +688,11 @@ def test_postgres_vector_search_sets_hnsw_query_knobs_before_vector_queries(
     )
 
     tenant_idx = next(i for i, sql in enumerate(conn.statements) if "mnemosyne.tenant_id" in sql)
-    ef_idx = next(i for i, sql in enumerate(conn.statements) if "hnsw.ef_search" in sql)
-    iterative_idx = next(i for i, sql in enumerate(conn.statements) if "hnsw.iterative_scan" in sql)
+    settings = next(i for i, sql in enumerate(conn.statements) if "hnsw.ef_search" in sql)
     vector_query_idx = next(i for i, sql in enumerate(conn.statements) if "ORDER BY embedding <=>" in sql)
-    assert tenant_idx < ef_idx < iterative_idx < vector_query_idx
-    assert conn.statement_params[ef_idx] == (str(_PGVECTOR_HNSW_EF_SEARCH_DEEP),)
-    assert conn.statement_params[iterative_idx] == (_PGVECTOR_HNSW_ITERATIVE_SCAN,)
+    assert tenant_idx < settings < vector_query_idx
+    assert "hnsw.iterative_scan" in conn.statements[settings]
+    assert conn.statement_params[settings] == (str(_PGVECTOR_HNSW_EF_SEARCH_DEEP), _PGVECTOR_HNSW_ITERATIVE_SCAN)
 
 
 def test_postgres_hot_retrieval_selects_force_psycopg_prepare(
@@ -1200,21 +1197,6 @@ def test_live_cross_tenant_isolation_across_reused_connection(
     engine.close_connections()
 
 
-def test_live_connection_actually_reused(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("MNEMOSYNE_PG_CONN_REUSE", raising=False)
-    engine = _live_engine()
-    with engine.connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT pg_backend_pid()")
-            first_pid = cur.fetchone()[0]
-    with engine.connect() as conn:
-        with conn.cursor() as cur:
-            cur.execute("SELECT pg_backend_pid()")
-            second_pid = cur.fetchone()[0]
-    assert first_pid == second_pid, "same server backend proves TCP/TLS/auth reuse"
-    engine.close_connections()
-
-
 def test_live_kill_switch_opens_fresh_backends(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MNEMOSYNE_PG_CONN_REUSE", "0")
     engine = _live_engine()
@@ -1321,13 +1303,11 @@ def test_scale_harness_fallback_cap_is_the_shared_postgres_control() -> None:
     assert NULL_EMBEDDING_FALLBACK_LIMIT(5) == _null_embedding_fallback_limit(5)
 
 
-def test_production_vector_backfill_remains_operator_gated() -> None:
-    source = inspect.getsource(cli.cmd_vector_backfill_apply)
-    assert "confirm_apply" in source
-    assert "requires --confirm-apply" in source
-    gate = production_backfill_gate(operator_authorized=False)
-    assert gate["allowed"] is False
-    assert gate["reason"] == "operator_window_required"
+def test_unconfirmed_vector_backfill_cannot_open_storage(monkeypatch) -> None:
+    monkeypatch.setattr(cli, "load_engine", lambda _: pytest.fail("opened storage before confirmation"))
+    with pytest.raises(SystemExit, match="requires --confirm-apply"):
+        cli.cmd_vector_backfill_apply(types.SimpleNamespace(confirm_apply=False, limit=1))
+
 
 
 def test_vector_backfill_apply_is_noop_when_backlog_empty(

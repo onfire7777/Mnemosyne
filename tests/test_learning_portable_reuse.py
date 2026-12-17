@@ -192,7 +192,12 @@ def test_portable_procedure_reuses_real_actions_in_broader_workflow_and_erases(t
     assert episode["target_outcomes"][procedure["id"]]["value"] == 1
     other = runtime.prepare_context("t", "other", "other", query, ["shell"])
     assert not other["procedures"]
-    runtime.erase("t", procedure["source_cids"][0])
-    assert all(item["id"] != procedure["id"] for i in range(3)
-               for item in runtime.prepare_context("t", "u", "erased-" + str(i), query, ["shell"])["procedures"])
+    source = procedure["source_cids"][0]
+    assert runtime.erase("t", source)["erased"]
+    scrubbed = runtime.writer.read("t")["artifacts"][procedure["id"]]
+    assert not scrubbed["gate_passed"] and not scrubbed["content"]
+    assert scrubbed["steps"] == scrubbed["source_cids"] == []
+    assert not scrubbed.get("action_template") and not scrubbed.get("source_quotes")
+    for i in range(3):
+        assert runtime.prepare_context("t", "u", f"erased-{i}", query, ["shell"])["procedures"] == []
     engine.close()

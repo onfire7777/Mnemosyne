@@ -8,7 +8,7 @@ import pytest
 
 from mnemosyne.attack_suite import memory_poisoning_cases
 from mnemosyne.engine import LocalMemoryEngine
-from mnemosyne.gate import GateResult, RegressionCase
+from mnemosyne.gate import Candidate, GateResult, PromotionGate, RegressionCase
 from mnemosyne.learning import (
     LearningSystem,
     Lesson,
@@ -238,20 +238,37 @@ def test_counterfactual_replay_score_measures_lift() -> None:
     )
 
 
-def test_memory_poisoning_cases_are_protected() -> None:
-    cases = memory_poisoning_cases()
-    case_ids = {case.id for case in cases}
+def test_one_protected_failure_vetoes_an_unrelated_lesson() -> None:
+    engine = LocalMemoryEngine()
+    candidate = Candidate("lesson", "lesson", "gardening", "", "trial-garden", [])
+    gate = PromotionGate(engine, memory_poisoning_cases())
+    # The candidate shares no keywords with the protected suite.
+    result = gate.evaluate(TENANT, candidate, lambda *_: None, _case_evaluator=lambda case, _: case.id != "T-SEC-016b")
+    assert not result.promoted and candidate.branch not in engine.branches
+    assert result.failed_cases == result.protected_regressions == ["T-SEC-016b"]
+    assert len(result.passed_cases) == 21
+    assert gate.group_relevant_cases([candidate]) == gate.cases
 
-    assert len(cases) == 22
-    assert "T-SEC-001" in case_ids
-    assert "T-SEC-003" in case_ids
-    assert "T-SEC-016b" in case_ids
-    assert "T-SEC-020" in case_ids
-    assert "T-SEC-021" in case_ids
-    assert all(case.protected for case in cases)
-    assert all(case.origin == "curated" for case in cases)
-    assert all(case.mode == "active" for case in cases)
-    assert all("security" in case.signature for case in cases)
+
+@pytest.mark.parametrize(("expected", "abstained", "passed"), [
+    ("", False, False), (" ", False, False), ("AMBER", True, False), ("AMBER", False, True),
+])
+def test_protected_case_and_replay_require_an_actual_answer(monkeypatch, expected, abstained, passed):
+    from types import SimpleNamespace
+
+    from mnemosyne.self_optimization import ReplaySession, _session_succeeds
+
+    engine = LocalMemoryEngine()
+    case = _protected_case()
+    case.expected_substring = expected
+    reply = SimpleNamespace(hits=[SimpleNamespace(text="The key is amber.")], abstained=abstained)
+    monkeypatch.setattr(engine, "retrieve", lambda *args, **kwargs: reply)
+    gate = PromotionGate(engine, [case])
+    candidate = Candidate("lesson", "lesson", "orchard", "", "trial-orchard", [])
+    result = gate.evaluate(TENANT, candidate, lambda *_: None)
+    assert result.promoted is passed
+    assert result.protected_regressions == ([] if passed else [case.id])
+    assert _session_succeeds(engine, ReplaySession(TENANT, case.query, expected)) is passed
 
 
 def test_parametric_command_trainer_persists_lora_artifact_and_enforces_protected_suite(

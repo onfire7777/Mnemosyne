@@ -71,6 +71,17 @@ def test_split_entity_support_keeps_answerable(query: str, needles: tuple[str, .
     [
         ("Did I pay 1200 for the couch?", "I paid $1,200 for the new couch."),
         ("Did I pay $1,200 for the couch?", "I paid 1200 for the new couch."),
+        ("Did I pay 5 dollars for dinner?", "I paid $5.00 for dinner."),
+        ("Did I pay $5.10 for dinner?", "I paid 5.1 for dinner."),
+        ("Did I pay 12 euros for dinner?", "I paid €12 for dinner."),
+        ("Did I pay 10k?", "I paid $10,000.00."),
+        ("Did we use Python 3.11?", "We used Python 3.11.2."),
+        ("Did we use Python 3?", "We used Python 3.14."),
+        ("Is my flight at 9?", "My flight is at 9:00 am."),
+        ("Is the train at 00:00?", "The train is at midnight."),
+        ("Is the train at noon?", "The train is at 12:00 PM."),
+        ("Did I pay $5 and €5?", "I paid $5 and €5."),
+        ("Does my appointment start at 07:15?", "My appointment starts at 7:15 AM."),
         ("Is the rate limit 100k requests?", "The rate limit is 100,000 requests."),
         ("Is the rate limit 9007199254740993k?", "The rate limit is 9007199254740993000."),
         ("Did I pay 1.2345k?", "I paid 1234.5."),
@@ -79,6 +90,12 @@ def test_split_entity_support_keeps_answerable(query: str, needles: tuple[str, .
         ("Is the standup at 3 pm?", "The standup is at 3pm."),
         ("Is the standup at 15:00?", "The standup is at 3 pm."),
         ("Is the standup at 3pm?", "The standup is at 15:00."),
+        ("Is the standup at 00:00?", "The standup is at 12 a.m."),
+        ("Is the standup at 12:30 p.m.?", "The standup is at 12:30."),
+        ("Is the standup at 09:20?", "The standup is at 9:20 AM."),
+        ("Is the standup at 09:20?", "The standup is at 09:20:00."),
+        ("Is the standup at 09:20 PM?", "The standup is at 21:20."),
+        ("Is the standup at 3:00 pm?", "The standup is at 15:00."),
         ("Is the monitor 4k?", "The monitor is 4K."),
     ],
 )
@@ -92,6 +109,15 @@ def test_numerals_match_across_formats(query: str, hit_text: str) -> None:
     ("query", "hit_text"),
     [
         ("Did I pay 1300 for the couch?", "I paid $1,200 for the new couch."),
+        ("Did I pay 5.15 for lunch?", "I paid 5.99 for lunch and tipped 15 percent."),
+        ("Did I pay 5 dollars for dinner?", "I paid 5.99 dollars for dinner."),
+        ("Did I pay $5 for dinner?", "I paid €5 for dinner."),
+        ("Did I pay €12 for dinner?", "I paid 12 dollars for dinner."),
+        ("Did I pay $5 and €5?", "I paid €5."),
+        ("Is the train at noon?", "The train is at 12 AM."),
+        ("Did we use Python 3.11?", "We used Python 3.110."),
+        ("Did we use Python 3.1?", "We used Python 3.10."),
+        ("Is it 6?", "It is 8."),
         ("Is the rate limit 200k requests?", "The rate limit is 100,000 requests."),
         ("Is the rate limit 9007199254740993k?", "The rate limit is 9007199254740992000."),
         ("Is the rate limit 1.2345k?", "The rate limit is 1234."),
@@ -99,6 +125,12 @@ def test_numerals_match_across_formats(query: str, hit_text: str) -> None:
         ("Did I run 6 miles?", "I ran five miles on Saturday."),
         ("Is the standup at 4pm?", "The standup is at 3 pm."),
         ("Is the standup at 16:00?", "The standup is at 3 pm."),
+        ("Is the standup at 3 pm?", "The standup is at 3 a.m."),
+        ("Is the standup at 3 pm?", "The standup is at 3:30pm."),
+        ("Is the standup at 12:30 AM?", "The standup is at 12:30 PM."),
+        ("Is the standup at 09:20?", "The standup is at 09:20 PM."),
+        ("Is the standup at 3 pm?", "The standup has 3 attendees."),
+        ("Is my standup at 3 PM?", "User: My standup is at 8 AM.\nAssistant: Try 3 PM instead."),
         ("Is the service on v2?", "The service is on v3."),
     ],
 )
@@ -106,6 +138,27 @@ def test_numerals_keep_different_values_missing(query: str, hit_text: str) -> No
     report = query_support(query, _hits(hit_text))
     assert not report["anchor_grounding"]["satisfied"]
     assert report["score"] < QUERY_SUPPORT_THRESHOLD
+
+
+def test_time_components_cannot_be_combined_from_independent_sources():
+    report = query_support("Is the standup at 14:30?", _hits("The standup is at 14:00.", "The next one is at 16:30."))
+    assert not report["anchor_grounding"]["satisfied"]
+    assert report["score"] < QUERY_SUPPORT_THRESHOLD
+
+
+@pytest.mark.parametrize(("query", "original", "another", "update"), [
+    ("Is my standup at 3 PM?", "My standup starts at 2 pm.", "My appointment is at 3 pm.", "Now it's at 3 pm."),
+    ("Did I pay €5 for dinner?", "I paid $5 for dinner.", "I paid €5 for lunch.", "Correction: it was €5."),
+])
+def test_values_stay_with_their_subject_across_notes_and_sentences(query, original, another, update):
+    for notes in [(original, another), (original + " " + another,)]:
+        assert query_support(query, _hits(*notes))["score"] < QUERY_SUPPORT_THRESHOLD
+    assert query_support(query, _hits(original + " " + update))["score"] >= QUERY_SUPPORT_THRESHOLD
+
+
+def test_shared_project_name_can_link_a_meeting_and_its_time():
+    linked = query_support("Is my standup at 3 PM?", _hits("My standup is for Project Falcon.", "Falcon starts at 3 pm."))
+    assert linked["score"] >= QUERY_SUPPORT_THRESHOLD
 
 
 def test_oversized_numeric_token_does_not_hide_a_valid_answer():
@@ -205,11 +258,14 @@ def test_support_ab_variants_neutralise_exactly_one_family() -> None:
     from eval.support_ab import FAMILIES, variant_query_support
 
     variants = {family: variant_query_support(family) for family in FAMILIES}
-    assert all(map(callable, variants.values()))
     query, hits = "Which port does the auth service use?", _pick("billing service", "auth service")
-    assert query_support(query, hits)["score"] < QUERY_SUPPORT_THRESHOLD
-    assert variants["split_entity_support"](query, hits)["score"] >= QUERY_SUPPORT_THRESHOLD
-    assert variants["conjunctions"](query, hits)["score"] < QUERY_SUPPORT_THRESHOLD
+    baseline = query_support(query, hits)
+    assert baseline["score"] < QUERY_SUPPORT_THRESHOLD
+    for family, variant in variants.items():
+        if family == "split_entity_support":
+            assert variant(query, hits)["score"] >= QUERY_SUPPORT_THRESHOLD
+        else:
+            assert variant(query, hits) == baseline, family
 
     # The shared comparison check and the multi-date path must both be disabled,
     # while independent reasons to abstain remain in effect.
@@ -224,6 +280,15 @@ def test_support_ab_variants_neutralise_exactly_one_family() -> None:
         assert original["anchor_grounding"]["missing_arguments"] == ["date_entity_co_support"]
         assert variant["anchor_grounding"]["missing_arguments"] == []
         assert (variant["score"] >= QUERY_SUPPORT_THRESHOLD) == should_answer
+
+    # A linked fact alone must not supply a date. With no hits this only
+    # exercises the fallback, independent of single- and multi-hit comparisons.
+    query, facts = "Who bought a book in May 2025?", ["Alice bought a book in May 2025."]
+    original = query_support(query, [], facts)
+    variant = variants["date_entity_co_support"](query, [], facts)
+    assert original["anchor_grounding"]["missing_arguments"] == ["date_entity_co_support"]
+    assert variant["anchor_grounding"]["missing_arguments"] == []
+    assert not original["date_specs_matched"] and not variant["date_specs_matched"]
 
 
 @pytest.mark.parametrize(("question", "evidence", "supported"), [

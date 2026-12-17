@@ -137,15 +137,38 @@ def test_case_alias_cannot_delete_other_tenant_projection(tmp_path):
         engine.close()
 
 
-def test_same_tenant_reopens_existing_database(tmp_path):
+@pytest.mark.parametrize("new_engine", [False, True])
+def test_same_tenant_reopens_existing_database(tmp_path, new_engine):
     engine = SqliteEngine(tmp_path)
     _append(engine, "tenant")
     engine.close()
-    engine = SqliteEngine(tmp_path)
+    if new_engine:
+        engine = SqliteEngine(tmp_path)
     try:
         assert len(engine.export_tenant("tenant")["evidence"]) == 1
     finally:
         engine.close()
+
+
+def test_repeated_reads_reuse_the_validated_tenant_without_rehashing_its_name(tmp_path, monkeypatch):
+    from mnemosyne import sqlite_engine
+
+    names = []
+
+    def track(tenant, suffix):
+        names.append(tenant)
+        return safe_tenant_filename(tenant, suffix)
+
+    monkeypatch.setattr(sqlite_engine, "safe_tenant_filename", track)
+    owner = "workspace/" + "文" * 512
+    with SqliteEngine(tmp_path) as engine:
+        cid = _append(engine, owner)
+        names.clear()
+        for _ in range(10):
+            assert engine.get_evidence(owner, cid).content == "private memory"
+        assert not names
+        with pytest.raises(ValueError, match="tenant.*ownership"):
+            engine.get_evidence(safe_tenant_filename(owner, ".db")[:-3], cid)
 
 
 def test_projection_registry_rejects_hash_alias_before_open(tmp_path):

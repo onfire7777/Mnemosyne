@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import copy
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 from typing import Any, Callable, Literal, Mapping, Sequence
@@ -103,6 +104,13 @@ def evaluate_fact_external_corroboration(
         ),
         standing=payload,
     )
+
+
+def answer_present(expected: str, hits, *, abstained: bool) -> bool:
+    """Promotion, replay and adapter checks require a nonblank, supported answer."""
+    if abstained or not isinstance(expected, str) or not expected.strip():
+        return False
+    return expected.lower() in "\n".join(getattr(hit, "text", "") for hit in hits).lower()
 
 
 @dataclass(slots=True)
@@ -294,13 +302,7 @@ class PromotionGate:
         return {**self.retrieval_context, "user_id": reader, "principal": reader}
 
     def relevant_cases(self, candidate: Candidate) -> list[RegressionCase]:
-        signature_terms = set(candidate.signature.lower().split())
-        relevant = []
-        for case in self.cases:
-            case_terms = set((case.signature + " " + case.query).lower().split())
-            if signature_terms & case_terms or case.protected or case.tier == "smoke":
-                relevant.append(case)
-        return relevant
+        return self.group_relevant_cases((candidate,))
 
     def ignition_status(self) -> IgnitionStatus:
         """Return the private-suite readiness gate for OQ5 cold-loop promotion."""
@@ -336,6 +338,50 @@ class PromotionGate:
             blocking_reasons=blocking,
         )
 
+    def _run_canary(self, tenant_id, branch, recheck, evaluate):
+        """Keep public callbacks on a writable fork. Only the fact worker shares evidence."""
+        self._reset_branch(branch, tenant_id)
+
+        def run(engine):
+            gate = self
+            if engine is not self.engine:
+                if refused := recheck(branch):
+                    return refused
+                gate = copy(self)
+                gate.engine = engine
+            gate._branch(branch, tenant_id)
+            try:
+                return evaluate(gate)
+            except BaseException:
+                # A private trial rolls back on close. Clean up persistent forks explicitly.
+                if gate is self:
+                    self._discard_quietly(branch, tenant_id)
+                raise
+
+        preview = getattr(self.engine, "_fact_trial", None)
+        if recheck and preview and self.counterfactual_hook is None and self.retrieval_context.get("include_operational"):
+            return preview(tenant_id, branch, run)
+        return run(self.engine)
+
+    def _check_cases(self, tenant, branch, cases, context, evaluator=None):
+        passed, failed, protected = [], [], []
+        for case in cases:
+            ok = evaluator(case, branch) if evaluator is not None else None
+            if ok is None:
+                result = self.engine.retrieve(case.query, tenant_id=tenant, branch=branch,
+                                              deep=case.tier != "smoke", record_access=False, filt=context)
+                ok = answer_present(case.expected_substring, result.hits, abstained=result.abstained)
+            if ok:
+                passed.append(case.id)
+            else:
+                failed.append(case.id)
+                if case.protected:
+                    protected.append(case.id)
+        # Pin the tested snapshot before any rail charges the caller's budget.
+        if getattr(self.engine, "_fact_branch", None) == branch:
+            self.engine._publish_trial(tenant, branch)
+        return passed, failed, protected, len(passed) / max(len(passed) + len(failed), 1) - self.noise_margin
+
     def evaluate(
         self,
         tenant_id: str,
@@ -344,20 +390,17 @@ class PromotionGate:
         pre_merge_check: Callable[[LocalMemoryEngine, str], str | None] | None = None,
         *,
         _case_evaluator: Callable[[RegressionCase, str], bool | None] | None = None,
+        _recheck=None,
         reader: str | None = None,
     ) -> GateResult:
         branch = candidate.branch
         context = self._reader_context(reader)
-        self._reset_branch(branch, tenant_id)
-        self._branch(branch, tenant_id)
-        try:
-            return self._evaluate_on_branch(
+        return self._run_canary(
+            tenant_id, branch, _recheck,
+            lambda gate: gate._evaluate_on_branch(
                 tenant_id, candidate, branch, apply_candidate, pre_merge_check, _case_evaluator, context
-            )
-        except BaseException:
-            # A failed or interrupted evaluation must not strand a full tenant copy.
-            self._discard_quietly(branch, tenant_id)
-            raise
+            ),
+        )
 
     def _evaluate_on_branch(
         self,
@@ -370,23 +413,9 @@ class PromotionGate:
         context: dict[str, Any],
     ) -> GateResult:
         apply_candidate(self.engine, branch)
-        passed: list[str] = []
-        failed: list[str] = []
-        protected_regressions: list[str] = []
-        for case in self.relevant_cases(candidate):
-            ok = _case_evaluator(case, branch) if _case_evaluator is not None else None
-            if ok is None:
-                result = self.engine.retrieve(case.query, tenant_id=tenant_id, branch=branch, deep=case.tier != "smoke", record_access=False, filt=context)
-                rendered = "\n".join(hit.text for hit in result.hits)
-                ok = case.expected_substring.lower() in rendered.lower() and not result.abstained
-            if ok:
-                passed.append(case.id)
-            else:
-                failed.append(case.id)
-                if case.protected:
-                    protected_regressions.append(case.id)
-        total = max(len(passed) + len(failed), 1)
-        margin = len(passed) / total - self.noise_margin
+        passed, failed, protected_regressions, margin = self._check_cases(
+            tenant_id, branch, self.relevant_cases(candidate), context, _case_evaluator
+        )
         promoted = not protected_regressions and not failed and margin > 0
         if not promoted and not passed and not failed:
             failed.append("no_relevant_gate_cases")  # an honest reason instead of an empty rejection
@@ -471,15 +500,15 @@ class PromotionGate:
 
     def group_relevant_cases(self, candidates: Sequence[Candidate]) -> list[RegressionCase]:
         """Every case relevant to any of ``candidates``, in suite order, each once."""
-        signature_terms = [set(candidate.signature.lower().split()) for candidate in candidates]
+        terms = None
         relevant = []
         for case in self.cases:
-            if case.protected or case.tier == "smoke":
-                relevant.append(case)
-                continue
-            case_terms = set((case.signature + " " + case.query).lower().split())
-            if any(terms & case_terms for terms in signature_terms):
-                relevant.append(case)
+            if not case.protected and case.tier != "smoke":
+                if terms is None:
+                    terms = {term for candidate in candidates for term in candidate.signature.lower().split()}
+                if terms.isdisjoint((case.signature + " " + case.query).lower().split()):
+                    continue
+            relevant.append(case)
         return relevant
 
     def evaluate_group(
@@ -489,6 +518,7 @@ class PromotionGate:
         apply_candidates: Callable[[LocalMemoryEngine, str], None],
         pre_merge_check: Callable[[LocalMemoryEngine, str], str | None] | None = None,
         *,
+        _recheck=None,
         reader: str | None = None,
     ) -> GroupGateResult:
         """Apply every candidate on ONE canary branch, run the union of their relevant cases
@@ -506,15 +536,12 @@ class PromotionGate:
         digest = sha256("\n".join(candidate.signature for candidate in candidates).encode("utf-8")).hexdigest()
         branch = f"canary-batch-{digest[:16]}"
         context = self._reader_context(reader)
-        self._reset_branch(branch, tenant_id)
-        self._branch(branch, tenant_id)
-        try:
-            return self._evaluate_group_on_branch(
+        return self._run_canary(
+            tenant_id, branch, _recheck,
+            lambda gate: gate._evaluate_group_on_branch(
                 tenant_id, candidates, branch, apply_candidates, pre_merge_check, context
-            )
-        except BaseException:
-            self._discard_quietly(branch, tenant_id)
-            raise
+            ),
+        )
 
     def _evaluate_group_on_branch(
         self,
@@ -526,21 +553,9 @@ class PromotionGate:
         context: dict[str, Any],
     ) -> GroupGateResult:
         apply_candidates(self.engine, branch)
-        passed: list[str] = []
-        failed: list[str] = []
-        protected_regressions: list[str] = []
-        for case in self.group_relevant_cases(candidates):
-            result = self.engine.retrieve(case.query, tenant_id=tenant_id, branch=branch, deep=case.tier != "smoke", record_access=False, filt=context)
-            rendered = "\n".join(hit.text for hit in result.hits)
-            ok = case.expected_substring.lower() in rendered.lower() and not result.abstained
-            if ok:
-                passed.append(case.id)
-            else:
-                failed.append(case.id)
-                if case.protected:
-                    protected_regressions.append(case.id)
-        total = max(len(passed) + len(failed), 1)
-        margin = len(passed) / total - self.noise_margin
+        passed, failed, protected_regressions, margin = self._check_cases(
+            tenant_id, branch, self.group_relevant_cases(candidates), context
+        )
         promoted = not protected_regressions and not failed and margin > 0
         if promoted and pre_merge_check is not None:
             rail_violation = pre_merge_check(self.engine, branch)

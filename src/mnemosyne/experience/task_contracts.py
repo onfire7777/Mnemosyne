@@ -7,6 +7,7 @@ discard constraints, invent capabilities, or declare an unknown action safe.
 from __future__ import annotations
 
 import re
+from itertools import islice
 
 _INTENTS = {
     "optimize": {"optimize", "optimise", "optimizing", "optimising", "speed up", "improve the performance of"},
@@ -78,10 +79,13 @@ def grounded_contract(text, proposal, tools, risk):
     return base
 
 
-def proposed_match(query, tools, risk, candidates, proposer):
+def proposed_match(query, tools, risk, candidates, proposer, *, eligible=None):
     if not callable(proposer) or not candidates:
         return None
-    choices = sorted(candidates, key=lambda row: (row.get("created_at", ""), row["id"]), reverse=True)[:16]
+    ranked = sorted(candidates, key=lambda row: (row.get("created_at", ""), row["id"]), reverse=True)
+    choices = list(islice((row for row in ranked if eligible is None or eligible(row) is not None), 16))
+    if not choices:
+        return None
     try:
         value = proposer(query=query, candidates=[{"id": row["id"], "query": row.get("task_scope_query") or row["user_text"]} for row in choices],
                          available_tools=list(tools), risk_level=risk or "normal")

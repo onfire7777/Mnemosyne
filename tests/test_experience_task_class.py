@@ -218,7 +218,7 @@ def test_scope_transfer_checks_only_eligible_sources_before_reusing_prior_work()
                "source_cids": [name], "receipt_ids": ["r"], "signals": [{"kind": "tests"}]}
         for i, (name, query) in enumerate([
             ("irrelevant", "fix the log bug"), ("withdrawn", "fix the cache bug"),
-            ("live", "fix the cache bug"),
+            ("live", "fix the cache bug"), ("later", "fix the cache bug"),
         ])
     }}
 
@@ -236,6 +236,30 @@ def test_scope_transfer_checks_only_eligible_sources_before_reusing_prior_work()
     assert scope == "fix the cache bug"
     assert match["matched_episode_id"] == "live"
     assert sorted(reads) == ["live", "withdrawn"]
+
+
+def test_proposer_only_sees_the_newest_eligible_references():
+    state = {"receipts": {"r": {}}, "episodes": {
+        str(i): {"tenant_id": "t", "user_id": "u", "id": str(i), "created_at": i, "status": "resolved",
+                 "receipt_ids": ["r"], "source_cids": [i], "task_class": classify(f"fix bug {i}", []),
+                 "user_text": f"fix bug {i}", "signals": [{"kind": "tests"}]} for i in range(40)
+    }}
+    state["episodes"]["38"]["user_id"] = "other"
+    state["episodes"]["37"]["tool_events"] = [{"name": "unavailable", "status": "completed"}]
+    checked, offered = [], []
+
+    def visible(ids):
+        checked.extend(ids)
+        return ids != [39]
+
+    def propose(**kwargs):
+        offered.extend(int(row["id"]) for row in kwargs["candidates"])
+        return {}
+
+    assert resolve_task("another request", [], None, tenant_id="t", user_id="u", risk_level=None, state=state,
+                        source_is_live=visible, proposer=propose)[2] is None
+    assert offered == list(range(36, 20, -1))
+    assert checked == [39, *offered]
 
 
 def test_task_match_reports_only_the_tools_that_justify_reuse(monkeypatch):

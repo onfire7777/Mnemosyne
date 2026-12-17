@@ -5,7 +5,99 @@ import pytest
 
 from mnemosyne.gate import RegressionCase
 from mnemosyne.hosts.codex_learning import advance
-from tests.records import sql_reads, trace_sql
+from tests.records import seed_assertion, seed_evidence, sql_reads, trace_sql
+
+
+_OBSERVATION_PASSES = ("extractor", "resolver", "observation_synthesizer")
+
+
+def _run_batch(worker, tenant, user, sources, *, passes=None):
+    payload = {"tenant_id": tenant, "user_id": user, "branch": "main", "source_evidence_cids": sources}
+    if passes is not None:
+        payload["passes"] = list(passes)
+    return worker.run_queue_payload(payload)
+
+
+def _private_turn(engine, tenant, user, text, **fields):
+    """A tier-one learning turn visible only to its author. Exceptions use explicit policies."""
+    return seed_evidence(
+        engine, tenant, user, text, source_type="learning_turn", trust_tier=1,
+        access_policy={"tenant": tenant, "allow_principals": [user]}, **fields,
+    )
+
+
+def _quoted_observation(tenant, user, subject, topic, content, cid, *, quote=None, **fields):
+    from mnemosyne.observations import Observation, ProofQuote
+
+    return Observation(
+        tenant_id=tenant, user_id=user, subject=subject, topic=topic, content=content,
+        source_evidence_cids=[cid],
+        proof_quotes=[ProofQuote(cid=cid, quote=content + "." if quote is None else quote)],
+        **fields,
+    )
+
+
+class _QuoteReader:
+    disclosure = {"query_decomposer": {"model": "stub"}, "grounded_reader": {"model": "stub"}}
+
+    def __init__(self, tokens=("PostgreSQL",), *, limit=None, whole_line=False, prefix=""):
+        self.tokens, self.limit = tokens, limit
+        self.whole_line, self.prefix = whole_line, prefix
+
+    def decompose(self, payload):
+        from mnemosyne.providers.extractive_decomposer import ExtractiveQueryDecomposer
+
+        return ExtractiveQueryDecomposer().decompose(payload)
+
+    def read(self, payload):
+        spans = [
+            {"cid": row["cid"], "quote": row["content"].strip() if self.whole_line else word}
+            for row in payload["evidence"] if row["content"].startswith(self.prefix)
+            for word in self.tokens if word in row["content"]
+        ][:self.limit]
+        return {"claims": [{"spans": spans}] if spans else [], "unresolved": not spans}
+
+
+def _apollo_reader():
+    return _QuoteReader(("PostgreSQL", "SQLite", "Kubernetes", "Redis"), limit=3, prefix="Apollo uses ")
+
+
+def _postgres_dsn():
+    import os
+
+    dsn = os.environ.get("MNEMOSYNE_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("live PostgreSQL DSN not configured")
+    return dsn
+
+
+@pytest.fixture(params=["local", "sqlite", "postgres"])
+def worker_store(request, tmp_path):
+    """Use a durable store for each backend, including real close and reopen boundaries."""
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    engine = None
+
+    def reopen():
+        nonlocal engine
+        if engine is not None:
+            engine.close()
+        if request.param == "local":
+            engine = LocalMemoryEngine(tmp_path / "memory.json")
+        elif request.param == "sqlite":
+            engine = SqliteEngine(tmp_path / "memory")
+        else:
+            from mnemosyne.postgres_engine import PostgresEngine
+
+            engine = PostgresEngine(_postgres_dsn(), require_safe_role=True)
+        return engine
+
+    try:
+        yield request.param, reopen(), reopen
+    finally:
+        if engine is not None:
+            engine.close()
 
 
 def host():
@@ -19,8 +111,8 @@ def host():
 
     runtime = SimpleNamespace(
         writer=SimpleNamespace(read=lambda tenant: deepcopy(state)),
-        status=lambda tenant: {"modes": {}, "enabled": True,
-                               "frozen": state["policy"].get("frozen", False)},
+        _controls=lambda snapshot: {"modes": {}, "enabled": True,
+                                    "frozen": snapshot["policy"].get("frozen", False)},
         consolidate=consolidate,
         _enabled=lambda state, component: not state["policy"].get("dreamer_off"),
     )
@@ -63,15 +155,86 @@ def test_captured_failure_wakes_learning_before_task_resolution(tmp_path):
     assert calls == ["t", "t"]
 
 
+def _counter_environment():
+    return {"version": 1, "kind": "sqlite", "setup": ["CREATE TABLE x(v)"],
+            "baseline": ["INSERT INTO x VALUES(0)"],
+            "checks": [{"query": "SELECT v FROM x", "expected_rows": [[1]]}]}
+
+
+def test_open_transcript_skips_decoding_until_an_experiment_appears(tmp_path):
+    import json
+    from mnemosyne.experience import store
+
+    facade, runtime, state, _, calls = host()
+    runtime.writer.read = lambda tenant: store._wrap_state_cow(state)
+    state.update(store.empty_state())
+    event = {"source": "tool", "output": "雪" * 10000, "verdict": False}
+
+    def record():
+        row = {"id": "e", "status": "open", "tool_events": [event]}
+        raw = json.dumps(row).encode().replace(b"experiment_environment", b"experiment_\\u0065nvironment")
+        episode = store._StoredEpisode(raw, raw.index(b"["), raw.rindex(b"]") + 1)
+        state["episodes"]["e"] = episode
+        return episode.fields["tool_events"]
+
+    checkpoint = tmp_path / "worker.json"
+    events = record()
+    for _ in range(2):
+        assert advance(facade, "t", checkpoint)["progress"]["captured_episodes"] == 1
+    from mnemosyne.experience.environment_experiments import environment_proposals
+
+    view = runtime.writer.read("t")["episodes"]["e"]
+    assert environment_proposals(runtime, "t", [view]) == []
+    assert isinstance(events.data, bytes)
+    event["experiment_environment"] = _counter_environment()
+    record()
+    assert "retry_after" in advance(facade, "t", checkpoint)
+    assert calls == ["t", "t"]
+
+
+def test_outcome_corrected_after_consolidation_is_not_checkpointed_as_learned(tmp_path):
+    facade, runtime, state, _, _ = host()
+    episode = state["episodes"]["one"] = {"id": "one", "status": "resolved", "reward": -1}
+    seen = []
+
+    def consolidate(tenant):
+        seen.append(episode["reward"])
+        episode["reward"] = 1
+        return {"replayed": 1}
+
+    runtime.consolidate = consolidate
+    for _ in range(3):
+        advance(facade, "t", tmp_path / "worker.json")
+    assert seen == [-1, 1]
+
+
+def test_protected_case_added_during_evaluation_is_checked_next_tick(tmp_path):
+    facade, _, _, cases, _ = host()
+    facade.tools.learning.lessons["one"] = object()
+    tier = facade.tools.parametric
+    tier._eligible_source = lambda *args: True
+    tier.propose_from_lessons = lambda *args: SimpleNamespace(status="shadow", id="trained", metrics={})
+    checked = []
+
+    def evaluate(artifact, selected):
+        checked.append([case.id for case in selected])
+        if not cases:
+            cases.append(RegressionCase("new", "new", "question", "answer", protected=True))
+        return SimpleNamespace(reason="pending", promoted=False)
+
+    tier.evaluate_measured = evaluate
+    for _ in range(3):
+        advance(facade, "t", tmp_path / "worker.json")
+    assert checked == [[], ["new"]]
+
+
 def test_unproposed_real_failure_retries_without_a_new_task(tmp_path, monkeypatch):
     from mnemosyne.hosts import codex_learning
 
     facade, _, state, _, calls = host()
     clock = [1000.0]
     monkeypatch.setattr(codex_learning.time, "time", lambda: clock[0])
-    environment = {"version": 1, "kind": "sqlite", "setup": ["CREATE TABLE x(v)"],
-                   "baseline": ["INSERT INTO x VALUES(0)"],
-                   "checks": [{"query": "SELECT v FROM x", "expected_rows": [[1]]}]}
+    environment = _counter_environment()
     state["episodes"]["pending"] = {
         "id": "pending", "status": "open", "source_cids": ["source"], "user_id": "u",
         "tool_events": [{"source": "tool", "verdict": False,
@@ -102,9 +265,7 @@ def test_failure_retry_follows_recorded_backoff_and_then_stops(tmp_path, monkeyp
 
     facade, _, state, _, _ = host()
     monkeypatch.setattr(codex_learning.time, "time", lambda: 1000.0)
-    environment = {"version": 1, "kind": "sqlite", "setup": ["CREATE TABLE x(v)"],
-                   "baseline": ["INSERT INTO x VALUES(0)"],
-                   "checks": [{"query": "SELECT v FROM x", "expected_rows": [[1]]}]}
+    environment = _counter_environment()
     episode = {"id": "pending", "status": "open", "source_cids": ["source"], "user_id": "u",
                "tool_events": [{"source": "tool", "verdict": False,
                                 "experiment_environment": environment}]}
@@ -117,6 +278,25 @@ def test_failure_retry_follows_recorded_backoff_and_then_stops(tmp_path, monkeyp
     del state["policy"]["dreamer_off"]
     next(iter(misses.values()))["n"] = MAX_MISSES
     assert "retry_after" not in advance(facade, "t", tmp_path / "exhausted.json")
+
+
+def test_retry_counts_distinct_reviews_for_this_owner_source_and_environment():
+    from mnemosyne.experience.environment_experiments import MAX_ATTEMPTS, environment_retry_at
+    from mnemosyne.experience.receipts import digest
+
+    env = _counter_environment()
+    event = {"source": "tool", "verdict": False, "experiment_environment": env}
+    episode = {"id": "e", "user_id": "alice", "source_cids": ["a", "b"], "tool_events": [event]}
+    prior = {"user_id": "alice", "source_cids": ["a", "b"], "environment_cohort": "c",
+             "review_complete": True, "review_contract": {"sandbox_check": {"environment_sha256": digest(env)}}}
+    reviews = {str(i): prior.copy() for i in range(MAX_ATTEMPTS - 1)}
+    reviews["peer"] = dict(prior, user_id="bob")
+    reviews["other"] = dict(prior, source_cids=["c"])
+    reviews["different"] = dict(prior, review_contract={"sandbox_check": {"environment": {"version": 0}}})
+    state = {"policy": {"hypotheses": reviews}, "episodes": {"e": episode}}
+    assert environment_retry_at(state) == 0
+    reviews["last"] = dict(prior, source_cids=["b"])
+    assert environment_retry_at(state) is None
 
 
 def test_legacy_outcomes_repaired_before_consolidation(tmp_path):
@@ -258,6 +438,39 @@ def test_advance_cached_fingerprint_fast_path_refreshes_progress(tmp_path):
     assert second["progress"]["stage"] == "awaiting_task_outcomes"
 
 
+def test_checkpoint_reads_once_per_phase_and_observes_pause_before_training(tmp_path, monkeypatch):
+    from mnemosyne.experience.runtime import LearningRuntime
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    engine = SqliteEngine(tmp_path)
+    try:
+        runtime = LearningRuntime(engine)
+        facade, _, _, _, calls = host()
+        facade.tools._learning_runtime = lambda: runtime
+        facade.tools.learning.lessons["one"] = object()
+        tier = facade.tools.parametric
+        tier._eligible_source = lambda *args: True
+        tier.propose_from_lessons = lambda *args: pytest.fail("trained after a pause")
+        path = tmp_path / "worker.json"
+        reads = []
+        read = runtime.writer.read
+        monkeypatch.setattr(runtime.writer, "read", lambda tenant: reads.append(tenant) or read(tenant))
+
+        def consolidate(tenant):
+            calls.append(tenant)
+            return LearningRuntime(engine).pause(tenant)
+
+        runtime.consolidate = consolidate
+        first = advance(facade, "t", path)
+        assert first["training"]["status"] == "paused"
+        assert reads == ["t", "t"]
+        reads.clear()
+        assert advance(facade, "t", path) == first
+        assert calls == ["t"] and reads == ["t"]
+    finally:
+        engine.close()
+
+
 def test_codex_reconcile_late_events_wires_used_items_and_observed_memory_checks(tmp_path):
     import json
     from contextlib import nullcontext
@@ -266,22 +479,16 @@ def test_codex_reconcile_late_events_wires_used_items_and_observed_memory_checks
     from mnemosyne.experience.runtime import LearningRuntime
     from mnemosyne.hosts.codex import CodexAdapter
     from mnemosyne.hosts.codex_learning import learning_progress
-    from mnemosyne.models import Assertion, Evidence
 
     engine = LocalMemoryEngine(store_path=tmp_path / "late_memory.json")
     engine.policy.learning_exploration_rate = 0
     engine.policy.learning_exploration_floor = 0
     try:
         runtime = LearningRuntime(engine)
-        cid = engine.append_evidence(
-            Evidence(
-                tenant_id="t",
-                user_id="u",
-                actor="tool",
-                source_type="test_observation",
-                content="python -m compileall src completed with exit 0",
-                access_policy={"tenant": "t", "allow_principals": ["u"]},
-            )
+        cid = seed_evidence(
+            engine, "t", "u", "python -m compileall src completed with exit 0",
+            actor="tool", source_type="test_observation",
+            access_policy={"tenant": "t", "allow_principals": ["u"]},
         )
         contract = {
             "kind": "command_observation",
@@ -290,18 +497,11 @@ def test_codex_reconcile_late_events_wires_used_items_and_observed_memory_checks
             "expected_exit_code": 0,
             "source_cid": cid,
         }
-        aid = engine.upsert_assertion(
-            Assertion(
-                tenant_id="t",
-                user_id="u",
-                subject="Atlas",
-                predicate="build_command",
-                object="python -m compileall src",
-                status="active",
-                source_evidence_cids=[cid],
-                calibration={"verification_contract": contract},
-                access_policy={"tenant": "t", "allow_principals": ["u"]},
-            )
+        aid = seed_assertion(
+            engine, "t", "Atlas", "build_command", "python -m compileall src",
+            user_id="u", status="active", source_evidence_cids=[cid],
+            calibration={"verification_contract": contract},
+            access_policy={"tenant": "t", "allow_principals": ["u"]},
         )
 
         def invoke(facade, name, arguments, session_id):
@@ -640,7 +840,6 @@ def test_enqueue_host_consolidation_filters_batches_watermarks_and_sleep(tmp_pat
     )
     from mnemosyne.engine import LocalMemoryEngine
     from mnemosyne.experience.runtime import LearningRuntime
-    from mnemosyne.models import Evidence
     from mnemosyne.queue import InProcessQueue, SqliteQueue
     from mnemosyne.sqlite_engine import SqliteEngine
 
@@ -672,17 +871,9 @@ def test_enqueue_host_consolidation_filters_batches_watermarks_and_sleep(tmp_pat
                     f"Service{idx} uses Postgres{idx}.",
                     f"Noted Service{idx}.",
                 )
-            direct_cid = engine.append_evidence(
-                Evidence(
-                    tenant_id="t-host",
-                    user_id="jake",
-                    actor="user",
-                    source_type="learning_turn",
-                    content="DirectService uses Redis.",
-                    trust_tier=1,
-                    metadata={"reality_class": "grounded"},
-                    access_policy={"tenant": "t-host", "allow_principals": ["jake"]},
-                )
+            direct_cid = _private_turn(
+                engine, "t-host", "jake", "DirectService uses Redis.",
+                metadata={"reality_class": "grounded"},
             )
             ckpt = root / "consolidation-watermark.json"
             with trace_sql(engine, "t-host") as statements:
@@ -762,17 +953,7 @@ def test_enqueue_host_consolidation_filters_batches_watermarks_and_sleep(tmp_pat
             assert res3["enqueued_cids"] == 0
             assert res3["sleep_enqueued"] is False
 
-            single_cid = engine.append_evidence(
-                Evidence(
-                    tenant_id="t-host",
-                    user_id="jake",
-                    actor="user",
-                    source_type="learning_turn",
-                    content="SoloService uses Memcached.",
-                    trust_tier=1,
-                    access_policy={"tenant": "t-host", "allow_principals": ["jake"]},
-                )
-            )
+            single_cid = _private_turn(engine, "t-host", "jake", "SoloService uses Memcached.")
             res4 = enqueue_host_consolidation(
                 engine,
                 queue,
@@ -809,7 +990,6 @@ def test_consolidation_worker_learning_turn_hardening_and_alias_contradictions(t
         _extract_simple_fact,
         get_engine_entity_resolver,
     )
-    from mnemosyne.models import Evidence
     from mnemosyne.sqlite_engine import SqliteEngine
 
     assert _extract_simple_fact("What database does Apollo use?") == []
@@ -818,77 +998,34 @@ def test_consolidation_worker_learning_turn_hardening_and_alias_contradictions(t
     engine = SqliteEngine(tmp_path / "hardening")
     try:
         t0 = datetime(2026, 11, 21, 12, 0, tzinfo=UTC)
-        cid_q = engine.append_evidence(
-            Evidence(
-                tenant_id="t-hard",
-                user_id="jake",
-                actor="user",
-                source_type="learning_turn",
-                session_id="s-q",
-                content="Check Apollo status.",
-                trust_tier=1,
-                metadata={"memory_role": "conversational_request"},
-                created_at=t0,
-            )
+        cid_q = seed_evidence(
+            engine, "t-hard", "jake", "Check Apollo status.",
+            source_type="learning_turn", session_id="s-q", trust_tier=1,
+            metadata={"memory_role": "conversational_request"}, created_at=t0,
         )
-        cid_bob = engine.append_evidence(
-            Evidence(
-                tenant_id="t-hard",
-                user_id="jake",
-                actor="user",
-                source_type="learning_turn",
-                session_id="s-bob",
-                content="Bob uses PostgreSQL.",
-                trust_tier=1,
-                created_at=t0 + timedelta(seconds=1),
-            )
+        cid_bob = seed_evidence(
+            engine, "t-hard", "jake", "Bob uses PostgreSQL.",
+            source_type="learning_turn", session_id="s-bob", trust_tier=1,
+            created_at=t0 + timedelta(seconds=1),
         )
-        cid_robert = engine.append_evidence(
-            Evidence(
-                tenant_id="t-hard",
-                user_id="jake",
-                actor="user",
-                source_type="learning_turn",
-                session_id="s-rob",
-                content="Robert uses PostgreSQL.",
-                trust_tier=1,
-                created_at=t0 + timedelta(seconds=2),
-            )
+        cid_robert = seed_evidence(
+            engine, "t-hard", "jake", "Robert uses PostgreSQL.",
+            source_type="learning_turn", session_id="s-rob", trust_tier=1,
+            created_at=t0 + timedelta(seconds=2),
         )
-        cid_pg = engine.append_evidence(
-            Evidence(
-                tenant_id="t-hard",
-                user_id="jake",
-                actor="user",
-                source_type="learning_turn",
-                session_id="s-c1",
-                content="Apollo uses PostgreSQL.",
-                trust_tier=1,
-                created_at=t0 + timedelta(seconds=3),
-            )
+        cid_pg = seed_evidence(
+            engine, "t-hard", "jake", "Apollo uses PostgreSQL.",
+            source_type="learning_turn", session_id="s-c1", trust_tier=1,
+            created_at=t0 + timedelta(seconds=3),
         )
-        cid_sqlite = engine.append_evidence(
-            Evidence(
-                tenant_id="t-hard",
-                user_id="jake",
-                actor="user",
-                source_type="learning_turn",
-                session_id="s-c2",
-                content="Apollo uses SQLite.",
-                trust_tier=1,
-                created_at=t0 + timedelta(seconds=4),
-            )
+        cid_sqlite = seed_evidence(
+            engine, "t-hard", "jake", "Apollo uses SQLite.",
+            source_type="learning_turn", session_id="s-c2", trust_tier=1,
+            created_at=t0 + timedelta(seconds=4),
         )
 
         worker = ConsolidationWorker(engine, gate_cases=[], consolidation_min_steps=0)
-        res = worker.run_queue_payload(
-            {
-                "tenant_id": "t-hard",
-                "user_id": "jake",
-                "branch": "main",
-                "source_evidence_cids": [cid_q, cid_bob, cid_robert, cid_pg, cid_sqlite],
-            }
-        )
+        res = _run_batch(worker, "t-hard", "jake", [cid_q, cid_bob, cid_robert, cid_pg, cid_sqlite])
         obs_pass = next(p for p in res.pass_results if p["name"] == "observation_synthesizer")
         assert obs_pass["status"] == "complete"
 
@@ -923,7 +1060,6 @@ def test_codex_worker_main_persists_inprocess_queue_and_consolidates(tmp_path, m
     from pathlib import Path
     from mnemosyne.consolidation import CONSOLIDATE_EVIDENCE_JOB, CONSOLIDATE_SLEEP_JOB
     from mnemosyne.mcp_server import MnemosyneMcpServer
-    from mnemosyne.providers.extractive_decomposer import ExtractiveQueryDecomposer
     from mnemosyne.queue import InProcessQueue
 
     repo = Path(__file__).resolve().parents[1]
@@ -931,18 +1067,6 @@ def test_codex_worker_main_persists_inprocess_queue_and_consolidates(tmp_path, m
     state = tmp_path / "state"
     (root / "codex").mkdir(parents=True)
     state.mkdir(parents=True)
-
-    class _StubProvider:
-        disclosure = {"query_decomposer": {"model": "stub"}, "grounded_reader": {"model": "stub"}}
-
-        def decompose(self, payload):
-            return ExtractiveQueryDecomposer().decompose(payload)
-
-        def read(self, payload):
-            for row in payload["evidence"]:
-                if "PostgreSQL" in row["content"]:
-                    return {"claims": [{"spans": [{"cid": row["cid"], "quote": "PostgreSQL"}]}], "unresolved": False}
-            return {"claims": [], "unresolved": True}
 
     @contextlib.contextmanager
     def _open_facade():
@@ -955,7 +1079,7 @@ def test_codex_worker_main_persists_inprocess_queue_and_consolidates(tmp_path, m
             require_session=False,
         )
         with srv as facade:
-            facade.tools._grounded_provider_factory = lambda: _StubProvider()
+            facade.tools._grounded_provider_factory = lambda: _QuoteReader(limit=1)
             yield facade
 
     runtime_mod = SimpleNamespace(ROOT=root, STATE=state, TENANT="t-worker", USER="jake", open_facade=_open_facade)
@@ -1058,7 +1182,6 @@ def test_codex_worker_main_persists_inprocess_queue_and_consolidates(tmp_path, m
 
 
 def test_enqueue_host_consolidation_postgres_if_available(tmp_path):
-    import os
     from datetime import UTC, datetime
     from uuid import uuid4
     from mnemosyne.consolidation import (
@@ -1071,9 +1194,7 @@ def test_enqueue_host_consolidation_postgres_if_available(tmp_path):
     from mnemosyne.postgres_engine import PostgresEngine
     from mnemosyne.queue import PostgresQueue, QueueWorker
 
-    dsn = os.environ.get("MNEMOSYNE_POSTGRES_DSN")
-    if not dsn:
-        pytest.skip("MNEMOSYNE_POSTGRES_DSN is not set")
+    dsn = _postgres_dsn()
     tenant = f"host-cons-pg-{uuid4().hex}"
     engine = PostgresEngine(dsn, require_safe_role=True)
     queue = PostgresQueue(dsn, tenant_id=tenant, require_safe_role=True)
@@ -1116,7 +1237,6 @@ def test_enqueue_host_consolidation_postgres_if_available(tmp_path):
 def test_enqueue_host_consolidation_multipage_pending_cids_no_orphans(tmp_path):
     from mnemosyne.consolidation import CONSOLIDATE_EVIDENCE_JOB, enqueue_host_consolidation
     from mnemosyne.engine import LocalMemoryEngine
-    from mnemosyne.models import Evidence
     from mnemosyne.queue import InProcessQueue, SqliteQueue
     from mnemosyne.sqlite_engine import SqliteEngine
 
@@ -1126,17 +1246,7 @@ def test_enqueue_host_consolidation_multipage_pending_cids_no_orphans(tmp_path):
     try:
         local_q = InProcessQueue()
         local_cids = {
-            local_eng.append_evidence(
-                Evidence(
-                    tenant_id="t-mp",
-                    user_id="jake",
-                    actor="user",
-                    source_type="learning_turn",
-                    content=f"LocalService{i} uses Postgres{i}.",
-                    trust_tier=1,
-                    access_policy={"tenant": "t-mp", "allow_principals": ["jake"]},
-                )
-            )
+            _private_turn(local_eng, "t-mp", "jake", f"LocalService{i} uses Postgres{i}.")
             for i in range(10)
         }
         ckpt_local = local_dir / "wm.json"
@@ -1185,17 +1295,7 @@ def test_enqueue_host_consolidation_multipage_pending_cids_no_orphans(tmp_path):
     try:
         sql_q = SqliteQueue(sql_dir / "db", tenant_id="t-mp-sql")
         sql_cids = {
-            sql_eng.append_evidence(
-                Evidence(
-                    tenant_id="t-mp-sql",
-                    user_id="jake",
-                    actor="user",
-                    source_type="learning_turn",
-                    content=f"SqliteService{i} uses Redis{i}.",
-                    trust_tier=1,
-                    access_policy={"tenant": "t-mp-sql", "allow_principals": ["jake"]},
-                )
-            )
+            _private_turn(sql_eng, "t-mp-sql", "jake", f"SqliteService{i} uses Redis{i}.")
             for i in range(8)
         }
         ckpt_sql = sql_dir / "wm.json"
@@ -1228,7 +1328,6 @@ def test_enqueue_host_consolidation_local_reopen_revision_collision_and_multiuse
     from datetime import UTC, datetime
     from mnemosyne.consolidation import CONSOLIDATE_SLEEP_JOB, enqueue_host_consolidation
     from mnemosyne.engine import LocalMemoryEngine
-    from mnemosyne.models import Evidence
     from mnemosyne.queue import InProcessQueue
 
     store_path = tmp_path / "reopen.json"
@@ -1237,17 +1336,7 @@ def test_enqueue_host_consolidation_local_reopen_revision_collision_and_multiuse
 
     eng1 = LocalMemoryEngine(store_path)
     try:
-        cid1 = eng1.append_evidence(
-            Evidence(
-                tenant_id="t-reopen",
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="Alpha uses PostgreSQL.",
-                trust_tier=1,
-                access_policy={"tenant": "t-reopen", "allow_principals": ["alice"]},
-            )
-        )
+        cid1 = _private_turn(eng1, "t-reopen", "alice", "Alpha uses PostgreSQL.")
         res1 = enqueue_host_consolidation(
             eng1,
             q,
@@ -1266,17 +1355,7 @@ def test_enqueue_host_consolidation_local_reopen_revision_collision_and_multiuse
 
     eng2 = LocalMemoryEngine(store_path)
     try:
-        cid2 = eng2.append_evidence(
-            Evidence(
-                tenant_id="t-reopen",
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="Beta uses SQLite.",
-                trust_tier=1,
-                access_policy={"tenant": "t-reopen", "allow_principals": ["alice"]},
-            )
-        )
+        cid2 = _private_turn(eng2, "t-reopen", "alice", "Beta uses SQLite.")
         assert eng2.mental_model_source_revision("t-reopen") == 1
         res2 = enqueue_host_consolidation(
             eng2,
@@ -1307,17 +1386,7 @@ def test_enqueue_host_consolidation_local_reopen_revision_collision_and_multiuse
         assert res2_idle["enqueued_cids"] == 0
 
         ckpt_bob = tmp_path / "wm-bob.json"
-        eng2.append_evidence(
-            Evidence(
-                tenant_id="t-reopen",
-                user_id="bob",
-                actor="user",
-                source_type="learning_turn",
-                content="Gamma uses DuckDB.",
-                trust_tier=1,
-                access_policy={"tenant": "t-reopen", "allow_principals": ["bob"]},
-            )
-        )
+        _private_turn(eng2, "t-reopen", "bob", "Gamma uses DuckDB.")
         res_bob = enqueue_host_consolidation(
             eng2,
             q,
@@ -1339,178 +1408,164 @@ def test_enqueue_host_consolidation_local_reopen_revision_collision_and_multiuse
         eng2.close()
 
 
-def test_multiturn_consolidation_mental_model_and_pg_contradictions(tmp_path, monkeypatch):
+@pytest.mark.parametrize("backend,n_turns", [("local", 2), ("sqlite", 4)])
+def test_multiturn_consolidation_mental_model(tmp_path, monkeypatch, backend, n_turns):
     import contextlib
     import importlib.util
-    import os
     import sys
     from pathlib import Path
-    from uuid import uuid4
-    from mnemosyne.consolidation import CONSOLIDATE_EVIDENCE_JOB, ConsolidationWorker, enqueue_host_consolidation
-    from mnemosyne.experience.runtime import LearningRuntime
-    from mnemosyne.jobs import RuntimeJobHandlers
     from mnemosyne.mcp_server import MnemosyneMcpServer
-    from mnemosyne.mental_model_refresh import MentalModelRefreshWorker
-    from mnemosyne.mental_models import AnswerReadContext, MentalModelService
-    from mnemosyne.providers.extractive_decomposer import ExtractiveQueryDecomposer
-    from mnemosyne.queue import QueueWorker
 
     repo = Path(__file__).resolve().parents[1]
 
-    class _StubProvider:
-        disclosure = {"query_decomposer": {"model": "stub"}, "grounded_reader": {"model": "stub"}}
+    work = tmp_path / f"{backend}_{n_turns}"
+    root = work / "host"
+    state = work / "state"
+    (root / "codex").mkdir(parents=True)
+    state.mkdir(parents=True)
+    tenant = f"t-mt-{backend}-{n_turns}"
 
-        def decompose(self, payload):
-            return ExtractiveQueryDecomposer().decompose(payload)
+    @contextlib.contextmanager
+    def _open_facade(b=backend, r=root, t=tenant):
+        kwargs = {
+            "backend": b,
+            "object_store": str(r / "objects"),
+            "queue_tenant": t,
+            "session_secret": "test-secret",
+            "require_session": False,
+        }
+        if b == "local":
+            kwargs["store_path"] = str(r / "store.json")
+        else:
+            kwargs["store_path"] = str(r / "db")
+        srv = MnemosyneMcpServer(**kwargs)
+        with srv as facade:
+            facade.tools._grounded_provider_factory = _apollo_reader
+            yield facade
 
-        def read(self, payload):
-            spans = []
-            for row in payload["evidence"]:
-                text = row["content"]
-                for token in ("PostgreSQL", "SQLite", "Kubernetes", "Redis"):
-                    if token in text:
-                        spans.append({"cid": row["cid"], "quote": token})
-            if spans:
-                return {"claims": [{"spans": spans[:3]}], "unresolved": False}
-            return {"claims": [], "unresolved": True}
+    runtime_mod = SimpleNamespace(ROOT=root, STATE=state, TENANT=tenant, USER="jake", open_facade=_open_facade)
+    hook_mod = SimpleNamespace(adapter=lambda: SimpleNamespace(recover_completed=lambda max_sessions=8: {"recovered": 0}))
+    auto_mod = SimpleNamespace(advance=lambda *args, **kwargs: {"ok": True})
+    monkeypatch.setitem(sys.modules, "runtime", runtime_mod)
+    monkeypatch.setitem(sys.modules, "hook", hook_mod)
+    monkeypatch.setitem(sys.modules, "automatic_learning", auto_mod)
 
-    for backend, n_turns in (("local", 2), ("sqlite", 4)):
-        work = tmp_path / f"{backend}_{n_turns}"
-        root = work / "host"
-        state = work / "state"
-        (root / "codex").mkdir(parents=True)
-        state.mkdir(parents=True)
-        tenant = f"t-mt-{backend}-{n_turns}"
-
-        @contextlib.contextmanager
-        def _open_facade(b=backend, r=root, t=tenant):
-            kwargs = {
-                "backend": b,
-                "object_store": str(r / "objects"),
-                "queue_tenant": t,
-                "session_secret": "test-secret",
-                "require_session": False,
-            }
-            if b == "local":
-                kwargs["store_path"] = str(r / "store.json")
-            else:
-                kwargs["store_path"] = str(r / "db")
-            srv = MnemosyneMcpServer(**kwargs)
-            with srv as facade:
-                facade.tools._grounded_provider_factory = lambda: _StubProvider()
-                yield facade
-
-        runtime_mod = SimpleNamespace(ROOT=root, STATE=state, TENANT=tenant, USER="jake", open_facade=_open_facade)
-        hook_mod = SimpleNamespace(adapter=lambda: SimpleNamespace(recover_completed=lambda max_sessions=8: {"recovered": 0}))
-        auto_mod = SimpleNamespace(advance=lambda *args, **kwargs: {"ok": True})
-        monkeypatch.setitem(sys.modules, "runtime", runtime_mod)
-        monkeypatch.setitem(sys.modules, "hook", hook_mod)
-        monkeypatch.setitem(sys.modules, "automatic_learning", auto_mod)
-
-        with _open_facade() as facade:
-            rt = facade.tools._learning_runtime()
-            rt.observe_turn(tenant, "jake", "s1", "Apollo uses PostgreSQL.", "Noted PostgreSQL.")
-            rt.observe_turn(tenant, "jake", "s2", "Apollo runs on Kubernetes.", "Noted Kubernetes.")
-            if n_turns >= 4:
-                rt.observe_turn(tenant, "jake", "s3", "Beacon uses Redis.", "Noted Redis.")
-                rt.observe_turn(tenant, "jake", "s4", "Apollo prefers PostgreSQL.", "Noted preference.")
-            mm = facade.tools.mental_model_create(
-                tenant,
-                "jake",
-                name="Apollo DB",
-                question="What database does Apollo use?",
-                role="operator",
-                max_trust_tier=facade.engine.policy.max_trust_tier,
-            )
-            facade.tools.mental_model_schedule(
-                tenant,
-                "jake",
-                mm["model_id"],
-                interval_seconds=60,
-                enabled=True,
-                role="operator",
-                max_trust_tier=facade.engine.policy.max_trust_tier,
-            )
-            mm_id = mm["model_id"]
-
-        spec = importlib.util.spec_from_file_location(
-            f"_test_codex_worker_{backend}_{n_turns}", repo / "integrations" / "codex" / "worker.py"
+    with _open_facade() as facade:
+        rt = facade.tools._learning_runtime()
+        rt.observe_turn(tenant, "jake", "s1", "Apollo uses PostgreSQL.", "Noted PostgreSQL.")
+        rt.observe_turn(tenant, "jake", "s2", "Apollo runs on Kubernetes.", "Noted Kubernetes.")
+        if n_turns >= 4:
+            rt.observe_turn(tenant, "jake", "s3", "Beacon uses Redis.", "Noted Redis.")
+            rt.observe_turn(tenant, "jake", "s4", "Apollo prefers PostgreSQL.", "Noted preference.")
+        mm = facade.tools.mental_model_create(
+            tenant,
+            "jake",
+            name="Apollo DB",
+            question="What database does Apollo use?",
+            role="operator",
+            max_trust_tier=facade.engine.policy.max_trust_tier,
         )
-        assert spec is not None and spec.loader is not None
-        worker_mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(worker_mod)
-        worker_mod.main()
+        facade.tools.mental_model_schedule(
+            tenant,
+            "jake",
+            mm["model_id"],
+            interval_seconds=60,
+            enabled=True,
+            role="operator",
+            max_trust_tier=facade.engine.policy.max_trust_tier,
+        )
+        mm_id = mm["model_id"]
 
-        with _open_facade() as facade:
-            mm_view = facade.tools.mental_model_get(
-                tenant,
-                "jake",
-                mm_id,
-                role="operator",
-                max_trust_tier=facade.engine.policy.max_trust_tier,
-            )
-            assert mm_view["status"] == "ready", f"{backend} {n_turns}-turn abstained: {mm_view}"
-            assert "postgresql" in str(mm_view.get("answer") or "").lower()
+    spec = importlib.util.spec_from_file_location(
+        f"_test_codex_worker_{backend}_{n_turns}", repo / "integrations" / "codex" / "worker.py"
+    )
+    assert spec is not None and spec.loader is not None
+    worker_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(worker_mod)
+    worker_mod.main()
 
-    dsn = os.environ.get("MNEMOSYNE_POSTGRES_DSN")
-    if dsn:
-        from mnemosyne.postgres_engine import PostgresEngine
-        from mnemosyne.queue import PostgresQueue
+    with _open_facade() as facade:
+        mm_view = facade.tools.mental_model_get(
+            tenant,
+            "jake",
+            mm_id,
+            role="operator",
+            max_trust_tier=facade.engine.policy.max_trust_tier,
+        )
+        assert mm_view["status"] == "ready", f"{backend} {n_turns}-turn abstained: {mm_view}"
+        assert mm_view["answer"] == "PostgreSQL"
+        (cid,) = mm_view["claims"][0]["evidence_cids"]
+        assert facade.engine.get_evidence(tenant, cid).actor == "user"
 
-        pg_tenant = f"mt-pg-{uuid4().hex}"
-        pg = PostgresEngine(dsn, require_safe_role=True)
-        try:
-            pg_q = PostgresQueue(dsn, tenant_id=pg_tenant, require_safe_role=True)
-            rt = LearningRuntime(pg)
-            rt.observe_turn(pg_tenant, "jake", "pg-1", "Apollo uses PostgreSQL.", "Noted PostgreSQL.")
-            rt.observe_turn(pg_tenant, "jake", "pg-2", "Apollo uses SQLite.", "Noted SQLite.")
 
-            svc = MentalModelService(pg, provider_factory=lambda: _StubProvider())
-            ctx = AnswerReadContext(
-                tenant_id=pg_tenant, user_id="jake", role="operator", max_trust_tier=pg.policy.max_trust_tier
-            )
-            mm = svc.create(ctx, name="Apollo PG", question="What database does Apollo use?")
-            svc.schedule(ctx, mm["model_id"], interval_seconds=60, enabled=True)
+def test_postgres_mental_model_cites_both_user_statements_in_an_open_conflict(tmp_path):
+    from uuid import uuid4
+    from mnemosyne.consolidation import enqueue_host_consolidation
+    from mnemosyne.experience.runtime import LearningRuntime
+    from mnemosyne.jobs import RuntimeJobHandlers
+    from mnemosyne.mental_model_refresh import MentalModelRefreshWorker
+    from mnemosyne.mental_models import AnswerReadContext, MentalModelService
+    from mnemosyne.queue import QueueWorker
 
-            enqueue_host_consolidation(
-                pg,
-                pg_q,
-                tenant_id=pg_tenant,
-                user_id="jake",
-                checkpoint_path=tmp_path / "pg-mt-wm.json",
-                runtime=rt,
-                sleep_turn_threshold=10,
-            )
-            handlers = RuntimeJobHandlers(pg, pg_q, gate_cases=[])
-            q_worker = QueueWorker(pg_q, handlers.handlers())
-            while (job := q_worker.run_once()) is not None:
-                assert job.status == "complete"
+    dsn = _postgres_dsn()
+    from mnemosyne.postgres_engine import PostgresEngine
+    from mnemosyne.queue import PostgresQueue
 
-            refresh_report = MentalModelRefreshWorker(svc, ctx, max_batch=1, check_changes=True).run_once()
-            assert refresh_report["refreshed"] >= 1
-            mm_after = svc.get(ctx, mm["model_id"])
-            assert mm_after["status"] == "ready"
-            assert mm_after["answer"]
+    pg_tenant = f"mt-pg-{uuid4().hex}"
+    pg = PostgresEngine(dsn, require_safe_role=True)
+    try:
+        pg_q = PostgresQueue(dsn, tenant_id=pg_tenant, require_safe_role=True)
+        rt = LearningRuntime(pg)
+        rt.observe_turn(pg_tenant, "jake", "pg-1", "Apollo uses PostgreSQL.", "Noted PostgreSQL.")
+        rt.observe_turn(pg_tenant, "jake", "pg-2", "Apollo uses SQLite.", "Noted SQLite.")
 
-            exported = pg.export_tenant(pg_tenant)
-            contradictions = exported.get("contradictions", [])
-            assert any(c.get("status") == "open" for c in contradictions), (
-                f"Expected open ATMS contradiction on PostgresEngine, got {contradictions}"
-            )
-            all_obs = pg.observation_list(pg_tenant, user_id="jake", subject="apollo", status="all")
-            assert any(o.status == "superseded" for o in all_obs)
-            assert any(o.status == "active" and "sqlite" in o.content.lower() for o in all_obs)
-        finally:
-            _ = ConsolidationWorker
-            _ = CONSOLIDATE_EVIDENCE_JOB
-            pg.close_connections()
+        svc = MentalModelService(pg, provider_factory=_apollo_reader)
+        ctx = AnswerReadContext(
+            tenant_id=pg_tenant, user_id="jake", role="operator", max_trust_tier=pg.policy.max_trust_tier
+        )
+        mm = svc.create(ctx, name="Apollo PG", question="What database does Apollo use?")
+        svc.schedule(ctx, mm["model_id"], interval_seconds=60, enabled=True)
+
+        enqueue_host_consolidation(
+            pg,
+            pg_q,
+            tenant_id=pg_tenant,
+            user_id="jake",
+            checkpoint_path=tmp_path / "pg-mt-wm.json",
+            runtime=rt,
+            sleep_turn_threshold=10,
+        )
+        handlers = RuntimeJobHandlers(pg, pg_q, gate_cases=[])
+        q_worker = QueueWorker(pg_q, handlers.handlers())
+        while (job := q_worker.run_once()) is not None:
+            assert job.status == "complete"
+
+        refresh_report = MentalModelRefreshWorker(svc, ctx, max_batch=1, check_changes=True).run_once()
+        assert refresh_report["refreshed"] >= 1
+        mm_after = svc.get(ctx, mm["model_id"])
+        assert mm_after["status"] == "ready"
+        assert set(mm_after["answer"].split()) == {"PostgreSQL", "SQLite"}
+        claims = mm_after["claims"]
+        cited = [pg.get_evidence(pg_tenant, cid) for claim in claims for cid in claim["evidence_cids"]]
+        assert len(cited) == 2 and all(row.actor == "user" for row in cited)
+        assert {row.content for row in cited} == {"Apollo uses PostgreSQL.", "Apollo uses SQLite."}
+
+        exported = pg.export_tenant(pg_tenant)
+        contradictions = exported.get("contradictions", [])
+        assert any(c.get("status") == "open" for c in contradictions), (
+            f"Expected open ATMS contradiction on PostgresEngine, got {contradictions}"
+        )
+        all_obs = pg.observation_list(pg_tenant, user_id="jake", subject="apollo", status="all")
+        assert any(o.status == "superseded" for o in all_obs)
+        assert any(o.status == "active" and "sqlite" in o.content.lower() for o in all_obs)
+    finally:
+        pg.close_connections()
 
 
 def test_observation_assertion_contradiction_fallback_unit_unbounded_and_custody():
     from mnemosyne.consolidation import ConsolidationWorker
     from mnemosyne.engine import LocalMemoryEngine
-    from mnemosyne.models import Assertion, Contradiction, Evidence
-    from mnemosyne.observations import Observation, ProofQuote
+    from mnemosyne.models import Assertion, Contradiction
 
     engine = LocalMemoryEngine()
     try:
@@ -1528,53 +1583,17 @@ def test_observation_assertion_contradiction_fallback_unit_unbounded_and_custody
                     access_policy={"tenant": tenant, "allow_principals": ["alice"]},
                 )
             )
-        cid1 = engine.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="Apollo uses PostgreSQL.",
-                trust_tier=1,
-                access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-            )
+        cid1 = _private_turn(engine, tenant, "alice", "Apollo uses PostgreSQL.")
+        cid2 = _private_turn(engine, tenant, "alice", "Apollo uses SQLite.")
+        a1 = seed_assertion(
+            engine, tenant, "Apollo", "uses", "PostgreSQL",
+            id="ffffffff-ffff-4000-8000-000000000001", user_id="alice", source_evidence_cids=[cid1],
+            status="superseded", access_policy={"tenant": tenant, "allow_principals": ["alice"]},
         )
-        cid2 = engine.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="Apollo uses SQLite.",
-                trust_tier=1,
-                access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-            )
-        )
-        a1 = engine.upsert_assertion(
-            Assertion(
-                id="ffffffff-ffff-4000-8000-000000000001",
-                tenant_id=tenant,
-                user_id="alice",
-                subject="Apollo",
-                predicate="uses",
-                object="PostgreSQL",
-                source_evidence_cids=[cid1],
-                status="superseded",
-                access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-            )
-        )
-        a2 = engine.upsert_assertion(
-            Assertion(
-                id="ffffffff-ffff-4000-8000-000000000002",
-                tenant_id=tenant,
-                user_id="alice",
-                subject="Apollo",
-                predicate="uses",
-                object="SQLite",
-                source_evidence_cids=[cid2],
-                status="active",
-                access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-            )
+        a2 = seed_assertion(
+            engine, tenant, "Apollo", "uses", "SQLite",
+            id="ffffffff-ffff-4000-8000-000000000002", user_id="alice", source_evidence_cids=[cid2],
+            status="active", access_policy={"tenant": tenant, "allow_principals": ["alice"]},
         )
 
         orig_add = engine.add_contradiction
@@ -1590,24 +1609,8 @@ def test_observation_assertion_contradiction_fallback_unit_unbounded_and_custody
         engine.assertions_citing = None  # type: ignore[assignment]
         try:
             worker = ConsolidationWorker(engine, gate_cases=[], consolidation_min_steps=0)
-            obs1 = Observation(
-                tenant_id=tenant,
-                user_id="alice",
-                subject="apollo",
-                topic="uses",
-                content="Apollo uses PostgreSQL",
-                source_evidence_cids=[cid1],
-                proof_quotes=[ProofQuote(cid=cid1, quote="Apollo uses PostgreSQL.")],
-            )
-            obs2 = Observation(
-                tenant_id=tenant,
-                user_id="alice",
-                subject="apollo",
-                topic="uses",
-                content="Apollo uses SQLite",
-                source_evidence_cids=[cid2],
-                proof_quotes=[ProofQuote(cid=cid2, quote="Apollo uses SQLite.")],
-            )
+            obs1 = _quoted_observation(tenant, "alice", "apollo", "uses", "Apollo uses PostgreSQL", cid1)
+            obs2 = _quoted_observation(tenant, "alice", "apollo", "uses", "Apollo uses SQLite", cid2)
             worker._record_observation_assertion_contradiction(
                 add_contra=_fk_add,
                 tenant_id=tenant,
@@ -1621,46 +1624,10 @@ def test_observation_assertion_contradiction_fallback_unit_unbounded_and_custody
             contras = engine.export_tenant(tenant)["contradictions"]
             assert any(c["a"] == a1 and c["b"] == a2 and c["status"] == "open" for c in contras)
 
-            cid3 = engine.append_evidence(
-                Evidence(
-                    tenant_id=tenant,
-                    user_id="alice",
-                    actor="user",
-                    source_type="learning_turn",
-                    content="Orion runs on AWS.",
-                    trust_tier=1,
-                    access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                )
-            )
-            cid4 = engine.append_evidence(
-                Evidence(
-                    tenant_id=tenant,
-                    user_id="alice",
-                    actor="user",
-                    source_type="learning_turn",
-                    content="Orion runs on GCP.",
-                    trust_tier=1,
-                    access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                )
-            )
-            obs3 = Observation(
-                tenant_id=tenant,
-                user_id="alice",
-                subject="orion",
-                topic="runs_on",
-                content="Orion runs on AWS",
-                source_evidence_cids=[cid3],
-                proof_quotes=[ProofQuote(cid=cid3, quote="Orion runs on AWS.")],
-            )
-            obs4 = Observation(
-                tenant_id=tenant,
-                user_id="alice",
-                subject="orion",
-                topic="runs_on",
-                content="Orion runs on GCP",
-                source_evidence_cids=[cid4],
-                proof_quotes=[ProofQuote(cid=cid4, quote="Orion runs on GCP.")],
-            )
+            cid3 = _private_turn(engine, tenant, "alice", "Orion runs on AWS.")
+            cid4 = _private_turn(engine, tenant, "alice", "Orion runs on GCP.")
+            obs3 = _quoted_observation(tenant, "alice", "orion", "runs_on", "Orion runs on AWS", cid3)
+            obs4 = _quoted_observation(tenant, "alice", "orion", "runs_on", "Orion runs on GCP", cid4)
             worker._record_observation_assertion_contradiction(
                 add_contra=_fk_add,
                 tenant_id=tenant,
@@ -1682,28 +1649,8 @@ def test_observation_assertion_contradiction_fallback_unit_unbounded_and_custody
             orion_ids = {a.id for a in orion_assertions}
             assert any(c["a"] in orion_ids and c["b"] in orion_ids and c["status"] == "open" for c in contras)
 
-            cid5 = engine.append_evidence(
-                Evidence(
-                    tenant_id=tenant,
-                    user_id="alice",
-                    actor="user",
-                    source_type="learning_turn",
-                    content="Nova is built with FastAPI.",
-                    trust_tier=1,
-                    access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                )
-            )
-            cid6 = engine.append_evidence(
-                Evidence(
-                    tenant_id=tenant,
-                    user_id="alice",
-                    actor="user",
-                    source_type="learning_turn",
-                    content="Nova is built with Django.",
-                    trust_tier=1,
-                    access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                )
-            )
+            cid5 = _private_turn(engine, tenant, "alice", "Nova is built with FastAPI.")
+            cid6 = _private_turn(engine, tenant, "alice", "Nova is built with Django.")
             assert engine.forget(tenant, cid5, requested_by="operator")["erased"] is True
             before_count = len(engine.export_tenant(tenant)["contradictions"])
             worker._record_observation_assertion_contradiction(
@@ -1713,23 +1660,11 @@ def test_observation_assertion_contradiction_fallback_unit_unbounded_and_custody
                 owner_id="alice",
                 subject_key="nova",
                 topic_key="is_built_with",
-                existing_obs=Observation(
-                    tenant_id=tenant,
-                    user_id="alice",
-                    subject="nova",
-                    topic="is_built_with",
-                    content="Nova is built with FastAPI",
-                    source_evidence_cids=[cid5],
-                    proof_quotes=[ProofQuote(cid=cid5, quote="Nova is built with FastAPI.")],
+                existing_obs=_quoted_observation(
+                    tenant, "alice", "nova", "is_built_with", "Nova is built with FastAPI", cid5,
                 ),
-                reconciled=Observation(
-                    tenant_id=tenant,
-                    user_id="alice",
-                    subject="nova",
-                    topic="is_built_with",
-                    content="Nova is built with Django",
-                    source_evidence_cids=[cid6],
-                    proof_quotes=[ProofQuote(cid=cid6, quote="Nova is built with Django.")],
+                reconciled=_quoted_observation(
+                    tenant, "alice", "nova", "is_built_with", "Nova is built with Django", cid6,
                 ),
             )
             assert len(engine.export_tenant(tenant)["contradictions"]) == before_count
@@ -1744,38 +1679,16 @@ def test_observation_assertion_contradiction_fallback_unit_unbounded_and_custody
 
 
 def test_postgres_atms_contradictions_non_uses_raw_append_and_beyond_4096(tmp_path):
-    import os
     from uuid import uuid4
     from mnemosyne.consolidation import enqueue_host_consolidation
     from mnemosyne.experience.runtime import LearningRuntime
     from mnemosyne.jobs import RuntimeJobHandlers
     from mnemosyne.mental_model_refresh import MentalModelRefreshWorker
     from mnemosyne.mental_models import AnswerReadContext, MentalModelService
-    from mnemosyne.models import Evidence
     from mnemosyne.postgres_engine import PostgresEngine, _stable_uuid
-    from mnemosyne.providers.extractive_decomposer import ExtractiveQueryDecomposer
     from mnemosyne.queue import PostgresQueue, QueueWorker
 
-    dsn = os.environ.get("MNEMOSYNE_POSTGRES_DSN")
-    if not dsn:
-        pytest.skip("MNEMOSYNE_POSTGRES_DSN is not set")
-
-    class _StubProvider:
-        disclosure = {"query_decomposer": {"model": "stub"}, "grounded_reader": {"model": "stub"}}
-
-        def decompose(self, payload):
-            return ExtractiveQueryDecomposer().decompose(payload)
-
-        def read(self, payload):
-            spans = []
-            for row in payload["evidence"]:
-                text = row["content"]
-                for token in ("GCP", "AWS", "SQLite", "PostgreSQL", "microservice", "monolith", "RabbitMQ", "Kafka"):
-                    if token in text:
-                        spans.append({"cid": row["cid"], "quote": token})
-            if spans:
-                return {"claims": [{"spans": spans}], "unresolved": False}
-            return {"claims": [], "unresolved": True}
+    dsn = _postgres_dsn()
 
     tenant = f"pg-atms-nonuses-{uuid4().hex}"
     pg = PostgresEngine(dsn, require_safe_role=True)
@@ -1788,30 +1701,12 @@ def test_postgres_atms_contradictions_non_uses_raw_append_and_beyond_4096(tmp_pa
         rt.observe_turn(tenant, "alice", "s4", "Atlas is a microservice.", "Noted.")
         rt.observe_turn(tenant, "alice", "s5", "Orion runs on AWS.", "Noted.")
         rt.observe_turn(tenant, "alice", "s6", "Orion runs on GCP.", "Noted.")
-        c_helios_1 = pg.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="Helios uses Kafka.",
-                trust_tier=1,
-                access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-            )
-        )
-        c_helios_2 = pg.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="Helios uses RabbitMQ.",
-                trust_tier=1,
-                access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-            )
-        )
+        c_helios_1 = _private_turn(pg, tenant, "alice", "Helios uses Kafka.")
+        c_helios_2 = _private_turn(pg, tenant, "alice", "Helios uses RabbitMQ.")
 
-        svc = MentalModelService(pg, provider_factory=lambda: _StubProvider())
+        svc = MentalModelService(pg, provider_factory=lambda: _QuoteReader((
+            "GCP", "AWS", "SQLite", "PostgreSQL", "microservice", "monolith", "RabbitMQ", "Kafka",
+        )))
         ctx = AnswerReadContext(
             tenant_id=tenant, user_id="alice", role="operator", max_trust_tier=pg.policy.max_trust_tier
         )
@@ -1931,98 +1826,39 @@ def test_observation_custody_and_citing_scan_skip_unit():
     from datetime import timedelta
     from mnemosyne.consolidation import ConsolidationWorker
     from mnemosyne.engine import LocalMemoryEngine
-    from mnemosyne.models import Assertion, Contradiction, Evidence, utc_now
-    from mnemosyne.observations import Observation, ProofQuote
+    from mnemosyne.models import Contradiction, utc_now
 
     engine = LocalMemoryEngine()
     try:
         tenant = "t-custody-unit"
         past_iso = (utc_now() - timedelta(days=2)).isoformat()
-        c_ok = engine.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="Rigel runs on AWS.",
-                trust_tier=1,
-                access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-            )
+        c_ok = _private_turn(engine, tenant, "alice", "Rigel runs on AWS.")
+        c_alice_bob_pol = seed_evidence(
+            engine, tenant, "alice", "Rigel runs on GCP.",
+            source_type="learning_turn", trust_tier=1,
+            access_policy={"tenant": tenant, "allow_principals": ["bob"]},
         )
-        c_alice_bob_pol = engine.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="Rigel runs on GCP.",
-                trust_tier=1,
-                access_policy={"tenant": tenant, "allow_principals": ["bob"]},
-            )
+        c_unowned_bob_pol = seed_evidence(
+            engine, tenant, None, "Rigel runs on Azure.",
+            source_type="learning_turn", trust_tier=1,
+            access_policy={"tenant": tenant, "allow_principals": ["bob"]},
         )
-        c_unowned_bob_pol = engine.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id=None,
-                actor="user",
-                source_type="learning_turn",
-                content="Rigel runs on Azure.",
-                trust_tier=1,
-                access_policy={"tenant": tenant, "allow_principals": ["bob"]},
-            )
+        c_restricted = seed_evidence(
+            engine, tenant, "alice", "Rigel runs on Fly.",
+            source_type="learning_turn", trust_tier=1,
+            access_policy={"tenant": tenant, "allow_principals": ["alice"], "restricted": True},
         )
-        c_restricted = engine.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="Rigel runs on Fly.",
-                trust_tier=1,
-                access_policy={"tenant": tenant, "allow_principals": ["alice"], "restricted": True},
-            )
-        )
-        c_s4 = engine.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="Rigel runs on Heroku.",
-                trust_tier=1,
-                sensitivity=4,
-                access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-            )
-        )
-        c_expired = engine.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="Rigel runs on Render.",
-                trust_tier=1,
-                access_policy={"tenant": tenant, "allow_principals": ["alice"], "expires_at": past_iso},
-            )
+        c_s4 = _private_turn(engine, tenant, "alice", "Rigel runs on Heroku.", sensitivity=4)
+        c_expired = seed_evidence(
+            engine, tenant, "alice", "Rigel runs on Render.",
+            source_type="learning_turn", trust_tier=1,
+            access_policy={"tenant": tenant, "allow_principals": ["alice"], "expires_at": past_iso},
         )
         worker = ConsolidationWorker(engine, gate_cases=[], consolidation_min_steps=0)
-        worker.run_queue_payload(
-            {
-                "tenant_id": tenant,
-                "branch": "main",
-                "user_id": "alice",
-                "source_evidence_cids": [c_ok],
-                "passes": ["extractor", "resolver", "observation_synthesizer"],
-            }
-        )
-        worker.run_queue_payload(
-            {
-                "tenant_id": tenant,
-                "branch": "main",
-                "user_id": "alice",
-                "source_evidence_cids": [c_alice_bob_pol, c_unowned_bob_pol, c_restricted, c_s4, c_expired],
-                "passes": ["extractor", "resolver", "observation_synthesizer"],
-            }
+        _run_batch(worker, tenant, "alice", [c_ok], passes=_OBSERVATION_PASSES)
+        _run_batch(
+            worker, tenant, "alice", [c_alice_bob_pol, c_unowned_bob_pol, c_restricted, c_s4, c_expired],
+            passes=_OBSERVATION_PASSES,
         )
         obs_all = engine.observation_list(tenant, user_id="alice", subject="rigel", status="all")
         assert len(obs_all) == 1
@@ -2068,31 +1904,15 @@ def test_observation_custody_and_citing_scan_skip_unit():
                     subject_key="rigel",
                     topic_key="runs_on",
                     existing_obs=obs_ok,
-                    reconciled=Observation(
-                        tenant_id=tenant,
-                        user_id=bad_user,
-                        subject="rigel",
-                        topic="runs_on",
-                        content=bad_text,
-                        source_evidence_cids=[bad_cid],
-                        proof_quotes=[ProofQuote(cid=bad_cid, quote=bad_text + ".")],
-                        access_policy=bad_policy,
+                    reconciled=_quoted_observation(
+                        tenant, bad_user, "rigel", "runs_on", bad_text, bad_cid,
+                        quote=bad_text + ".", access_policy=bad_policy,
                     ),
                 )
             assert not engine.export_tenant(tenant)["assertions"]
             assert not engine.export_tenant(tenant)["contradictions"]
 
-            c_bob_ok = engine.append_evidence(
-                Evidence(
-                    tenant_id=tenant,
-                    user_id="bob",
-                    actor="user",
-                    source_type="learning_turn",
-                    content="Rigel runs on Nomad.",
-                    trust_tier=1,
-                    access_policy={"tenant": tenant, "allow_principals": ["bob"]},
-                )
-            )
+            c_bob_ok = _private_turn(engine, tenant, "bob", "Rigel runs on Nomad.")
             worker._record_observation_assertion_contradiction(
                 add_contra=_fk_add,
                 tenant_id=tenant,
@@ -2101,70 +1921,31 @@ def test_observation_custody_and_citing_scan_skip_unit():
                 subject_key="rigel",
                 topic_key="runs_on",
                 existing_obs=obs_ok,
-                reconciled=Observation(
-                    tenant_id=tenant,
-                    user_id="bob",
-                    subject="rigel",
-                    topic="runs_on",
-                    content="Rigel runs on Nomad",
-                    source_evidence_cids=[c_bob_ok],
-                    proof_quotes=[ProofQuote(cid=c_bob_ok, quote="Rigel runs on Nomad.")],
+                reconciled=_quoted_observation(
+                    tenant, "bob", "rigel", "runs_on", "Rigel runs on Nomad", c_bob_ok,
                     access_policy={"tenant": tenant, "allow_principals": ["bob"]},
                 ),
             )
             assert not engine.export_tenant(tenant)["assertions"]
             assert not engine.export_tenant(tenant)["contradictions"]
 
-            c_ok2 = engine.append_evidence(
-                Evidence(
-                    tenant_id=tenant,
-                    user_id="alice",
-                    actor="user",
-                    source_type="learning_turn",
-                    content="Rigel runs on DigitalOcean.",
-                    trust_tier=1,
-                    access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                )
+            c_ok2 = _private_turn(engine, tenant, "alice", "Rigel runs on DigitalOcean.")
+            unowned_a = seed_assertion(
+                engine, tenant, "Rigel", "runs on", "DigitalOcean",
+                id="11111111-1111-4000-8000-000000000001", user_id=None, source_evidence_cids=[c_ok2],
+                status="active", access_policy={"tenant": tenant},
             )
-            unowned_a = engine.upsert_assertion(
-                Assertion(
-                    id="11111111-1111-4000-8000-000000000001",
-                    tenant_id=tenant,
-                    user_id=None,
-                    subject="Rigel",
-                    predicate="runs on",
-                    object="DigitalOcean",
-                    source_evidence_cids=[c_ok2],
-                    status="active",
-                    access_policy={"tenant": tenant},
-                )
+            restr_a = seed_assertion(
+                engine, tenant, "Rigel", "runs on", "DigitalOcean",
+                id="11111111-1111-4000-8000-000000000002", user_id="alice", source_evidence_cids=[c_ok2],
+                status="active",
+                access_policy={"tenant": tenant, "allow_principals": ["alice"], "restricted": True},
             )
-            restr_a = engine.upsert_assertion(
-                Assertion(
-                    id="11111111-1111-4000-8000-000000000002",
-                    tenant_id=tenant,
-                    user_id="alice",
-                    subject="Rigel",
-                    predicate="runs on",
-                    object="DigitalOcean",
-                    source_evidence_cids=[c_ok2],
-                    status="active",
-                    access_policy={"tenant": tenant, "allow_principals": ["alice"], "restricted": True},
-                )
-            )
-            s4_a = engine.upsert_assertion(
-                Assertion(
-                    id="11111111-1111-4000-8000-000000000003",
-                    tenant_id=tenant,
-                    user_id="alice",
-                    subject="Rigel",
-                    predicate="runs on",
-                    object="DigitalOcean",
-                    source_evidence_cids=[c_ok2],
-                    status="active",
-                    sensitivity=4,
-                    access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                )
+            s4_a = seed_assertion(
+                engine, tenant, "Rigel", "runs on", "DigitalOcean",
+                id="11111111-1111-4000-8000-000000000003", user_id="alice", source_evidence_cids=[c_ok2],
+                status="active", sensitivity=4,
+                access_policy={"tenant": tenant, "allow_principals": ["alice"]},
             )
 
             batch_calls = 0
@@ -2185,14 +1966,8 @@ def test_observation_custody_and_citing_scan_skip_unit():
                     subject_key="rigel",
                     topic_key="runs_on",
                     existing_obs=obs_ok,
-                    reconciled=Observation(
-                        tenant_id=tenant,
-                        user_id="alice",
-                        subject="rigel",
-                        topic="runs_on",
-                        content="Rigel runs on DigitalOcean",
-                        source_evidence_cids=[c_ok2],
-                        proof_quotes=[ProofQuote(cid=c_ok2, quote="Rigel runs on DigitalOcean.")],
+                    reconciled=_quoted_observation(
+                        tenant, "alice", "rigel", "runs_on", "Rigel runs on DigitalOcean", c_ok2,
                         access_policy={"tenant": tenant, "allow_principals": ["alice"]},
                     ),
                 )
@@ -2215,18 +1990,14 @@ def test_observation_custody_and_citing_scan_skip_unit():
 
 def test_postgres_atms_three_turn_chains_abc_and_aba_and_custody(tmp_path):
     """Live PG regression: A->B->C intermediate supersession + retrieve(), A->B->A 2 contradictions, and custody rejection."""
-    import os
     from uuid import uuid4
     from mnemosyne.consolidation import ConsolidationWorker, enqueue_host_consolidation
     from mnemosyne.experience.runtime import LearningRuntime
     from mnemosyne.jobs import RuntimeJobHandlers
-    from mnemosyne.models import Evidence
     from mnemosyne.postgres_engine import PostgresEngine
     from mnemosyne.queue import PostgresQueue, QueueWorker
 
-    dsn = os.environ.get("MNEMOSYNE_POSTGRES_DSN")
-    if not dsn:
-        pytest.skip("MNEMOSYNE_POSTGRES_DSN is not set")
+    dsn = _postgres_dsn()
 
     tenant_abc = f"pg-atms-abc-{uuid4().hex}"
     pg = PostgresEngine(dsn, require_safe_role=True)
@@ -2329,58 +2100,20 @@ def test_postgres_atms_three_turn_chains_abc_and_aba_and_custody(tmp_path):
     tenant_cust = f"pg-atms-cust-{uuid4().hex}"
     pg3 = PostgresEngine(dsn, require_safe_role=True)
     try:
-        c_ok = pg3.append_evidence(
-            Evidence(
-                tenant_id=tenant_cust,
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="Rigel runs on AWS.",
-                trust_tier=1,
-                access_policy={"tenant": tenant_cust, "allow_principals": ["alice"]},
-            )
+        c_ok = _private_turn(pg3, tenant_cust, "alice", "Rigel runs on AWS.")
+        c_restr = seed_evidence(
+            pg3, tenant_cust, "alice", "Rigel runs on GCP.",
+            source_type="learning_turn", trust_tier=1,
+            access_policy={"tenant": tenant_cust, "allow_principals": ["alice"], "restricted": True},
         )
-        c_restr = pg3.append_evidence(
-            Evidence(
-                tenant_id=tenant_cust,
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="Rigel runs on GCP.",
-                trust_tier=1,
-                access_policy={"tenant": tenant_cust, "allow_principals": ["alice"], "restricted": True},
-            )
-        )
-        c_bob_pol = pg3.append_evidence(
-            Evidence(
-                tenant_id=tenant_cust,
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="Rigel runs on Azure.",
-                trust_tier=1,
-                access_policy={"tenant": tenant_cust, "allow_principals": ["bob"]},
-            )
+        c_bob_pol = seed_evidence(
+            pg3, tenant_cust, "alice", "Rigel runs on Azure.",
+            source_type="learning_turn", trust_tier=1,
+            access_policy={"tenant": tenant_cust, "allow_principals": ["bob"]},
         )
         cw = ConsolidationWorker(pg3, gate_cases=[], consolidation_min_steps=0)
-        cw.run_queue_payload(
-            {
-                "tenant_id": tenant_cust,
-                "branch": "main",
-                "user_id": "alice",
-                "source_evidence_cids": [c_ok],
-                "passes": ["extractor", "resolver", "observation_synthesizer"],
-            }
-        )
-        cw.run_queue_payload(
-            {
-                "tenant_id": tenant_cust,
-                "branch": "main",
-                "user_id": "alice",
-                "source_evidence_cids": [c_restr, c_bob_pol],
-                "passes": ["extractor", "resolver", "observation_synthesizer"],
-            }
-        )
+        _run_batch(cw, tenant_cust, "alice", [c_ok], passes=_OBSERVATION_PASSES)
+        _run_batch(cw, tenant_cust, "alice", [c_restr, c_bob_pol], passes=_OBSERVATION_PASSES)
         exp_cust = pg3.export_tenant(tenant_cust)
         obs_cust = pg3.observation_list(tenant_cust, user_id="alice", subject="rigel", status="all")
         assert len(obs_cust) == 1
@@ -2398,68 +2131,24 @@ def test_observation_best_pair_and_preexisting_restricted_custody_unit():
     from datetime import UTC, datetime, timedelta
     from mnemosyne.consolidation import ConsolidationWorker
     from mnemosyne.engine import LocalMemoryEngine
-    from mnemosyne.models import Assertion, Evidence
-    from mnemosyne.observations import Observation, ProofQuote
 
     engine = LocalMemoryEngine()
     try:
         tenant = "t-bestpair-restr-unit"
-        c1 = engine.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="Deneb runs on AWS.",
-                trust_tier=1,
-                access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-            )
+        c1 = _private_turn(engine, tenant, "alice", "Deneb runs on AWS.")
+        c2 = _private_turn(engine, tenant, "alice", "Deneb runs on GCP.")
+        a1 = seed_assertion(
+            engine, tenant, "Deneb", "runs on", "AWS",
+            id="22222222-2222-4000-8000-000000000001", user_id="alice", source_evidence_cids=[c1],
+            status="contested", access_policy={"tenant": tenant, "allow_principals": ["alice"]},
         )
-        c2 = engine.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="Deneb runs on GCP.",
-                trust_tier=1,
-                access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-            )
+        seed_assertion(
+            engine, tenant, "Deneb", "runs on", "GCP",
+            id="22222222-2222-4000-8000-000000000002", user_id="alice", source_evidence_cids=[c2],
+            status="active", access_policy={"tenant": tenant, "allow_principals": ["alice"]},
         )
-        a1 = engine.upsert_assertion(
-            Assertion(
-                id="22222222-2222-4000-8000-000000000001",
-                tenant_id=tenant,
-                user_id="alice",
-                subject="Deneb",
-                predicate="runs on",
-                object="AWS",
-                source_evidence_cids=[c1],
-                status="contested",
-                access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-            )
-        )
-        engine.upsert_assertion(
-            Assertion(
-                id="22222222-2222-4000-8000-000000000002",
-                tenant_id=tenant,
-                user_id="alice",
-                subject="Deneb",
-                predicate="runs on",
-                object="GCP",
-                source_evidence_cids=[c2],
-                status="active",
-                access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-            )
-        )
-        obs1 = Observation(
-            tenant_id=tenant,
-            user_id="alice",
-            subject="deneb",
-            topic="runs_on",
-            content="Deneb runs on AWS",
-            source_evidence_cids=[c1],
-            proof_quotes=[ProofQuote(cid=c1, quote="Deneb runs on AWS.")],
+        obs1 = _quoted_observation(
+            tenant, "alice", "deneb", "runs_on", "Deneb runs on AWS", c1,
             access_policy={"tenant": tenant, "allow_principals": ["alice"]},
         )
         before_a1 = next(row for row in engine.export_tenant(tenant)["assertions"] if row["id"] == a1)
@@ -2472,14 +2161,8 @@ def test_observation_best_pair_and_preexisting_restricted_custody_unit():
             subject_key="deneb",
             topic_key="runs_on",
             existing_obs=obs1,
-            reconciled=Observation(
-                tenant_id=tenant,
-                user_id="bob",
-                subject="deneb",
-                topic="runs_on",
-                content="Deneb runs on GCP",
-                source_evidence_cids=[c2],
-                proof_quotes=[ProofQuote(cid=c2, quote="Deneb runs on GCP.")],
+            reconciled=_quoted_observation(
+                tenant, "bob", "deneb", "runs_on", "Deneb runs on GCP", c2,
                 access_policy={"tenant": tenant, "restricted": True},
             ),
         )
@@ -2488,48 +2171,14 @@ def test_observation_best_pair_and_preexisting_restricted_custody_unit():
         assert deneb_a1["status"] == before_a1["status"]
         assert deneb_a1["superseded_by"] == before_a1["superseded_by"]
 
-        c_restr_seed = engine.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="Altair runs on AWS.",
-                trust_tier=1,
-                access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-            )
-        )
-        c_unrestr_turn = engine.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="Altair runs on GCP.",
-                trust_tier=1,
-                access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-            )
-        )
-        restr_obs = Observation(
-            tenant_id=tenant,
-            user_id="alice",
-            subject="altair",
-            topic="runs_on",
-            content="Altair runs on AWS",
-            source_evidence_cids=[c_restr_seed],
-            proof_quotes=[ProofQuote(cid=c_restr_seed, quote="Altair runs on AWS.")],
+        c_restr_seed = _private_turn(engine, tenant, "alice", "Altair runs on AWS.")
+        c_unrestr_turn = _private_turn(engine, tenant, "alice", "Altair runs on GCP.")
+        restr_obs = _quoted_observation(
+            tenant, "alice", "altair", "runs_on", "Altair runs on AWS", c_restr_seed,
             access_policy={"tenant": tenant, "allow_principals": ["alice"], "restricted": True},
         )
         engine.observation_upsert(restr_obs, branch="main")
-        worker.run_queue_payload(
-            {
-                "tenant_id": tenant,
-                "branch": "main",
-                "user_id": "alice",
-                "source_evidence_cids": [c_unrestr_turn],
-                "passes": ["extractor", "resolver", "observation_synthesizer"],
-            }
-        )
+        _run_batch(worker, tenant, "alice", [c_unrestr_turn], passes=_OBSERVATION_PASSES)
         altair_obs = engine.observation_list(tenant, user_id="alice", subject="altair", status="all")
         assert len(altair_obs) == 1
         assert altair_obs[0].observation_id == restr_obs.observation_id
@@ -2537,51 +2186,10 @@ def test_observation_best_pair_and_preexisting_restricted_custody_unit():
         assert altair_obs[0].access_policy.get("restricted") is True
 
         t0 = datetime(2026, 11, 21, 15, 0, tzinfo=UTC)
-        c_a1 = engine.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="Vega runs on AWS.",
-                trust_tier=1,
-                access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                created_at=t0,
-            )
-        )
-        c_b1 = engine.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="Vega runs on GCP.",
-                trust_tier=1,
-                access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                created_at=t0 + timedelta(seconds=1),
-            )
-        )
-        c_a2 = engine.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="Vega runs on AWS!",
-                trust_tier=1,
-                access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                created_at=t0 + timedelta(seconds=2),
-            )
-        )
-        worker.run_queue_payload(
-            {
-                "tenant_id": tenant,
-                "branch": "main",
-                "user_id": "alice",
-                "source_evidence_cids": [c_a1, c_b1, c_a2],
-                "passes": ["extractor", "resolver", "observation_synthesizer"],
-            }
-        )
+        c_a1 = _private_turn(engine, tenant, "alice", "Vega runs on AWS.", created_at=t0)
+        c_b1 = _private_turn(engine, tenant, "alice", "Vega runs on GCP.", created_at=t0 + timedelta(seconds=1))
+        c_a2 = _private_turn(engine, tenant, "alice", "Vega runs on AWS!", created_at=t0 + timedelta(seconds=2))
+        _run_batch(worker, tenant, "alice", [c_a1, c_b1, c_a2], passes=_OBSERVATION_PASSES)
         vega_obs = engine.observation_list(tenant, user_id="alice", subject="vega", status="all")
         assert len(vega_obs) == 3
         for obs in vega_obs:
@@ -2595,19 +2203,14 @@ def test_observation_best_pair_and_preexisting_restricted_custody_unit():
 
 def test_postgres_atms_buffered_and_same_batch_oscillating_chains_and_custody(tmp_path):
     """Live PG regression: buffered/split-batch A->B->A, same-batch A->B->A / A->B->A->C / A->B->C->A, and best_pair/restricted custody."""
-    import os
     from uuid import uuid4
     from mnemosyne.consolidation import ConsolidationWorker, enqueue_host_consolidation
     from mnemosyne.experience.runtime import LearningRuntime
     from mnemosyne.jobs import RuntimeJobHandlers
-    from mnemosyne.models import Assertion, Evidence
-    from mnemosyne.observations import Observation, ProofQuote
     from mnemosyne.postgres_engine import PostgresEngine
     from mnemosyne.queue import PostgresQueue, QueueWorker
 
-    dsn = os.environ.get("MNEMOSYNE_POSTGRES_DSN")
-    if not dsn:
-        pytest.skip("MNEMOSYNE_POSTGRES_DSN is not set")
+    dsn = _postgres_dsn()
 
     def _assert_acyclic_chain(
         exported: dict,
@@ -2740,28 +2343,10 @@ def test_postgres_atms_buffered_and_same_batch_oscillating_chains_and_custody(tm
             ),
         ):
             cids = [
-                pg_b.append_evidence(
-                    Evidence(
-                        tenant_id=tenant_batch,
-                        user_id="alice",
-                        actor="user",
-                        source_type="learning_turn",
-                        content=stmt,
-                        trust_tier=1,
-                        access_policy={"tenant": tenant_batch, "allow_principals": ["alice"]},
-                    )
-                )
+                _private_turn(pg_b, tenant_batch, "alice", stmt)
                 for stmt in stmts
             ]
-            cw.run_queue_payload(
-                {
-                    "tenant_id": tenant_batch,
-                    "branch": "main",
-                    "user_id": "alice",
-                    "source_evidence_cids": cids,
-                    "passes": ["extractor", "resolver", "observation_synthesizer"],
-                }
-            )
+            _run_batch(cw, tenant_batch, "alice", cids, passes=_OBSERVATION_PASSES)
             exported_b = pg_b.export_tenant(tenant_batch)
             latest_subj_id = _assert_acyclic_chain(
                 exported_b,
@@ -2783,53 +2368,17 @@ def test_postgres_atms_buffered_and_same_batch_oscillating_chains_and_custody(tm
     tenant_c = f"pg-bestpair-restr-{uuid4().hex}"
     pg_c = PostgresEngine(dsn, require_safe_role=True)
     try:
-        c1 = pg_c.append_evidence(
-            Evidence(
-                tenant_id=tenant_c,
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="Deneb runs on AWS.",
-                trust_tier=1,
-                access_policy={"tenant": tenant_c, "allow_principals": ["alice"]},
-            )
+        c1 = _private_turn(pg_c, tenant_c, "alice", "Deneb runs on AWS.")
+        c2 = _private_turn(pg_c, tenant_c, "alice", "Deneb runs on GCP.")
+        seed_assertion(
+            pg_c, tenant_c, "Deneb", "runs on", "AWS",
+            id=str(uuid4()), user_id="alice", source_evidence_cids=[c1], status="contested",
+            access_policy={"tenant": tenant_c, "allow_principals": ["alice"]},
         )
-        c2 = pg_c.append_evidence(
-            Evidence(
-                tenant_id=tenant_c,
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="Deneb runs on GCP.",
-                trust_tier=1,
-                access_policy={"tenant": tenant_c, "allow_principals": ["alice"]},
-            )
-        )
-        pg_c.upsert_assertion(
-            Assertion(
-                id=str(uuid4()),
-                tenant_id=tenant_c,
-                user_id="alice",
-                subject="Deneb",
-                predicate="runs on",
-                object="AWS",
-                source_evidence_cids=[c1],
-                status="contested",
-                access_policy={"tenant": tenant_c, "allow_principals": ["alice"]},
-            )
-        )
-        pg_c.upsert_assertion(
-            Assertion(
-                id=str(uuid4()),
-                tenant_id=tenant_c,
-                user_id="alice",
-                subject="Deneb",
-                predicate="runs on",
-                object="GCP",
-                source_evidence_cids=[c2],
-                status="active",
-                access_policy={"tenant": tenant_c, "allow_principals": ["alice"]},
-            )
+        seed_assertion(
+            pg_c, tenant_c, "Deneb", "runs on", "GCP",
+            id=str(uuid4()), user_id="alice", source_evidence_cids=[c2], status="active",
+            access_policy={"tenant": tenant_c, "allow_principals": ["alice"]},
         )
         cw_c = ConsolidationWorker(pg_c, gate_cases=[], consolidation_min_steps=0)
         cw_c._record_observation_assertion_contradiction(
@@ -2839,71 +2388,25 @@ def test_postgres_atms_buffered_and_same_batch_oscillating_chains_and_custody(tm
             owner_id="alice",
             subject_key="deneb",
             topic_key="runs_on",
-            existing_obs=Observation(
-                tenant_id=tenant_c,
-                user_id="alice",
-                subject="deneb",
-                topic="runs_on",
-                content="Deneb runs on AWS",
-                source_evidence_cids=[c1],
-                proof_quotes=[ProofQuote(cid=c1, quote="Deneb runs on AWS.")],
+            existing_obs=_quoted_observation(
+                tenant_c, "alice", "deneb", "runs_on", "Deneb runs on AWS", c1,
                 access_policy={"tenant": tenant_c, "allow_principals": ["alice"]},
             ),
-            reconciled=Observation(
-                tenant_id=tenant_c,
-                user_id="bob",
-                subject="deneb",
-                topic="runs_on",
-                content="Deneb runs on GCP",
-                source_evidence_cids=[c2],
-                proof_quotes=[ProofQuote(cid=c2, quote="Deneb runs on GCP.")],
+            reconciled=_quoted_observation(
+                tenant_c, "bob", "deneb", "runs_on", "Deneb runs on GCP", c2,
                 access_policy={"tenant": tenant_c, "restricted": True},
             ),
         )
         assert not pg_c.export_tenant(tenant_c).get("contradictions")
 
-        c_alt_seed = pg_c.append_evidence(
-            Evidence(
-                tenant_id=tenant_c,
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="Altair runs on AWS.",
-                trust_tier=1,
-                access_policy={"tenant": tenant_c, "allow_principals": ["alice"]},
-            )
-        )
-        c_alt_turn = pg_c.append_evidence(
-            Evidence(
-                tenant_id=tenant_c,
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="Altair runs on GCP.",
-                trust_tier=1,
-                access_policy={"tenant": tenant_c, "allow_principals": ["alice"]},
-            )
-        )
-        restr_obs_pg = Observation(
-            tenant_id=tenant_c,
-            user_id="alice",
-            subject="altair",
-            topic="runs_on",
-            content="Altair runs on AWS",
-            source_evidence_cids=[c_alt_seed],
-            proof_quotes=[ProofQuote(cid=c_alt_seed, quote="Altair runs on AWS.")],
+        c_alt_seed = _private_turn(pg_c, tenant_c, "alice", "Altair runs on AWS.")
+        c_alt_turn = _private_turn(pg_c, tenant_c, "alice", "Altair runs on GCP.")
+        restr_obs_pg = _quoted_observation(
+            tenant_c, "alice", "altair", "runs_on", "Altair runs on AWS", c_alt_seed,
             access_policy={"tenant": tenant_c, "allow_principals": ["alice"], "restricted": True},
         )
         pg_c.observation_upsert(restr_obs_pg, branch="main")
-        cw_c.run_queue_payload(
-            {
-                "tenant_id": tenant_c,
-                "branch": "main",
-                "user_id": "alice",
-                "source_evidence_cids": [c_alt_turn],
-                "passes": ["extractor", "resolver", "observation_synthesizer"],
-            }
-        )
+        _run_batch(cw_c, tenant_c, "alice", [c_alt_turn], passes=_OBSERVATION_PASSES)
         alt_obs = pg_c.observation_list(tenant_c, user_id="alice", subject="altair", status="all")
         assert len(alt_obs) == 1
         assert alt_obs[0].observation_id == restr_obs_pg.observation_id
@@ -2918,24 +2421,7 @@ def test_consolidation_worker_grounded_provider_factory_refresh_mental_models(tm
     from mnemosyne.consolidation import ConsolidationWorker
     from mnemosyne.engine import LocalMemoryEngine
     from mnemosyne.mental_models import MentalModelService
-    from mnemosyne.models import Evidence
-    from mnemosyne.providers.extractive_decomposer import ExtractiveQueryDecomposer
     from mnemosyne.sqlite_engine import SqliteEngine
-
-    class _StubProvider:
-        disclosure = {"query_decomposer": {"model": "stub"}, "grounded_reader": {"model": "stub"}}
-
-        def decompose(self, payload):
-            return ExtractiveQueryDecomposer().decompose(payload)
-
-        def read(self, payload):
-            spans = []
-            for row in payload["evidence"]:
-                if "PostgreSQL" in row["content"]:
-                    spans.append({"cid": row["cid"], "quote": row["content"].strip()})
-            if spans:
-                return {"claims": [{"spans": spans}], "unresolved": False}
-            return {"claims": [], "unresolved": True}
 
     for backend in ("local", "sqlite"):
         eng = (
@@ -2945,28 +2431,18 @@ def test_consolidation_worker_grounded_provider_factory_refresh_mental_models(tm
         )
         try:
             tenant = f"t-mm-gpf-{backend}"
-            svc = MentalModelService(eng, provider_factory=lambda: _StubProvider())
+            svc = MentalModelService(eng, provider_factory=lambda: _QuoteReader(whole_line=True))
             assert not hasattr(eng, "provider_factory")
             ctx = AnswerReadContext(
                 tenant_id=tenant, user_id="jake", role="operator", max_trust_tier=eng.policy.max_trust_tier
             )
             mm = svc.create(ctx, name="Storage Engine", question="What database does Orion use?")
-            cid = eng.append_evidence(
-                Evidence(
-                    tenant_id=tenant,
-                    user_id="jake",
-                    actor="user",
-                    source_type="learning_turn",
-                    content="Orion uses PostgreSQL.",
-                    trust_tier=1,
-                    access_policy={"tenant": tenant, "allow_principals": ["jake"]},
-                )
-            )
+            cid = _private_turn(eng, tenant, "jake", "Orion uses PostgreSQL.")
             worker = ConsolidationWorker(
                 eng,
                 gate_cases=[],
                 consolidation_min_steps=0,
-                grounded_provider_factory=lambda: _StubProvider(),
+                grounded_provider_factory=lambda: _QuoteReader(whole_line=True),
             )
             run_res = worker.run_queue_payload(
                 {
@@ -2994,8 +2470,8 @@ def test_classify_reconciliation_mode_mixed_naive_aware_and_evolved_atms_unit():
     from datetime import UTC, datetime, timedelta
     from mnemosyne.consolidation import ConsolidationWorker
     from mnemosyne.engine import LocalMemoryEngine
-    from mnemosyne.models import Assertion, Contradiction, Evidence
-    from mnemosyne.observations import Observation, ProofQuote
+    from mnemosyne.models import Contradiction, Evidence
+    from mnemosyne.observations import Observation
 
     engine = LocalMemoryEngine()
     try:
@@ -3046,101 +2522,31 @@ def test_classify_reconciliation_mode_mixed_naive_aware_and_evolved_atms_unit():
 
         worker = ConsolidationWorker(engine, gate_cases=[], consolidation_min_steps=0)
         base_utc = datetime(2026, 11, 21, 10, 0, tzinfo=UTC)
-        c1 = engine.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="Vega runs on AWS.",
-                trust_tier=1,
-                access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                created_at=base_utc.astimezone().replace(tzinfo=None),
-            )
+        c1 = _private_turn(
+            engine, tenant, "alice", "Vega runs on AWS.",
+            created_at=base_utc.astimezone().replace(tzinfo=None),
         )
-        c2 = engine.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="Vega runs on GCP.",
-                trust_tier=1,
-                access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                created_at=base_utc + timedelta(hours=1),
-            )
-        )
-        c3 = engine.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="Vega runs on AWS!",
-                trust_tier=1,
-                access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                created_at=(base_utc + timedelta(hours=2)).astimezone().replace(tzinfo=None),
-            )
+        c2 = _private_turn(engine, tenant, "alice", "Vega runs on GCP.", created_at=base_utc + timedelta(hours=1))
+        c3 = _private_turn(
+            engine, tenant, "alice", "Vega runs on AWS!",
+            created_at=(base_utc + timedelta(hours=2)).astimezone().replace(tzinfo=None),
         )
         for cid in (c1, c2, c3):
-            worker.run_queue_payload(
-                {
-                    "tenant_id": tenant,
-                    "branch": "main",
-                    "user_id": "alice",
-                    "source_evidence_cids": [cid],
-                    "passes": ["extractor", "resolver", "observation_synthesizer"],
-                }
-            )
+            _run_batch(worker, tenant, "alice", [cid], passes=_OBSERVATION_PASSES)
         vega_obs = engine.observation_list(tenant, user_id="alice", subject="vega", status="all")
         assert len(vega_obs) == 3
         active_vega = [o for o in vega_obs if o.status == "active"]
         assert len(active_vega) == 1
         assert active_vega[0].source_evidence_cids == [c3]
 
-        c_ev1 = engine.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="Rigel runs on AWS.",
-                trust_tier=1,
-                access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                created_at=datetime(2026, 11, 21, 10, 0),
-            )
+        c_ev1 = _private_turn(
+            engine, tenant, "alice", "Rigel runs on AWS.",
+            created_at=datetime(2026, 11, 21, 10, 0),
         )
-        worker.run_queue_payload(
-            {
-                "tenant_id": tenant,
-                "branch": "main",
-                "user_id": "alice",
-                "source_evidence_cids": [c_ev1],
-                "passes": ["extractor", "resolver", "observation_synthesizer"],
-            }
-        )
+        _run_batch(worker, tenant, "alice", [c_ev1], passes=_OBSERVATION_PASSES)
         future_naive = datetime.now() + timedelta(minutes=5)
-        c_ev2 = engine.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="Rigel runs on Azure now.",
-                trust_tier=1,
-                access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                created_at=future_naive,
-            )
-        )
-        worker.run_queue_payload(
-            {
-                "tenant_id": tenant,
-                "branch": "main",
-                "user_id": "alice",
-                "source_evidence_cids": [c_ev2],
-                "passes": ["extractor", "resolver", "observation_synthesizer"],
-            }
-        )
+        c_ev2 = _private_turn(engine, tenant, "alice", "Rigel runs on Azure now.", created_at=future_naive)
+        _run_batch(worker, tenant, "alice", [c_ev2], passes=_OBSERVATION_PASSES)
         rigel_obs = engine.observation_list(tenant, user_id="alice", subject="rigel", status="all")
         assert len(rigel_obs) == 2
         assert [o.status for o in rigel_obs if o.source_evidence_cids == [c_ev1]] == ["superseded"]
@@ -3156,114 +2562,43 @@ def test_classify_reconciliation_mode_mixed_naive_aware_and_evolved_atms_unit():
                 return getattr(self._inner, name)
 
         tenant_fb = "t-evolved-atms-fallback"
-        c_fb1 = engine.append_evidence(
-            Evidence(
-                tenant_id=tenant_fb,
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="Altair runs on AWS.",
-                trust_tier=1,
-                access_policy={"tenant": tenant_fb, "allow_principals": ["alice"]},
-            )
+        c_fb1 = _private_turn(engine, tenant_fb, "alice", "Altair runs on AWS.")
+        c_fb2 = _private_turn(engine, tenant_fb, "alice", "Altair runs on GCP.")
+        c_fb3 = _private_turn(engine, tenant_fb, "alice", "Altair runs on Azure now.")
+        obs_fb1 = _quoted_observation(
+            tenant_fb, "alice", "altair", "runs_on", "Altair runs on AWS", c_fb1,
+            status="superseded", access_policy={"tenant": tenant_fb, "allow_principals": ["alice"]},
         )
-        c_fb2 = engine.append_evidence(
-            Evidence(
-                tenant_id=tenant_fb,
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="Altair runs on GCP.",
-                trust_tier=1,
-                access_policy={"tenant": tenant_fb, "allow_principals": ["alice"]},
-            )
+        obs_fb2 = _quoted_observation(
+            tenant_fb, "alice", "altair", "runs_on", "Altair runs on GCP", c_fb2,
+            status="superseded", access_policy={"tenant": tenant_fb, "allow_principals": ["alice"]},
         )
-        c_fb3 = engine.append_evidence(
-            Evidence(
-                tenant_id=tenant_fb,
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="Altair runs on Azure now.",
-                trust_tier=1,
-                access_policy={"tenant": tenant_fb, "allow_principals": ["alice"]},
-            )
-        )
-        obs_fb1 = Observation(
-            tenant_id=tenant_fb,
-            user_id="alice",
-            subject="altair",
-            topic="runs_on",
-            content="Altair runs on AWS",
-            status="superseded",
-            source_evidence_cids=[c_fb1],
-            proof_quotes=[ProofQuote(cid=c_fb1, quote="Altair runs on AWS.")],
+        obs_fb3 = _quoted_observation(
+            tenant_fb, "alice", "altair", "runs_on", "Altair runs on Azure", c_fb3,
+            quote="Altair runs on Azure now.", status="active",
             access_policy={"tenant": tenant_fb, "allow_principals": ["alice"]},
         )
-        obs_fb2 = Observation(
-            tenant_id=tenant_fb,
-            user_id="alice",
-            subject="altair",
-            topic="runs_on",
-            content="Altair runs on GCP",
-            status="superseded",
-            source_evidence_cids=[c_fb2],
-            proof_quotes=[ProofQuote(cid=c_fb2, quote="Altair runs on GCP.")],
+        b_fb1 = seed_assertion(
+            engine, tenant_fb, "Altair", "runs on", "AWS",
+            id="33333333-3333-4000-8000-000000000001", user_id="alice",
+            scope={"observation_id": obs_fb1.observation_id},
+            calibration={"atms_observation_contradiction": True, "observation_id": obs_fb1.observation_id},
+            source_evidence_cids=[c_fb1], status="superseded", valid_to=datetime.now(UTC),
             access_policy={"tenant": tenant_fb, "allow_principals": ["alice"]},
         )
-        obs_fb3 = Observation(
-            tenant_id=tenant_fb,
-            user_id="alice",
-            subject="altair",
-            topic="runs_on",
-            content="Altair runs on Azure",
-            status="active",
-            source_evidence_cids=[c_fb3],
-            proof_quotes=[ProofQuote(cid=c_fb3, quote="Altair runs on Azure now.")],
+        b_fb2 = seed_assertion(
+            engine, tenant_fb, "Altair", "runs on", "GCP",
+            id="33333333-3333-4000-8000-000000000002", user_id="alice",
+            scope={"observation_id": obs_fb2.observation_id},
+            calibration={"atms_observation_contradiction": True, "observation_id": obs_fb2.observation_id},
+            source_evidence_cids=[c_fb2], status="contested",
             access_policy={"tenant": tenant_fb, "allow_principals": ["alice"]},
-        )
-        b_fb1 = engine.upsert_assertion(
-            Assertion(
-                id="33333333-3333-4000-8000-000000000001",
-                tenant_id=tenant_fb,
-                user_id="alice",
-                subject="Altair",
-                predicate="runs on",
-                object="AWS",
-                scope={"observation_id": obs_fb1.observation_id},
-                calibration={"atms_observation_contradiction": True, "observation_id": obs_fb1.observation_id},
-                source_evidence_cids=[c_fb1],
-                status="superseded",
-                valid_to=datetime.now(UTC),
-                access_policy={"tenant": tenant_fb, "allow_principals": ["alice"]},
-            )
-        )
-        b_fb2 = engine.upsert_assertion(
-            Assertion(
-                id="33333333-3333-4000-8000-000000000002",
-                tenant_id=tenant_fb,
-                user_id="alice",
-                subject="Altair",
-                predicate="runs on",
-                object="GCP",
-                scope={"observation_id": obs_fb2.observation_id},
-                calibration={"atms_observation_contradiction": True, "observation_id": obs_fb2.observation_id},
-                source_evidence_cids=[c_fb2],
-                status="contested",
-                access_policy={"tenant": tenant_fb, "allow_principals": ["alice"]},
-            )
         )
         engine.add_contradiction(Contradiction(tenant_id=tenant_fb, a=b_fb1, b=b_fb2, status="open"))
         proxy_worker = ConsolidationWorker(_NoCitingProxy(engine), gate_cases=[], consolidation_min_steps=0)
-        restricted_fb3 = Observation(
-            tenant_id=tenant_fb,
-            user_id="alice",
-            subject="altair",
-            topic="runs_on",
-            content="Altair runs on Azure",
-            status="active",
-            source_evidence_cids=[c_fb3],
-            proof_quotes=[ProofQuote(cid=c_fb3, quote="Altair runs on Azure now.")],
+        restricted_fb3 = _quoted_observation(
+            tenant_fb, "alice", "altair", "runs_on", "Altair runs on Azure", c_fb3,
+            quote="Altair runs on Azure now.", status="active",
             access_policy={"tenant": tenant_fb, "allow_principals": ["alice"], "restricted": True},
         )
         proxy_worker._reconcile_observation_atms_assertions(
@@ -3307,19 +2642,15 @@ def test_classify_reconciliation_mode_mixed_naive_aware_and_evolved_atms_unit():
 
 
 def test_postgres_supersede_evolved_atms_lifecycle(tmp_path):
-    import os
     from datetime import UTC, datetime, timedelta
     from uuid import uuid4
     from mnemosyne.consolidation import enqueue_host_consolidation
     from mnemosyne.experience.runtime import LearningRuntime
     from mnemosyne.jobs import RuntimeJobHandlers
-    from mnemosyne.models import Evidence
     from mnemosyne.postgres_engine import PostgresEngine
     from mnemosyne.queue import PostgresQueue, QueueWorker
 
-    dsn = os.environ.get("MNEMOSYNE_POSTGRES_DSN")
-    if not dsn:
-        pytest.skip("MNEMOSYNE_POSTGRES_DSN is not set")
+    dsn = _postgres_dsn()
 
     tenant = f"pg-evolved-atms-{uuid4().hex}"
     pg = PostgresEngine(dsn, require_safe_role=True)
@@ -3332,18 +2663,7 @@ def test_postgres_supersede_evolved_atms_lifecycle(tmp_path):
         t0 = datetime.now(UTC)
 
         def _turn_and_drain(content: str, created_at: datetime) -> None:
-            pg.append_evidence(
-                Evidence(
-                    tenant_id=tenant,
-                    user_id="alice",
-                    actor="user",
-                    source_type="learning_turn",
-                    content=content,
-                    trust_tier=1,
-                    access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                    created_at=created_at,
-                )
-            )
+            _private_turn(pg, tenant, "alice", content, created_at=created_at)
             enqueue_host_consolidation(
                 pg,
                 pg_q,
@@ -3458,16 +2778,7 @@ def _mp_concurrent_enqueue_worker(db_dir: str, ckpt_path: str, tenant: str, user
         eng.close()
 
 
-def _mp_pg_race_worker(
-    dsn: str,
-    tenant: str,
-    user_id: str,
-    ckpt_path: str,
-    stagger_s: float,
-    max_batch_size: int,
-    barrier,
-    out_q,
-) -> None:
+def _mp_pg_race_worker(dsn, tenant, stagger_s, enqueue, barrier, out_q):
     import time
     from mnemosyne.consolidation import enqueue_host_consolidation
     from mnemosyne.jobs import RuntimeJobHandlers
@@ -3482,17 +2793,12 @@ def _mp_pg_race_worker(
         handlers = RuntimeJobHandlers(pg, pg_q, gate_cases=[])
         qw = QueueWorker(pg_q, handlers.handlers())
         barrier.wait(timeout=20)
-        enq_res = enqueue_host_consolidation(
-            pg,
-            pg_q,
-            tenant_id=tenant,
-            user_id=user_id,
-            checkpoint_path=ckpt_path,
-            runtime=None,
-            max_batch_size=max_batch_size,
-            max_batches_per_tick=10,
-            sleep_turn_threshold=100,
-        )
+        enq_res = None
+        if enqueue is not None:
+            enq_res = enqueue_host_consolidation(
+                pg, pg_q, tenant_id=tenant, user_id="alice", runtime=None,
+                max_batches_per_tick=10, sleep_turn_threshold=100, **enqueue,
+            )
         processed = []
         while (job := qw.run_once()) is not None:
             processed.append((job.id, job.kind, job.status, job.last_error))
@@ -3588,17 +2894,7 @@ def test_enqueue_host_consolidation_50k_rollover_no_reenqueue_storm(tmp_path):
     sql_eng = SqliteEngine(sql_dir)
     sql_q = SqliteQueue(sql_dir, tenant_id="t-50k-sql")
     try:
-        ev1 = sql_eng.append_evidence(
-            Evidence(
-                tenant_id="t-50k-sql",
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="SqlOld uses Redis.",
-                trust_tier=1,
-                access_policy={"tenant": "t-50k-sql", "allow_principals": ["alice"]},
-            )
-        )
+        ev1 = _private_turn(sql_eng, "t-50k-sql", "alice", "SqlOld uses Redis.")
         synthetic_enq = [ev1] + [f"synthetic-cid-{i:06d}" for i in range(50_019)]
         ckpt_sql = sql_dir / "wm-sql-50k.json"
         ckpt_sql.write_text(
@@ -3624,28 +2920,8 @@ def test_enqueue_host_consolidation_50k_rollover_no_reenqueue_storm(tmp_path):
             ),
             encoding="utf-8",
         )
-        ev2 = sql_eng.append_evidence(
-            Evidence(
-                tenant_id="t-50k-sql",
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="SqlNew1 uses Postgres.",
-                trust_tier=1,
-                access_policy={"tenant": "t-50k-sql", "allow_principals": ["alice"]},
-            )
-        )
-        ev3 = sql_eng.append_evidence(
-            Evidence(
-                tenant_id="t-50k-sql",
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="SqlNew2 uses SQLite.",
-                trust_tier=1,
-                access_policy={"tenant": "t-50k-sql", "allow_principals": ["alice"]},
-            )
-        )
+        ev2 = _private_turn(sql_eng, "t-50k-sql", "alice", "SqlNew1 uses Postgres.")
+        ev3 = _private_turn(sql_eng, "t-50k-sql", "alice", "SqlNew2 uses SQLite.")
         fake_rt = SimpleNamespace(
             writer=SimpleNamespace(
                 read=lambda *_a, **_k: {
@@ -3711,218 +2987,75 @@ def test_enqueue_host_consolidation_50k_rollover_no_reenqueue_storm(tmp_path):
         sql_eng.close()
 
 
-def test_same_batch_historical_supersede_evolved(tmp_path):
+def test_same_batch_historical_supersede_evolved(worker_store):
     """M2.4 regression: same-batch historical AWS->GCP->Azure now triggers supersede_evolved with standing >= 0.51."""
-    import os
     from datetime import UTC, datetime
     from uuid import uuid4
     from mnemosyne.consolidation import ConsolidationWorker
-    from mnemosyne.engine import LocalMemoryEngine
-    from mnemosyne.models import Evidence
-    from mnemosyne.sqlite_engine import SqliteEngine
 
     t1 = datetime(2026, 11, 21, 10, 0, 0, tzinfo=UTC)
     t2 = datetime(2026, 11, 21, 10, 0, 10, tzinfo=UTC)
     t3 = datetime(2026, 11, 21, 10, 0, 20, tzinfo=UTC)
 
-    backends: list[tuple[str, object]] = [
-        ("local", LocalMemoryEngine(tmp_path / "hist_local.json")),
-        ("sqlite", SqliteEngine(tmp_path / "hist_sqlite")),
-    ]
-    dsn = os.environ.get("MNEMOSYNE_POSTGRES_DSN")
-    if dsn:
-        from mnemosyne.postgres_engine import PostgresEngine
+    label, eng, reopen = worker_store
+    tenant = f"t-hist-evolved-{label}-{uuid4().hex}"
+    c1 = _private_turn(eng, tenant, "alice", "Orion runs on AWS.", created_at=t1)
+    c2 = _private_turn(eng, tenant, "alice", "Orion runs on GCP.", created_at=t2)
+    c3 = _private_turn(eng, tenant, "alice", "Orion runs on Azure now.", created_at=t3)
+    worker = ConsolidationWorker(eng, gate_cases=[], consolidation_min_steps=0)
+    res = _run_batch(worker, tenant, "alice", [c1, c2, c3])
+    obs_pass = next(p for p in res.pass_results if p["name"] == "observation_synthesizer")
+    assert obs_pass["details"]["evolved"] >= 1, f"{label}: {obs_pass}"
+    exp = eng.export_tenant(tenant)
+    open_contras = [c for c in exp.get("contradictions", []) if c.get("status") == "open"]
+    assert len(open_contras) == 1, f"{label}: {open_contras}"
+    active_orion = eng.observation_list(tenant, user_id="alice", subject="orion", status="active")
+    assert [o.content for o in active_orion] == ["Orion runs on Azure"]
+    assert active_orion[0].standing >= 0.51, f"{label}: {active_orion[0]}"
+    assert active_orion[0].authority is True, f"{label}: {active_orion[0]}"
+    if label == "postgres":
+        orion_asserts = [
+            r for r in exp.get("assertions", []) if str(r.get("subject") or "").lower() == "orion"
+        ]
+        contested = [r for r in orion_asserts if r["status"] == "contested"]
+        superseded = [r for r in orion_asserts if r["status"] == "superseded"]
+        assert len(contested) == 1
+        assert len(superseded) == 2
+        b_azure = contested[0]
+        b_gcp = next(r for r in superseded if "gcp" in str(r.get("object") or "").lower())
+        assert b_gcp["superseded_by"] == b_azure["id"]
 
-        backends.append(("postgres", PostgresEngine(dsn, require_safe_role=True)))
+    c_eq1 = _private_turn(eng, tenant, "alice", "Deneb runs on AWS.", created_at=t1)
+    c_eq2 = _private_turn(eng, tenant, "alice", "Deneb runs on Azure now.", created_at=t1)
+    res_eq = _run_batch(worker, tenant, "alice", [c_eq1, c_eq2])
+    obs_eq = next(p for p in res_eq.pass_results if p["name"] == "observation_synthesizer")
+    assert obs_eq["details"]["evolved"] == 0
+    assert obs_eq["details"]["contradictions"] == 1
 
-    for label, eng in backends:
-        try:
-            tenant = f"t-hist-evolved-{label}-{uuid4().hex}"
-            c1 = eng.append_evidence(  # type: ignore[attr-defined]
-                Evidence(
-                    tenant_id=tenant,
-                    user_id="alice",
-                    actor="user",
-                    source_type="learning_turn",
-                    content="Orion runs on AWS.",
-                    trust_tier=1,
-                    access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                    created_at=t1,
-                )
-            )
-            c2 = eng.append_evidence(  # type: ignore[attr-defined]
-                Evidence(
-                    tenant_id=tenant,
-                    user_id="alice",
-                    actor="user",
-                    source_type="learning_turn",
-                    content="Orion runs on GCP.",
-                    trust_tier=1,
-                    access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                    created_at=t2,
-                )
-            )
-            c3 = eng.append_evidence(  # type: ignore[attr-defined]
-                Evidence(
-                    tenant_id=tenant,
-                    user_id="alice",
-                    actor="user",
-                    source_type="learning_turn",
-                    content="Orion runs on Azure now.",
-                    trust_tier=1,
-                    access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                    created_at=t3,
-                )
-            )
-            worker = ConsolidationWorker(eng, gate_cases=[], consolidation_min_steps=0)
-            res = worker.run_queue_payload(
-                {
-                    "tenant_id": tenant,
-                    "user_id": "alice",
-                    "branch": "main",
-                    "source_evidence_cids": [c1, c2, c3],
-                }
-            )
-            obs_pass = next(p for p in res.pass_results if p["name"] == "observation_synthesizer")
-            assert obs_pass["details"]["evolved"] >= 1, f"{label}: {obs_pass}"
-            exp = eng.export_tenant(tenant)  # type: ignore[attr-defined]
-            open_contras = [c for c in exp.get("contradictions", []) if c.get("status") == "open"]
-            assert len(open_contras) == 1, f"{label}: {open_contras}"
-            active_orion = eng.observation_list(tenant, user_id="alice", subject="orion", status="active")  # type: ignore[attr-defined]
-            assert [o.content for o in active_orion] == ["Orion runs on Azure"]
-            assert active_orion[0].standing >= 0.51, f"{label}: {active_orion[0]}"
-            assert active_orion[0].authority is True, f"{label}: {active_orion[0]}"
-            if label == "postgres":
-                orion_asserts = [
-                    r for r in exp.get("assertions", []) if str(r.get("subject") or "").lower() == "orion"
-                ]
-                contested = [r for r in orion_asserts if r["status"] == "contested"]
-                superseded = [r for r in orion_asserts if r["status"] == "superseded"]
-                assert len(contested) == 1
-                assert len(superseded) == 2
-                b_azure = contested[0]
-                b_gcp = next(r for r in superseded if "gcp" in str(r.get("object") or "").lower())
-                assert b_gcp["superseded_by"] == b_azure["id"]
+    multi_tenant = f"t-multi-evolved-{label}-{uuid4().hex}"
+    mc1 = _private_turn(eng, multi_tenant, "alice", "Orion runs on AWS.", created_at=t1)
+    mc2 = _private_turn(eng, multi_tenant, "alice", "Orion runs on GCP.", created_at=t2)
+    mc3 = _private_turn(eng, multi_tenant, "alice", "Orion runs on Azure now.", created_at=t3)
+    for mcid in (mc1, mc2, mc3):
+        _run_batch(worker, multi_tenant, "alice", [mcid])
+    multi_active = eng.observation_list(multi_tenant, user_id="alice", subject="orion", status="active")
+    assert [o.content for o in multi_active] == ["Orion runs on Azure"], f"{label}: {multi_active}"
+    assert multi_active[0].standing >= 0.51, f"{label}: {multi_active[0]}"
+    assert multi_active[0].authority is True, f"{label}: {multi_active[0]}"
 
-            c_eq1 = eng.append_evidence(  # type: ignore[attr-defined]
-                Evidence(
-                    tenant_id=tenant,
-                    user_id="alice",
-                    actor="user",
-                    source_type="learning_turn",
-                    content="Deneb runs on AWS.",
-                    trust_tier=1,
-                    access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                    created_at=t1,
-                )
-            )
-            c_eq2 = eng.append_evidence(  # type: ignore[attr-defined]
-                Evidence(
-                    tenant_id=tenant,
-                    user_id="alice",
-                    actor="user",
-                    source_type="learning_turn",
-                    content="Deneb runs on Azure now.",
-                    trust_tier=1,
-                    access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                    created_at=t1,
-                )
-            )
-            res_eq = worker.run_queue_payload(
-                {
-                    "tenant_id": tenant,
-                    "user_id": "alice",
-                    "branch": "main",
-                    "source_evidence_cids": [c_eq1, c_eq2],
-                }
-            )
-            obs_eq = next(p for p in res_eq.pass_results if p["name"] == "observation_synthesizer")
-            assert obs_eq["details"]["evolved"] == 0
-            assert obs_eq["details"]["contradictions"] == 1
-
-            multi_tenant = f"t-multi-evolved-{label}-{uuid4().hex}"
-            mc1 = eng.append_evidence(  # type: ignore[attr-defined]
-                Evidence(
-                    tenant_id=multi_tenant,
-                    user_id="alice",
-                    actor="user",
-                    source_type="learning_turn",
-                    content="Orion runs on AWS.",
-                    trust_tier=1,
-                    access_policy={"tenant": multi_tenant, "allow_principals": ["alice"]},
-                    created_at=t1,
-                )
-            )
-            mc2 = eng.append_evidence(  # type: ignore[attr-defined]
-                Evidence(
-                    tenant_id=multi_tenant,
-                    user_id="alice",
-                    actor="user",
-                    source_type="learning_turn",
-                    content="Orion runs on GCP.",
-                    trust_tier=1,
-                    access_policy={"tenant": multi_tenant, "allow_principals": ["alice"]},
-                    created_at=t2,
-                )
-            )
-            mc3 = eng.append_evidence(  # type: ignore[attr-defined]
-                Evidence(
-                    tenant_id=multi_tenant,
-                    user_id="alice",
-                    actor="user",
-                    source_type="learning_turn",
-                    content="Orion runs on Azure now.",
-                    trust_tier=1,
-                    access_policy={"tenant": multi_tenant, "allow_principals": ["alice"]},
-                    created_at=t3,
-                )
-            )
-            for mcid in (mc1, mc2, mc3):
-                worker.run_queue_payload(
-                    {
-                        "tenant_id": multi_tenant,
-                        "user_id": "alice",
-                        "branch": "main",
-                        "source_evidence_cids": [mcid],
-                    }
-                )
-            multi_active = eng.observation_list(multi_tenant, user_id="alice", subject="orion", status="active")  # type: ignore[attr-defined]
-            assert [o.content for o in multi_active] == ["Orion runs on Azure"], f"{label}: {multi_active}"
-            assert multi_active[0].standing >= 0.51, f"{label}: {multi_active[0]}"
-            assert multi_active[0].authority is True, f"{label}: {multi_active[0]}"
-        finally:
-            if hasattr(eng, "close_connections"):
-                eng.close_connections()
-            else:
-                eng.close()  # type: ignore[attr-defined]
-
-    reloaded = LocalMemoryEngine(tmp_path / "hist_local.json")
-    try:
-        reloaded_active = list(
-            reloaded.observation_list(
-                next(k[0] for k in reloaded.observations if k[0].startswith("t-multi-evolved-local-")),
-                user_id="alice",
-                subject="orion",
-                status="active",
-            )
-        )
-        assert len(reloaded_active) == 1
-        assert reloaded_active[0].standing >= 0.51
-        assert reloaded_active[0].authority is True
-    finally:
-        reloaded.close()
+    reloaded = reopen()
+    active = reloaded.observation_list(multi_tenant, user_id="alice", subject="orion", status="active")
+    assert len(active) == 1
+    assert active[0].standing >= 0.51
+    assert active[0].authority is True
 
 
-def test_as_utc_dt_parity_and_malformed_inputs(tmp_path):
-    """M2.4 regression: _as_utc_dt handles date/naive/aware/malformed inputs and gives cross-engine parity."""
-    import os
-    from datetime import UTC, date, datetime, timedelta
-    from uuid import uuid4
+def test_as_utc_dt_parity_and_malformed_inputs():
+    """M2.4 regression: _as_utc_dt handles date, naive, aware and malformed inputs."""
+    from datetime import UTC, date, datetime
     from mnemosyne.consolidation import ConsolidationWorker, _as_utc_dt
-    from mnemosyne.engine import LocalMemoryEngine
     from mnemosyne.models import Evidence
     from mnemosyne.observations import Observation
-    from mnemosyne.sqlite_engine import SqliteEngine
 
     assert _as_utc_dt(None) is None
     assert _as_utc_dt("") is None
@@ -3952,431 +3085,207 @@ def test_as_utc_dt_parity_and_malformed_inputs(tmp_path):
         == "auto"
     )
 
+
+
+def test_observation_reconciliation_with_mixed_utc_and_local_times(worker_store):
+    from datetime import UTC, datetime, timedelta
+    from uuid import uuid4
+    from mnemosyne.consolidation import ConsolidationWorker
+
     base_aware = datetime(2026, 11, 21, 18, 0, 0, tzinfo=UTC)
     t_local_1 = (base_aware + timedelta(minutes=1)).astimezone().replace(tzinfo=None)
     t_aware_2 = base_aware + timedelta(minutes=2)
     t_local_3 = (base_aware + timedelta(minutes=3)).astimezone().replace(tzinfo=None)
 
-    engines: list[tuple[str, object]] = [
-        ("local", LocalMemoryEngine(tmp_path / "parity_local.json")),
-        ("sqlite", SqliteEngine(tmp_path / "parity_sqlite")),
-    ]
-    dsn = os.environ.get("MNEMOSYNE_POSTGRES_DSN")
-    if dsn:
-        from mnemosyne.postgres_engine import PostgresEngine
-
-        engines.append(("postgres", PostgresEngine(dsn, require_safe_role=True)))
-
-    for label, eng in engines:
-        try:
-            tenant = f"t-naive-parity-{label}-{uuid4().hex}"
-            c1 = eng.append_evidence(  # type: ignore[attr-defined]
-                Evidence(
-                    tenant_id=tenant,
-                    user_id="alice",
-                    actor="user",
-                    source_type="learning_turn",
-                    content="Vega runs on AWS.",
-                    trust_tier=1,
-                    access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                    created_at=t_local_1,
-                )
-            )
-            c2 = eng.append_evidence(  # type: ignore[attr-defined]
-                Evidence(
-                    tenant_id=tenant,
-                    user_id="alice",
-                    actor="user",
-                    source_type="learning_turn",
-                    content="Vega runs on GCP.",
-                    trust_tier=1,
-                    access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                    created_at=t_aware_2,
-                )
-            )
-            c3 = eng.append_evidence(  # type: ignore[attr-defined]
-                Evidence(
-                    tenant_id=tenant,
-                    user_id="alice",
-                    actor="user",
-                    source_type="learning_turn",
-                    content="Vega runs on AWS!",
-                    trust_tier=1,
-                    access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                    created_at=t_local_3,
-                )
-            )
-            worker = ConsolidationWorker(eng, gate_cases=[], consolidation_min_steps=0)
-            worker.run_queue_payload(
-                {"tenant_id": tenant, "user_id": "alice", "branch": "main", "source_evidence_cids": [c1, c2, c3]}
-            )
-            vega_all = eng.observation_list(tenant, user_id="alice", subject="vega", status="all")  # type: ignore[attr-defined]
-            assert len(vega_all) == 3, f"{label}: {vega_all}"
-            active_vega = [o for o in vega_all if o.status == "active"]
-            assert len(active_vega) == 1
-            assert active_vega[0].source_evidence_cids == [c3]
-        finally:
-            if hasattr(eng, "close_connections"):
-                eng.close_connections()
-            else:
-                eng.close()  # type: ignore[attr-defined]
+    label, eng, _ = worker_store
+    tenant = f"t-naive-parity-{label}-{uuid4().hex}"
+    c1 = _private_turn(eng, tenant, "alice", "Vega runs on AWS.", created_at=t_local_1)
+    c2 = _private_turn(eng, tenant, "alice", "Vega runs on GCP.", created_at=t_aware_2)
+    c3 = _private_turn(eng, tenant, "alice", "Vega runs on AWS!", created_at=t_local_3)
+    worker = ConsolidationWorker(eng, gate_cases=[], consolidation_min_steps=0)
+    _run_batch(worker, tenant, "alice", [c1, c2, c3])
+    vega_all = eng.observation_list(tenant, user_id="alice", subject="vega", status="all")
+    assert len(vega_all) == 3, f"{label}: {vega_all}"
+    active_vega = [o for o in vega_all if o.status == "active"]
+    assert len(active_vega) == 1
+    assert active_vega[0].source_evidence_cids == [c3]
 
 
-def test_cross_batch_bob_robert_alias_reconciliation(tmp_path):
-    from mnemosyne.consolidation import ConsolidationWorker, engine_unmerge_entity
-    from mnemosyne.engine import LocalMemoryEngine
-    from mnemosyne.models import Evidence
-    from mnemosyne.sqlite_engine import SqliteEngine
-
-    for label, eng in (
-        ("local", LocalMemoryEngine(tmp_path / "alias_local.json")),
-        ("sqlite", SqliteEngine(tmp_path / "alias_sqlite")),
-    ):
-        try:
-            tenant = f"t-cross-alias-{label}"
-            worker = ConsolidationWorker(eng, gate_cases=[], consolidation_min_steps=0)
-            c1 = eng.append_evidence(
-                Evidence(
-                    tenant_id=tenant,
-                    user_id="alice",
-                    actor="user",
-                    source_type="learning_turn",
-                    session_id="s1",
-                    content="Bob uses Python.",
-                    trust_tier=1,
-                    access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                )
-            )
-            c2 = eng.append_evidence(
-                Evidence(
-                    tenant_id=tenant,
-                    user_id="alice",
-                    actor="user",
-                    source_type="learning_turn",
-                    session_id="s2",
-                    content="Robert uses Python.",
-                    trust_tier=1,
-                    access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                )
-            )
-            worker.run_queue_payload(
-                {"tenant_id": tenant, "user_id": "alice", "branch": "main", "source_evidence_cids": [c1, c2]}
-            )
-            c3 = eng.append_evidence(
-                Evidence(
-                    tenant_id=tenant,
-                    user_id="alice",
-                    actor="user",
-                    source_type="learning_turn",
-                    session_id="s3",
-                    content="Bob uses Go.",
-                    trust_tier=1,
-                    access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                )
-            )
-            worker.run_queue_payload(
-                {"tenant_id": tenant, "user_id": "alice", "branch": "main", "source_evidence_cids": [c3]}
-            )
-            active_all = [
-                o
-                for o in eng.observation_list(tenant, user_id="alice", status="active")
-                if o.topic == "uses"
-            ]
-            assert len(active_all) == 1, f"{label}: {active_all}"
-            assert "go" in active_all[0].content.lower()
-
-            c_bill = eng.append_evidence(
-                Evidence(
-                    tenant_id=tenant,
-                    user_id="alice",
-                    actor="user",
-                    source_type="learning_turn",
-                    session_id="s4",
-                    content="Bill likes Rust.",
-                    trust_tier=1,
-                    access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                )
-            )
-            worker.run_queue_payload(
-                {"tenant_id": tenant, "user_id": "alice", "branch": "main", "source_evidence_cids": [c_bill]}
-            )
-            c_will = eng.append_evidence(
-                Evidence(
-                    tenant_id=tenant,
-                    user_id="alice",
-                    actor="user",
-                    source_type="learning_turn",
-                    session_id="s5",
-                    content="William likes Rust.",
-                    trust_tier=1,
-                    access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                )
-            )
-            worker.run_queue_payload(
-                {"tenant_id": tenant, "user_id": "alice", "branch": "main", "source_evidence_cids": [c_will]}
-            )
-            bill_obs = [
-                o
-                for o in eng.observation_list(tenant, user_id="alice", status="active")
-                if o.topic == "likes"
-            ]
-            assert len(bill_obs) == 1, f"{label}: {bill_obs}"
-            assert bill_obs[0].independent_source_count >= 2
-
-            eng.register_entity(tenant, "robert", alias="Bob", source_evidence_cids=[c1, c2])
-            eng.register_entity(tenant, "robert", alias="Robert", source_evidence_cids=[c1, c2])
-            engine_unmerge_entity(eng, tenant, "robert", split_canonical_key="bob")
-            c_bob_pref = eng.append_evidence(
-                Evidence(
-                    tenant_id=tenant,
-                    user_id="alice",
-                    actor="user",
-                    source_type="learning_turn",
-                    session_id="s6",
-                    content="Bob prefers Zig.",
-                    trust_tier=1,
-                    access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                )
-            )
-            worker.run_queue_payload(
-                {"tenant_id": tenant, "user_id": "alice", "branch": "main", "source_evidence_cids": [c_bob_pref]}
-            )
-            c_rob_pref = eng.append_evidence(
-                Evidence(
-                    tenant_id=tenant,
-                    user_id="alice",
-                    actor="user",
-                    source_type="learning_turn",
-                    session_id="s7",
-                    content="Robert prefers C.",
-                    trust_tier=1,
-                    access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                )
-            )
-            worker.run_queue_payload(
-                {"tenant_id": tenant, "user_id": "alice", "branch": "main", "source_evidence_cids": [c_rob_pref]}
-            )
-            prefers_obs = [
-                o
-                for o in eng.observation_list(tenant, user_id="alice", status="active")
-                if o.topic == "prefers"
-            ]
-            assert len(prefers_obs) == 2, f"{label}: {prefers_obs}"
-        finally:
-            eng.close()
-
-
-def test_concurrent_enqueue_flock_worker_status_tmp_and_pg_queue_worker_race(tmp_path):
-    """M2.4 regression: flock prevents duplicate enqueues, worker status uses unique tmp, PG advisory lock prevents duplicate active observations."""
-    import json
-    import multiprocessing
-    import os
-    import tempfile
-    from concurrent.futures import ThreadPoolExecutor
-    from pathlib import Path
+def test_cross_batch_bob_robert_alias_reconciliation(worker_store):
     from uuid import uuid4
-    from mnemosyne.models import Evidence
+    from mnemosyne.consolidation import ConsolidationWorker, engine_unmerge_entity
+
+    label, eng, _ = worker_store
+    tenant = f"t-cross-alias-{label}-{uuid4().hex}"
+    worker = ConsolidationWorker(eng, gate_cases=[], consolidation_min_steps=0)
+    c1 = _private_turn(eng, tenant, "alice", "Bob uses Python.", session_id="s1")
+    c2 = _private_turn(eng, tenant, "alice", "Robert uses Python.", session_id="s2")
+    _run_batch(worker, tenant, "alice", [c1, c2])
+    c3 = _private_turn(eng, tenant, "alice", "Bob uses Go.", session_id="s3")
+    _run_batch(worker, tenant, "alice", [c3])
+    active_all = [
+        o
+        for o in eng.observation_list(tenant, user_id="alice", status="active")
+        if o.topic == "uses"
+    ]
+    assert len(active_all) == 1, f"{label}: {active_all}"
+    assert "go" in active_all[0].content.lower()
+
+    c_bill = _private_turn(eng, tenant, "alice", "Bill likes Rust.", session_id="s4")
+    _run_batch(worker, tenant, "alice", [c_bill])
+    c_will = _private_turn(eng, tenant, "alice", "William likes Rust.", session_id="s5")
+    _run_batch(worker, tenant, "alice", [c_will])
+    bill_obs = [
+        o
+        for o in eng.observation_list(tenant, user_id="alice", status="active")
+        if o.topic == "likes"
+    ]
+    assert len(bill_obs) == 1, f"{label}: {bill_obs}"
+    assert bill_obs[0].independent_source_count >= 2
+
+    eng.register_entity(tenant, "robert", alias="Bob", source_evidence_cids=[c1, c2])
+    eng.register_entity(tenant, "robert", alias="Robert", source_evidence_cids=[c1, c2])
+    engine_unmerge_entity(eng, tenant, "robert", split_canonical_key="bob")
+    c_bob_pref = _private_turn(eng, tenant, "alice", "Bob prefers Zig.", session_id="s6")
+    _run_batch(worker, tenant, "alice", [c_bob_pref])
+    c_rob_pref = _private_turn(eng, tenant, "alice", "Robert prefers C.", session_id="s7")
+    _run_batch(worker, tenant, "alice", [c_rob_pref])
+    prefers_obs = [
+        o
+        for o in eng.observation_list(tenant, user_id="alice", status="active")
+        if o.topic == "prefers"
+    ]
+    assert len(prefers_obs) == 2, f"{label}: {prefers_obs}"
+
+
+def _race_workers(target, work):
+    """Start independent processes together and fail on any lost result or crashed worker."""
+    import multiprocessing
+
+    ctx = multiprocessing.get_context("spawn")
+    barrier, output = ctx.Barrier(len(work)), ctx.Queue()
+    processes = [ctx.Process(target=target, args=(*args, barrier, output)) for args in work]
+    try:
+        for process in processes:
+            process.start()
+        for process in processes:
+            process.join(timeout=60)
+            assert process.exitcode == 0
+        return [output.get(timeout=5) for _ in work]
+    finally:
+        for process in processes:
+            if process.is_alive():
+                process.kill()
+                process.join(timeout=5)
+        output.close()
+
+
+def _pg_race(dsn, tenant, checkpoints, batch_size):
+    results = _race_workers(_mp_pg_race_worker, [
+        (dsn, tenant, 0.35 * idx, {"checkpoint_path": str(path), "max_batch_size": batch_size})
+        for idx, path in enumerate(checkpoints)
+    ])
+    jobs = [job for row in results for job in row["processed"]]
+    assert jobs and all(status == "complete" and error is None for _, _, status, error in jobs), jobs
+    assert len({job[0] for job in jobs}) == len(jobs)
+    return sorted(row["enq"]["enqueued_cids"] for row in results), len(jobs)
+
+
+def test_shared_sqlite_checkpoint_enqueues_once(tmp_path):
     from mnemosyne.queue import SqliteQueue
     from mnemosyne.sqlite_engine import SqliteEngine
 
-    ctx = multiprocessing.get_context("spawn")
-    db_dir = tmp_path / "flock_db"
-    ckpt = tmp_path / "shared-wm.json"
-    tenant = "t-flock-race"
-    eng = SqliteEngine(db_dir)
+    db, checkpoint, tenant = tmp_path / "flock_db", tmp_path / "shared-wm.json", "t-flock-race"
+    eng = SqliteEngine(db)
     try:
-        eng.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="Vega runs on AWS.",
-                trust_tier=1,
-                access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-            )
-        )
-        eng.append_evidence(
-            Evidence(
-                tenant_id=tenant,
-                user_id="alice",
-                actor="user",
-                source_type="learning_turn",
-                content="Vega runs on GCP.",
-                trust_tier=1,
-                access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-            )
-        )
+        for text in ("Vega runs on AWS.", "Vega runs on GCP."):
+            _private_turn(eng, tenant, "alice", text)
     finally:
         eng.close()
-
-    barrier = ctx.Barrier(2)
-    out_q = ctx.Queue()
-    procs = [
-        ctx.Process(target=_mp_concurrent_enqueue_worker, args=(str(db_dir), str(ckpt), tenant, "alice", barrier, out_q))
-        for _ in range(2)
-    ]
-    for p in procs:
-        p.start()
-    for p in procs:
-        p.join(timeout=30)
-        assert p.exitcode == 0
-
-    results = [out_q.get(timeout=5) for _ in range(2)]
+    results = _race_workers(_mp_concurrent_enqueue_worker, [(str(db), str(checkpoint), tenant, "alice")] * 2)
     assert sorted(r["enqueued_cids"] for r in results) == [0, 2]
-    q_check = SqliteQueue(db_dir, tenant_id=tenant)
-    assert len(q_check.list_jobs()) == 1
+    assert len(SqliteQueue(db, tenant_id=tenant).list_jobs()) == 1
 
-    worker_src = (Path(__file__).resolve().parents[1] / "integrations" / "codex" / "worker.py").read_text(encoding="utf-8")
-    assert "NamedTemporaryFile" in worker_src
-    assert 'destination.with_suffix(".tmp")' not in worker_src
 
-    status_dest = tmp_path / "worker-status.json"
+@pytest.mark.parametrize("path_name", ["project-memory.json", "worker-status.json"])
+def test_concurrent_checkpoints_publish_whole_private_reports(tmp_path, monkeypatch, path_name):
+    import json
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from mnemosyne._file_lock import write_private_json
+    from mnemosyne.hosts.project_memory import _save_checkpoint
 
-    def _write_status(i: int) -> None:
-        tmp_name = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=status_dest.parent,
-                prefix=f".{status_dest.stem}.{os.getpid()}.",
-                suffix=".tmp",
-                delete=False,
-            ) as stream:
-                tmp_name = stream.name
-                os.chmod(tmp_name, 0o600)
-                json.dump({"iter": i}, stream)
-                stream.flush()
-            os.replace(tmp_name, status_dest)
-            tmp_name = None
-        finally:
-            if tmp_name is not None and os.path.exists(tmp_name):
-                os.unlink(tmp_name)
+    save = _save_checkpoint if path_name == "project-memory.json" else write_private_json
+    path = tmp_path / path_name
+    save(path, {"old": True})
+    reports = [{"index": i, "payload": str(i) * 4096} for i in range(4)]
+    barrier = Barrier(len(reports))
+    fsync = os.fsync
+    flushed = []
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        list(pool.map(_write_status, range(16)))
-    assert json.loads(status_dest.read_text(encoding="utf-8"))["iter"] in range(16)
+    def sync(fd):
+        fsync(fd)
+        assert json.loads(path.read_text()) == {"old": True}
+        flushed.append(os.fstat(fd).st_ino)
+        barrier.wait(timeout=10)
 
-    dsn = os.environ.get("MNEMOSYNE_POSTGRES_DSN")
-    if not dsn:
-        return
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=len(reports)) as pool:
+        patch.setattr(os, "fsync", sync)
+        list(pool.map(lambda report: save(path, report), reports))
+    assert len(flushed) == len(reports)
+    assert json.loads(path.read_text()) in reports
+    if os.name == "posix":
+        assert len(set(flushed)) == len(reports)
+        assert path.stat().st_mode & 0o777 == 0o600
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_failed_checkpoint_keeps_previous_report_and_removes_staging(tmp_path, monkeypatch):
+    import os
+    from mnemosyne._file_lock import write_private_json
+
+    path = tmp_path / "worker-status.json"
+    write_private_json(path, {"ok": True})
+    previous = path.read_bytes()
+
+    def fail(_):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "fsync", fail)
+    with pytest.raises(OSError, match="disk full"):
+        write_private_json(path, {"ok": False})
+    assert path.read_bytes() == previous and list(tmp_path.iterdir()) == [path]
+
+
+@pytest.mark.parametrize("project, shared", [("Orion", False), ("Vega", True)])
+def test_postgres_queue_race_has_one_active_observation(tmp_path, project, shared):
+    from uuid import uuid4
     from mnemosyne.postgres_engine import PostgresEngine
     from mnemosyne.queue import PostgresQueue
 
-    pg_tenant_a = f"pg-race-orion-{uuid4().hex}"
+    dsn = _postgres_dsn()
+    tenant = f"pg-race-{project.lower()}-{uuid4().hex}"
+    services = ("AWS", "GCP") if shared else ("AWS", "GCP", "Azure")
     pg = PostgresEngine(dsn, require_safe_role=True)
-    PostgresQueue(dsn, tenant_id=pg_tenant_a, require_safe_role=True)
     try:
-        for txt in ("Orion runs on AWS.", "Orion runs on GCP.", "Orion runs on Azure."):
-            pg.append_evidence(
-                Evidence(
-                    tenant_id=pg_tenant_a,
-                    user_id="alice",
-                    actor="user",
-                    source_type="learning_turn",
-                    content=txt,
-                    trust_tier=1,
-                    access_policy={"tenant": pg_tenant_a, "allow_principals": ["alice"]},
-                )
-            )
+        PostgresQueue(dsn, tenant_id=tenant, require_safe_role=True)
+        for service in services:
+            _private_turn(pg, tenant, "alice", f"{project} runs on {service}.")
     finally:
         pg.close_connections()
 
-    pg_barrier_a = ctx.Barrier(2)
-    pg_out_a = ctx.Queue()
-    pg_procs_a = [
-        ctx.Process(
-            target=_mp_pg_race_worker,
-            args=(
-                dsn,
-                pg_tenant_a,
-                "alice",
-                str(tmp_path / f"pg-sep-ckpt-{idx}.json"),
-                0.35 * idx,
-                1,
-                pg_barrier_a,
-                pg_out_a,
-            ),
-        )
-        for idx in range(2)
-    ]
-    for p in pg_procs_a:
-        p.start()
-    for p in pg_procs_a:
-        p.join(timeout=45)
-        assert p.exitcode == 0
+    paths = [tmp_path / "shared.json"] * 2 if shared else [tmp_path / f"worker-{i}.json" for i in range(2)]
+    counts, jobs = _pg_race(dsn, tenant, paths, 16 if shared else 1)
+    assert counts == ([0, 2] if shared else [3, 3])
+    assert jobs == (1 if shared else 6)
 
-    res_a = [pg_out_a.get(timeout=5) for _ in range(2)]
-    all_proc_a = [item for r in res_a for item in r["processed"]]
-    assert all(status == "complete" and err is None for _, _, status, err in all_proc_a), all_proc_a
-
-    pg_verify = PostgresEngine(dsn, require_safe_role=True)
+    verify = PostgresEngine(dsn, require_safe_role=True)
     try:
-        active_orion = pg_verify.observation_list(
-            pg_tenant_a, user_id="alice", subject="orion", topic="runs_on", status="active"
-        )
-        assert len(active_orion) == 1, f"Duplicate active observations: {active_orion}"
+        active = verify.observation_list(tenant, user_id="alice", subject=project.lower(), topic="runs_on", status="active")
+        assert len(active) == 1, active
     finally:
-        pg_verify.close_connections()
-
-    pg_tenant_b = f"pg-race-vega-{uuid4().hex}"
-    pg_b = PostgresEngine(dsn, require_safe_role=True)
-    PostgresQueue(dsn, tenant_id=pg_tenant_b, require_safe_role=True)
-    try:
-        for txt in ("Vega runs on AWS.", "Vega runs on GCP."):
-            pg_b.append_evidence(
-                Evidence(
-                    tenant_id=pg_tenant_b,
-                    user_id="alice",
-                    actor="user",
-                    source_type="learning_turn",
-                    content=txt,
-                    trust_tier=1,
-                    access_policy={"tenant": pg_tenant_b, "allow_principals": ["alice"]},
-                )
-            )
-    finally:
-        pg_b.close_connections()
-
-    shared_pg_ckpt = tmp_path / "pg-shared-wm.json"
-    pg_barrier_b = ctx.Barrier(2)
-    pg_out_b = ctx.Queue()
-    pg_procs_b = [
-        ctx.Process(
-            target=_mp_pg_race_worker,
-            args=(
-                dsn,
-                pg_tenant_b,
-                "alice",
-                str(shared_pg_ckpt),
-                0.35 * idx,
-                16,
-                pg_barrier_b,
-                pg_out_b,
-            ),
-        )
-        for idx in range(2)
-    ]
-    for p in pg_procs_b:
-        p.start()
-    for p in pg_procs_b:
-        p.join(timeout=45)
-        assert p.exitcode == 0
-
-    res_b = [pg_out_b.get(timeout=5) for _ in range(2)]
-    assert sorted(r["enq"]["enqueued_cids"] for r in res_b) == [0, 2]
-    all_proc_b = [item for r in res_b for item in r["processed"]]
-    assert all(status == "complete" and err is None for _, _, status, err in all_proc_b), all_proc_b
-
-    pg_verify_b = PostgresEngine(dsn, require_safe_role=True)
-    try:
-        active_vega = pg_verify_b.observation_list(
-            pg_tenant_b, user_id="alice", subject="vega", topic="runs_on", status="active"
-        )
-        assert len(active_vega) == 1, f"Duplicate active observations: {active_vega}"
-    finally:
-        pg_verify_b.close_connections()
+        verify.close_connections()
 
 
 def test_enqueue_host_consolidation_watermark_unlink_rediscovers_live_local_engine(tmp_path):
@@ -4386,24 +3295,13 @@ def test_enqueue_host_consolidation_watermark_unlink_rediscovers_live_local_engi
         enqueue_host_consolidation,
     )
     from mnemosyne.engine import LocalMemoryEngine
-    from mnemosyne.models import Evidence
     from mnemosyne.queue import InProcessQueue
 
     eng = LocalMemoryEngine(tmp_path / "live_unlink.json")
     try:
         tenant = "t-live-unlink"
         cids = [
-            eng.append_evidence(
-                Evidence(
-                    tenant_id=tenant,
-                    user_id="alice",
-                    actor="user",
-                    source_type="learning_turn",
-                    content=f"Service{i} runs on Postgres.",
-                    trust_tier=1,
-                    access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                )
-            )
+            _private_turn(eng, tenant, "alice", f"Service{i} runs on Postgres.")
             for i in range(3)
         ]
         ckpt = tmp_path / "consolidation-watermark.json"
@@ -4467,360 +3365,205 @@ def test_enqueue_host_consolidation_watermark_unlink_rediscovers_live_local_engi
         eng.close()
 
 
-def test_cross_batch_alias_reconciliation_with_historical_superseded_row(tmp_path):
+def test_cross_batch_alias_reconciliation_with_historical_superseded_row(worker_store):
     """M2.4 regression: historical status='superseded' row under subject_key does not block alias lookup."""
-    import os
     from uuid import uuid4
     from mnemosyne.consolidation import ConsolidationWorker
-    from mnemosyne.engine import LocalMemoryEngine
-    from mnemosyne.models import Evidence
     from mnemosyne.observations import Observation
-    from mnemosyne.sqlite_engine import SqliteEngine
 
-    backends: list[tuple[str, object]] = [
-        ("local", LocalMemoryEngine(tmp_path / "alias_sup_local.json")),
-        ("sqlite", SqliteEngine(tmp_path / "alias_sup_sqlite")),
+    label, eng, _ = worker_store
+    tenant = f"t-alias-sup-{label}-{uuid4().hex}"
+    c_old_bob = _private_turn(eng, tenant, "alice", "Bob uses Scala.", session_id="s1")
+    c_act_rob = _private_turn(eng, tenant, "alice", "Robert uses Python.", session_id="s2")
+    obs_rob_id = f"obs-rob-{uuid4().hex}"
+    eng.observation_upsert(
+        Observation(
+            tenant_id=tenant,
+            user_id="alice",
+            subject="bob",
+            topic="uses",
+            content="Bob uses Scala",
+            observation_id=f"obs-bob-sup-{uuid4().hex}",
+            source_evidence_cids=[c_old_bob],
+            status="superseded",
+            superseded_by=obs_rob_id,
+            trust_tier=1,
+            access_policy={"tenant": tenant, "allow_principals": ["alice"]},
+        )
+    )
+    eng.observation_upsert(
+        Observation(
+            tenant_id=tenant,
+            user_id="alice",
+            subject="robert",
+            topic="uses",
+            content="Robert uses Python",
+            observation_id=obs_rob_id,
+            source_evidence_cids=[c_act_rob],
+            status="active",
+            trust_tier=1,
+            access_policy={"tenant": tenant, "allow_principals": ["alice"]},
+        )
+    )
+
+    c_new_bob = _private_turn(eng, tenant, "alice", "Bob uses Rust.", session_id="s3")
+    worker = ConsolidationWorker(eng, gate_cases=[], consolidation_min_steps=0)
+    _run_batch(worker, tenant, "alice", [c_new_bob])
+    active_uses = [
+        o
+        for o in eng.observation_list(tenant, user_id="alice", status="active")
+        if o.topic == "uses"
     ]
-    dsn = os.environ.get("MNEMOSYNE_POSTGRES_DSN")
-    if dsn:
-        from mnemosyne.postgres_engine import PostgresEngine
-
-        backends.append(("postgres", PostgresEngine(dsn, require_safe_role=True)))
-
-    for label, eng in backends:
-        try:
-            tenant = f"t-alias-sup-{label}-{uuid4().hex}"
-            c_old_bob = eng.append_evidence(  # type: ignore[attr-defined]
-                Evidence(
-                    tenant_id=tenant,
-                    user_id="alice",
-                    actor="user",
-                    source_type="learning_turn",
-                    session_id="s1",
-                    content="Bob uses Scala.",
-                    trust_tier=1,
-                    access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                )
-            )
-            c_act_rob = eng.append_evidence(  # type: ignore[attr-defined]
-                Evidence(
-                    tenant_id=tenant,
-                    user_id="alice",
-                    actor="user",
-                    source_type="learning_turn",
-                    session_id="s2",
-                    content="Robert uses Python.",
-                    trust_tier=1,
-                    access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                )
-            )
-            obs_rob_id = f"obs-rob-{uuid4().hex}"
-            eng.observation_upsert(  # type: ignore[attr-defined]
-                Observation(
-                    tenant_id=tenant,
-                    user_id="alice",
-                    subject="bob",
-                    topic="uses",
-                    content="Bob uses Scala",
-                    observation_id=f"obs-bob-sup-{uuid4().hex}",
-                    source_evidence_cids=[c_old_bob],
-                    status="superseded",
-                    superseded_by=obs_rob_id,
-                    trust_tier=1,
-                    access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                )
-            )
-            eng.observation_upsert(  # type: ignore[attr-defined]
-                Observation(
-                    tenant_id=tenant,
-                    user_id="alice",
-                    subject="robert",
-                    topic="uses",
-                    content="Robert uses Python",
-                    observation_id=obs_rob_id,
-                    source_evidence_cids=[c_act_rob],
-                    status="active",
-                    trust_tier=1,
-                    access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                )
-            )
-
-            c_new_bob = eng.append_evidence(  # type: ignore[attr-defined]
-                Evidence(
-                    tenant_id=tenant,
-                    user_id="alice",
-                    actor="user",
-                    source_type="learning_turn",
-                    session_id="s3",
-                    content="Bob uses Rust.",
-                    trust_tier=1,
-                    access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                )
-            )
-            worker = ConsolidationWorker(eng, gate_cases=[], consolidation_min_steps=0)
-            worker.run_queue_payload(
-                {
-                    "tenant_id": tenant,
-                    "user_id": "alice",
-                    "branch": "main",
-                    "source_evidence_cids": [c_new_bob],
-                }
-            )
-            active_uses = [
-                o
-                for o in eng.observation_list(tenant, user_id="alice", status="active")  # type: ignore[attr-defined]
-                if o.topic == "uses"
-            ]
-            assert len(active_uses) == 1, f"{label}: {active_uses}"
-            assert "rust" in active_uses[0].content.lower(), f"{label}: {active_uses}"
-        finally:
-            if hasattr(eng, "close_connections"):
-                eng.close_connections()
-            else:
-                eng.close()  # type: ignore[attr-defined]
+    assert len(active_uses) == 1, f"{label}: {active_uses}"
+    assert "rust" in active_uses[0].content.lower(), f"{label}: {active_uses}"
 
 
-def test_evolved_observation_standing_preserved_across_replay_corroborate_refine_all_engines(tmp_path):
+def test_evolved_observation_standing_preserved_across_replay_corroborate_refine_all_engines(worker_store):
     """M2.4 regression: supersede_evolved standing >= 0.51 & authority=True survive replay, corroborate, and refine."""
     import os
     from datetime import UTC, datetime, timedelta
     from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
     from mnemosyne.consolidation import ConsolidationWorker
-    from mnemosyne.engine import LocalMemoryEngine
-    from mnemosyne.models import Evidence
-    from mnemosyne.sqlite_engine import SqliteEngine
-
-    local_path = tmp_path / "evolved_persist_local.json"
-    backends: list[tuple[str, object]] = [
-        ("local", LocalMemoryEngine(local_path)),
-        ("sqlite", SqliteEngine(tmp_path / "evolved_persist_sqlite")),
-    ]
-    dsn = os.environ.get("MNEMOSYNE_POSTGRES_DSN")
-    if dsn:
-        from mnemosyne.postgres_engine import PostgresEngine
-
-        backends.append(("postgres", PostgresEngine(dsn, require_safe_role=True)))
 
     t0 = datetime(2026, 11, 21, 16, 0, tzinfo=UTC)
-    for label, eng in backends:
-        try:
-            tenant = f"t-evolved-preserve-{label}-{uuid4().hex}"
 
-            def _add_turn(content: str, offset_s: int, session_id: str) -> str:
-                return eng.append_evidence(  # type: ignore[attr-defined]
-                    Evidence(
-                        tenant_id=tenant,
-                        user_id="alice",
-                        actor="user",
-                        source_type="learning_turn",
-                        session_id=session_id,
-                        content=content,
-                        trust_tier=1,
-                        access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                        created_at=t0 + timedelta(seconds=offset_s),
-                    )
+    label, eng, reopen = worker_store
+    tenant = f"t-evolved-preserve-{label}-{uuid4().hex}"
+
+    def _add_turn(content: str, offset_s: int, session_id: str) -> str:
+        return _private_turn(
+            eng, tenant, "alice", content,
+            session_id=session_id, created_at=t0 + timedelta(seconds=offset_s),
+        )
+
+    c1 = _add_turn("Orion runs on AWS.", 0, "s1")
+    c2 = _add_turn("Orion runs on GCP.", 1, "s2")
+    c3 = _add_turn("Orion runs on Azure now.", 2, "s3")
+
+    worker = ConsolidationWorker(eng, gate_cases=[], consolidation_min_steps=0)
+    for cid in (c1, c2, c3):
+        _run_batch(worker, tenant, "alice", [cid], passes=_OBSERVATION_PASSES)
+
+    def _active_orion(target_eng):
+        rows = target_eng.observation_list(
+            tenant, user_id="alice", subject="orion", topic="runs_on", status="active"
+        )
+        assert len(rows) == 1, f"{label}: {rows}"
+        return rows[0]
+
+    obs = _active_orion(eng)
+    assert obs.content == "Orion runs on Azure", f"{label}: {obs}"
+    assert obs.standing >= 0.51, f"{label}: {obs}"
+    assert obs.authority is True, f"{label}: {obs}"
+    assert obs.version == 1, f"{label}: {obs}"
+
+    # 1. Duplicate CID replay [c3]: standing, authority, and version must remain untouched.
+    _run_batch(worker, tenant, "alice", [c3], passes=_OBSERVATION_PASSES)
+    obs_replay = _active_orion(eng)
+    assert obs_replay.standing >= 0.51, f"{label} replay: {obs_replay}"
+    assert obs_replay.authority is True, f"{label} replay: {obs_replay}"
+    assert obs_replay.version == 1, f"{label} replay: {obs_replay}"
+    eng = reopen()
+    worker = ConsolidationWorker(eng, gate_cases=[], consolidation_min_steps=0)
+    obs_reloaded = _active_orion(eng)
+    assert obs_reloaded.standing >= 0.51
+    assert obs_reloaded.authority is True
+    assert obs_reloaded.version == 1
+
+    # 2. Corroborating user turn [c4] from new session -> standing > 0.51 (>= 0.61), authority=True.
+    c4 = _add_turn("Orion runs on Azure.", 3, "s4")
+    _run_batch(worker, tenant, "alice", [c4], passes=_OBSERVATION_PASSES)
+    obs_corrob = _active_orion(eng)
+    assert obs_corrob.content == "Orion runs on Azure", f"{label} corrob: {obs_corrob}"
+    assert obs_corrob.independent_source_count == 2, f"{label} corrob: {obs_corrob}"
+    assert obs_corrob.standing >= 0.61, f"{label} corrob: {obs_corrob}"
+    assert obs_corrob.authority is True, f"{label} corrob: {obs_corrob}"
+    eng = reopen()
+    worker = ConsolidationWorker(eng, gate_cases=[], consolidation_min_steps=0)
+    obs_reloaded = _active_orion(eng)
+    assert obs_reloaded.standing >= 0.61
+    assert obs_reloaded.authority is True
+
+    # 3. Refining turn [c5] from new session -> standing >= 0.61, authority=True.
+    c5 = _add_turn("Orion runs on Azure Cloud.", 4, "s5")
+    _run_batch(worker, tenant, "alice", [c5], passes=_OBSERVATION_PASSES)
+    obs_refine = _active_orion(eng)
+    assert obs_refine.content == "Orion runs on Azure Cloud", f"{label} refine: {obs_refine}"
+    assert obs_refine.standing >= 0.61, f"{label} refine: {obs_refine}"
+    assert obs_refine.authority is True, f"{label} refine: {obs_refine}"
+
+    # 4. Same-session refinement [c6] (delta_sources == 0) must also preserve standing >= 0.61, authority=True.
+    c6 = _add_turn("Orion runs on Azure Cloud Platform.", 5, "s5")
+    _run_batch(worker, tenant, "alice", [c6], passes=_OBSERVATION_PASSES)
+    obs_refine2 = _active_orion(eng)
+    assert obs_refine2.content == "Orion runs on Azure Cloud Platform", f"{label} refine2: {obs_refine2}"
+    assert obs_refine2.standing >= 0.61, f"{label} refine2: {obs_refine2}"
+    assert obs_refine2.authority is True, f"{label} refine2: {obs_refine2}"
+
+    eng = reopen()
+    worker = ConsolidationWorker(eng, gate_cases=[], consolidation_min_steps=0)
+    obs_reloaded = _active_orion(eng)
+    assert obs_reloaded.content == "Orion runs on Azure Cloud Platform"
+    assert obs_reloaded.standing >= 0.61
+    assert obs_reloaded.authority is True
+    if label == "postgres":
+        from psycopg import sql as psycopg_sql
+
+        rls_role = os.environ.get("MNEMOSYNE_POSTGRES_RLS_TEST_ROLE", "mnemosyne_consolidator")
+        db_tid = str(uuid5(NAMESPACE_URL, f"mnemosyne:tenant:{tenant}"))
+        with eng.connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(psycopg_sql.SQL("SET LOCAL ROLE {}").format(psycopg_sql.Identifier(rls_role)))
+                eng._set_tenant(cur, db_tid)
+                cur.execute(
+                    "SELECT content, standing, status FROM observations "
+                    "WHERE tenant_id = %s::uuid AND branch = 'main' AND subject = 'orion' AND status = 'active'",
+                    (db_tid,),
                 )
-
-            c1 = _add_turn("Orion runs on AWS.", 0, "s1")
-            c2 = _add_turn("Orion runs on GCP.", 1, "s2")
-            c3 = _add_turn("Orion runs on Azure now.", 2, "s3")
-
-            worker = ConsolidationWorker(eng, gate_cases=[], consolidation_min_steps=0)
-            for cid in (c1, c2, c3):
-                worker.run_queue_payload(
-                    {
-                        "tenant_id": tenant,
-                        "user_id": "alice",
-                        "branch": "main",
-                        "source_evidence_cids": [cid],
-                        "passes": ["extractor", "resolver", "observation_synthesizer"],
-                    }
+                rls_rows = cur.fetchall()
+                assert len(rls_rows) == 1, rls_rows
+                assert rls_rows[0][0] == "Orion runs on Azure Cloud Platform"
+                assert float(rls_rows[0][1]) >= 0.61
+                other_tid = str(UUID(int=123456))
+                cur.execute(
+                    "SELECT count(*) FROM observations WHERE tenant_id = %s::uuid",
+                    (other_tid,),
                 )
+                assert cur.fetchone()[0] == 0
 
-            def _active_orion(target_eng):
-                rows = target_eng.observation_list(
-                    tenant, user_id="alice", subject="orion", topic="runs_on", status="active"
-                )
-                assert len(rows) == 1, f"{label}: {rows}"
-                return rows[0]
+    # 5. Post-evolution un-evolved contradiction followed by corroboration must penalize ONLY post-evolution contradictions.
+    post_tenant = f"t-post-evolve-contra-{label}-{uuid4().hex}"
 
-            obs = _active_orion(eng)
-            assert obs.content == "Orion runs on Azure", f"{label}: {obs}"
-            assert obs.standing >= 0.51, f"{label}: {obs}"
-            assert obs.authority is True, f"{label}: {obs}"
-            assert obs.version == 1, f"{label}: {obs}"
+    def _add_post(content: str, offset_s: int, session_id: str) -> str:
+        return _private_turn(
+            eng, post_tenant, "alice", content,
+            session_id=session_id, created_at=t0 + timedelta(seconds=offset_s),
+        )
 
-            # 1. Duplicate CID replay [c3]: standing, authority, and version must remain untouched.
-            worker.run_queue_payload(
-                {
-                    "tenant_id": tenant,
-                    "user_id": "alice",
-                    "branch": "main",
-                    "source_evidence_cids": [c3],
-                    "passes": ["extractor", "resolver", "observation_synthesizer"],
-                }
-            )
-            obs_replay = _active_orion(eng)
-            assert obs_replay.standing >= 0.51, f"{label} replay: {obs_replay}"
-            assert obs_replay.authority is True, f"{label} replay: {obs_replay}"
-            assert obs_replay.version == 1, f"{label} replay: {obs_replay}"
-            if label == "local":
-                eng.close()  # type: ignore[attr-defined]
-                eng = LocalMemoryEngine(local_path)
-                worker = ConsolidationWorker(eng, gate_cases=[], consolidation_min_steps=0)
-                obs_reloaded = _active_orion(eng)
-                assert obs_reloaded.standing >= 0.51
-                assert obs_reloaded.authority is True
-                assert obs_reloaded.version == 1
-
-            # 2. Corroborating user turn [c4] from new session -> standing > 0.51 (>= 0.61), authority=True.
-            c4 = _add_turn("Orion runs on Azure.", 3, "s4")
-            worker.run_queue_payload(
-                {
-                    "tenant_id": tenant,
-                    "user_id": "alice",
-                    "branch": "main",
-                    "source_evidence_cids": [c4],
-                    "passes": ["extractor", "resolver", "observation_synthesizer"],
-                }
-            )
-            obs_corrob = _active_orion(eng)
-            assert obs_corrob.content == "Orion runs on Azure", f"{label} corrob: {obs_corrob}"
-            assert obs_corrob.independent_source_count == 2, f"{label} corrob: {obs_corrob}"
-            assert obs_corrob.standing >= 0.61, f"{label} corrob: {obs_corrob}"
-            assert obs_corrob.authority is True, f"{label} corrob: {obs_corrob}"
-            if label == "local":
-                eng.close()  # type: ignore[attr-defined]
-                eng = LocalMemoryEngine(local_path)
-                worker = ConsolidationWorker(eng, gate_cases=[], consolidation_min_steps=0)
-                obs_reloaded = _active_orion(eng)
-                assert obs_reloaded.standing >= 0.61
-                assert obs_reloaded.authority is True
-
-            # 3. Refining turn [c5] from new session -> standing >= 0.61, authority=True.
-            c5 = _add_turn("Orion runs on Azure Cloud.", 4, "s5")
-            worker.run_queue_payload(
-                {
-                    "tenant_id": tenant,
-                    "user_id": "alice",
-                    "branch": "main",
-                    "source_evidence_cids": [c5],
-                    "passes": ["extractor", "resolver", "observation_synthesizer"],
-                }
-            )
-            obs_refine = _active_orion(eng)
-            assert obs_refine.content == "Orion runs on Azure Cloud", f"{label} refine: {obs_refine}"
-            assert obs_refine.standing >= 0.61, f"{label} refine: {obs_refine}"
-            assert obs_refine.authority is True, f"{label} refine: {obs_refine}"
-
-            # 4. Same-session refinement [c6] (delta_sources == 0) must also preserve standing >= 0.61, authority=True.
-            c6 = _add_turn("Orion runs on Azure Cloud Platform.", 5, "s5")
-            worker.run_queue_payload(
-                {
-                    "tenant_id": tenant,
-                    "user_id": "alice",
-                    "branch": "main",
-                    "source_evidence_cids": [c6],
-                    "passes": ["extractor", "resolver", "observation_synthesizer"],
-                }
-            )
-            obs_refine2 = _active_orion(eng)
-            assert obs_refine2.content == "Orion runs on Azure Cloud Platform", f"{label} refine2: {obs_refine2}"
-            assert obs_refine2.standing >= 0.61, f"{label} refine2: {obs_refine2}"
-            assert obs_refine2.authority is True, f"{label} refine2: {obs_refine2}"
-
-            if label == "local":
-                eng.close()  # type: ignore[attr-defined]
-                eng = LocalMemoryEngine(local_path)
-                worker = ConsolidationWorker(eng, gate_cases=[], consolidation_min_steps=0)
-                obs_reloaded = _active_orion(eng)
-                assert obs_reloaded.content == "Orion runs on Azure Cloud Platform"
-                assert obs_reloaded.standing >= 0.61
-                assert obs_reloaded.authority is True
-            elif label == "postgres":
-                from psycopg import sql as psycopg_sql
-
-                rls_role = os.environ.get("MNEMOSYNE_POSTGRES_RLS_TEST_ROLE", "mnemosyne_consolidator")
-                db_tid = str(uuid5(NAMESPACE_URL, f"mnemosyne:tenant:{tenant}"))
-                with eng.connect() as conn:  # type: ignore[attr-defined]
-                    with conn.cursor() as cur:
-                        cur.execute(psycopg_sql.SQL("SET LOCAL ROLE {}").format(psycopg_sql.Identifier(rls_role)))
-                        eng._set_tenant(cur, db_tid)  # type: ignore[attr-defined]
-                        cur.execute(
-                            "SELECT content, standing, status FROM observations "
-                            "WHERE tenant_id = %s::uuid AND branch = 'main' AND subject = 'orion' AND status = 'active'",
-                            (db_tid,),
-                        )
-                        rls_rows = cur.fetchall()
-                        assert len(rls_rows) == 1, rls_rows
-                        assert rls_rows[0][0] == "Orion runs on Azure Cloud Platform"
-                        assert float(rls_rows[0][1]) >= 0.61
-                        other_tid = str(UUID(int=123456))
-                        cur.execute(
-                            "SELECT count(*) FROM observations WHERE tenant_id = %s::uuid",
-                            (other_tid,),
-                        )
-                        assert cur.fetchone()[0] == 0
-
-            # 5. Post-evolution un-evolved contradiction followed by corroboration must penalize ONLY post-evolution contradictions.
-            post_tenant = f"t-post-evolve-contra-{label}-{uuid4().hex}"
-
-            def _add_post(content: str, offset_s: int, session_id: str) -> str:
-                return eng.append_evidence(  # type: ignore[attr-defined]
-                    Evidence(
-                        tenant_id=post_tenant,
-                        user_id="alice",
-                        actor="user",
-                        source_type="learning_turn",
-                        session_id=session_id,
-                        content=content,
-                        trust_tier=1,
-                        access_policy={"tenant": post_tenant, "allow_principals": ["alice"]},
-                        created_at=t0 + timedelta(seconds=offset_s),
-                    )
-                )
-
-            p1 = _add_post("Vega runs on AWS.", 0, "ps1")
-            p2 = _add_post("Vega runs on GCP.", 1, "ps2")
-            p3 = _add_post("Vega runs on Azure now.", 2, "ps3")
-            p4 = _add_post("Vega runs on DigitalOcean.", 2, "ps4")  # same timestamp as p3, no evolve cue -> mode=="auto"
-            p5 = _add_post("Vega runs on DigitalOcean!", 3, "ps5")  # distinct CID corroboration after 1 post-evolution contradiction
-            for cid in (p1, p2, p3, p4, p5):
-                worker.run_queue_payload(
-                    {
-                        "tenant_id": post_tenant,
-                        "user_id": "alice",
-                        "branch": "main",
-                        "source_evidence_cids": [cid],
-                        "passes": ["extractor", "resolver", "observation_synthesizer"],
-                    }
-                )
-            post_obs = eng.observation_list(post_tenant, user_id="alice", subject="vega", topic="runs_on", status="active")  # type: ignore[attr-defined]
-            assert len(post_obs) == 1
-            assert post_obs[0].content == "Vega runs on DigitalOcean"
-            assert post_obs[0].independent_source_count == 2
-            # Expected: 0.61 + velocity_bonus - 0.15 * 1 (NOT - 0.15 * 3 = 0.21)
-            assert post_obs[0].standing >= 0.46, f"{label} post_contra: {post_obs[0]}"
-        finally:
-            if hasattr(eng, "close_connections"):
-                eng.close_connections()
-            else:
-                eng.close()  # type: ignore[attr-defined]
+    p1 = _add_post("Vega runs on AWS.", 0, "ps1")
+    p2 = _add_post("Vega runs on GCP.", 1, "ps2")
+    p3 = _add_post("Vega runs on Azure now.", 2, "ps3")
+    p4 = _add_post("Vega runs on DigitalOcean.", 2, "ps4")  # same timestamp as p3, no evolve cue -> mode=="auto"
+    p5 = _add_post("Vega runs on DigitalOcean!", 3, "ps5")  # distinct CID corroboration after 1 post-evolution contradiction
+    for cid in (p1, p2, p3, p4, p5):
+        _run_batch(worker, post_tenant, "alice", [cid], passes=_OBSERVATION_PASSES)
+    post_obs = eng.observation_list(post_tenant, user_id="alice", subject="vega", topic="runs_on", status="active")
+    assert len(post_obs) == 1
+    assert post_obs[0].content == "Vega runs on DigitalOcean"
+    assert post_obs[0].independent_source_count == 2
+    # Expected: 0.61 + velocity_bonus - 0.15 * 1 (NOT - 0.15 * 3 = 0.21)
+    assert post_obs[0].standing >= 0.46, f"{label} post_contra: {post_obs[0]}"
 
 
 def test_postgres_three_process_separate_ckpt_batch1_evolved_standing_race(tmp_path):
     """Live PG 3-process staggered-init separate_ckpt_batch1 race preserves evolved standing >= 0.51 and authority=True."""
-    import multiprocessing
     import os
     from datetime import UTC, datetime, timedelta
     from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
-    from mnemosyne.models import Evidence
     from mnemosyne.postgres_engine import PostgresEngine
     from mnemosyne.queue import PostgresQueue
 
-    dsn = os.environ.get("MNEMOSYNE_POSTGRES_DSN")
-    if not dsn:
-        pytest.skip("MNEMOSYNE_POSTGRES_DSN is not set")
+    dsn = _postgres_dsn()
 
     tenant = f"pg-race3-evolved-{uuid4().hex}"
     t0 = datetime(2026, 11, 21, 16, 10, tzinfo=UTC)
@@ -4828,51 +3571,15 @@ def test_postgres_three_process_separate_ckpt_batch1_evolved_standing_race(tmp_p
     PostgresQueue(dsn, tenant_id=tenant, require_safe_role=True)
     try:
         for idx, stmt in enumerate(("Orion runs on AWS.", "Orion runs on GCP.", "Orion runs on Azure now.")):
-            pg.append_evidence(
-                Evidence(
-                    tenant_id=tenant,
-                    user_id="alice",
-                    actor="user",
-                    source_type="learning_turn",
-                    session_id=f"s-race-{idx}",
-                    content=stmt,
-                    trust_tier=1,
-                    access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                    created_at=t0 + timedelta(seconds=idx),
-                )
+            _private_turn(
+                pg, tenant, "alice", stmt,
+                session_id=f"s-race-{idx}", created_at=t0 + timedelta(seconds=idx),
             )
     finally:
         pg.close_connections()
 
-    ctx = multiprocessing.get_context("spawn")
-    barrier = ctx.Barrier(3)
-    out_q = ctx.Queue()
-    procs = [
-        ctx.Process(
-            target=_mp_pg_race_worker,
-            args=(
-                dsn,
-                tenant,
-                "alice",
-                str(tmp_path / f"pg-3proc-sep-ckpt-{idx}.json"),
-                0.35 * idx,
-                1,
-                barrier,
-                out_q,
-            ),
-        )
-        for idx in range(3)
-    ]
-    for p in procs:
-        p.start()
-    for p in procs:
-        p.join(timeout=60)
-        assert p.exitcode == 0
-
-    results = [out_q.get(timeout=5) for _ in range(3)]
-    all_jobs = [item for r in results for item in r["processed"]]
-    assert len(all_jobs) == 9, all_jobs
-    assert all(status == "complete" and err is None for _, _, status, err in all_jobs), all_jobs
+    counts, jobs = _pg_race(dsn, tenant, [tmp_path / f"pg-3proc-sep-ckpt-{i}.json" for i in range(3)], 1)
+    assert counts == [3, 3, 3] and jobs == 9
 
     pg_verify = PostgresEngine(dsn, require_safe_role=True)
     try:
@@ -4912,115 +3619,55 @@ def test_postgres_three_process_separate_ckpt_batch1_evolved_standing_race(tmp_p
         pg_verify.close_connections()
 
 
-def _mp_pg_drain_only_worker(
-    dsn: str,
-    tenant: str,
-    stagger_s: float,
-    barrier,
-    out_q,
-) -> None:
-    import time
-    from mnemosyne.jobs import RuntimeJobHandlers
-    from mnemosyne.postgres_engine import PostgresEngine
-    from mnemosyne.queue import PostgresQueue, QueueWorker
-
-    if stagger_s > 0:
-        time.sleep(stagger_s)
-    pg = PostgresEngine(dsn, require_safe_role=True)
-    pg_q = PostgresQueue(dsn, tenant_id=tenant, require_safe_role=True)
-    try:
-        handlers = RuntimeJobHandlers(pg, pg_q, gate_cases=[])
-        qw = QueueWorker(pg_q, handlers.handlers())
-        barrier.wait(timeout=20)
-        processed = []
-        while (job := qw.run_once()) is not None:
-            processed.append((job.id, job.kind, job.status, job.last_error))
-        out_q.put(processed)
-    finally:
-        pg.close_connections()
-
-
-def test_out_of_order_older_evidence_does_not_supersede_newer_observation(tmp_path):
+def test_out_of_order_older_evidence_does_not_supersede_newer_observation(worker_store):
     """M2.4 regression: out-of-order older evidence (deterministic & live-PG Scenario 1C) never supersedes newer active observation."""
-    import multiprocessing
+    from datetime import UTC, datetime, timedelta
+    from uuid import uuid4
+    from mnemosyne.consolidation import ConsolidationWorker
+
+    t0 = datetime(2026, 11, 21, 17, 0, tzinfo=UTC)
+
+    label, eng, _ = worker_store
+    for perm_name, order in (
+        ("c3_c2_c1", (2, 1, 0)),
+        ("c3_c1_c2", (2, 0, 1)),
+        ("c2_c1_c3", (1, 0, 2)),
+    ):
+        tenant = f"t-ooo-{label}-{perm_name}-{uuid4().hex}"
+        cids = [
+            _private_turn(
+                eng, tenant, "alice", txt,
+                session_id=f"s-{idx}", created_at=t0 + timedelta(seconds=idx),
+            )
+            for idx, txt in enumerate(
+                ("Orion runs on AWS.", "Orion runs on GCP.", "Orion runs on Azure now.")
+            )
+        ]
+        worker = ConsolidationWorker(eng, gate_cases=[], consolidation_min_steps=0)
+        for idx in order:
+            _run_batch(worker, tenant, "alice", [cids[idx]], passes=_OBSERVATION_PASSES)
+        active = eng.observation_list(
+            tenant, user_id="alice", subject="orion", topic="runs_on", status="active"
+        )
+        assert len(active) == 1, f"{label}/{perm_name}: {active}"
+        assert active[0].content == "Orion runs on Azure", f"{label}/{perm_name}: {active[0]}"
+        assert active[0].standing >= 0.51, f"{label}/{perm_name}: {active[0]}"
+        assert active[0].authority is True, f"{label}/{perm_name}: {active[0]}"
+        assert active[0].version == 1, f"{label}/{perm_name}: {active[0]}"
+
+
+def test_postgres_out_of_order_concurrent_updates_keep_the_latest_observation():
     import os
     from datetime import UTC, datetime, timedelta
     from uuid import NAMESPACE_URL, uuid4, uuid5
-    from mnemosyne.consolidation import CONSOLIDATE_EVIDENCE_JOB, ConsolidationWorker
-    from mnemosyne.engine import LocalMemoryEngine
-    from mnemosyne.models import Evidence
-    from mnemosyne.sqlite_engine import SqliteEngine
-
-    t0 = datetime(2026, 11, 21, 17, 0, tzinfo=UTC)
-    backends: list[tuple[str, object]] = [
-        ("local", LocalMemoryEngine(tmp_path / "ooo_local.json")),
-        ("sqlite", SqliteEngine(tmp_path / "ooo_sqlite")),
-    ]
-    dsn = os.environ.get("MNEMOSYNE_POSTGRES_DSN")
-    if dsn:
-        from mnemosyne.postgres_engine import PostgresEngine
-
-        backends.append(("postgres", PostgresEngine(dsn, require_safe_role=True)))
-
-    for label, eng in backends:
-        try:
-            for perm_name, order in (
-                ("c3_c2_c1", (2, 1, 0)),
-                ("c3_c1_c2", (2, 0, 1)),
-                ("c2_c1_c3", (1, 0, 2)),
-            ):
-                tenant = f"t-ooo-{label}-{perm_name}-{uuid4().hex}"
-                cids = [
-                    eng.append_evidence(  # type: ignore[attr-defined]
-                        Evidence(
-                            tenant_id=tenant,
-                            user_id="alice",
-                            actor="user",
-                            source_type="learning_turn",
-                            session_id=f"s-{idx}",
-                            content=txt,
-                            trust_tier=1,
-                            access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                            created_at=t0 + timedelta(seconds=idx),
-                        )
-                    )
-                    for idx, txt in enumerate(
-                        ("Orion runs on AWS.", "Orion runs on GCP.", "Orion runs on Azure now.")
-                    )
-                ]
-                worker = ConsolidationWorker(eng, gate_cases=[], consolidation_min_steps=0)
-                for idx in order:
-                    worker.run_queue_payload(
-                        {
-                            "tenant_id": tenant,
-                            "user_id": "alice",
-                            "branch": "main",
-                            "source_evidence_cids": [cids[idx]],
-                            "passes": ["extractor", "resolver", "observation_synthesizer"],
-                        }
-                    )
-                active = eng.observation_list(  # type: ignore[attr-defined]
-                    tenant, user_id="alice", subject="orion", topic="runs_on", status="active"
-                )
-                assert len(active) == 1, f"{label}/{perm_name}: {active}"
-                assert active[0].content == "Orion runs on Azure", f"{label}/{perm_name}: {active[0]}"
-                assert active[0].standing >= 0.51, f"{label}/{perm_name}: {active[0]}"
-                assert active[0].authority is True, f"{label}/{perm_name}: {active[0]}"
-                assert active[0].version == 1, f"{label}/{perm_name}: {active[0]}"
-        finally:
-            if hasattr(eng, "close_connections"):
-                eng.close_connections()
-            else:
-                eng.close()  # type: ignore[attr-defined]
-
-    if not dsn:
-        return
-
-    from psycopg import sql as psycopg_sql
+    from mnemosyne.consolidation import CONSOLIDATE_EVIDENCE_JOB
     from mnemosyne.postgres_engine import PostgresEngine
     from mnemosyne.queue import PostgresQueue
 
-    ctx = multiprocessing.get_context("spawn")
+    dsn = _postgres_dsn()
+    from psycopg import sql as psycopg_sql
+
+    t0 = datetime(2026, 11, 21, 17, 0, tzinfo=UTC)
     rls_role = os.environ.get("MNEMOSYNE_POSTGRES_RLS_TEST_ROLE", "mnemosyne_consolidator")
     for trial in range(3):
         tenant = f"pg-sc1c-{trial}-{uuid4().hex}"
@@ -5030,18 +3677,9 @@ def test_out_of_order_older_evidence_does_not_supersede_newer_observation(tmp_pa
             for idx, txt in enumerate(
                 ("Orion runs on AWS.", "Orion runs on GCP.", "Orion runs on Azure now.")
             ):
-                cid = pg.append_evidence(
-                    Evidence(
-                        tenant_id=tenant,
-                        user_id="alice",
-                        actor="user",
-                        source_type="learning_turn",
-                        session_id=f"s1c-{idx}",
-                        content=txt,
-                        trust_tier=1,
-                        access_policy={"tenant": tenant, "allow_principals": ["alice"]},
-                        created_at=t0 + timedelta(seconds=idx),
-                    )
+                cid = _private_turn(
+                    pg, tenant, "alice", txt,
+                    session_id=f"s1c-{idx}", created_at=t0 + timedelta(seconds=idx),
                 )
                 pg_q.enqueue(
                     CONSOLIDATE_EVIDENCE_JOB,
@@ -5050,30 +3688,17 @@ def test_out_of_order_older_evidence_does_not_supersede_newer_observation(tmp_pa
                         "user_id": "alice",
                         "branch": "main",
                         "source_evidence_cids": [cid],
-                        "passes": ["extractor", "resolver", "observation_synthesizer"],
+                        "passes": list(_OBSERVATION_PASSES),
                     },
                 )
         finally:
             pg.close_connections()
 
-        barrier = ctx.Barrier(3)
-        out_q = ctx.Queue()
-        procs = [
-            ctx.Process(
-                target=_mp_pg_drain_only_worker,
-                args=(dsn, tenant, 0.35 * idx, barrier, out_q),
-            )
-            for idx in range(3)
-        ]
-        for p in procs:
-            p.start()
-        for p in procs:
-            p.join(timeout=60)
-            assert p.exitcode == 0
-
-        all_jobs = [item for _ in range(3) for item in out_q.get(timeout=5)]
-        assert len(all_jobs) == 3, all_jobs
-        assert all(status == "complete" and err is None for _, _, status, err in all_jobs), all_jobs
+        results = _race_workers(_mp_pg_race_worker, [(dsn, tenant, 0.35 * i, None) for i in range(3)])
+        jobs = [job for batch in results for job in batch["processed"]]
+        assert len(jobs) == len({job[0] for job in jobs}) == 3, jobs
+        assert all(kind == CONSOLIDATE_EVIDENCE_JOB and status == "complete" and error is None
+                   for _, kind, status, error in jobs), jobs
 
         pg_verify = PostgresEngine(dsn, require_safe_role=True)
         try:
@@ -5096,297 +3721,162 @@ def test_out_of_order_older_evidence_does_not_supersede_newer_observation(tmp_pa
             pg_verify.close_connections()
 
 
-def test_post_evolution_auto_contradiction_alias_refine_and_same_session_standing(tmp_path):
+def test_post_evolution_auto_contradiction_alias_refine_and_same_session_standing(worker_store):
     """M2.4 regression: post-evolution auto contradiction, Bob/Robert alias refine, and same-session refine standing."""
-    import os
     from datetime import UTC, datetime, timedelta
     from uuid import uuid4
     from mnemosyne.consolidation import ConsolidationWorker
-    from mnemosyne.engine import LocalMemoryEngine
-    from mnemosyne.models import Evidence
-    from mnemosyne.sqlite_engine import SqliteEngine
 
     t0 = datetime(2026, 11, 21, 18, 0, tzinfo=UTC)
-    local_path = tmp_path / "m24_fixes_local.json"
-    sqlite_path = tmp_path / "m24_fixes_sqlite"
-    backends: list[tuple[str, object]] = [
-        ("local", LocalMemoryEngine(local_path)),
-        ("sqlite", SqliteEngine(sqlite_path)),
-    ]
-    dsn = os.environ.get("MNEMOSYNE_POSTGRES_DSN")
-    if dsn:
-        from mnemosyne.postgres_engine import PostgresEngine
 
-        backends.append(("postgres", PostgresEngine(dsn, require_safe_role=True)))
+    label, eng, reopen = worker_store
+    worker = ConsolidationWorker(eng, gate_cases=[], consolidation_min_steps=0)
 
-    for label, eng in backends:
-        try:
-            worker = ConsolidationWorker(eng, gate_cases=[], consolidation_min_steps=0)
+    def _add(tnt: str, content: str, offset_s: int, session_id: str) -> str:
+        return _private_turn(
+            eng, tnt, "alice", content,
+            session_id=session_id, created_at=t0 + timedelta(seconds=offset_s),
+        )
 
-            def _add(tnt: str, content: str, offset_s: int, session_id: str) -> str:
-                return eng.append_evidence(  # type: ignore[attr-defined]
-                    Evidence(
-                        tenant_id=tnt,
-                        user_id="alice",
-                        actor="user",
-                        source_type="learning_turn",
-                        session_id=session_id,
-                        content=content,
-                        trust_tier=1,
-                        access_policy={"tenant": tnt, "allow_principals": ["alice"]},
-                        created_at=t0 + timedelta(seconds=offset_s),
-                    )
-                )
+    # (b1) Post-evolution mode=='auto' 1-source contradiction: standing == 0.36 (NOT 0.06).
+    t_auto1 = f"t-auto1-{label}-{uuid4().hex}"
+    for cid in (
+        _add(t_auto1, "Orion runs on AWS.", 0, "s1"),
+        _add(t_auto1, "Orion runs on GCP.", 1, "s2"),
+        _add(t_auto1, "Orion runs on Azure now.", 2, "s3"),
+        _add(t_auto1, "Orion runs on Heroku.", 2, "s4"),
+    ):
+        _run_batch(worker, t_auto1, "alice", [cid], passes=_OBSERVATION_PASSES)
+    obs_auto1 = eng.observation_list(
+        t_auto1, user_id="alice", subject="orion", topic="runs_on", status="active"
+    )
+    assert len(obs_auto1) == 1
+    assert obs_auto1[0].content == "Orion runs on Heroku"
+    assert obs_auto1[0].standing == pytest.approx(0.36, abs=1e-4), f"{label}: {obs_auto1[0]}"
+    assert obs_auto1[0].authority is False
 
-            # (b1) Post-evolution mode=='auto' 1-source contradiction: standing == 0.36 (NOT 0.06).
-            t_auto1 = f"t-auto1-{label}-{uuid4().hex}"
-            for cid in (
-                _add(t_auto1, "Orion runs on AWS.", 0, "s1"),
-                _add(t_auto1, "Orion runs on GCP.", 1, "s2"),
-                _add(t_auto1, "Orion runs on Azure now.", 2, "s3"),
-                _add(t_auto1, "Orion runs on Heroku.", 2, "s4"),
-            ):
-                worker.run_queue_payload(
-                    {
-                        "tenant_id": t_auto1,
-                        "user_id": "alice",
-                        "branch": "main",
-                        "source_evidence_cids": [cid],
-                        "passes": ["extractor", "resolver", "observation_synthesizer"],
-                    }
-                )
-            obs_auto1 = eng.observation_list(  # type: ignore[attr-defined]
-                t_auto1, user_id="alice", subject="orion", topic="runs_on", status="active"
-            )
-            assert len(obs_auto1) == 1
-            assert obs_auto1[0].content == "Orion runs on Heroku"
-            assert obs_auto1[0].standing == pytest.approx(0.36, abs=1e-4), f"{label}: {obs_auto1[0]}"
-            assert obs_auto1[0].authority is False
+    # (b2) Post-evolution mode=='auto' 2-source batch contradiction: standing == 0.46 (NOT 0.16).
+    t_auto2 = f"t-auto2-{label}-{uuid4().hex}"
+    for cid in (
+        _add(t_auto2, "Orion runs on AWS.", 0, "s1"),
+        _add(t_auto2, "Orion runs on GCP.", 1, "s2"),
+        _add(t_auto2, "Orion runs on Azure now.", 2, "s3"),
+    ):
+        _run_batch(worker, t_auto2, "alice", [cid], passes=_OBSERVATION_PASSES)
+    c_h1 = _add(t_auto2, "Orion runs on Heroku.", 2, "s4")
+    c_h2 = _add(t_auto2, "Orion runs on Heroku!", 2, "s5")
+    _run_batch(worker, t_auto2, "alice", [c_h1, c_h2], passes=_OBSERVATION_PASSES)
+    obs_auto2 = eng.observation_list(
+        t_auto2, user_id="alice", subject="orion", topic="runs_on", status="active"
+    )
+    assert len(obs_auto2) == 1
+    assert obs_auto2[0].content == "Orion runs on Heroku"
+    assert obs_auto2[0].independent_source_count == 2
+    assert obs_auto2[0].standing == pytest.approx(0.46, abs=1e-4), f"{label}: {obs_auto2[0]}"
+    assert obs_auto2[0].authority is False
 
-            # (b2) Post-evolution mode=='auto' 2-source batch contradiction: standing == 0.46 (NOT 0.16).
-            t_auto2 = f"t-auto2-{label}-{uuid4().hex}"
-            for cid in (
-                _add(t_auto2, "Orion runs on AWS.", 0, "s1"),
-                _add(t_auto2, "Orion runs on GCP.", 1, "s2"),
-                _add(t_auto2, "Orion runs on Azure now.", 2, "s3"),
-            ):
-                worker.run_queue_payload(
-                    {
-                        "tenant_id": t_auto2,
-                        "user_id": "alice",
-                        "branch": "main",
-                        "source_evidence_cids": [cid],
-                        "passes": ["extractor", "resolver", "observation_synthesizer"],
-                    }
-                )
-            c_h1 = _add(t_auto2, "Orion runs on Heroku.", 2, "s4")
-            c_h2 = _add(t_auto2, "Orion runs on Heroku!", 2, "s5")
-            worker.run_queue_payload(
-                {
-                    "tenant_id": t_auto2,
-                    "user_id": "alice",
-                    "branch": "main",
-                    "source_evidence_cids": [c_h1, c_h2],
-                    "passes": ["extractor", "resolver", "observation_synthesizer"],
-                }
-            )
-            obs_auto2 = eng.observation_list(  # type: ignore[attr-defined]
-                t_auto2, user_id="alice", subject="orion", topic="runs_on", status="active"
-            )
-            assert len(obs_auto2) == 1
-            assert obs_auto2[0].content == "Orion runs on Heroku"
-            assert obs_auto2[0].independent_source_count == 2
-            assert obs_auto2[0].standing == pytest.approx(0.46, abs=1e-4), f"{label}: {obs_auto2[0]}"
-            assert obs_auto2[0].authority is False
+    # (c1) Bob/Robert alias refinement after evolution.
+    t_alias = f"t-alias-ref-{label}-{uuid4().hex}"
+    for cid in (
+        _add(t_alias, "Bob works at Acme.", 0, "s1"),
+        _add(t_alias, "Bob works at Beta.", 1, "s2"),
+        _add(t_alias, "Bob works at Gamma now.", 2, "s3"),
+        _add(t_alias, "Robert works at Gamma.", 3, "s4"),
+    ):
+        _run_batch(worker, t_alias, "alice", [cid], passes=_OBSERVATION_PASSES)
+    c_ref = _add(t_alias, "Robert works at Gamma Corp.", 4, "s5")
+    res_ref = _run_batch(worker, t_alias, "alice", [c_ref], passes=_OBSERVATION_PASSES)
+    def _obs_stats(res):
+        for pr in res.pass_results:
+            name = pr.get("name") if isinstance(pr, dict) else getattr(pr, "name", None)
+            if name == "observation_synthesizer":
+                return pr.get("details", {}) if isinstance(pr, dict) else pr.details
+        return {}
 
-            # (c1) Bob/Robert alias refinement after evolution.
-            t_alias = f"t-alias-ref-{label}-{uuid4().hex}"
-            for cid in (
-                _add(t_alias, "Bob works at Acme.", 0, "s1"),
-                _add(t_alias, "Bob works at Beta.", 1, "s2"),
-                _add(t_alias, "Bob works at Gamma now.", 2, "s3"),
-                _add(t_alias, "Robert works at Gamma.", 3, "s4"),
-            ):
-                worker.run_queue_payload(
-                    {
-                        "tenant_id": t_alias,
-                        "user_id": "alice",
-                        "branch": "main",
-                        "source_evidence_cids": [cid],
-                        "passes": ["extractor", "resolver", "observation_synthesizer"],
-                    }
-                )
-            c_ref = _add(t_alias, "Robert works at Gamma Corp.", 4, "s5")
-            res_ref = worker.run_queue_payload(
-                {
-                    "tenant_id": t_alias,
-                    "user_id": "alice",
-                    "branch": "main",
-                    "source_evidence_cids": [c_ref],
-                    "passes": ["extractor", "resolver", "observation_synthesizer"],
-                }
-            )
-            def _obs_stats(res):
-                for pr in res.pass_results:
-                    name = pr.get("name") if isinstance(pr, dict) else getattr(pr, "name", None)
-                    if name == "observation_synthesizer":
-                        return pr.get("details", {}) if isinstance(pr, dict) else pr.details
-                return {}
+    obs_stats = _obs_stats(res_ref)
+    assert obs_stats["refined"] == 1, f"{label}: {obs_stats}"
+    assert obs_stats["contradictions"] == 0, f"{label}: {obs_stats}"
+    obs_alias = eng.observation_list(
+        t_alias, user_id="alice", topic="works_at", status="active"
+    )
+    assert len(obs_alias) == 1
+    assert obs_alias[0].content == "Robert works at Gamma Corp"
+    assert obs_alias[0].independent_source_count == 3
+    assert obs_alias[0].standing >= 0.71, f"{label}: {obs_alias[0]}"
+    assert obs_alias[0].authority is True
 
-            obs_stats = _obs_stats(res_ref)
-            assert obs_stats["refined"] == 1, f"{label}: {obs_stats}"
-            assert obs_stats["contradictions"] == 0, f"{label}: {obs_stats}"
-            obs_alias = eng.observation_list(  # type: ignore[attr-defined]
-                t_alias, user_id="alice", topic="works_at", status="active"
-            )
-            assert len(obs_alias) == 1
-            assert obs_alias[0].content == "Robert works at Gamma Corp"
-            assert obs_alias[0].independent_source_count == 3
-            assert obs_alias[0].standing >= 0.71, f"{label}: {obs_alias[0]}"
-            assert obs_alias[0].authority is True
+    # (c2) Direct alias refinement without prior corroboration.
+    t_alias_dir = f"t-alias-dir-{label}-{uuid4().hex}"
+    c_dir1 = _add(t_alias_dir, "Bob works at Gamma now.", 0, "s1")
+    c_dir2 = _add(t_alias_dir, "Robert works at Gamma Corp.", 1, "s2")
+    _run_batch(worker, t_alias_dir, "alice", [c_dir1], passes=_OBSERVATION_PASSES)
+    res_dir2 = _run_batch(worker, t_alias_dir, "alice", [c_dir2], passes=_OBSERVATION_PASSES)
+    assert _obs_stats(res_dir2)["refined"] == 1
+    assert _obs_stats(res_dir2)["contradictions"] == 0
+    obs_dir = eng.observation_list(
+        t_alias_dir, user_id="alice", topic="works_at", status="active"
+    )
+    assert len(obs_dir) == 1
+    assert obs_dir[0].content == "Robert works at Gamma Corp"
+    assert obs_dir[0].independent_source_count == 2
+    assert obs_dir[0].standing >= 0.61
+    assert obs_dir[0].authority is True
 
-            # (c2) Direct alias refinement without prior corroboration.
-            t_alias_dir = f"t-alias-dir-{label}-{uuid4().hex}"
-            c_dir1 = _add(t_alias_dir, "Bob works at Gamma now.", 0, "s1")
-            c_dir2 = _add(t_alias_dir, "Robert works at Gamma Corp.", 1, "s2")
-            worker.run_queue_payload(
-                {
-                    "tenant_id": t_alias_dir,
-                    "user_id": "alice",
-                    "branch": "main",
-                    "source_evidence_cids": [c_dir1],
-                    "passes": ["extractor", "resolver", "observation_synthesizer"],
-                }
-            )
-            res_dir2 = worker.run_queue_payload(
-                {
-                    "tenant_id": t_alias_dir,
-                    "user_id": "alice",
-                    "branch": "main",
-                    "source_evidence_cids": [c_dir2],
-                    "passes": ["extractor", "resolver", "observation_synthesizer"],
-                }
-            )
-            assert _obs_stats(res_dir2)["refined"] == 1
-            assert _obs_stats(res_dir2)["contradictions"] == 0
-            obs_dir = eng.observation_list(  # type: ignore[attr-defined]
-                t_alias_dir, user_id="alice", topic="works_at", status="active"
-            )
-            assert len(obs_dir) == 1
-            assert obs_dir[0].content == "Robert works at Gamma Corp"
-            assert obs_dir[0].independent_source_count == 2
-            assert obs_dir[0].standing >= 0.61
-            assert obs_dir[0].authority is True
+    # (c3) Genuine alias conflict is NOT misclassified as refine.
+    c_conflict = _add(t_alias, "Robert works at Delta.", 4, "s6")
+    res_conf = _run_batch(worker, t_alias, "alice", [c_conflict], passes=_OBSERVATION_PASSES)
+    assert _obs_stats(res_conf)["refined"] == 0
+    assert _obs_stats(res_conf)["contradictions"] == 1
 
-            # (c3) Genuine alias conflict is NOT misclassified as refine.
-            c_conflict = _add(t_alias, "Robert works at Delta.", 4, "s6")
-            res_conf = worker.run_queue_payload(
-                {
-                    "tenant_id": t_alias,
-                    "user_id": "alice",
-                    "branch": "main",
-                    "source_evidence_cids": [c_conflict],
-                    "passes": ["extractor", "resolver", "observation_synthesizer"],
-                }
-            )
-            assert _obs_stats(res_conf)["refined"] == 0
-            assert _obs_stats(res_conf)["contradictions"] == 1
+    # (d) Same-session delta_sources == 0 refine preserves modified standing == 0.88.
+    t_mod = f"t-mod-refine-{label}-{uuid4().hex}"
+    c_rigel1 = _add(t_mod, "Rigel runs on Azure.", 0, "s1")
+    _run_batch(worker, t_mod, "alice", [c_rigel1], passes=_OBSERVATION_PASSES)
+    rigel_obs = eng.observation_list(
+        t_mod, user_id="alice", subject="rigel", topic="runs_on", status="active"
+    )[0]
+    rigel_obs.standing = 0.88
+    worker._preserve_evolved_observation_standing(t_mod, "main", rigel_obs)
 
-            # (d) Same-session delta_sources == 0 refine preserves modified standing == 0.88.
-            t_mod = f"t-mod-refine-{label}-{uuid4().hex}"
-            c_rigel1 = _add(t_mod, "Rigel runs on Azure.", 0, "s1")
-            worker.run_queue_payload(
-                {
-                    "tenant_id": t_mod,
-                    "user_id": "alice",
-                    "branch": "main",
-                    "source_evidence_cids": [c_rigel1],
-                    "passes": ["extractor", "resolver", "observation_synthesizer"],
-                }
-            )
-            rigel_obs = eng.observation_list(  # type: ignore[attr-defined]
-                t_mod, user_id="alice", subject="rigel", topic="runs_on", status="active"
-            )[0]
-            rigel_obs.standing = 0.88
-            worker._preserve_evolved_observation_standing(t_mod, "main", rigel_obs)
+    c_rigel2 = _add(t_mod, "Rigel runs on Azure Cloud.", 1, "s1")
+    res_rigel2 = _run_batch(worker, t_mod, "alice", [c_rigel2], passes=_OBSERVATION_PASSES)
+    assert _obs_stats(res_rigel2)["refined"] == 1
+    rigel_after = eng.observation_list(
+        t_mod, user_id="alice", subject="rigel", topic="runs_on", status="active"
+    )
+    assert len(rigel_after) == 1
+    assert rigel_after[0].content == "Rigel runs on Azure Cloud"
+    assert rigel_after[0].independent_source_count == 1
+    assert rigel_after[0].standing == pytest.approx(0.88, abs=1e-4), f"{label}: {rigel_after[0]}"
+    assert rigel_after[0].authority is True
 
-            c_rigel2 = _add(t_mod, "Rigel runs on Azure Cloud.", 1, "s1")
-            res_rigel2 = worker.run_queue_payload(
-                {
-                    "tenant_id": t_mod,
-                    "user_id": "alice",
-                    "branch": "main",
-                    "source_evidence_cids": [c_rigel2],
-                    "passes": ["extractor", "resolver", "observation_synthesizer"],
-                }
-            )
-            assert _obs_stats(res_rigel2)["refined"] == 1
-            rigel_after = eng.observation_list(  # type: ignore[attr-defined]
-                t_mod, user_id="alice", subject="rigel", topic="runs_on", status="active"
-            )
-            assert len(rigel_after) == 1
-            assert rigel_after[0].content == "Rigel runs on Azure Cloud"
-            assert rigel_after[0].independent_source_count == 1
-            assert rigel_after[0].standing == pytest.approx(0.88, abs=1e-4), f"{label}: {rigel_after[0]}"
-            assert rigel_after[0].authority is True
+    # (d2) Evolved same-session delta_sources == 0 refine also preserves modified standing == 0.88.
+    t_mod_ev = f"t-mod-ev-{label}-{uuid4().hex}"
+    for cid in (
+        _add(t_mod_ev, "Rigel runs on AWS.", 0, "s1"),
+        _add(t_mod_ev, "Rigel runs on GCP.", 1, "s2"),
+        _add(t_mod_ev, "Rigel runs on Azure now.", 2, "s3"),
+    ):
+        _run_batch(worker, t_mod_ev, "alice", [cid], passes=_OBSERVATION_PASSES)
+    rigel_ev = eng.observation_list(
+        t_mod_ev, user_id="alice", subject="rigel", topic="runs_on", status="active"
+    )[0]
+    rigel_ev.standing = 0.88
+    worker._preserve_evolved_observation_standing(t_mod_ev, "main", rigel_ev)
+    c_rigel_ev2 = _add(t_mod_ev, "Rigel runs on Azure Cloud.", 3, "s3")
+    _run_batch(worker, t_mod_ev, "alice", [c_rigel_ev2], passes=_OBSERVATION_PASSES)
+    rigel_ev_after = eng.observation_list(
+        t_mod_ev, user_id="alice", subject="rigel", topic="runs_on", status="active"
+    )
+    assert len(rigel_ev_after) == 1
+    assert rigel_ev_after[0].content == "Rigel runs on Azure Cloud"
+    assert rigel_ev_after[0].standing == pytest.approx(0.88, abs=1e-4)
 
-            # (d2) Evolved same-session delta_sources == 0 refine also preserves modified standing == 0.88.
-            t_mod_ev = f"t-mod-ev-{label}-{uuid4().hex}"
-            for cid in (
-                _add(t_mod_ev, "Rigel runs on AWS.", 0, "s1"),
-                _add(t_mod_ev, "Rigel runs on GCP.", 1, "s2"),
-                _add(t_mod_ev, "Rigel runs on Azure now.", 2, "s3"),
-            ):
-                worker.run_queue_payload(
-                    {
-                        "tenant_id": t_mod_ev,
-                        "user_id": "alice",
-                        "branch": "main",
-                        "source_evidence_cids": [cid],
-                        "passes": ["extractor", "resolver", "observation_synthesizer"],
-                    }
-                )
-            rigel_ev = eng.observation_list(  # type: ignore[attr-defined]
-                t_mod_ev, user_id="alice", subject="rigel", topic="runs_on", status="active"
-            )[0]
-            rigel_ev.standing = 0.88
-            worker._preserve_evolved_observation_standing(t_mod_ev, "main", rigel_ev)
-            c_rigel_ev2 = _add(t_mod_ev, "Rigel runs on Azure Cloud.", 3, "s3")
-            worker.run_queue_payload(
-                {
-                    "tenant_id": t_mod_ev,
-                    "user_id": "alice",
-                    "branch": "main",
-                    "source_evidence_cids": [c_rigel_ev2],
-                    "passes": ["extractor", "resolver", "observation_synthesizer"],
-                }
-            )
-            rigel_ev_after = eng.observation_list(  # type: ignore[attr-defined]
-                t_mod_ev, user_id="alice", subject="rigel", topic="runs_on", status="active"
-            )
-            assert len(rigel_ev_after) == 1
-            assert rigel_ev_after[0].content == "Rigel runs on Azure Cloud"
-            assert rigel_ev_after[0].standing == pytest.approx(0.88, abs=1e-4)
-
-            if label == "local":
-                eng.close()  # type: ignore[attr-defined]
-                eng = LocalMemoryEngine(local_path)
-                reloaded = eng.observation_list(
-                    t_mod, user_id="alice", subject="rigel", topic="runs_on", status="active"
-                )
-                assert reloaded[0].standing == pytest.approx(0.88, abs=1e-4)
-            elif label == "sqlite":
-                eng.close()  # type: ignore[attr-defined]
-                eng = SqliteEngine(sqlite_path)
-                reloaded = eng.observation_list(
-                    t_mod, user_id="alice", subject="rigel", topic="runs_on", status="active"
-                )
-                assert reloaded[0].standing == pytest.approx(0.88, abs=1e-4)
-        finally:
-            if hasattr(eng, "close_connections"):
-                eng.close_connections()
-            else:
-                eng.close()  # type: ignore[attr-defined]
+    reloaded = reopen().observation_list(
+        t_mod, user_id="alice", subject="rigel", topic="runs_on", status="active"
+    )
+    assert len(reloaded) == 1
+    assert reloaded[0].standing == pytest.approx(0.88, abs=1e-4)
 
 
 @pytest.mark.parametrize("interrupted_write", ["queue", "watermark"])

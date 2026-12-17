@@ -1,7 +1,20 @@
 """Parse numeric evidence from JSON reports and their string-valued exports."""
 
 from math import isfinite
-from typing import Any
+from numbers import Real
+from typing import Any, overload
+
+
+def is_finite_number(value: Any) -> bool:
+    """Reject booleans and nonnumeric/nonfinite values before any clipping."""
+    if type(value) is float:
+        return isfinite(value)
+    if isinstance(value, bool) or not isinstance(value, Real):
+        return False
+    try:
+        return isfinite(value)
+    except (OverflowError, TypeError, ValueError):
+        return False
 
 
 def measurement[T: (int, float)](value: Any, convert: type[T]) -> T:
@@ -31,6 +44,25 @@ def as_float(value: Any) -> float | None:
         return measurement(value, float)
     except ValueError:
         return None
+
+
+@overload
+def bounded_unit(value: Any, *, default: float = 0.0) -> float: ...
+@overload
+def bounded_unit(value: Any, *, default: None) -> float | None: ...
+
+
+def bounded_unit(value: Any, *, default: float | None = 0.0) -> float | None:
+    """Clamp a signal to [0, 1], preserving its own fallback for missing or invalid input."""
+    if value is None:
+        return default
+    try:
+        number = float(value)
+    except (ValueError, TypeError, OverflowError):
+        return default
+    if not isfinite(number):
+        return default
+    return 0.0 if number <= 0.0 else 1.0 if number >= 1.0 else number
 
 
 def finite_vector(values):

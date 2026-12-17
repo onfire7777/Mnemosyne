@@ -366,7 +366,13 @@ def test_old_database_additive_migration_and_legacy_decoder(tmp_path):
         # Legacy stores predate the column-filtered source update trigger too.
         conn.execute("DROP TRIGGER IF EXISTS memory_source_evidence_update")
         conn.execute("ALTER TABLE evidence DROP COLUMN retired_at")
-        assert _evidence_from_row(conn.execute("SELECT * FROM evidence").fetchone()).retired_at is None
+        legacy = conn.execute("SELECT * FROM evidence").fetchone()
+        assert _evidence_from_row(legacy).retired_at is None
+        # An absent privacy field must never become a public default.
+        incomplete = dict(legacy)
+        del incomplete["sensitivity"]
+        with pytest.raises(KeyError):
+            _evidence_from_row(incomplete)
     with closing(SqliteEngine(path)) as reopened:
         assert reopened.get_evidence(TENANT, cid).retired_at is None
         assert reopened.list_document_records(TENANT) == []

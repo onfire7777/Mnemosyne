@@ -227,3 +227,46 @@ def test_replay_fence_sees_in_place_erasure_without_rescanning_live_rows(monkeyp
     del engine.evidence[engine._evidence_key("t", "main", first)]
     restored = append("v", "Same words")
     assert restored != first and engine.get_evidence("t", restored).user_id == "v"
+
+
+def test_citation_lookup_tracks_mutations_and_keeps_branch_and_successor_order():
+    from mnemosyne.cid_lists import intern_cids
+
+    engine = LocalMemoryEngine()
+    rows = engine.assertions
+    for i in range(3073):
+        rows[str(i)] = Assertion("t", "key", "value", str(i), id=str(i), status="active",
+                                 source_evidence_cids=intern_cids([f"s{i}"]))
+    rows["hidden"] = Assertion("other", "key", "value", "private", id="hidden", status="active",
+                               source_evidence_cids=intern_cids(["s10"]))
+
+    def check(*ids):
+        hits = engine.assertions_citing("t", ["s3072", "s10", "s520", "s10"])
+        assert [h.id for h in hits] == list(ids)
+        if hits:
+            hits[0].source_evidence_cids.clear()
+            assert rows[ids[0]].source_evidence_cids
+
+    check("10", "520", "3072")
+    rows["11"].source_evidence_cids = intern_cids(["s10", "s520"])
+    check("10", "11", "520", "3072")
+    rows["10"].source_evidence_cids = intern_cids(["different"])
+    rows["255"] = Assertion("t", "key", "value", "new", id="255", status="active",
+                            source_evidence_cids=intern_cids(["s10"]))
+    rows["256"].source_evidence_cids = intern_cids(["s520"])
+    check("11", "255", "256", "520", "3072")
+    rows["11"].status, rows["11"].superseded_by = "superseded", "12"
+    rows["12"].status, rows["12"].superseded_by = "superseded", "11"
+    rows["520"].status = "candidate"
+    check("11", "255", "256", "3072", "12")
+    assert engine._citing("t", ["s520"], "main", listing=True) == {"256", "520"}
+    original = ["s3"]
+    rows["3"].source_evidence_cids = original
+    check("11", "255", "256", "3072", "12")
+    original.append("s520")
+    check("3", "11", "255", "256", "3072", "12")
+    original.clear()
+    del rows["12"]
+    check("11", "255", "256", "3072")
+    rows.clear()
+    check()

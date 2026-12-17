@@ -113,7 +113,7 @@ pub fn _ln(x: f64) -> f64 {
 #[pyclass]
 #[derive(Default)]
 pub struct NativeBM25Index {
-    postings: std::collections::HashMap<String, Vec<(u32, u32)>>,
+    postings: std::collections::HashMap<Box<str>, Postings>,
     lengths: Vec<u32>,
 }
 
@@ -132,16 +132,30 @@ impl LexicalView {
     }
 }
 
+// Identifiers often occur in just one document. Keep that posting inline
+// until another document needs the same term.
+enum Postings {
+    One((u32, u32)),
+    Many(Vec<(u32, u32)>),
+}
+
 impl NativeBM25Index {
     fn post(&mut self, key: &str, row: u32, count: u32) {
-        if let Some(column) = self.postings.get_mut(key) {
-            if let Some((_, prev)) = column.last_mut().filter(|(i, _)| *i == row) {
-                *prev += count;
-            } else {
-                column.push((row, count));
+        let Some(column) = self.postings.get_mut(key) else {
+            self.postings
+                .insert(key.into(), Postings::One((row, count)));
+            return;
+        };
+        match column {
+            Postings::One(first) if first.0 == row => first.1 += count,
+            Postings::One(first) => *column = Postings::Many(vec![*first, (row, count)]),
+            Postings::Many(items) => {
+                if let Some((_, prev)) = items.last_mut().filter(|(i, _)| *i == row) {
+                    *prev += count;
+                } else {
+                    items.push((row, count));
+                }
             }
-        } else {
-            self.postings.insert(key.to_owned(), vec![(row, count)]);
         }
     }
 }
@@ -157,10 +171,21 @@ impl NativeBM25Index {
     /// stemmer can release the GIL, so readers must not see a partial index.
     #[staticmethod]
     fn from_ascii(texts: &Bound<'_, PyAny>, stem: &Bound<'_, PyAny>) -> PyResult<Self> {
+        Self::from_projected(texts, stem)
+    }
+
+    /// Stream ASCII documents and Python-counted Unicode rows in original order.
+    #[staticmethod]
+    fn from_projected(texts: &Bound<'_, PyAny>, stem: &Bound<'_, PyAny>) -> PyResult<Self> {
         let mut index = Self::default();
-        let mut vocabulary = std::collections::HashMap::<String, String>::new();
+        let mut vocabulary = std::collections::HashMap::<Box<str>, Box<str>>::new();
         for text in texts.try_iter()? {
             let text = text?;
+            if text.is_instance_of::<pyo3::types::PyTuple>() {
+                let (counts, length): (Bound<'_, pyo3::types::PyDict>, u32) = text.extract()?;
+                index.append(&counts, length)?;
+                continue;
+            }
             let raw = text.extract::<&str>()?;
             if !raw.is_ascii() {
                 return Err(pyo3::exceptions::PyValueError::new_err(
@@ -182,7 +207,7 @@ impl NativeBM25Index {
                 } else {
                     let key: String = stem.call1((token,))?.extract()?;
                     index.post(&key, row, 1);
-                    vocabulary.insert(token.to_owned(), key);
+                    vocabulary.insert(token.into(), key.into_boxed_str());
                 }
                 Ok(())
             };
@@ -237,7 +262,11 @@ impl NativeBM25Index {
         let n = view.norms.len();
         let mut scores = vec![0.0; n];
         for (stem, qtf) in query {
-            if let Some(column) = self.postings.get(&stem) {
+            if let Some(postings) = self.postings.get(stem.as_str()) {
+                let column = match postings {
+                    Postings::One(pair) => std::slice::from_ref(pair),
+                    Postings::Many(column) => column.as_slice(),
+                };
                 let df = column
                     .iter()
                     .map(|&(doc, _)| view.positions(doc).count())

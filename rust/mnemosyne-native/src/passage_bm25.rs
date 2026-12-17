@@ -13,7 +13,7 @@ use blake2::digest::consts::U16;
 use blake2::{Blake2b, Digest};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyString};
 use rayon::prelude::*;
 
 use crate::tokenize::{for_each_sub_term, for_each_term};
@@ -31,12 +31,7 @@ const LINE_BLOCK_MAX_CHARS: usize = 2000;
 
 #[inline]
 fn digest_text(text: &str) -> [u8; 16] {
-    let mut hasher = Blake2b128::new();
-    hasher.update(text.as_bytes());
-    let res = hasher.finalize();
-    let mut out = [0u8; 16];
-    out.copy_from_slice(&res);
-    out
+    Blake2b128::digest(text.as_bytes()).into()
 }
 
 #[inline]
@@ -118,110 +113,61 @@ fn for_each_term_any(text: &str, mut f: impl FnMut(&str)) {
 // Subpassage & user-line extraction — exact port of passages.py
 // ---------------------------------------------------------------------------
 
-fn match_speaker_prefix(line: &str) -> Option<(bool, &str)> {
-    // Matches _SPEAKER_PREFIX_RE:
-    // ^\s*(?:(?:\*{1,2}|\[)\s*(user|human|assistant|agent|ai|system)\s*:?\s*(?:\*{1,2}|\])\s*:?|(user|human|assistant|agent|ai|system)\s*[:\-])\s*(.*)$
-    let s = line.trim_start();
-    if s.is_empty() {
-        return None;
-    }
-    let labels: [(&str, bool); 6] = [
-        ("assistant", false),
-        ("system", false),
-        ("human", true),
-        ("agent", false),
-        ("user", true),
-        ("ai", false),
-    ];
+fn space(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '\x1c'..='\x1f')
+}
 
-    // Branch 1: wrapped in *, **, or [
-    if s.starts_with("**") || s.starts_with('*') || s.starts_with('[') {
-        let after_open = if let Some(rest) = s.strip_prefix("**") {
-            rest
-        } else if let Some(rest) = s.strip_prefix('*') {
-            rest
-        } else {
-            &s[1..]
+// Match the Python speaker regex on the original spelling, before removing
+// accents. Only ASCII, dotted/dotless i and long s can match these labels.
+fn label_tail<'a>(s: &'a str, word: &str) -> Option<&'a str> {
+    let mut chars = s.chars();
+    for expected in word.chars() {
+        let ch = match chars.next()? {
+            'İ' | 'ı' => 'i',
+            'ſ' => 's',
+            c => c.to_ascii_lowercase(),
         };
-        let after_ws = after_open.trim_start();
-        for &(label, is_user) in &labels {
-            if after_ws.len() >= label.len()
-                && after_ws.as_bytes()[..label.len()].eq_ignore_ascii_case(label.as_bytes())
-            {
-                let mut rest = after_ws[label.len()..].trim_start();
-                if let Some(r) = rest.strip_prefix(':') {
-                    rest = r.trim_start();
-                }
-                let after_close = if let Some(r) = rest.strip_prefix("**") {
-                    r
-                } else if let Some(r) = rest.strip_prefix('*') {
-                    r
-                } else if let Some(r) = rest.strip_prefix(']') {
-                    r
-                } else {
-                    continue;
-                };
-                let mut tail = after_close.trim_start();
-                if let Some(r) = tail.strip_prefix(':') {
-                    tail = r;
-                }
-                return Some((is_user, tail.trim_start()));
-            }
+        if ch != expected {
+            return None;
         }
     }
+    Some(chars.as_str())
+}
 
-    // Branch 2: plain label followed by : or -
-    for &(label, is_user) in &labels {
-        if s.len() >= label.len()
-            && s.as_bytes()[..label.len()].eq_ignore_ascii_case(label.as_bytes())
-        {
-            let rest = s[label.len()..].trim_start();
-            if let Some(tail) = rest.strip_prefix(':').or_else(|| rest.strip_prefix('-')) {
-                return Some((is_user, tail.trim_start()));
-            }
-        }
+fn match_speaker_prefix(line: &str) -> Option<(bool, &str)> {
+    let s = line.trim_start_matches(space);
+    let open = s.strip_prefix("**").or_else(|| s.strip_prefix(['*', '[']));
+    let body = open.unwrap_or(s).trim_start_matches(space);
+    for label in ["assistant", "system", "human", "agent", "user", "ai"] {
+        let Some(tail) = label_tail(body, label) else {
+            continue;
+        };
+        let user = matches!(label, "user" | "human")
+            && body.as_bytes()[..label.len()].eq_ignore_ascii_case(label.as_bytes());
+        let tail = tail.trim_start_matches(space);
+        let content = if open.is_some() {
+            let rest = tail
+                .strip_prefix(':')
+                .unwrap_or(tail)
+                .trim_start_matches(space);
+            let after = rest
+                .strip_prefix("**")
+                .or_else(|| rest.strip_prefix(['*', ']']))?
+                .trim_start_matches(space);
+            after.strip_prefix(':').unwrap_or(after)
+        } else {
+            tail.strip_prefix([':', '-'])?
+        };
+        return Some((user, content.trim_start_matches(space)));
     }
     None
 }
 
-fn extract_user_lines_rust(text: &str) -> Option<String> {
-    let mut has_tags = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.len() >= 5 && trimmed.as_bytes()[..5].eq_ignore_ascii_case(b"user:") {
-            has_tags = true;
-            break;
-        }
-        if trimmed.len() >= 10 && trimmed.as_bytes()[..10].eq_ignore_ascii_case(b"assistant:") {
-            has_tags = true;
-            break;
-        }
-    }
-    if !has_tags {
-        return None;
-    }
-    let mut out: Vec<&str> = Vec::new();
-    let mut in_assistant = false;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.len() >= 5 && trimmed.as_bytes()[..5].eq_ignore_ascii_case(b"user:") {
-            in_assistant = false;
-            out.push(line);
-        } else if trimmed.len() >= 10
-            && trimmed.as_bytes()[..10].eq_ignore_ascii_case(b"assistant:")
-        {
-            in_assistant = true;
-        } else if !in_assistant {
-            out.push(line);
-        }
-    }
-    let joined = out.join("\n");
-    let trimmed = joined.trim();
-    if trimmed.is_empty() || trimmed == text {
-        None
-    } else {
-        Some(trimmed.to_owned())
-    }
+fn line_break(c: char) -> bool {
+    matches!(
+        c,
+        '\n' | '\r' | '\x0b' | '\x0c' | '\x1c'..='\x1e' | '\u{85}' | '\u{2028}' | '\u{2029}'
+    )
 }
 
 /// Split non-dialogue text into paragraphs on blank lines (`\n\s*\n+`).
@@ -232,9 +178,9 @@ fn split_paragraphs(text: &str) -> Vec<&str> {
     let mut offset = 0usize;
     for raw_line in text.split_inclusive('\n') {
         let line_no_nl = raw_line.trim_end_matches(['\r', '\n']);
-        if line_no_nl.trim().is_empty() {
+        if line_no_nl.trim_matches(space).is_empty() {
             if let Some(s) = start.take() {
-                let para = text[s..end].trim();
+                let para = text[s..end].trim_matches(space);
                 if !para.is_empty() {
                     paragraphs.push(para);
                 }
@@ -248,7 +194,7 @@ fn split_paragraphs(text: &str) -> Vec<&str> {
         offset += raw_line.len();
     }
     if let Some(s) = start {
-        let para = text[s..end].trim();
+        let para = text[s..end].trim_matches(space);
         if !para.is_empty() {
             paragraphs.push(para);
         }
@@ -258,35 +204,17 @@ fn split_paragraphs(text: &str) -> Vec<&str> {
 
 /// Split prose into sentences on `(?<=[.!?])\s+`.
 fn split_sentences(text: &str) -> Vec<&str> {
-    let bytes = text.as_bytes();
-    let mut out: Vec<&str> = Vec::new();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if matches!(bytes[i], b'.' | b'!' | b'?') && i + 1 < bytes.len() {
-            let mut j = i + 1;
-            let mut saw_ws = false;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                saw_ws = true;
-                j += 1;
-            }
-            if saw_ws {
-                let seg = text[start..=i].trim();
-                if !seg.is_empty() {
-                    out.push(seg);
-                }
-                start = j;
-                i = j;
-                continue;
-            }
+    let mut out = Vec::new();
+    let mut start = 0;
+    for (i, _) in text.match_indices(['.', '!', '?']) {
+        if text[i + 1..].starts_with(space) {
+            out.push(text[start..=i].trim_matches(space));
+            start = i + 1;
         }
-        i += 1;
     }
-    if start < text.len() {
-        let seg = text[start..].trim();
-        if !seg.is_empty() {
-            out.push(seg);
-        }
+    let rest = text[start..].trim_matches(space);
+    if !rest.is_empty() {
+        out.push(rest);
     }
     out
 }
@@ -299,8 +227,8 @@ fn split_line_blocks(text: &str) -> Vec<&str> {
     let mut offset = 0usize;
     let mut char_offset = 0usize;
     for line in text.split('\n') {
-        let rest = line.trim_start();
-        let trimmed = rest.trim_end();
+        let rest = line.trim_start_matches(space);
+        let trimmed = rest.trim_end_matches(space);
         if !trimmed.is_empty() {
             let lead = line.len() - rest.len();
             let start = offset + lead;
@@ -320,106 +248,103 @@ fn split_line_blocks(text: &str) -> Vec<&str> {
 
 struct ExtractedSubpassages {
     rounds: Vec<String>,
-    turns: Vec<String>,
+    turns: Option<Vec<String>>,
+    user: Option<String>,
 }
 
-fn extract_rounds_and_turns(text: &str) -> ExtractedSubpassages {
-    let lines: Vec<&str> = text.lines().collect();
-    let has_speaker_tags = lines.iter().any(|l| match_speaker_prefix(l).is_some());
-
-    if has_speaker_tags {
-        // (is_user, text)
-        let mut raw_turns: Vec<(bool, String)> = Vec::new();
-        let mut current_is_user: Option<bool> = None;
-        let mut current_lines: Vec<String> = Vec::new();
-
-        for &line in &lines {
-            if let Some((is_user, content)) = match_speaker_prefix(line) {
-                if let Some(prev_user) = current_is_user {
-                    let t_text = current_lines.join("\n");
-                    let trimmed = t_text.trim();
-                    if !trimmed.is_empty() {
-                        raw_turns.push((prev_user, trimmed.to_owned()));
+fn extract_rounds_and_turns(raw: &str, text: &str) -> ExtractedSubpassages {
+    if raw.contains([':', '-', ']', '*']) {
+        let mut lines = Vec::new();
+        let mut assistant = false;
+        let mut dialogue: Vec<(bool, String)> = Vec::new();
+        // Normalization preserves line boundaries. An extra blank between
+        // CR and LF is whitespace for both the tokenizer and the tag parser.
+        for (source, line) in raw.split(line_break).zip(text.split(line_break)) {
+            let trimmed = source.trim_start_matches(space).as_bytes();
+            if trimmed
+                .get(..10)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"assistant:"))
+            {
+                assistant = true;
+            } else if trimmed
+                .get(..5)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"user:"))
+            {
+                assistant = false;
+            }
+            if !assistant {
+                lines.push(line);
+            }
+            if let Some((user, original)) = match_speaker_prefix(source) {
+                let content = if source == line {
+                    original
+                } else {
+                    match_speaker_prefix(line).map_or(line, |(_, rest)| rest)
+                };
+                let label = if user { "User:" } else { "Assistant:" };
+                dialogue.push((user, format!("{label} {content}")));
+            } else if let Some((_, current)) = dialogue.last_mut() {
+                current.push('\n');
+                current.push_str(line);
+            }
+        }
+        if !dialogue.is_empty() {
+            let mut rounds = Vec::new();
+            let mut turns = Vec::new();
+            let mut iter = dialogue.into_iter().peekable();
+            while let Some((is_user, mut part)) = iter.next() {
+                if is_user {
+                    turns.push(part.clone());
+                    if let Some((_, reply)) = iter.next_if(|(u, _)| !*u) {
+                        part.push('\n');
+                        part.push_str(&reply);
                     }
                 }
-                current_is_user = Some(is_user);
-                let label = if is_user { "User:" } else { "Assistant:" };
-                current_lines.clear();
-                if content.is_empty() {
-                    current_lines.push(label.to_owned());
-                } else {
-                    current_lines.push(format!("{label} {content}").trim().to_owned());
-                }
-            } else if current_is_user.is_some() || !line.trim().is_empty() {
-                current_lines.push(line.to_owned());
+                rounds.push(part);
             }
+            let content = lines.join("\n");
+            let user =
+                (!content.trim_matches(space).is_empty() && content != text).then_some(content);
+            return ExtractedSubpassages {
+                rounds,
+                turns: Some(turns),
+                user,
+            };
         }
-        if let Some(prev_user) = current_is_user {
-            let t_text = current_lines.join("\n");
-            let trimmed = t_text.trim();
-            if !trimmed.is_empty() {
-                raw_turns.push((prev_user, trimmed.to_owned()));
-            }
-        }
+    }
 
-        let mut rounds = Vec::new();
-        let mut turns = Vec::new();
-        let mut i = 0usize;
-        while i < raw_turns.len() {
-            if raw_turns[i].0 {
-                turns.push(raw_turns[i].1.clone());
-                if i + 1 < raw_turns.len() && !raw_turns[i + 1].0 {
-                    rounds.push(format!("{}\n{}", raw_turns[i].1, raw_turns[i + 1].1));
-                    i += 2;
-                } else {
-                    rounds.push(raw_turns[i].1.clone());
-                    i += 1;
-                }
+    // Unlabelled prose has one segmentation for both scoring granularities.
+    let paragraphs = if text.contains('\n') {
+        split_paragraphs(text)
+    } else {
+        Vec::new()
+    };
+    let rounds = if paragraphs.len() > 1 {
+        paragraphs.into_iter().map(str::to_owned).collect()
+    } else {
+        let sentences = split_sentences(text);
+        if sentences.len() > 3 {
+            (0..sentences.len())
+                .step_by(2)
+                .map(|i| sentences[i..(i + 3).min(sentences.len())].join(" "))
+                .collect()
+        } else {
+            let blocks = if text.contains('\n') {
+                split_line_blocks(text)
             } else {
-                rounds.push(raw_turns[i].1.clone());
-                i += 1;
+                Vec::new()
+            };
+            if blocks.len() > 1 {
+                blocks.into_iter().map(str::to_owned).collect()
+            } else {
+                vec![text.to_owned()]
             }
         }
-        return ExtractedSubpassages { rounds, turns };
-    }
-
-    let paragraphs = split_paragraphs(text);
-    if paragraphs.len() > 1 {
-        let owned: Vec<String> = paragraphs.into_iter().map(|s| s.to_owned()).collect();
-        return ExtractedSubpassages {
-            rounds: owned.clone(),
-            turns: owned,
-        };
-    }
-
-    let sentences = split_sentences(text);
-    if sentences.len() > 3 {
-        let mut windows = Vec::new();
-        let mut start = 0usize;
-        while start < sentences.len() {
-            let end = (start + 3).min(sentences.len());
-            windows.push(sentences[start..end].join(" "));
-            start += 2;
-        }
-        return ExtractedSubpassages {
-            rounds: windows.clone(),
-            turns: windows,
-        };
-    }
-
-    let blocks = split_line_blocks(text);
-    if blocks.len() > 1 {
-        let owned: Vec<String> = blocks.into_iter().map(|s| s.to_owned()).collect();
-        return ExtractedSubpassages {
-            rounds: owned.clone(),
-            turns: owned,
-        };
-    }
-
-    let single = vec![text.to_owned()];
+    };
     ExtractedSubpassages {
-        rounds: single.clone(),
-        turns: single,
+        rounds,
+        turns: None,
+        user: None,
     }
 }
 
@@ -427,197 +352,155 @@ fn extract_rounds_and_turns(text: &str) -> ExtractedSubpassages {
 // Per-doc counting & indexing (executed in parallel by Rayon)
 // ---------------------------------------------------------------------------
 
+// Most words are their own stem. Keep exact and stem counts in one
+// table so each spelling is allocated and hashed once per passage.
+const EXACT: usize = 0;
+const STEM: usize = 1;
 struct TermBag {
-    exact: HashMap<String, u32>,
+    counts: HashMap<Box<str>, [u32; 2]>,
     len: u32,
 }
 
 fn count_terms(text: &str) -> TermBag {
-    let mut exact: HashMap<String, u32> = HashMap::new();
-    let mut len: u32 = 0;
+    let mut bag = TermBag {
+        counts: HashMap::new(),
+        len: 0,
+    };
     for_each_term_any(text, |tok| {
-        len = len.saturating_add(1);
-        if let Some(c) = exact.get_mut(tok) {
-            *c += 1;
+        bag.len = bag.len.saturating_add(1);
+        if let Some(counts) = bag.counts.get_mut(tok) {
+            counts[EXACT] += 1;
         } else {
-            exact.insert(tok.to_owned(), 1);
+            bag.counts.insert(tok.into(), [1, 0]);
         }
     });
-    TermBag { exact, len }
+    bag
 }
 
-/// Stems come from Python's `_stem_passage_token` (the single stemmer), via
-/// `stem_map`, so native and pure indexes share one stem vocabulary.
-fn stem_counts<'a>(
-    terms: impl Iterator<Item = (&'a String, u32)>,
-    stem_map: &HashMap<String, String>,
-) -> HashMap<String, u32> {
-    let mut stems: HashMap<String, u32> = HashMap::new();
-    for (term, cnt) in terms {
-        let st = stem_map.get(term).unwrap_or(term);
-        *stems.entry(st.clone()).or_insert(0) += cnt;
-    }
-    stems
-}
-
-fn stem_sub_counts(
-    exact: &[(String, u32, u32)],
-    stem_map: &HashMap<String, String>,
-) -> Vec<(String, u32, u32)> {
-    let mut stems: HashMap<(&String, u32), u32> = HashMap::new();
-    for (term, idx, cnt) in exact {
-        let st = stem_map.get(term).unwrap_or(term);
-        *stems.entry((st, *idx)).or_insert(0) += cnt;
-    }
-    stems
-        .into_iter()
-        .map(|((st, idx), cnt)| (st.clone(), idx, cnt))
-        .collect()
-}
+// Keep only rewritten values. Most alphabetic terms are their own stem.
+type Stems = HashMap<Box<str>, Option<Box<str>>>;
 
 struct DocIndexed {
     digest: [u8; 16],
-    doc_len: u32,
-    user_len: u32,
-    exact: HashMap<String, u32>,
-    user_exact: Option<HashMap<String, u32>>,
-    stems: HashMap<String, u32>,
-    user_stems: HashMap<String, u32>,
-    round_lens: Vec<u32>,
-    turn_lens: Vec<u32>,
-    round_exact: Vec<(String, u32, u32)>,
-    round_stem: Vec<(String, u32, u32)>,
-    turn_exact: Vec<(String, u32, u32)>,
-    turn_stem: Vec<(String, u32, u32)>,
-    total_round_len: u64,
-    total_turn_len: u64,
+    bags: Vec<TermBag>,
+    user: usize,
+    rounds: Vec<usize>,
+    turns: Option<Vec<usize>>,
 }
 
 impl DocIndexed {
-    fn terms(&self) -> impl Iterator<Item = &String> {
-        self.exact
-            .keys()
-            .chain(self.user_exact.iter().flat_map(|u| u.keys()))
-            .chain(self.round_exact.iter().map(|(t, _, _)| t))
-            .chain(self.turn_exact.iter().map(|(t, _, _)| t))
-    }
-
-    fn apply_stems(&mut self, stem_map: &HashMap<String, String>) {
-        self.stems = stem_counts(self.exact.iter().map(|(t, &c)| (t, c)), stem_map);
-        self.user_stems = match &self.user_exact {
-            None => self.stems.clone(),
-            Some(u) => stem_counts(u.iter().map(|(t, &c)| (t, c)), stem_map),
-        };
-        self.round_stem = stem_sub_counts(&self.round_exact, stem_map);
-        self.turn_stem = stem_sub_counts(&self.turn_exact, stem_map);
-    }
-}
-
-/// Adds Python stems for every term of `doc` missing from `stem_map`.
-fn extend_stem_map(
-    stem_map: &mut HashMap<String, String>,
-    doc: &DocIndexed,
-    stem_fn: &Bound<'_, PyAny>,
-) -> PyResult<()> {
-    for term in doc.terms() {
-        if !stem_map.contains_key(term) {
-            let st: String = stem_fn.call1((term.as_str(),))?.extract()?;
-            stem_map.insert(term.clone(), st);
+    fn collect_stems(&mut self, stems: &mut Stems, stem_fn: &Bound<'_, PyAny>) -> PyResult<()> {
+        let mut rewrites = Vec::new();
+        for bag in &mut self.bags {
+            for (term, counts) in &mut bag.counts {
+                let raw = term.as_ref();
+                let replacement = if let Some(known) = stems.get(raw) {
+                    known
+                } else {
+                    let value = stem_fn.call1((raw,))?;
+                    let stem = value.cast::<PyString>()?.to_str()?;
+                    stems
+                        .entry(term.clone())
+                        .or_insert_with(|| (raw != stem).then(|| stem.into()))
+                };
+                match replacement {
+                    None => counts[STEM] = counts[EXACT],
+                    Some(key) => rewrites.push((key.clone(), counts[EXACT])),
+                }
+            }
+            for (stem, n) in rewrites.drain(..) {
+                bag.counts.entry(stem).or_default()[STEM] += n;
+            }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 fn index_one_doc(raw_text: &str, norm_text: &str) -> DocIndexed {
-    let digest = digest_text(raw_text);
-    let main_bag = count_terms(norm_text);
-    let doc_len = main_bag.len;
-
-    let (user_exact, user_len) = match extract_user_lines_rust(norm_text) {
-        None => (None, doc_len.max(1)),
-        Some(u_txt) => {
-            let ub = count_terms(&u_txt);
-            (Some(ub.exact), ub.len.max(1))
+    // A session, user text, round and turn may be identical. Count that string
+    // once, keeping each occurrence's own position for scoring and tie breaks.
+    let parts = extract_rounds_and_turns(raw_text, norm_text);
+    let mut bags = vec![count_terms(norm_text)];
+    let mut seen = HashMap::new();
+    let mut index = |s| {
+        if s == norm_text {
+            return 0;
         }
+        *seen.entry(s).or_insert_with(|| {
+            bags.push(count_terms(s));
+            bags.len() - 1
+        })
     };
-
-    let subs = extract_rounds_and_turns(norm_text);
-    // Cache tokenized subpassages by text so identical round/turn/session text is tokenized once.
-    let mut bag_cache: HashMap<&str, usize> = HashMap::new();
-    let mut extra_bags: Vec<TermBag> = Vec::new();
-    // Sentinel usize::MAX means reuse `main_bag`.
-    bag_cache.insert(norm_text, usize::MAX);
-
-    let mut round_lens = Vec::with_capacity(subs.rounds.len());
-    let mut round_exact = Vec::new();
-    let mut total_round_len: u64 = 0;
-
-    for (r_idx, r_txt) in subs.rounds.iter().enumerate() {
-        let bag_id = if let Some(&id) = bag_cache.get(r_txt.as_str()) {
-            id
-        } else {
-            let id = extra_bags.len();
-            extra_bags.push(count_terms(r_txt));
-            bag_cache.insert(r_txt.as_str(), id);
-            id
-        };
-        let bag = if bag_id == usize::MAX {
-            &main_bag
-        } else {
-            &extra_bags[bag_id]
-        };
-        let r_len = bag.len.max(1);
-        round_lens.push(r_len);
-        total_round_len += r_len as u64;
-        let ri = r_idx as u32;
-        for (term, &cnt) in &bag.exact {
-            round_exact.push((term.clone(), ri, cnt));
-        }
-    }
-
-    let mut turn_lens = Vec::with_capacity(subs.turns.len());
-    let mut turn_exact = Vec::new();
-    let mut total_turn_len: u64 = 0;
-
-    for (t_idx, t_txt) in subs.turns.iter().enumerate() {
-        let bag_id = if let Some(&id) = bag_cache.get(t_txt.as_str()) {
-            id
-        } else {
-            let id = extra_bags.len();
-            extra_bags.push(count_terms(t_txt));
-            bag_cache.insert(t_txt.as_str(), id);
-            id
-        };
-        let bag = if bag_id == usize::MAX {
-            &main_bag
-        } else {
-            &extra_bags[bag_id]
-        };
-        let tn_len = bag.len.max(1);
-        turn_lens.push(tn_len);
-        total_turn_len += tn_len as u64;
-        let ti = t_idx as u32;
-        for (term, &cnt) in &bag.exact {
-            turn_exact.push((term.clone(), ti, cnt));
-        }
-    }
-
+    let user = parts.user.as_deref().map_or(0, &mut index);
+    let rounds = parts
+        .rounds
+        .iter()
+        .map(String::as_str)
+        .map(&mut index)
+        .collect();
+    let turns = parts
+        .turns
+        .as_ref()
+        .map(|v| v.iter().map(String::as_str).map(index).collect());
     DocIndexed {
-        digest,
-        doc_len,
-        user_len,
-        exact: main_bag.exact,
-        user_exact,
-        stems: HashMap::new(),
-        user_stems: HashMap::new(),
-        round_lens,
-        turn_lens,
-        round_exact,
-        round_stem: Vec::new(),
-        turn_exact,
-        turn_stem: Vec::new(),
-        total_round_len,
-        total_turn_len,
+        digest: digest_text(raw_text),
+        bags,
+        user,
+        rounds,
+        turns,
+    }
+}
+
+// Most rare terms appear in a single source. Keep that posting inline and
+// allocate a vector only when a second occurrence arrives.
+enum Occurrences<T> {
+    One(T),
+    Many(Vec<T>),
+}
+
+impl<T> std::ops::Deref for Occurrences<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        match self {
+            Self::One(value) => std::slice::from_ref(value),
+            Self::Many(list) => list,
+        }
+    }
+}
+
+type Postings<T> = HashMap<Box<str>, Occurrences<T>>;
+
+fn export<T>(index: &Postings<T>) -> HashMap<&str, &[T]> {
+    index
+        .iter()
+        .map(|(k, values)| (k.as_ref(), values.as_ref()))
+        .collect()
+}
+
+fn post<T: Copy>(
+    index: &mut Postings<T>,
+    bag: &TermBag,
+    field: usize,
+    entry: impl Fn(u32) -> T,
+    mut spellings: Option<&mut Spellings>,
+) {
+    use Occurrences::{Many, One};
+    for (term, counts) in &bag.counts {
+        let count = counts[field];
+        if count == 0 {
+            continue;
+        }
+        let item = entry(count);
+        match index.get_mut(term) {
+            Some(Many(list)) => list.push(item),
+            Some(list) => *list = Many(vec![list[0], item]),
+            None => {
+                if let Some(words) = spellings.as_mut() {
+                    add_spelling(words, term);
+                }
+                index.insert(term.clone(), One(item));
+            }
+        }
     }
 }
 
@@ -625,33 +508,37 @@ fn index_one_doc(raw_text: &str, norm_text: &str) -> DocIndexed {
 // Damerau-Levenshtein <= 1 for typo recovery directly over Rust vocabulary
 // ---------------------------------------------------------------------------
 
-fn damerau_levenshtein_le_one(a: &str, b: &str) -> bool {
-    if a == b {
-        return true;
-    }
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    let la = ab.len();
-    let lb = bb.len();
-    if la.abs_diff(lb) > 1 {
-        return false;
-    }
-    let mut i = 0usize;
-    let min_l = la.min(lb);
-    while i < min_l && ab[i] == bb[i] {
-        i += 1;
-    }
-    if la == lb {
-        // Substitution or adjacent transposition
-        if i + 1 < la && ab[i] == bb[i + 1] && ab[i + 1] == bb[i] {
-            return ab[i + 2..] == bb[i + 2..];
+// One packed string per initial and character count, scoped to the source index.
+type Spellings = HashMap<(char, usize), String>;
+
+fn add_spelling(words: &mut Spellings, word: &str) {
+    if word.len() >= 6 && word.chars().all(char::is_alphabetic) {
+        let n = word.chars().count();
+        if n >= 6 {
+            let list = words.entry((word.chars().next().unwrap(), n)).or_default();
+            list.push_str(word);
+            list.push('\0');
         }
-        return ab[i + 1..] == bb[i + 1..];
     }
-    if la > lb {
-        return ab[i + 1..] == bb[i..];
+}
+
+fn damerau_levenshtein_le_one(a: &str, b: &str) -> bool {
+    let (mut a, mut b) = (a.chars(), b.chars());
+    loop {
+        let (left, right) = (a.as_str(), b.as_str());
+        match (a.next(), b.next()) {
+            (None, None) => return true,
+            (x, y) if x == y => continue,
+            // The first mismatch spends the only edit. Compare the remaining
+            // UTF-8 slices after a substitution, deletion, insertion or swap.
+            (x, y) => {
+                return a.as_str() == b.as_str()
+                    || a.as_str() == right
+                    || b.as_str() == left
+                    || (a.next() == y && b.next() == x && a.as_str() == b.as_str())
+            }
+        }
     }
-    ab[i..] == bb[i + 1..]
 }
 
 // ---------------------------------------------------------------------------
@@ -671,29 +558,70 @@ fn write_str(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(s.as_bytes());
 }
 
-fn write_postings2(buf: &mut Vec<u8>, map: &HashMap<String, Vec<(u32, u32)>>) {
-    write_u32(buf, map.len() as u32);
-    for (term, list) in map {
-        write_str(buf, term);
-        write_u32(buf, list.len() as u32);
-        for &(a, b) in list {
-            write_u32(buf, a);
-            write_u32(buf, b);
+// Prose and dialogue lists each follow document order. Recombine only for
+// compatibility exports and v4 sidecars, never for scoring.
+fn ordered<T: Copy + Ord>(mut a: &[T], mut b: &[T], mut emit: impl FnMut(T)) {
+    while let (Some((&x, xs)), Some((&y, ys))) = (a.split_first(), b.split_first()) {
+        if x < y {
+            emit(x);
+            a = xs;
+        } else {
+            emit(y);
+            b = ys;
         }
     }
+    a.iter().chain(b).copied().for_each(emit);
 }
 
-fn write_postings3(buf: &mut Vec<u8>, map: &HashMap<String, Vec<(u32, u32, u32)>>) {
-    write_u32(buf, map.len() as u32);
-    for (term, list) in map {
+fn lists<'a, T: 'a>(
+    head: &'a Postings<T>,
+    tail: &'a Postings<T>,
+) -> impl Iterator<Item = (&'a str, &'a [T], &'a [T])> {
+    head.iter()
+        .map(|(k, v)| {
+            (
+                k.as_ref(),
+                v.as_ref(),
+                tail.get(k).map_or(&[][..], |v| v.as_ref()),
+            )
+        })
+        .chain(
+            tail.iter()
+                .filter(|(k, _)| !head.contains_key(*k))
+                .map(|(k, v)| (k.as_ref(), &[][..], v.as_ref())),
+        )
+}
+
+fn export_parts<'a, T: Copy + Ord>(
+    head: &'a Postings<T>,
+    tail: &'a Postings<T>,
+) -> HashMap<&'a str, Vec<T>> {
+    lists(head, tail)
+        .map(|(key, a, b)| {
+            let mut values = Vec::with_capacity(a.len() + b.len());
+            ordered(a, b, |entry| values.push(entry));
+            (key, values)
+        })
+        .collect()
+}
+
+fn write_postings<const N: usize, T: Copy + Ord + Into<[u32; N]>>(
+    buf: &mut Vec<u8>,
+    head: &Postings<T>,
+    tail: &Postings<T>,
+) {
+    let offset = buf.len();
+    write_u32(buf, 0);
+    let mut count = 0_u32;
+    for (term, a, b) in lists(head, tail) {
+        count += 1;
         write_str(buf, term);
-        write_u32(buf, list.len() as u32);
-        for &(a, b, c) in list {
-            write_u32(buf, a);
-            write_u32(buf, b);
-            write_u32(buf, c);
-        }
+        write_u32(buf, (a.len() + b.len()) as u32);
+        ordered(a, b, |entry| {
+            buf.extend_from_slice(entry.into().map(u32::to_le_bytes).as_flattened());
+        });
     }
+    buf[offset..offset + 4].copy_from_slice(&count.to_le_bytes());
 }
 
 fn read_bytes<'a>(cur: &mut Cursor<&'a [u8]>, n: usize) -> PyResult<&'a [u8]> {
@@ -714,10 +642,9 @@ fn read_u32(cur: &mut Cursor<&[u8]>) -> PyResult<u32> {
 }
 
 fn read_u64(cur: &mut Cursor<&[u8]>) -> PyResult<u64> {
-    let b = read_bytes(cur, 8)?;
-    Ok(u64::from_le_bytes([
-        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-    ]))
+    let mut word = [0; 8];
+    word.copy_from_slice(read_bytes(cur, 8)?);
+    Ok(u64::from_le_bytes(word))
 }
 
 fn read_str(cur: &mut Cursor<&[u8]>) -> PyResult<String> {
@@ -749,19 +676,29 @@ fn read_many<T>(n: usize, mut read: impl FnMut() -> PyResult<T>) -> PyResult<Vec
 fn read_postings<T>(
     cur: &mut Cursor<&[u8]>,
     width: usize,
+    mut spellings: Option<&mut Spellings>,
     read: impl Fn(&[u8]) -> PyResult<T>,
-) -> PyResult<HashMap<String, Vec<T>>> {
+) -> PyResult<Postings<T>> {
     let count = read_count(cur, 8)?;
     let mut map = HashMap::with_capacity(count);
     for _ in 0..count {
         let term = read_str(cur)?;
         let n = read_count(cur, width)?;
         let bytes = read_bytes(cur, n * width)?;
-        let mut list = Vec::with_capacity(n);
-        for record in bytes.chunks_exact(width) {
-            list.push(read(record)?);
+        let list = if n == 1 {
+            Occurrences::One(read(bytes)?)
+        } else {
+            Occurrences::Many(
+                bytes
+                    .chunks_exact(width)
+                    .map(&read)
+                    .collect::<PyResult<_>>()?,
+            )
+        };
+        if let Some(words) = spellings.as_mut() {
+            add_spelling(words, &term);
         }
-        if map.insert(term, list).is_some() {
+        if map.insert(term.into_boxed_str(), list).is_some() {
             return Err(PyValueError::new_err("duplicate passage term"));
         }
     }
@@ -794,6 +731,9 @@ fn bm25(factor: f64, count: u32, length: u32, avg: f64) -> f64 {
     factor * c * 2.2 / (c + norm)
 }
 
+type Weights = Vec<(String, f64)>;
+type ScoreRow = (usize, f64, f64, f64, usize, f64, usize);
+
 #[derive(Default)]
 struct Scores {
     session: f64,
@@ -816,143 +756,152 @@ impl Matches {
     }
 }
 
+// Contiguous row lengths. A missing row has the same start as the next row.
+#[derive(Default, PartialEq)]
+struct Lengths {
+    starts: Vec<usize>,
+    values: Vec<u32>,
+}
+
+impl Lengths {
+    fn row(&self, i: usize) -> &[u32] {
+        let Some(&start) = self.starts.get(i) else {
+            return &[];
+        };
+        let end = self.starts.get(i + 1).copied().unwrap_or(self.values.len());
+        &self.values[start..end]
+    }
+}
+
+#[derive(Default)]
+struct Parts {
+    lengths: Lengths,
+    exact: Postings<(u32, u32, u32)>,
+    stems: Postings<(u32, u32, u32)>,
+    total: u64,
+    count: u64,
+}
+
+impl Parts {
+    fn read(cur: &mut Cursor<&[u8]>, lengths: Lengths, total: u64, count: u64) -> PyResult<Self> {
+        let mut postings = || {
+            read_postings(cur, 12, None, |c| {
+                let doc = read_index(c, lengths.starts.len())?;
+                let pos = read_index(&c[4..], lengths.row(doc as usize).len())?;
+                Ok((doc, pos, word(&c[8..])))
+            })
+        };
+        Ok(Self {
+            exact: postings()?,
+            stems: postings()?,
+            lengths,
+            total,
+            count,
+        })
+    }
+
+    fn append(&mut self, i: u32, bags: &[TermBag], parts: &[usize]) {
+        self.count += parts.len() as u64;
+        self.lengths
+            .starts
+            .resize(i as usize + 1, self.lengths.values.len());
+        for (pos, &id) in parts.iter().enumerate() {
+            let bag = &bags[id];
+            let len = bag.len.max(1);
+            self.total += u64::from(len);
+            self.lengths.values.push(len);
+            let entry = |c| (i, pos as u32, c);
+            post(&mut self.exact, bag, EXACT, entry, None);
+            post(&mut self.stems, bag, STEM, entry, None);
+        }
+    }
+}
+
 #[pyclass]
+#[derive(Default)]
 pub struct NativePassageIndex {
+    spellings: Spellings,
     session_ids: Vec<String>,
     doc_digests: Vec<[u8; 16]>,
     lengths: Vec<u32>,
     user_lengths: Vec<u32>,
-    round_lengths: Vec<Vec<u32>>,
-    turn_lengths: Vec<Vec<u32>>,
-    postings: HashMap<String, Vec<(u32, u32)>>,
-    stem_postings: HashMap<String, Vec<(u32, u32)>>,
-    user_stem_postings: HashMap<String, Vec<(u32, u32)>>,
-    round_postings: HashMap<String, Vec<(u32, u32, u32)>>,
-    round_stem_postings: HashMap<String, Vec<(u32, u32, u32)>>,
-    turn_postings: HashMap<String, Vec<(u32, u32, u32)>>,
-    turn_stem_postings: HashMap<String, Vec<(u32, u32, u32)>>,
+    // Each document has one row in common or matching rows in rounds and turns.
+    common: Parts,
+    rounds: Parts,
+    turns: Parts,
+    postings: Postings<(u32, u32)>,
+    stem_postings: Postings<(u32, u32)>,
+    user_stem_postings: Postings<(u32, u32)>,
     total_length: u64,
     total_user_length: u64,
-    total_round_length: u64,
-    total_rounds: u64,
-    total_turn_length: u64,
-    total_turns: u64,
     // Python stems per exact term; a cache, not persisted in the sidecar.
-    stem_map: HashMap<String, String>,
+    stem_map: Stems,
+}
+
+fn average(total: u64, n: u64, empty: f64) -> f64 {
+    if total == 0 {
+        empty
+    } else {
+        total as f64 / n.max(1) as f64
+    }
 }
 
 impl NativePassageIndex {
-    fn matches_texts(&self, texts: &[String]) -> bool {
-        if texts.len() < 32 {
-            texts
-                .iter()
-                .zip(&self.doc_digests)
-                .all(|(t, d)| digest_text(t) == *d)
-        } else {
-            texts
-                .par_iter()
-                .zip(&self.doc_digests)
-                .all(|(t, d)| digest_text(t) == *d)
-        }
+    fn matches_texts(&self, py: Python<'_>, texts: &[Bound<'_, PyString>]) -> PyResult<bool> {
+        let views = texts
+            .iter()
+            .map(|s| s.to_str())
+            .collect::<PyResult<Vec<_>>>()?;
+        Ok(py.detach(|| {
+            if views.len() < 32 {
+                views
+                    .iter()
+                    .zip(&self.doc_digests)
+                    .all(|(t, d)| digest_text(t) == *d)
+            } else {
+                views
+                    .par_iter()
+                    .zip(&self.doc_digests)
+                    .all(|(t, d)| digest_text(t) == *d)
+            }
+        }))
     }
 
-    fn append_doc_indexed(&mut self, doc_idx: u32, session_id: String, doc: DocIndexed) {
+    fn part_lengths<'a>(&'a self, separate: &'a Parts) -> impl Iterator<Item = &'a [u32]> {
+        (0..self.lengths.len()).map(move |i| match self.common.lengths.row(i) {
+            [] => separate.lengths.row(i),
+            row => row,
+        })
+    }
+
+    fn append_doc_indexed(&mut self, session_id: String, doc: DocIndexed) -> (u32, u32) {
+        let i = self.lengths.len() as u32;
         self.session_ids.push(session_id);
         self.doc_digests.push(doc.digest);
-        self.lengths.push(doc.doc_len);
-        self.user_lengths.push(doc.user_len);
-        self.total_length += doc.doc_len as u64;
-        self.total_user_length += doc.user_len as u64;
-        self.total_round_length += doc.total_round_len;
-        self.total_rounds += doc.round_lens.len() as u64;
-        self.total_turn_length += doc.total_turn_len;
-        self.total_turns += doc.turn_lens.len() as u64;
-        self.round_lengths.push(doc.round_lens);
-        self.turn_lengths.push(doc.turn_lens);
-
-        for (term, cnt) in doc.exact {
-            self.postings.entry(term).or_default().push((doc_idx, cnt));
-        }
-        for (st, cnt) in doc.stems {
-            self.stem_postings
-                .entry(st)
-                .or_default()
-                .push((doc_idx, cnt));
-        }
-        for (st, cnt) in doc.user_stems {
-            self.user_stem_postings
-                .entry(st)
-                .or_default()
-                .push((doc_idx, cnt));
-        }
-        for (term, r_idx, cnt) in doc.round_exact {
-            self.round_postings
-                .entry(term)
-                .or_default()
-                .push((doc_idx, r_idx, cnt));
-        }
-        for (st, r_idx, cnt) in doc.round_stem {
-            self.round_stem_postings
-                .entry(st)
-                .or_default()
-                .push((doc_idx, r_idx, cnt));
-        }
-        for (term, t_idx, cnt) in doc.turn_exact {
-            self.turn_postings
-                .entry(term)
-                .or_default()
-                .push((doc_idx, t_idx, cnt));
-        }
-        for (st, t_idx, cnt) in doc.turn_stem {
-            self.turn_stem_postings
-                .entry(st)
-                .or_default()
-                .push((doc_idx, t_idx, cnt));
-        }
-    }
-
-    #[inline]
-    fn average_length(&self) -> f64 {
-        let n = self.lengths.len().max(1) as f64;
-        let avg = (self.total_length as f64) / n;
-        if avg == 0.0 {
-            1.0
+        let main = &doc.bags[0];
+        let user = &doc.bags[doc.user];
+        let user_len = user.len.max(1);
+        self.lengths.push(main.len);
+        self.user_lengths.push(user_len);
+        self.total_length += main.len as u64;
+        self.total_user_length += user_len as u64;
+        post(
+            &mut self.postings,
+            main,
+            EXACT,
+            |c| (i, c),
+            Some(&mut self.spellings),
+        );
+        post(&mut self.stem_postings, main, STEM, |c| (i, c), None);
+        post(&mut self.user_stem_postings, user, STEM, |c| (i, c), None);
+        let turns = doc.turns.as_ref().unwrap_or(&doc.rounds);
+        if turns == &doc.rounds {
+            self.common.append(i, &doc.bags, turns);
         } else {
-            avg
+            self.rounds.append(i, &doc.bags, &doc.rounds);
+            self.turns.append(i, &doc.bags, turns);
         }
-    }
-
-    #[inline]
-    fn average_user_length(&self) -> f64 {
-        let n = self.lengths.len().max(1) as f64;
-        let avg = (self.total_user_length as f64) / n;
-        if avg == 0.0 {
-            1.0
-        } else {
-            avg
-        }
-    }
-
-    #[inline]
-    fn average_round_length(&self) -> f64 {
-        let n = self.total_rounds.max(1) as f64;
-        let avg = (self.total_round_length as f64) / n;
-        if avg == 0.0 {
-            60.0
-        } else {
-            avg
-        }
-    }
-
-    #[inline]
-    fn average_turn_length(&self) -> f64 {
-        let n = self.total_turns.max(1) as f64;
-        let avg = (self.total_turn_length as f64) / n;
-        if avg == 0.0 {
-            25.0
-        } else {
-            avg
-        }
+        (main.len, user_len)
     }
 
     fn score_sessions(
@@ -962,29 +911,34 @@ impl NativePassageIndex {
         mut record: impl FnMut(usize, f64),
     ) {
         let mut add =
-            |entries: Option<&Vec<(u32, u32)>>, weight: f64, lengths: &[u32], avg: f64| {
+            |entries: Option<&Occurrences<(u32, u32)>>, weight: f64, lengths: &[u32], avg: f64| {
                 if let Some(entries) = entries {
                     let factor = weight * idf(lengths.len(), entries.len());
-                    for &(doc, count) in entries {
+                    for &(doc, count) in entries.iter() {
                         let i = doc as usize;
                         record(i, bm25(factor, count, lengths[i], avg));
                     }
                 }
             };
-        let avg = self.average_length();
-        let user_avg = self.average_user_length();
+        let avg = average(self.total_length, self.lengths.len() as u64, 1.0);
+        let user_avg = average(self.total_user_length, self.user_lengths.len() as u64, 1.0);
         for (term, count) in terms {
-            add(self.postings.get(term), 0.30 * count, &self.lengths, avg);
+            add(
+                self.postings.get(term.as_str()),
+                0.30 * count,
+                &self.lengths,
+                avg,
+            );
         }
         for (stem, count) in stems {
             add(
-                self.stem_postings.get(stem),
+                self.stem_postings.get(stem.as_str()),
                 0.20 * count,
                 &self.lengths,
                 avg,
             );
             add(
-                self.user_stem_postings.get(stem),
+                self.user_stem_postings.get(stem.as_str()),
                 0.75 * count,
                 &self.user_lengths,
                 user_avg,
@@ -997,13 +951,15 @@ impl NativePassageIndex {
 impl NativePassageIndex {
     #[classattr]
     const LINE_BLOCK_MAX_CHARS: usize = LINE_BLOCK_MAX_CHARS;
+    #[classattr]
+    const SEGMENTATION_VERSION: u32 = 2;
 
     #[new]
     #[pyo3(signature = (raw_texts, norm_texts, session_ids, stem_fn))]
     pub fn new(
         py: Python<'_>,
-        raw_texts: Vec<String>,
-        norm_texts: Vec<String>,
+        raw_texts: Vec<Bound<'_, PyString>>,
+        norm_texts: Vec<Bound<'_, PyString>>,
         session_ids: Vec<String>,
         stem_fn: &Bound<'_, PyAny>,
     ) -> PyResult<Self> {
@@ -1012,58 +968,37 @@ impl NativePassageIndex {
                 "raw_texts, norm_texts, and session_ids must have identical lengths",
             ));
         }
-        let n = raw_texts.len();
-        let mut docs: Vec<DocIndexed> = py.detach(|| {
-            if n >= 16 {
-                raw_texts
-                    .par_iter()
-                    .zip(norm_texts.par_iter())
-                    .map(|(raw, norm)| index_one_doc(raw, norm))
-                    .collect()
-            } else {
-                raw_texts
-                    .iter()
-                    .zip(norm_texts.iter())
-                    .map(|(raw, norm)| index_one_doc(raw, norm))
-                    .collect()
+        // Keep the Python strings alive while Rayon borrows their immutable bytes.
+        // Limit intermediate counts to a batch, even on a large history.
+        let pairs = raw_texts
+            .iter()
+            .zip(&norm_texts)
+            .map(|(raw, norm)| Ok((raw.to_str()?, norm.to_str()?)))
+            .collect::<PyResult<Vec<_>>>()?;
+        let mut index = Self::default();
+        let mut ids = session_ids.into_iter();
+        for batch in pairs.chunks(128) {
+            let mut docs: Vec<_> = py.detach(|| {
+                if batch.len() >= 16 {
+                    batch
+                        .par_iter()
+                        .map(|&(raw, norm)| index_one_doc(raw, norm))
+                        .collect()
+                } else {
+                    batch
+                        .iter()
+                        .map(|&(raw, norm)| index_one_doc(raw, norm))
+                        .collect()
+                }
+            });
+            for doc in &mut docs {
+                doc.collect_stems(&mut index.stem_map, stem_fn)?;
             }
-        });
-
-        let mut index = Self {
-            session_ids: Vec::with_capacity(n),
-            doc_digests: Vec::with_capacity(n),
-            lengths: Vec::with_capacity(n),
-            user_lengths: Vec::with_capacity(n),
-            round_lengths: Vec::with_capacity(n),
-            turn_lengths: Vec::with_capacity(n),
-            postings: HashMap::new(),
-            stem_postings: HashMap::new(),
-            user_stem_postings: HashMap::new(),
-            round_postings: HashMap::new(),
-            round_stem_postings: HashMap::new(),
-            turn_postings: HashMap::new(),
-            turn_stem_postings: HashMap::new(),
-            total_length: 0,
-            total_user_length: 0,
-            total_round_length: 0,
-            total_rounds: 0,
-            total_turn_length: 0,
-            total_turns: 0,
-            stem_map: HashMap::new(),
-        };
-        for doc in &docs {
-            extend_stem_map(&mut index.stem_map, doc, stem_fn)?;
-        }
-        let stem_map = &index.stem_map;
-        py.detach(|| {
-            if n >= 16 {
-                docs.par_iter_mut().for_each(|d| d.apply_stems(stem_map));
-            } else {
-                docs.iter_mut().for_each(|d| d.apply_stems(stem_map));
-            }
-        });
-        for (i, (sid, doc)) in session_ids.into_iter().zip(docs).enumerate() {
-            index.append_doc_indexed(i as u32, sid, doc);
+            py.detach(|| {
+                for (doc, id) in docs.into_iter().zip(&mut ids) {
+                    index.append_doc_indexed(id, doc);
+                }
+            });
         }
         Ok(index)
     }
@@ -1076,13 +1011,8 @@ impl NativePassageIndex {
         stem_fn: &Bound<'_, PyAny>,
     ) -> PyResult<(u32, u32)> {
         let mut doc = index_one_doc(raw_text, norm_text);
-        extend_stem_map(&mut self.stem_map, &doc, stem_fn)?;
-        doc.apply_stems(&self.stem_map);
-        let t_len = doc.doc_len;
-        let u_len = doc.user_len;
-        let idx = self.lengths.len() as u32;
-        self.append_doc_indexed(idx, session_id, doc);
-        Ok((t_len, u_len))
+        doc.collect_stems(&mut self.stem_map, stem_fn)?;
+        Ok(self.append_doc_indexed(session_id, doc))
     }
 
     pub fn len(&self) -> usize {
@@ -1093,10 +1023,10 @@ impl NativePassageIndex {
         (
             self.total_length,
             self.total_user_length,
-            self.total_round_length,
-            self.total_rounds,
-            self.total_turn_length,
-            self.total_turns,
+            self.common.total + self.rounds.total,
+            self.common.count + self.rounds.count,
+            self.common.total + self.turns.total,
+            self.common.count + self.turns.count,
         )
     }
 
@@ -1109,11 +1039,15 @@ impl NativePassageIndex {
     }
 
     pub fn round_lengths(&self) -> Vec<Vec<u32>> {
-        self.round_lengths.clone()
+        self.part_lengths(&self.rounds)
+            .map(<[u32]>::to_vec)
+            .collect()
     }
 
     pub fn turn_lengths(&self) -> Vec<Vec<u32>> {
-        self.turn_lengths.clone()
+        self.part_lengths(&self.turns)
+            .map(<[u32]>::to_vec)
+            .collect()
     }
 
     pub fn has_term(&self, term: &str) -> bool {
@@ -1126,24 +1060,17 @@ impl NativePassageIndex {
 
     /// Typo-recovery lookup over the Rust vocabulary without exporting postings to Python.
     pub fn typo_candidates(&self, term: &str) -> Vec<String> {
-        let bytes = term.as_bytes();
-        if bytes.len() < 6 || !bytes.iter().all(|b| b.is_ascii_alphabetic()) {
+        let n = term.chars().count();
+        if n < 6 || !term.chars().all(char::is_alphabetic) {
             return Vec::new();
         }
-        let first = bytes[0];
-        let tlen = bytes.len();
-        let mut matches = Vec::new();
-        for vocab_term in self.postings.keys() {
-            let vb = vocab_term.as_bytes();
-            if vb.len() >= 6
-                && vb[0] == first
-                && vb.len().abs_diff(tlen) <= 1
-                && vb.iter().all(|b| b.is_ascii_alphabetic())
-                && damerau_levenshtein_le_one(term, vocab_term)
-            {
-                matches.push(vocab_term.clone());
-            }
-        }
+        let first = term.chars().next().unwrap();
+        let mut matches: Vec<_> = (n - 1..=n + 1)
+            .filter_map(|size| self.spellings.get(&(first, size)))
+            .flat_map(|words| words.split_terminator('\0'))
+            .filter(|word| damerau_levenshtein_le_one(term, word))
+            .map(str::to_owned)
+            .collect();
         matches.sort();
         matches
     }
@@ -1154,15 +1081,15 @@ impl NativePassageIndex {
         &self,
         py: Python<'_>,
         session_ids: Vec<String>,
-        texts: Vec<String>,
-    ) -> bool {
+        texts: Vec<Bound<'_, PyString>>,
+    ) -> PyResult<bool> {
         if session_ids.len() != self.session_ids.len() || texts.len() != self.doc_digests.len() {
-            return false;
+            return Ok(false);
         }
         if session_ids != self.session_ids {
-            return false;
+            return Ok(false);
         }
-        py.detach(|| self.matches_texts(&texts))
+        self.matches_texts(py, &texts)
     }
 
     /// Parallel check that `self` is an exact prefix of `(session_ids, texts)` for incremental append.
@@ -1170,16 +1097,16 @@ impl NativePassageIndex {
         &self,
         py: Python<'_>,
         session_ids: Vec<String>,
-        texts: Vec<String>,
-    ) -> bool {
+        texts: Vec<Bound<'_, PyString>>,
+    ) -> PyResult<bool> {
         let n = self.session_ids.len();
         if n == 0 || session_ids.len() <= n || texts.len() <= n {
-            return false;
+            return Ok(false);
         }
         if session_ids[..n] != self.session_ids[..] {
-            return false;
+            return Ok(false);
         }
-        py.detach(|| self.matches_texts(&texts[..n]))
+        self.matches_texts(py, &texts[..n])
     }
 
     pub fn score_docs(
@@ -1206,12 +1133,12 @@ impl NativePassageIndex {
         stem_expanded: Vec<(String, f64)>,
         alpha: f64,
         beta: f64,
-    ) -> Vec<(usize, f64, f64, f64, usize, f64, usize)> {
+    ) -> Vec<ScoreRow> {
         py.detach(|| {
             let n = self.lengths.len();
             let capacity = stem_expanded
                 .iter()
-                .filter_map(|(stem, _)| self.stem_postings.get(stem).map(Vec::len))
+                .filter_map(|(stem, _)| self.stem_postings.get(stem.as_str()).map(|v| v.len()))
                 .max()
                 .unwrap_or(0);
             let mut docs = if capacity > n / 3 {
@@ -1226,40 +1153,49 @@ impl NativePassageIndex {
             // Keep the first matching part inline. Only additional matches in the same
             // session need a separate accumulator, shared across the entire batch.
             let mut extra: HashMap<(u32, u32), f64> = HashMap::new();
-            for (grain, exact, stemmed, lengths, avg) in [
-                (
-                    0,
-                    &self.round_postings,
-                    &self.round_stem_postings,
-                    &self.round_lengths,
-                    self.average_round_length(),
-                ),
-                (
-                    1,
-                    &self.turn_postings,
-                    &self.turn_stem_postings,
-                    &self.turn_lengths,
-                    self.average_turn_length(),
-                ),
-            ] {
-                for (weight, query, corpus, parts) in [
-                    (0.35, &expanded_counts, &self.postings, exact),
-                    (0.65, &stem_expanded, &self.stem_postings, stemmed),
-                ] {
-                    for (term, count) in query {
-                        let Some(entries) = parts.get(term) else {
-                            continue;
-                        };
-                        let factor = weight * count * idf(n, corpus.get(term).map_or(0, Vec::len));
-                        for &(doc, pos, count) in entries {
-                            let i = doc as usize;
-                            let value = bm25(factor, count, lengths[i][pos as usize], avg);
-                            let slot = &mut docs.get(i).best[grain];
-                            let (first, score) = slot.get_or_insert((pos, 0.0));
-                            if pos == *first {
-                                *score += value;
-                            } else {
-                                *extra.entry((doc, pos)).or_default() += value;
+            let shared = self.rounds.lengths.starts.is_empty();
+            for (grain, tail) in [&self.rounds, &self.turns].into_iter().enumerate() {
+                if shared && grain == 1 {
+                    break;
+                }
+                let avg = average(
+                    self.common.total + tail.total,
+                    self.common.count + tail.count,
+                    if grain == 0 { 60.0 } else { 25.0 },
+                );
+                for index in [&self.common, tail] {
+                    if index.lengths.starts.is_empty() {
+                        continue;
+                    }
+                    for (weight, query, corpus, parts) in [
+                        (0.35, &expanded_counts, &self.postings, &index.exact),
+                        (0.65, &stem_expanded, &self.stem_postings, &index.stems),
+                    ] {
+                        for (term, count) in query {
+                            let Some(entries) = parts.get(term.as_str()) else {
+                                continue;
+                            };
+                            let factor = weight
+                                * count
+                                * idf(
+                                    n,
+                                    corpus.get(term.as_str()).map_or(0, |entries| entries.len()),
+                                );
+                            for &(doc, pos, count) in entries.iter() {
+                                let i = doc as usize;
+                                let value = bm25(
+                                    factor,
+                                    count,
+                                    index.lengths.values[index.lengths.starts[i] + pos as usize],
+                                    avg,
+                                );
+                                let slot = &mut docs.get(i).best[grain];
+                                let (first, score) = slot.get_or_insert((pos, 0.0));
+                                if pos == *first {
+                                    *score += value;
+                                } else {
+                                    *extra.entry((doc, pos)).or_default() += value;
+                                }
                             }
                         }
                     }
@@ -1275,7 +1211,7 @@ impl NativePassageIndex {
             }
             let row = |(i, Scores { session, best })| {
                 let (ri, r) = best[0].unwrap_or_default();
-                let (ti, t) = best[1].unwrap_or_default();
+                let (ti, t) = best[usize::from(!shared)].unwrap_or_default();
                 let fused = session + alpha * r + beta * t;
                 (i, fused, session, r, ri as usize, t, ti as usize)
             };
@@ -1294,76 +1230,229 @@ impl NativePassageIndex {
         })
     }
 
+    /// One bit per topic stem. The Python caller uses source text for
+    /// passages with added anchors and for queries with more than 64 stems.
+    fn topic_masks(&self, py: Python<'_>, stems: Vec<String>) -> PyResult<Vec<u64>> {
+        if stems.len() > 64 {
+            return Err(PyValueError::new_err("a topic mask holds at most 64 stems"));
+        }
+        Ok(py.detach(|| {
+            let mut masks = vec![0; self.lengths.len()];
+            for (bit, stem) in stems.iter().enumerate() {
+                if let Some(entries) = self.stem_postings.get(stem.as_str()) {
+                    for &(i, _) in entries.iter() {
+                        masks[i as usize] |= 1 << bit;
+                    }
+                }
+            }
+            masks
+        }))
+    }
+
+    /// Process one timestamp at a time. A topic set contributes only its best
+    /// original score, so equal dates and earlier boosts never feed back.
+    #[staticmethod]
+    fn topic_updates(py: Python<'_>, rows: Vec<(u64, f64, bool)>, current: bool) -> Vec<f64> {
+        use std::cmp::Reverse;
+        use std::collections::BTreeSet;
+
+        py.detach(|| {
+            let mut scores = Vec::with_capacity(rows.len());
+            let mut best = HashMap::new();
+            let mut leaders: BTreeSet<(Reverse<u64>, u64)> = BTreeSet::new();
+            for group in rows.chunk_by(|_, next| !next.2) {
+                for &(mask, raw, _) in group {
+                    let mut score = raw;
+                    if mask.count_ones() >= 2 {
+                        for &(Reverse(bits), other) in &leaders {
+                            let value = f64::from_bits(bits);
+                            if value <= raw {
+                                break;
+                            }
+                            if (current || mask.count_ones() >= other.count_ones())
+                                && (mask & other).count_ones() >= 2
+                            {
+                                score = value;
+                                break;
+                            }
+                        }
+                    }
+                    scores.push(score);
+                }
+                for &(mask, raw, _) in group {
+                    if mask.count_ones() >= 2 && raw > 0.0 {
+                        // Positive IEEE scores have the same ordering as their bits.
+                        let bits = (raw * if current { 1.05 } else { 1.001 }).to_bits();
+                        let old = best.entry(mask).or_insert(0);
+                        if bits > *old {
+                            leaders.remove(&(Reverse(*old), mask));
+                            leaders.insert((Reverse(bits), mask));
+                            *old = bits;
+                        }
+                    }
+                }
+            }
+            scores
+        })
+    }
+
+    /// Filter by matched content and requested granularity before any cutoff.
+    /// Keep the complete score rows for the caller's citation receipts.
+    fn score_candidates(
+        &self,
+        py: Python<'_>,
+        weights: (Weights, Weights),
+        blend: (f64, f64),
+        content: Option<(Vec<String>, Vec<String>)>,
+        limit: (usize, usize),
+        ranking: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Vec<ScoreRow>> {
+        let (k, field) = limit;
+        let n = self.lengths.len();
+        let mut rows = self.score_multi_granularity(py, weights.0, weights.1, blend.0, blend.1);
+        if rows.is_empty() {
+            return Ok(rows);
+        }
+        py.detach(|| {
+            let mask = content.map(|(terms, stems)| {
+                let mut mask = vec![0u64; n.div_ceil(64)];
+                for (index, words) in [
+                    (&self.postings, &terms),
+                    (&self.stem_postings, &stems),
+                    (&self.user_stem_postings, &stems),
+                ] {
+                    for word in words {
+                        if let Some(entries) = index.get(word.as_str()) {
+                            for &(i, _) in entries.iter() {
+                                mask[i as usize / 64] |= 1 << (i % 64);
+                            }
+                        }
+                    }
+                }
+                mask
+            });
+            rows.retain(|row| {
+                row.1 > 0.0
+                    && match field {
+                        3 => row.3 > 0.0,
+                        5 => row.5 > 0.0,
+                        _ => true,
+                    }
+                    && mask
+                        .as_ref()
+                        .is_none_or(|bits| bits[row.0 / 64] & (1 << (row.0 % 64)) != 0)
+            });
+        });
+        // A small or sparse result costs less to send back than to prepare
+        // corpus-wide keys. Queries needing later topic boosts have no ranking.
+        let Some(rank) =
+            ranking.filter(|_| rows.len() > 256 && rows.len() > n / 8 && k < rows.len() / 4)
+        else {
+            return Ok(rows);
+        };
+        let keys = rank.call0()?;
+        let (order, factors): (&[u8], &[u8]) = keys.extract()?;
+        if order.len() != n * 4 || !(factors.is_empty() || factors.len() == n * 8) {
+            return Err(PyValueError::new_err("invalid passage ranking dimensions"));
+        }
+        py.detach(|| {
+            let score = |row: &ScoreRow| {
+                if factors.is_empty() {
+                    row.1
+                } else {
+                    let at = row.0 * 8;
+                    row.1 * f64::from_ne_bytes(factors[at..at + 8].try_into().unwrap())
+                }
+            };
+            let tie = |i: usize| u32::from_ne_bytes(order[i * 4..i * 4 + 4].try_into().unwrap());
+            rows.select_nth_unstable_by(k, |a, b| {
+                score(b)
+                    .total_cmp(&score(a))
+                    .then_with(|| tie(a.0).cmp(&tie(b.0)))
+            });
+            rows.truncate(k);
+        });
+        Ok(rows)
+    }
+
     // Lazy Python-compatibility exports (only invoked when callers explicitly read
     // `.postings` / `.round_postings` / `.turn_postings` attributes).
-    pub fn export_postings(&self) -> HashMap<String, Vec<(u32, u32)>> {
-        self.postings.clone()
+    pub fn export_postings(&self) -> HashMap<&str, &[(u32, u32)]> {
+        export(&self.postings)
     }
-    pub fn export_stem_postings(&self) -> HashMap<String, Vec<(u32, u32)>> {
-        self.stem_postings.clone()
+    pub fn export_stem_postings(&self) -> HashMap<&str, &[(u32, u32)]> {
+        export(&self.stem_postings)
     }
-    pub fn export_user_stem_postings(&self) -> HashMap<String, Vec<(u32, u32)>> {
-        self.user_stem_postings.clone()
+    pub fn export_user_stem_postings(&self) -> HashMap<&str, &[(u32, u32)]> {
+        export(&self.user_stem_postings)
     }
-    pub fn export_round_postings(&self) -> HashMap<String, Vec<(u32, u32, u32)>> {
-        self.round_postings.clone()
+    pub fn export_round_postings(&self) -> HashMap<&str, Vec<(u32, u32, u32)>> {
+        export_parts(&self.common.exact, &self.rounds.exact)
     }
-    pub fn export_round_stem_postings(&self) -> HashMap<String, Vec<(u32, u32, u32)>> {
-        self.round_stem_postings.clone()
+    pub fn export_round_stem_postings(&self) -> HashMap<&str, Vec<(u32, u32, u32)>> {
+        export_parts(&self.common.stems, &self.rounds.stems)
     }
-    pub fn export_turn_postings(&self) -> HashMap<String, Vec<(u32, u32, u32)>> {
-        self.turn_postings.clone()
+    pub fn export_turn_postings(&self) -> HashMap<&str, Vec<(u32, u32, u32)>> {
+        export_parts(&self.common.exact, &self.turns.exact)
     }
-    pub fn export_turn_stem_postings(&self) -> HashMap<String, Vec<(u32, u32, u32)>> {
-        self.turn_stem_postings.clone()
+    pub fn export_turn_stem_postings(&self) -> HashMap<&str, Vec<(u32, u32, u32)>> {
+        export_parts(&self.common.stems, &self.turns.stems)
     }
 
     /// Serialize to compact binary sidecar bytes (`MNPB`, see `SIDECAR_VERSION`). Stores NO raw passage text.
     pub fn to_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
         let bytes = py.detach(|| {
-            let mut buf: Vec<u8> = Vec::with_capacity(65_536);
+            // Reserve once for ordinary corpora. Cap estimates from serialized totals
+            // by the number of checked rows, and tolerate an optimistic estimate.
+            let mut buf = Vec::new();
+            let estimate = self
+                .total_length
+                .saturating_mul(96)
+                .min((self.lengths.len() as u64).saturating_mul(6144));
+            let _ = buf.try_reserve_exact(usize::try_from(estimate).unwrap_or_default());
             buf.extend_from_slice(SIDECAR_MAGIC);
             write_u32(&mut buf, SIDECAR_VERSION);
             let n = self.lengths.len() as u32;
             write_u32(&mut buf, n);
-            write_u64(&mut buf, self.total_length);
-            write_u64(&mut buf, self.total_user_length);
-            write_u64(&mut buf, self.total_round_length);
-            write_u64(&mut buf, self.total_rounds);
-            write_u64(&mut buf, self.total_turn_length);
-            write_u64(&mut buf, self.total_turns);
-
+            let totals: [u64; 6] = self.stats().into();
+            for value in totals {
+                write_u64(&mut buf, value);
+            }
             for sid in &self.session_ids {
                 write_str(&mut buf, sid);
             }
             for dig in &self.doc_digests {
                 buf.extend_from_slice(dig);
             }
-            for &l in &self.lengths {
+            for &l in self.lengths.iter().chain(&self.user_lengths) {
                 write_u32(&mut buf, l);
             }
-            for &l in &self.user_lengths {
-                write_u32(&mut buf, l);
-            }
-            for rl in &self.round_lengths {
-                write_u32(&mut buf, rl.len() as u32);
-                for &l in rl {
-                    write_u32(&mut buf, l);
+            let parts = [&self.rounds, &self.turns];
+            for index in parts {
+                for lengths in self.part_lengths(index) {
+                    write_u32(&mut buf, lengths.len() as u32);
+                    for &l in lengths {
+                        write_u32(&mut buf, l);
+                    }
                 }
             }
-            for tl in &self.turn_lengths {
-                write_u32(&mut buf, tl.len() as u32);
-                for &l in tl {
-                    write_u32(&mut buf, l);
+            for index in [
+                &self.postings,
+                &self.stem_postings,
+                &self.user_stem_postings,
+            ] {
+                write_postings::<2, _>(&mut buf, index, &HashMap::new());
+            }
+            let start = buf.len();
+            for index in parts {
+                write_postings::<3, _>(&mut buf, &self.common.exact, &index.exact);
+                write_postings::<3, _>(&mut buf, &self.common.stems, &index.stems);
+                // v4 stores both granularities, even for identical prose.
+                if self.rounds.lengths.starts.is_empty() {
+                    buf.extend_from_within(start..);
+                    break;
                 }
             }
-            write_postings2(&mut buf, &self.postings);
-            write_postings2(&mut buf, &self.stem_postings);
-            write_postings2(&mut buf, &self.user_stem_postings);
-            write_postings3(&mut buf, &self.round_postings);
-            write_postings3(&mut buf, &self.round_stem_postings);
-            write_postings3(&mut buf, &self.turn_postings);
-            write_postings3(&mut buf, &self.turn_stem_postings);
             buf
         });
         PyBytes::new(py, &bytes)
@@ -1400,58 +1489,64 @@ impl NativePassageIndex {
             })?;
             let lengths = read_many(n, || read_u32(&mut cur))?;
             let user_lengths = read_many(n, || read_u32(&mut cur))?;
-            let mut part_lengths = || {
-                read_many(n, || {
-                    read_many(read_count(&mut cur, 4)?, || read_u32(&mut cur))
-                })
+            let mut part_lengths = || -> PyResult<Lengths> {
+                let mut lengths = Lengths::default();
+                lengths.starts.reserve(n);
+                for _ in 0..n {
+                    lengths.starts.push(lengths.values.len());
+                    let size = read_count(&mut cur, 4)? * 4;
+                    lengths
+                        .values
+                        .extend(read_bytes(&mut cur, size)?.chunks_exact(4).map(word));
+                }
+                Ok(lengths)
             };
             let round_lengths = part_lengths()?;
             let turn_lengths = part_lengths()?;
 
-            let mut docs =
-                || read_postings(&mut cur, 8, |c| Ok((read_index(c, n)?, word(&c[4..]))));
-            let postings = docs()?;
-            let stem_postings = docs()?;
-            let user_stem_postings = docs()?;
-            let mut parts = |lens: &[Vec<u32>]| {
-                read_postings(&mut cur, 12, |c| {
-                    let doc = read_index(c, n)?;
-                    Ok((
-                        doc,
-                        read_index(&c[4..], lens[doc as usize].len())?,
-                        word(&c[8..]),
-                    ))
+            let mut docs = |words: Option<&mut Spellings>| {
+                read_postings(&mut cur, 8, words, |c| {
+                    Ok((read_index(c, n)?, word(&c[4..])))
                 })
             };
-            let round_postings = parts(&round_lengths)?;
-            let round_stem_postings = parts(&round_lengths)?;
-            let turn_postings = parts(&turn_lengths)?;
-            let turn_stem_postings = parts(&turn_lengths)?;
-
+            let mut spellings = Spellings::new();
+            let postings = docs(Some(&mut spellings))?;
+            let stem_postings = docs(None)?;
+            let user_stem_postings = docs(None)?;
+            let start = cur.position() as usize;
+            let rounds = Parts::read(&mut cur, round_lengths, total_round_length, total_rounds)?;
+            let end = cur.position() as usize;
+            // Only skip decoding a turn index identical to the checked round
+            // index, including totals, length bounds and every posting byte.
+            let (common, rounds, turns) = if total_round_length == total_turn_length
+                && total_rounds == total_turns
+                && rounds.lengths == turn_lengths
+                && payload[start..end] == payload[end..]
+            {
+                cur.set_position(payload.len() as u64);
+                (rounds, Parts::default(), Parts::default())
+            } else {
+                let turns = Parts::read(&mut cur, turn_lengths, total_turn_length, total_turns)?;
+                (Parts::default(), rounds, turns)
+            };
             if (cur.position() as usize) != payload.len() {
                 return Err(PyValueError::new_err("trailing bytes in passage sidecar"));
             }
 
             Ok(Self {
+                spellings,
                 session_ids,
                 doc_digests,
                 lengths,
                 user_lengths,
-                round_lengths,
-                turn_lengths,
                 postings,
                 stem_postings,
                 user_stem_postings,
-                round_postings,
-                round_stem_postings,
-                turn_postings,
-                turn_stem_postings,
                 total_length,
                 total_user_length,
-                total_round_length,
-                total_rounds,
-                total_turn_length,
-                total_turns,
+                common,
+                turns,
+                rounds,
                 stem_map: HashMap::new(),
             })
         })
@@ -1461,6 +1556,25 @@ impl NativePassageIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spelling_edits_use_characters() {
+        for (a, b, expected) in [
+            ("", "", true),
+            ("", "λ", true),
+            ("AB", "", false),
+            ("café", "caf", true),
+            ("øabc", "aøbc", true),
+            ("γάλα", "γάλβ", true),
+            ("Γειά", "Γειά!", true),
+            ("αβγδ", "γαβδ", false),
+            ("αβγδ", "αγβδ", true),
+            ("αβγ", "αδε", false),
+        ] {
+            assert_eq!(damerau_levenshtein_le_one(a, b), expected);
+            assert_eq!(damerau_levenshtein_le_one(b, a), expected);
+        }
+    }
 
     #[test]
     fn speaker_prefix_matches_dialogue() {
@@ -1498,7 +1612,31 @@ mod tests {
             .flat_map(|b| b.lines().map(str::trim))
             .collect();
         assert_eq!(rejoined, lines);
-        assert_eq!(extract_rounds_and_turns(&log).rounds.len(), blocks.len());
+        assert_eq!(
+            extract_rounds_and_turns(&log, &log).rounds.len(),
+            blocks.len()
+        );
         assert_eq!(split_line_blocks("short\nlog"), vec!["short\nlog"]);
+    }
+
+    #[test]
+    fn prose_between_dialogues_shares_storage_and_preserves_posting_order() {
+        let mut index = NativePassageIndex::default();
+        let dialogue = "User: cedar\nAssistant: cedar pine";
+        for text in ["cedar", dialogue, "cedar cedar", dialogue, "cedar"] {
+            index.append_doc_indexed(String::new(), index_one_doc(text, text));
+        }
+        assert_eq!(index.common.count, 3);
+        assert_eq!(index.rounds.count, 2);
+        assert_eq!(index.turns.count, 2);
+        assert_eq!(
+            index.export_round_postings()["cedar"],
+            [(0, 0, 1), (1, 0, 2), (2, 0, 2), (3, 0, 2), (4, 0, 1)]
+        );
+        assert_eq!(
+            index.export_turn_postings()["cedar"],
+            [(0, 0, 1), (1, 0, 1), (2, 0, 2), (3, 0, 1), (4, 0, 1)]
+        );
+        assert!(!index.export_turn_postings().contains_key("pine"));
     }
 }

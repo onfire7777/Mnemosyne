@@ -1,5 +1,6 @@
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.learning import LearningSystem, Lesson, Trajectory
+from tests.records import seed_evidence
 
 
 def test_induction_quotes_episode_instead_of_inventing_solution():
@@ -46,17 +47,10 @@ def test_legacy_promotion_cannot_turn_generated_content_into_authority():
 
     engine = LocalMemoryEngine()
     learning = LearningSystem(engine)
-    from mnemosyne.models import Evidence
 
-    engine.append_evidence(
-        Evidence(
-            tenant_id="t",
-            user_id="u",
-            actor="user",
-            source_type="note",
-            content="Lesson off by one day: verify with tools.",
-            access_policy={"tenant": "t"},
-        )
+    seed_evidence(
+        engine, "t", "u", "Lesson off by one day: verify with tools.",
+        source_type="note", access_policy={"tenant": "t"},
     )
     lesson = Lesson("t", "corrective", "off by one day", "verify with tools")
     result = learning.promote_lesson(
@@ -73,19 +67,10 @@ def test_legacy_promotion_cannot_turn_generated_content_into_authority():
 
 
 def test_legacy_archive_is_native_and_cannot_resurrect_erased_sources(tmp_path):
-    from mnemosyne.models import Evidence
     from mnemosyne.runtime_state import RuntimeState
 
     engine = LocalMemoryEngine(store_path=tmp_path / "memory.json")
-    cid = engine.append_evidence(
-        Evidence(
-            tenant_id="t",
-            user_id="u",
-            actor="user",
-            source_type="note",
-            content="source",
-        )
-    )
+    cid = seed_evidence(engine, "t", "u", "source", source_type="note")
     learning = LearningSystem(engine)
     trajectory = Trajectory(
         "t", "u", "s", "task", [], "success", 1.0, "v1", evidence_cid=cid

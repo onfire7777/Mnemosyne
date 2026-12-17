@@ -32,10 +32,10 @@ OTHER = "rail-read-other-tenant"
 
 
 def _legacy_rail_read(
-    self: ConsolidationWorker, tenant_id: str, budget: Any, candidate_branch: str
+    self: ConsolidationWorker, tenant_id: str, budget: Any, candidate_branch: str, engine=None
 ) -> set[str]:
     """The pre-fix behaviour: deep-copy the tenant and filter the export."""
-    return budget.branch_superseded_ids(self._export_snapshot(tenant_id), candidate_branch)
+    return budget.branch_superseded_ids((engine or self.engine).export_tenant(tenant_id), candidate_branch)
 
 
 def _fact(tenant: str, subject: str, obj: str, cid: str, *, trust_tier: int, valid_from: Any = None) -> Assertion:
@@ -106,14 +106,13 @@ def test_mutation_limits_exclude_retired_sources_without_exporting_the_tenant(en
     engine.branch("candidate", frm="main", kind="canary", tenant_id=tenant)
     new = engine.append_evidence(models.Evidence(tenant, "g0-eval", "user", "chat", "correction"), branch="candidate")
     engine.upsert_assertion(_fact(tenant, "Atlas", "two", new, trust_tier=int(TrustTier.DIRECT_USER)), branch="candidate")
-    snapshot = engine.export_tenant(tenant)
     exports = _track_full_exports(engine, monkeypatch)
     with trace_sql(engine, tenant) as queries:
         budget = worker._new_mutation_rail_budget(tenant, "main")
         superseded = worker._branch_superseded_fact_ids(tenant, budget, "candidate")
     assert budget.active_fact_ids == {fact}
     assert budget.active_memory_cids == {live}
-    assert superseded == budget.branch_superseded_ids(snapshot, "candidate")
+    assert superseded == {fact}
     assert not exports and not sql_reads(queries, "audit_log", "deletion_log", "merge_log")
 
 
@@ -170,20 +169,21 @@ def test_rail_read_equals_the_export_snapshot_on_random_branch_states() -> None:
 # --------------------------------------------------------------------------- end to end
 
 
-def _scenario(rate: float | None, count: int) -> tuple[LocalMemoryEngine, Any]:
+def _scenario(rate: float | None, count: int, engine=None, tenant=TENANT, *, require_ignition=False) -> tuple[Any, Any]:
     """``count`` active alpha facts, then corroborated beta candidates that supersede them."""
-    engine = LocalMemoryEngine()
+    if engine is None:
+        engine = LocalMemoryEngine()
     replacements: list[str] = []
     for index in range(count):
-        cid = _append(engine, TENANT, f"Entity {index} value is alpha.")
-        engine.upsert_assertion(_fact(TENANT, f"Entity {index}", "alpha", cid, trust_tier=int(TrustTier.NORMAL)))
+        cid = _append(engine, tenant, f"Entity {index} value is alpha.")
+        engine.upsert_assertion(_fact(tenant, f"Entity {index}", "alpha", cid, trust_tier=int(TrustTier.NORMAL)))
         replacements.append(
-            _append(engine, TENANT, f"Entity {index} value is beta.", metadata={"consolidation": {"prediction_error": 1.0}})
+            _append(engine, tenant, f"Entity {index} value is beta.", metadata={"consolidation": {"prediction_error": 1.0}})
         )
         replacements.append(
             _append(
                 engine,
-                TENANT,
+                tenant,
                 f"Independent note: Entity {index} value is beta.",
                 metadata={"consolidation": {"prediction_error": 1.0}},
                 source_type="note",
@@ -195,15 +195,32 @@ def _scenario(rate: float | None, count: int) -> tuple[LocalMemoryEngine, Any]:
         gate_cases=[_budget_case()],
         candidate_extractor=_BudgetExtractor(count),
     )
+    worker.gate.require_ignition = require_ignition
     run = worker.run_queue_payload(
         {
-            "tenant_id": TENANT,
+            "tenant_id": tenant,
             "source_evidence_cids": replacements,
             "prediction_error": {"score": 1.0},
             "passes": ["extractor", "resolver", "belief_reviser", "promotion_gate"],
         }
     )
     return engine, run
+
+
+@pytest.mark.parametrize("rate, allowed, veto", [(0., 0, False), (.5, 1, False), (1., 2, False), (1., 0, True)])
+def test_branch_copies_charge_the_original_active_facts(engine, rate, allowed, veto):
+    tenant = f"rails-{uuid4().hex}"
+    _, run = _scenario(rate, 2, engine, tenant, require_ignition=veto)
+    rail = next(item["details"] for item in run.pass_results if item["name"] == "mutation_rails")
+    main = [r for r in engine.export_tenant(tenant)["assertions"] if r["branch"] == "main"]
+    changed = {r["id"] for r in main if r["object"] == "alpha" and r["status"] == "superseded"}
+    assert len(changed) == rail["supersessions_used"] == allowed
+    assert changed == set(rail["superseded_fact_ids"])
+    assert sum(r["object"] == "beta" and r["status"] == "active" for r in main) == allowed
+    assert bool(rail["violations"]) == (allowed < 2 and not veto)
+    if veto:
+        assert len(run.candidate_results) == 2
+        assert all("ignition_not_ready" in str(row["failed_cases"]) for row in run.candidate_results)
 
 
 def _normalized(engine: LocalMemoryEngine, run: Any) -> dict[str, Any]:
@@ -261,12 +278,25 @@ def test_gate_decisions_are_identical_to_the_export_snapshot_path(
         assert 0 < promoted < count, "a half budget must promote some candidates and stop the rest"
 
 
+def test_budget_extractor_keeps_numbered_siblings_and_alternative_values_separate():
+    engine = LocalMemoryEngine()
+    texts = ("Entity 1 value is beta.", "Entity 11 value is beta.", "Entity 10 value is beta.",
+             "Entity 1 value is alpha.", "Independent note: Entity 1 value is beta.")
+    cids = [_append(engine, TENANT, text) for text in texts]
+    rows = [engine.get_evidence(TENANT, cid) for cid in cids]
+    proposals = _BudgetExtractor(12).extract(TENANT, {}, rows)["candidates"]
+    assert proposals[1]["source_evidence_cids"] == [cids[0], cids[4]]
+    assert proposals[10]["source_evidence_cids"] == [cids[2]]
+    assert proposals[11]["source_evidence_cids"] == [cids[1]]
+
+
 def test_rail_exports_no_longer_grow_with_the_number_of_candidates(monkeypatch: pytest.MonkeyPatch) -> None:
     exports = _count_exports(monkeypatch)
     seen = {}
     for count in (3, 12):
         exports[0] = 0
         _, run = _scenario(1.0, count)
+        assert len(run.candidate_results) == count
         assert all(item["promoted"] for item in run.candidate_results)
         seen[count] = exports[0]
     assert seen[3] == seen[12], seen

@@ -31,13 +31,24 @@ mneme --store ./memory.json mental-model list \
   --tenant my-tenant --user my-user
 ```
 
-`get` and `list` check current authorized sources without inference or embedding
-calls. Stale or invalid answers are withheld. `get --refresh-if-stale` explicitly
-allows regeneration for pending, stale, or errored models. `refresh` reuses a
-still-current ready or abstained result; `refresh --force` attempts regeneration
-even when it is current. If forced regeneration fails or abstains, a previous
-successful answer survives only if it still passes current scope, source, and
-claim checks. The response then includes a `refresh_error` code.
+`get` and `list` check the caller's current access and the freshness of the
+sources without inference or embedding calls. They withhold stale or invalid
+answers. For each saved answer, Mnemosyne checks that every source listed in
+`source_evidence_cids` remains accessible. It replays the quotations and
+calculations against those records. Each claim's `evidence_cids` identifies the
+sources that directly support that claim. The answer can depend on additional
+records that the reader considered.
+
+Use `get --refresh-if-stale` to regenerate a pending, stale, or errored model.
+An ordinary `refresh` reuses a current answer or abstention. `refresh --force`
+regenerates even a current result. This is useful when reviewing an older
+answer to a question that changed twice on one day. The [grounded reader](reflect.md)
+now receives the records in full timestamp order. Upgrading by itself leaves
+existing answers in place.
+
+If forced regeneration fails or abstains, Mnemosyne keeps a previous answer
+only if it still passes the scope, source, and claim checks. The response then
+includes a `refresh_error` code.
 
 | Subcommand | Additional arguments |
 | --- | --- |

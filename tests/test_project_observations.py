@@ -374,10 +374,11 @@ def test_rich_assistant_nomination_uses_actual_multiline_source(engine):
 
 def test_provider_never_receives_secret_assignment_lines(engine):
     cid = capture(engine, 'Worker:\n  storage: SQLite\n  rationale: durable state\nAPI_KEY="do-not-disclose"')
-    def inspect(payload):
-        assert "do-not-disclose" not in json.dumps(payload)
-        return {"claims": []}
-    project_observed_memory(engine, "t", cid, proposer=inspect)
+    calls = []
+    project_observed_memory(engine, "t", cid, proposer=calls.append)
+    payload, = calls
+    assert "storage: SQLite" in json.dumps(payload)
+    assert "do-not-disclose" not in json.dumps(payload)
 
 
 def test_restricted_assistant_nomination_never_reaches_provider(engine):
@@ -710,3 +711,56 @@ def test_diff_predicate_tails_index_ab_noprefix_and_prose_path_variants_blocked(
         "CI/CD", "TCP/IP", "macOS/Linux", "v2.0",
     ):
         assert _is_raw_repo_path(non_path) is False, non_path
+
+
+def test_tool_projection_requires_permission_on_the_parsed_version(engine, monkeypatch):
+    from dataclasses import replace
+
+    cid = capture(engine, '[database]\nengine = postgres', command="cat settings.ini")
+    public = engine.get_evidence("t", cid)
+    versions = iter([replace(public, access_policy={"allow_principals": ["bob"]})])
+    monkeypatch.setattr(engine, "get_evidence", lambda *a, **kw: next(versions, public))
+    assert project_observed_memory(engine, "t", cid)["reason"] == "ineligible_source"
+    assert not rows(engine)
+
+
+@pytest.mark.parametrize("withdraw", ["assistant", "tool"])
+def test_synthesis_rechecks_sources_after_extraction(engine, monkeypatch, withdraw):
+    from mnemosyne import project_observations as module
+
+    tool = capture(engine, "Atlas runs Debian. Atlas uses Postgres. Atlas hosts a dashboard.")
+    assistant = capture(engine, "Atlas runs FreeBSD.", actor="assistant")
+    extract = module.extract_observed_claims
+
+    def withdraw_after_read(*args, **kwargs):
+        claims = extract(*args, **kwargs)
+        assert claims
+        engine.forget("t", assistant if withdraw == "assistant" else tool)
+        return claims
+
+    calls = []
+    monkeypatch.setattr(module, "extract_observed_claims", withdraw_after_read)
+    project_grounded_synthesis(engine, "t", assistant, [tool], proposer=calls.append, reviewer=review)
+    assert not calls
+
+
+@pytest.mark.parametrize("withdraw", ["propose", "review"])
+def test_forgetting_during_provider_work_stops_review_and_publication(engine, withdraw):
+    cid = capture(engine, "Worker:\n  storage: SQLite\n  rationale: transactional durable records")
+    calls = []
+
+    def propose(payload):
+        calls.append("propose")
+        if withdraw == "propose":
+            engine.forget("t", cid)
+        return {"claims": proposal(payload)["claims"] * 2}
+
+    def check(payload):
+        calls.append("review")
+        engine.forget("t", cid)
+        return review(payload)
+
+    result = project_observed_memory(engine, "t", cid, proposer=propose, reviewer=check)
+    assert calls == (["propose"] if withdraw == "propose" else ["propose", "review"])
+    assert result["reason"] == "source_changed"
+    assert not result["created_count"] and not rows(engine)

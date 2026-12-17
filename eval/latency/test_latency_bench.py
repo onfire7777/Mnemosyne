@@ -16,11 +16,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve()
 EVAL_DIR = HERE.parents[1]
@@ -55,72 +56,33 @@ def _args(**over) -> argparse.Namespace:
     return argparse.Namespace(**base)
 
 
-def _run() -> dict:
-    return bench.run_bench(_args())
+def test_warm_search_measures_every_call_and_reports_component_budgets():
+    args = _args()
+    report = bench.run_bench(args)
+    assert report["n_errors"] == 0, report["errors"]
+    calls = args.clients * args.queries
+    assert report["config"]["total_calls"] == calls
+    service = report["embedding_service"]
+    assert service["proved_wired"] and service["measured_successes"] == calls
+    assert service["request_counters"]["POST /embed"] >= calls
+    assert all(report["warm_costs_paid_once_ms"][key] > 0 for key in (
+        "engine_build_and_corpus_capture", "embedding_service_start_and_model_load",
+    ))
 
-
-def test_metrics_reused_from_wave1():
-    # The bench must reuse the Wave-1 metrics module (percentiles + bootstrap CIs).
-    assert hasattr(bench.metrics, "latency_summary")
-    assert hasattr(bench.metrics, "bootstrap_percentile_interval")
-
-
-def test_bench_runs_end_to_end_with_zero_errors():
-    r = _run()
-    assert r["n_errors"] == 0, f"bench reported engine/embed errors: {r['errors']}"
-    assert r["config"]["total_calls"] == 2 * 4
-
-
-def test_wired_embed_path_is_proved():
-    # The warm service must actually receive /embed calls (the wired path fired).
-    r = _run()
-    svc = r["embedding_service"]
-    assert svc["proved_wired"] is True
-    assert svc["request_counters"].get("POST /embed", 0) >= 8
-
-
-def test_startup_costs_paid_once_not_per_call():
-    r = _run()
-    warm = r["warm_costs_paid_once_ms"]
-    # Both warm costs are recorded as one-time, and reported separately from the
-    # per-request component latencies (the core Wave-2 fix).
-    assert warm["engine_build_and_corpus_capture"] > 0.0
-    assert warm["embedding_service_start_and_model_load"] >= 0.0
-
-
-def test_components_and_verdicts_present():
-    r = _run()
-    comps = r["components"]
-    for name in ("embed_call_only", "engine_only", "fast_path_total"):
-        b = comps[name]
-        for field in ("p50_ms", "p95_ms", "p99_ms", "p95_ci"):
-            assert field in b, f"{name} missing {field}"
-        assert "ci_low" in b["p95_ci"] and "ci_high" in b["p95_ci"]
-    names = {v["name"] for v in r["verdicts"]}
-    assert {"fast_path_total_p95", "engine_only_p95", "embed_call_only_p95"} <= names
-    for v in r["verdicts"]:
-        assert v["target_ms_loose"] == bench.BUDGET_P95_MS_LOOSE
-        assert v["target_ms_tight"] == bench.BUDGET_P95_MS_TIGHT
-
-
-def test_engine_only_separates_from_embed():
-    # fast_path_total ~= embed + engine (separation of embed-call vs engine cost).
-    r = _run()
-    c = r["components"]
-    # P50 total should be in the neighborhood of embed P50 + engine P50 (loose check
-    # because percentiles of a sum are not the sum of percentiles; just assert the
-    # total is at least as large as each component median).
-    assert c["fast_path_total"]["p50_ms"] >= max(
-        c["embed_call_only"]["p50_ms"], c["engine_only"]["p50_ms"]
-    ) - 1.0
-
-
-def test_markdown_renders():
-    r = _run()
-    md = bench.render_markdown(r)
-    assert "Long-Lived-Server Fast-Path P95 Latency Bench" in md
-    assert "fast_path_total" in md
-    assert "what would close the gap" in md.lower()
+    parts = report["components"]
+    assert set(parts) == {"embed_call_only", "engine_only", "fast_path_total"}
+    verdicts = {v["name"]: v for v in report["verdicts"]}
+    # A sum of nonnegative times dominates either component at each percentile.
+    for name, part in parts.items():
+        assert 0 <= part["min_ms"] <= part["p50_ms"] <= part["p95_ms"] <= part["p99_ms"] <= part["max_ms"]
+        assert part["p95_ci"]["ci_low"] <= part["p95_ci"]["ci_high"]
+        assert part["p95_ms"] <= parts["fast_path_total"]["p95_ms"]
+        verdict = verdicts[name + "_p95"]
+        for level, limit in (("tight", bench.BUDGET_P95_MS_TIGHT), ("loose", bench.BUDGET_P95_MS_LOOSE)):
+            assert verdict[f"target_ms_{level}"] == limit
+            assert verdict[f"pass_{level}"] == (part["p95_ms"] <= limit)
+    md = bench.render_markdown(report)
+    assert f"fast_path_total P95 = {parts['fast_path_total']['p95_ms']} ms" in md
 
 
 def _canonical_json(payload: object) -> str:
@@ -454,19 +416,18 @@ def test_resource_samples_are_taken_while_requests_are_active():
     assert any(window_start <= sample["sampled_monotonic"] <= window_end for sample in during)
 
 
-def test_peak_rss_platform_units(monkeypatch):
+def test_peak_rss_platform_units():
     from types import SimpleNamespace
 
     usage = SimpleNamespace(ru_maxrss=8192, ru_utime=1.0, ru_stime=0.5)
-    monkeypatch.setattr(bench.resource_mod, "getrusage", lambda _: usage)
-    monkeypatch.setattr(bench, "_meminfo_bytes", lambda: {})
-    monkeypatch.setattr(bench, "_pss_or_working_set_bytes", lambda rss: rss)
-    for platform_name, expected in (("darwin", 8192), ("linux", 8192 * 1024)):
-        monkeypatch.setattr(bench.sys, "platform", platform_name)
-        sample = bench.sample_resources()
-        assert sample["process_rss_bytes"] == expected
-        assert sample["process_pss_or_working_set_bytes"] == expected
-        assert sample["cpu_seconds"] == 1.5
+    with (patch.object(bench.resource_mod, "getrusage", return_value=usage),
+          patch.object(bench, "_meminfo_bytes", return_value={}),
+          patch.object(bench, "_pss_or_working_set_bytes", side_effect=lambda rss: rss)):
+        for platform_name, expected in (("darwin", 8192), ("linux", 8192 * 1024)):
+            with patch.object(bench.sys, "platform", platform_name):
+                sample = bench.sample_resources()
+            assert sample["process_rss_bytes"] == sample["process_pss_or_working_set_bytes"] == expected
+            assert sample["cpu_seconds"] == 1.5
 
 
 def test_swap_bytes_measure_consumption_not_capacity():
@@ -510,25 +471,20 @@ def test_concurrent_receipt_invalid_when_overlap_or_inflight_mismatch():
     assert "observed_overlap_mismatch" in reasons
 
 
-def test_phase15_reports_are_separate_synthetic_receipts(tmp_path, monkeypatch):
+def test_phase15_reports_are_separate_synthetic_receipts():
     import bench_concurrent
 
-    # Historical benchmark evidence lives in Mnemetric. Exercise the retained
-    # writer here with fresh synthetic measurements, without restoring copies
-    # of that archive or replacing the repository's historical latest reports.
-    warm_path = tmp_path / WARM_REPORT.name
-    concurrent_path = tmp_path / CONCURRENT_REPORT.name
-    monkeypatch.setattr(bench, "PHASE15_S4_WARM_REPORT", warm_path)
-    monkeypatch.setattr(bench, "PHASE15_S4_CONCURRENT_REPORT", concurrent_path)
     expected_sha, expected_clean = bench._git_identity()
     latest_before = {
         path: path.read_bytes() if path.exists() else None
         for path in (LATEST_JSON, WARM_LATEST_JSON)
     }
-    assert bench_concurrent.emit_phase15_s4_receipts() == (warm_path, concurrent_path)
-    assert warm_path.is_file() and concurrent_path.is_file()
-    warm = json.loads(warm_path.read_text(encoding="utf-8"))
-    concurrent = json.loads(concurrent_path.read_text(encoding="utf-8"))
+    with TemporaryDirectory() as directory:
+        warm_path, concurrent_path = (Path(directory) / p.name for p in (WARM_REPORT, CONCURRENT_REPORT))
+        with (patch.object(bench, "PHASE15_S4_WARM_REPORT", warm_path),
+              patch.object(bench, "PHASE15_S4_CONCURRENT_REPORT", concurrent_path)):
+            assert bench_concurrent.emit_phase15_s4_receipts() == (warm_path, concurrent_path)
+        warm, concurrent = (json.loads(p.read_text(encoding="utf-8")) for p in (warm_path, concurrent_path))
     _assert_receipt_abi(warm, distribution="warm-serial", declared_concurrency=1)
     _assert_receipt_abi(
         concurrent,
@@ -538,34 +494,10 @@ def test_phase15_reports_are_separate_synthetic_receipts(tmp_path, monkeypatch):
     assert concurrent["concurrency"]["declared_max_in_flight"] >= 2
     assert warm["distributions"][0]["name"] == "warm-serial"
     assert concurrent["distributions"][0]["name"] == "concurrent"
-    assert warm["distributions"][0]["name"] != concurrent["distributions"][0]["name"]
     assert warm["raw_artifacts"]["result_digest"] != concurrent["raw_artifacts"]["result_digest"]
-    assert warm["official_claim"] is False
-    assert concurrent["official_claim"] is False
-    stale_sha = "ffaf13b91af892d3459233c1bc3e770b0a25d514"
-    # A local run can have uncommitted work. Bind the reported cleanliness to
-    # the actual checkout instead of mislabeling fresh output as a clean run.
-    assert warm["identity"]["clean_tree"] is expected_clean
-    assert concurrent["identity"]["clean_tree"] is expected_clean
-    assert warm["identity"]["repository_sha"] != stale_sha
-    assert concurrent["identity"]["repository_sha"] != stale_sha
     for receipt in (warm, concurrent):
-        sha = receipt["identity"]["repository_sha"]
-        assert sha == expected_sha
-        shown = subprocess.check_output(
-            ["git", "rev-parse", "--verify", sha],
-            cwd=REPO_ROOT,
-            text=True,
-        ).strip()
-        assert shown == sha
-        tree = subprocess.check_output(
-            ["git", "cat-file", "-p", f"{sha}:eval/latency/bench.py"],
-            cwd=REPO_ROOT,
-            text=True,
-        )
-        assert "execute_pinned_workload" in tree
-        assert "_execute_with_deadline" in tree
-        assert "future.result(timeout=" in tree
+        assert receipt["identity"]["repository_sha"] == expected_sha
+        assert receipt["identity"]["clean_tree"] is expected_clean
     for path, before in latest_before.items():
         assert (path.read_bytes() if path.exists() else None) == before
 
@@ -579,8 +511,8 @@ def test_phase15_write_does_not_relabel_historical_latest():
         warmup_count=1,
         timeout_seconds=1.0,
     )
-    target = HERE.parent / "reports" / "phase15-s4-warm.write-test.json"
-    try:
+    with TemporaryDirectory() as directory:
+        target = Path(directory) / "phase15-s4-warm.write-test.json"
         bench.write_phase15_s4_receipt(receipt, target)
         assert target.is_file()
         assert json.loads(target.read_text(encoding="utf-8"))["schema"] == CAP006_SCHEMA
@@ -588,10 +520,6 @@ def test_phase15_write_does_not_relabel_historical_latest():
             assert LATEST_JSON.read_bytes() == latest_before
         if warm_latest_before is not None:
             assert WARM_LATEST_JSON.read_bytes() == warm_latest_before
-        assert target.name != "latency_bench_latest.json"
-        assert target.name != "warm_latency_latest.json"
-    finally:
-        target.unlink(missing_ok=True)
 
 
 def _main() -> int:

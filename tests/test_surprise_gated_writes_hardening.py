@@ -16,6 +16,7 @@ from mnemosyne.gate import RegressionCase
 from mnemosyne.ingestion import IngestRequest, IngestionPipeline
 from mnemosyne.queue import InProcessQueue
 from mnemosyne.models import Assertion, Evidence
+from tests.records import seed_evidence
 
 
 TENANT = "surprise-gated-writes"
@@ -77,12 +78,11 @@ def test_high_surprise_cannot_override_batch_capability_restrictions(tag, locati
         "The preferred database is Postgres.",
         "Independent confirmation: preferred database remains Postgres.",
     ]):
-        cids.append(engine.append_evidence(Evidence(
-            tenant_id=TENANT, user_id=USER, actor="user",
-            source_type="chat" if index else "episode", content=content,
-            trust_tier=0, access_policy={"tenant": TENANT},
+        cids.append(seed_evidence(
+            engine, TENANT, USER, content,
+            source_type="chat" if index else "episode", trust_tier=0, access_policy={"tenant": TENANT},
             capability_tags=[tag] if tag and location == "evidence" and index == 1 else [],
-        )))
+        ))
     payload = {
         "tenant_id": TENANT, "source_evidence_cids": cids,
         "prediction_error": {"score": 1.0}, "surprise": 1.0,
@@ -108,11 +108,10 @@ def test_high_surprise_cannot_override_batch_capability_restrictions(tag, locati
 
 def test_erased_source_cannot_reenter_extraction_from_queued_candidate() -> None:
     engine = LocalMemoryEngine()
-    cid = engine.append_evidence(Evidence(
-        tenant_id=TENANT, user_id=USER, actor="user", source_type="chat",
-        content="The preferred database is Postgres.", trust_tier=0,
-        access_policy={"tenant": TENANT},
-    ))
+    cid = seed_evidence(
+        engine, TENANT, USER, "The preferred database is Postgres.",
+        trust_tier=0, access_policy={"tenant": TENANT},
+    )
     payload = {
         "tenant_id": TENANT, "source_evidence_cids": [cid],
         "prediction_error": {"score": 1.0},
@@ -172,11 +171,10 @@ def test_invalid_ingestion_surprise_does_not_boost_queue_priority(signal) -> Non
 @pytest.mark.parametrize("signal", [None, True, "bad", float("nan"), float("inf"), -1.0, 2.0])
 def test_invalid_surprise_cannot_increase_replay_priority(signal) -> None:
     engine = LocalMemoryEngine()
-    cid = engine.append_evidence(Evidence(
-        tenant_id=TENANT, user_id=USER, actor="user", source_type="chat",
-        content="The preferred database is Postgres.", trust_tier=0,
-        access_policy={"tenant": TENANT},
-    ))
+    cid = seed_evidence(
+        engine, TENANT, USER, "The preferred database is Postgres.",
+        trust_tier=0, access_policy={"tenant": TENANT},
+    )
     result = ConsolidationWorker(engine, [], consolidation_min_steps=0).run_queue_payload({
         "tenant_id": TENANT, "source_evidence_cids": [cid],
         "prediction_error": {"score": 0.0},
@@ -190,11 +188,10 @@ def test_invalid_surprise_cannot_increase_replay_priority(signal) -> None:
 @pytest.mark.parametrize("signal", [None, True, "bad", float("nan"), float("inf"), -1.0, 2.0])
 def test_worker_rejects_explicit_invalid_prediction_signal(signal) -> None:
     engine = LocalMemoryEngine()
-    cid = engine.append_evidence(Evidence(
-        tenant_id=TENANT, user_id=USER, actor="user", source_type="chat",
-        content="The preferred database is Postgres.", trust_tier=0,
-        access_policy={"tenant": TENANT},
-    ))
+    cid = seed_evidence(
+        engine, TENANT, USER, "The preferred database is Postgres.",
+        trust_tier=0, access_policy={"tenant": TENANT},
+    )
     result = ConsolidationWorker(engine, [], consolidation_min_steps=0).run_queue_payload({
         "tenant_id": TENANT, "source_evidence_cids": [cid],
         "prediction_error": {"score": signal},

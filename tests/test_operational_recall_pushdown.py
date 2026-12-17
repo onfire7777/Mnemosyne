@@ -4,9 +4,20 @@ import pytest
 
 from mnemosyne import text
 from mnemosyne.engine import LocalMemoryEngine
-from mnemosyne.models import Assertion, Evidence
+from mnemosyne.models import Assertion, Evidence, Hit
 from mnemosyne.pipeline import _diverse_learning_search
 from mnemosyne.sqlite_engine import SqliteEngine
+
+
+def test_request_refill_does_not_hide_identical_fact_or_required_turn():
+    rows = [Hit(str(i), "evidence", "t", "main", "Review complete.", 1, "lexical", metadata=meta)
+            for i, meta in enumerate([{"memory_role": "conversational_request"}, {},
+                                       {"memory_role": "conversational_request", "required": True}])]
+    hits = _diverse_learning_search(
+        lambda q, k, filt: rows[:k], "review", 2, {"_exclude_request_echoes": True},
+        lambda group: [(h.id,) for h in group],
+    )
+    assert [h.id for h in hits] == ["1", "2"]
 
 
 @pytest.mark.parametrize("backend", ["local", "sqlite"])

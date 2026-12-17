@@ -157,12 +157,18 @@ replays every hop itself. Retrieval does not record access reinforcement,
 and generated answers are never written to the memory ledger. Existing provider
 caches and service housekeeping retain their normal behavior.
 
-Each evidence row the reader receives has `cid`, `content`, `date` (the ISO day
-the record was made: its `valid_from`, else `created_at`, else null) and
-`superseded` (true when retrieval named an authorized newer record that replaced
-it), ordered oldest first. `date` and `superseded` are metadata and are never
-quotable; readers injected through `grounded_provider_factory` receive the same
-four keys, and the compact reader still sends only `cid` and `content` on its wire.
+The reader receives evidence in chronological order. Mnemosyne compares the
+full UTC timestamps, using `valid_from` when present and `created_at` otherwise.
+This keeps a correction after the earlier statement even when both were
+recorded on the same day. Ties preserve the assembled episode order. Undated
+records come last.
+
+Each row contains `cid`, `content`, `date` and `superseded`. The date is the UTC
+calendar day or null. The supersession flag is true when retrieval identified
+a newer record the caller can read that replaced this one. Readers may quote
+only the content. Custom readers supplied through `grounded_provider_factory`
+receive these same four fields. The compact reader sends only `cid` and `content`
+to its inference service.
 
 The built-in command reader returns flat claims of an `operation` and its
 `spans`: `quote` selects exact quotations, and the other operations are computed
@@ -172,14 +178,22 @@ deterministically over the quoted values: `add`, `subtract`, `multiply`,
 operations `recorded_date` (the cited record's day) and `days_between_records`
 (days between two cited records' days), which read the records' own dates rather
 than quoted text; a saved mental-model answer revalidates them against the
-records' current dates. Arithmetic quotes are plain decimals or the strict
-thousands-grouped form (`1,200`, `1,234,567.50`), either with at most one leading
-currency symbol (`$`, `€`, `£`, `¥`, after any minus sign); the answer is a plain
-decimal. Ambiguous groupings (`1,00`, `1,0000`, `1, 000`, `1.000,5`) and an
-operation that mixes two different currency symbols fail closed, and so does an
-arithmetic quote cut from a longer number in its record (`1,250` of `1,250,000`,
-`25` of `250`). Unsupported operations, unknown CIDs, fabricated text, ambiguous
-synthesis quotes, or invalid spans fail closed. This reader protocol
+records' current dates.
+
+For arithmetic, quote a complete decimal or a strictly grouped number such as
+`1,200` or `1,234,567.50`. A minus sign can precede one currency symbol
+(`$`, `€`, `£`, or `¥`). The answer is a plain decimal. Mnemosyne checks the
+number against the authorized source even at the edge of a retrieved passage.
+The reader still sees only the selected passage. For example, quoting `12` from
+`-$12` or `3` from `3.50` cannot turn a refund into a charge or drop cents.
+Conflicting currency symbols invalidate the calculation even if the reader
+omitted them. Mnemosyne also rejects ambiguous groupings such as `1,00`,
+unsupported operations, unknown CIDs, fabricated text and ambiguous synthesis
+quotes. When a reader joins two quotations from one passage and the entire gap
+is a negation such as `not` or `never`, Mnemosyne drops that claim. Independent
+claims with valid evidence can still answer the question.
+
+This reader protocol
 (`phase12-candidate-v21`) changes the reader's prompt and serializer digests, so
 an installed command runtime must be reinstalled from a matching commit.
 

@@ -1,12 +1,22 @@
-# Mnemosyne — Documentation index
+# Mnemosyne documentation
 
-One-screen map of `docs/`. Lane discipline applies throughout: each document owns its lane, cites siblings by filename, and never redefines another lane's content. When documents conflict, dated specs and decision memos win over derived docs, and the as-built reference wins over plans.
+## Start here
 
-## As-built reference (what the system is today)
+| Goal | Guide |
+| --- | --- |
+| Save and find a first memory | [Quick start](../README.md#quick-start) and [walkthrough](https://github.com/onfire7777/Mnemosyne/wiki/Getting-Started) |
+| Share a store on one machine | [Local profiles](shared-profiles.md), [upgrades](shared-profiles.md#upgrade-a-shared-store) and [backups](shared-profiles.md#backups) |
+| Connect accounts or devices over HTTPS | [Hosted clients](hosted-clients.md) |
+| Find a command or tool | [CLI](https://github.com/onfire7777/Mnemosyne/wiki/CLI-Reference) and [MCP](https://github.com/onfire7777/Mnemosyne/wiki/MCP-Server-and-Tools) |
+| Understand an answer or refusal | [Retrieval](retrieval-reliability.md), [reflection](reflect.md) and [maintained answers](mental-models.md) |
+| Understand what gets learned | [Learning](learning.md) and [host integration](learning-host-integration.md) |
+| Evaluate a change | [Evaluation and limitations](../README.md#evaluation-and-limitations) and [reports](../eval/reports/) |
+
+## Runtime and contracts
 
 | Document | Purpose |
 | --- | --- |
-| [ARCHITECTURE-OVERVIEW.md](ARCHITECTURE-OVERVIEW.md) | As-built system map generated from the source tree: components, schema, write/read data flows |
+| [ARCHITECTURE-OVERVIEW.md](ARCHITECTURE-OVERVIEW.md) | Current runtime map and historical diagrams for storage, ingestion and retrieval |
 | [ENGINE-CONTRACT.md](ENGINE-CONTRACT.md) | Normative `MemoryEngine` storage contract; conformance defined by the shared-contract + parity suites |
 | [reflect.md](reflect.md) | Bounded evidence gathering, cited grounded answers, provider setup and current limits |
 | [retrieval-reliability.md](retrieval-reliability.md) | Read-result semantics for clients: dates, confidence, the staleness note and the owner-scope hint |
@@ -48,13 +58,16 @@ Division of authority: Plan A builds, Plan B proves and publishes — no externa
 
 - `superpowers/specs/` — dated design specs (`2026-07-01` native acceleration, `2026-07-05` performance program, …); each spawns implementation plans in `superpowers/plans/`. These are the source of truth for their programs; the blueprints extend, never duplicate, them.
 
-## Governance (`governance/`)
+## Benchmark governance
 
-Internal governance lane for the neutral memory-benchmark leaderboard: the governance [CHARTER.md](governance/CHARTER.md), [BOARD-STATUS.md](governance/BOARD-STATUS.md), [METHODOLOGY.md](governance/METHODOLOGY.md), [APPEALS-AND-DISPUTES.md](governance/APPEALS-AND-DISPUTES.md), conflict-of-interest ([CONFLICT-OF-INTEREST.md](governance/CONFLICT-OF-INTEREST.md) / [COI-REGISTER.md](governance/COI-REGISTER.md)), change control, operator firewall, methods-paper outline, and the recruitment packet. Only the human operator may seat the board or ratify policy. See [governance/README.md](governance/README.md) for that lane's index.
+The separate [Mnemetric repository](https://github.com/onfire7777/Mnemetric) maintains the
+public benchmark project. References to the former in-tree `governance/` and `benchmark/`
+directories in older plans describe that work before it moved.
 
-## Plans (`plans/`)
+## Plans
 
-goalex round plans (e.g. the W3 prospective-memory model-determinism plan); mostly completed or transient working plans, with finished ones under [`plans/completed/`](plans/completed/). Once landed, they are superseded by the merged code and the `.planning/` trackers.
+[Implementation plans](plans/) record the intent behind a change. Check the current
+code, tests and versioned evaluation reports for what shipped.
 
 ## Archive (`_archive/`)
 

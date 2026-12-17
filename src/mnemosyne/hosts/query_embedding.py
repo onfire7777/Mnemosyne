@@ -3,8 +3,10 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import cached_property
+import hashlib
 import json
 import math
 import os
@@ -358,7 +360,7 @@ class UnixSocketEmbeddingProvider:
             timeout_seconds=timeout_seconds,
         )
 
-    @property
+    @cached_property
     def vector_space(self) -> VectorSpaceIdentity:
         return VectorSpaceIdentity(
             model=self.model,
@@ -536,6 +538,12 @@ def build_openrouter_mrl_provider(
     return provider, space
 
 
+@dataclass(slots=True)
+class _QueryWork:
+    # Most requests have a single reader. Allocate a condition only on contention.
+    shared: Future[tuple[float, ...]] | None = None
+
+
 class ScopedQueryEmbeddingProvider:
     """Share query work inside one facade, optionally using an owner's cache.
 
@@ -549,12 +557,24 @@ class ScopedQueryEmbeddingProvider:
     _MAX_QUERIES = 256
 
     def __init__(self, provider, *, owner_query_cache=False):
-        self.provider = provider
-        self.owner_query_cache = owner_query_cache
-        self._queries: OrderedDict[tuple[str, str], tuple[float, ...]] = OrderedDict()
         self._lock = threading.Lock()
-        self._inflight: dict[tuple[str, str], threading.Event] = {}
         self._prefetch_pool: ThreadPoolExecutor | None = None
+        self.owner_query_cache = owner_query_cache
+        self._digest = hashlib.sha256(os.urandom(32))
+        self.provider = provider
+
+    @property
+    def provider(self):
+        return self._provider
+
+    @provider.setter
+    def provider(self, provider):
+        # Running requests finish for their own readers. A queued request may
+        # neither start on a different service nor publish into its cache.
+        with self._lock:
+            self._provider = provider
+            self._queries: OrderedDict[tuple[str, int, str, bytes], tuple[float, ...]] = OrderedDict()
+            self._inflight: dict[tuple[str, int, str, bytes], _QueryWork | None] = {}
 
     def __getattr__(self, name):
         return getattr(self.provider, name)
@@ -574,12 +594,6 @@ class ScopedQueryEmbeddingProvider:
             )
         return None
 
-    def _space_key(self) -> str:
-        space = self.vector_space
-        if space is not None:
-            return space.space_id
-        return f"{getattr(self.provider, 'model', '')}@{getattr(self.provider, 'dims', '')}"
-
     def embed(self, text):
         return self.provider.embed(text)
 
@@ -591,77 +605,76 @@ class ScopedQueryEmbeddingProvider:
             return self.provider.embed_many(texts)
         return [self.provider.embed(text) for text in texts]
 
-    def _prefixed(self, text: str) -> str:
-        prefix = getattr(self.provider, "query_prefix", "")
-        return text if prefix and text.startswith(prefix) else prefix + text
-
-    def _query(self, text: str) -> list[float]:
-        cache_key = (self._space_key(), text)
-        while True:
-            with self._lock:
-                cached = self._queries.get(cache_key)
+    def _query(self, text, *, prefetch=False, queued=None):
+        with self._lock:
+            provider, pending = self._provider, self._inflight
+            if queued is None:
+                prefix = getattr(provider, "query_prefix", "") or ""
+                if prefix:
+                    text = text.removeprefix(prefix)
+                # Never retain raw prompts in the LRU or rebuild a long
+                # prefixed prompt for a cache hit.
+                digest = self._digest.copy()
+                digest.update(text.encode("utf-8", "surrogatepass"))
+                space = getattr(provider, "vector_space", None)
+                if not isinstance(space, VectorSpaceIdentity):
+                    space = provider
+                model = getattr(space, "model", None) or getattr(space, "name", "")
+                key = model, getattr(space, "dims", 0), prefix, digest.digest()
+                cached = self._queries.get(key)
                 if cached is not None:
-                    self._queries.move_to_end(cache_key)
-                    return list(cached)
-                wait_event = self._inflight.get(cache_key)
-                if wait_event is None:
-                    wait_event = threading.Event()
-                    self._inflight[cache_key] = wait_event
-                    owner = True
-                else:
-                    owner = False
-            if not owner:
-                wait_event.wait()
-                # A waiter that joined this call takes its failure instead of paying a second provider timeout.
-                error = getattr(wait_event, "error", None)
-                if error is not None:
-                    raise error
-                continue
-            try:
-                # A single-owner authenticated host may opt into its existing
-                # owner-scoped query cache. Source/page text never uses this path.
-                embed = self.provider.embed if self.owner_query_cache else self.provider.embed_sensitive
-                vec = tuple(embed(text))
-                with self._lock:
-                    self._queries[cache_key] = vec
-                    self._queries.move_to_end(cache_key)
-                    while len(self._queries) > self._MAX_QUERIES:
-                        self._queries.popitem(last=False)
-                return list(vec)
-            except Exception as exc:
-                wait_event.error = exc
-                raise
-            finally:
-                with self._lock:
-                    self._inflight.pop(cache_key, None)
-                    wait_event.set()
+                    self._queries.move_to_end(key)
+                    return None if prefetch else list(cached)
+                if prefetch:
+                    if key not in pending:
+                        if self._prefetch_pool is None:
+                            self._prefetch_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="query-embed-prefetch")
+                        self._prefetch_pool.submit(self._query, text, queued=(pending, key))
+                        pending[key] = None
+                    return
+            else:
+                generation, key = queued
+                # A foreground caller can claim queued work before a worker is free.
+                if generation is not pending or key not in pending or pending[key] is not None:
+                    return
+            job = pending.get(key)
+            if job is None:
+                pending[key] = job = _QueryWork()
+                waiter = None
+            else:
+                if job.shared is None:
+                    job.shared = Future()
+                waiter = job.shared
+        if waiter is not None:
+            # The caller's budget never cancels another client's request.
+            return list(waiter.result(timeout=getattr(provider, "timeout_seconds", None)))
+        try:
+            embed = provider.embed if self.owner_query_cache else provider.embed_sensitive
+            vector = tuple(embed(key[2] + text))
+        except BaseException as error:
+            with self._lock:
+                del pending[key]
+            if job.shared is not None:
+                job.shared.set_exception(error)
+            raise
+        with self._lock:
+            del pending[key]
+            if pending is self._inflight:
+                self._queries[key] = vector
+                if len(self._queries) > self._MAX_QUERIES:
+                    self._queries.popitem(last=False)
+        if job.shared is not None:
+            job.shared.set_result(vector)
+        if queued is None:
+            return list(vector)
 
     def prefetch_query(self, text: str) -> None:
-        """Start fetching a query vector in the background while local work runs."""
-        if not isinstance(text, str) or not text.strip():
-            return
-        prefixed = self._prefixed(text)
-        cache_key = (self._space_key(), prefixed)
-        with self._lock:
-            if cache_key in self._queries or cache_key in self._inflight:
-                return
-            if self._prefetch_pool is None:
-                self._prefetch_pool = ThreadPoolExecutor(
-                    max_workers=2, thread_name_prefix="query-embed-prefetch"
-                )
-            pool = self._prefetch_pool
-
-        def _run() -> None:
-            try:
-                self._query(prefixed)
-            except Exception:
-                # Never surface background errors; foreground callers retry and handle them.
-                pass
-
-        pool.submit(_run)
+        """Queue at most one copy per query, even if both workers are busy."""
+        if isinstance(text, str) and text.strip():
+            self._query(text, prefetch=True)
 
     def embed_query(self, text):
-        return self._query(self._prefixed(text))
+        return self._query(text)
 
     def embed_query_sensitive(self, text):
         """Explicit query channel; source strings can never impersonate it."""
@@ -671,5 +684,7 @@ class ScopedQueryEmbeddingProvider:
         with self._lock:
             pool = self._prefetch_pool
             self._prefetch_pool = None
+            self._inflight = {}
+            self._queries.clear()
         if pool is not None:
-            pool.shutdown(wait=False)
+            pool.shutdown(wait=False, cancel_futures=True)

@@ -10,6 +10,7 @@ from mnemosyne.consolidation import ProviderProposalLedger
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.models import Assertion, Evidence
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.records import seed_evidence
 
 
 @pytest.fixture(params=["local", "sqlite"])
@@ -25,10 +26,7 @@ TEXT = "The launch destination is velvet canyon."
 
 
 def _source(engine: Any, content: str = TEXT) -> str:
-    return engine.append_evidence(Evidence(
-        tenant_id="t", user_id="u", actor="user", source_type="episode", content=content,
-        access_policy={"tenant": "t"},
-    ))
+    return seed_evidence(engine, "t", "u", content, source_type="episode", access_policy={"tenant": "t"})
 
 
 def _request(cids: list[str]) -> dict[str, Any]:
@@ -226,3 +224,22 @@ def test_cache_expiry_is_rechecked_without_source_mutation(engine: Any, monkeypa
 
     with pytest.raises(ValueError, match="cached record controls"):
         _call(engine, request, lambda: pytest.fail("expired cache must not replay"))
+
+
+@pytest.mark.parametrize("change", ["expired", "held", "quarantined"])
+def test_ineligible_source_cannot_start_provider_generation(engine: Any, change: str) -> None:
+    policy = {"tenant": "t"}
+    if change == "held":
+        policy["hold:review"] = True
+    metadata = {"valid_until": "2000-01-01"} if change == "expired" else {}
+    if change == "quarantined":
+        metadata["quarantine_reason"] = "pending review"
+    cid = engine.append_evidence(Evidence(
+        tenant_id="t", user_id="u", actor="user", source_type="episode", content=TEXT,
+        access_policy=policy, metadata=metadata,
+    ))
+    request = _request([cid])
+    request["evidence"][0]["access_policy"] = policy
+    with pytest.raises(ValueError, match="source changed or unavailable"):
+        _call(engine, request, lambda: pytest.fail(f"{change} source reached provider"))
+    assert _records(engine) == []

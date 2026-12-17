@@ -9,30 +9,36 @@ import re
 import secrets
 import sqlite3
 import subprocess
-from collections import Counter, OrderedDict, defaultdict
+from collections import Counter, defaultdict
 from contextlib import closing, contextmanager, nullcontext
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from graphlib import TopologicalSorter
-from itertools import batched
+from itertools import batched, chain
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Callable, Literal, Mapping, Protocol, Sequence
+from typing import Any, Callable, Iterable, Literal, Mapping, Protocol, Sequence
 from uuid import NAMESPACE_URL, uuid4, uuid5
 from weakref import WeakKeyDictionary
 
-from mnemosyne._file_lock import exclusive_file_lock
+from mnemosyne._engine_common import NON_FACT_ROLES, derived_fact_source, independent_corroboration_report_from_evidence
+from mnemosyne._file_lock import exclusive_file_lock, write_private_json
+from mnemosyne._measurements import bounded_unit
 from mnemosyne.access_policy import allowed_owner_ids as _allowed_owner_ids
-from mnemosyne.access_policy import expiry_deadline, may_read_item, merge_access_policies, validate_access_policy
+from mnemosyne.access_policy import (
+    _restricted, effective_max_sensitivity, evidence_expiry_deadline, may_read_item, merge_access_policies,
+    validate_access_policy,
+)
 from mnemosyne.assertion_semantics import tenant_fact_holds
-from mnemosyne.cid_lists import CidList, evidence_caching_safe, evidence_epoch, intern_cids
+from mnemosyne.cid_lists import evidence_caching_safe, evidence_epoch, intern_cids
 from mnemosyne.command_line import split_command
-from mnemosyne.engine import LocalMemoryEngine
+from mnemosyne.engine import LocalMemoryEngine, reality_monitoring_report
 from mnemosyne.evidence_redaction import redact_secrets
 from mnemosyne.gate import (
     Candidate,
     GateResult,
+    GroupGateResult,
     PromotionGate,
     RegressionCase,
     canary_branch_name,
@@ -46,10 +52,11 @@ from mnemosyne.models import OPERATIONAL_SOURCE_TYPES, Assertion, Contradiction,
 from mnemosyne.policy import OperatingPolicy, validate_cadence_tier
 from mnemosyne.privacy import detect_pii_tags, redact_pii_text
 from mnemosyne.retrieval import (
-    HashingEmbeddingProvider, derived_source_cids, embedding_space_id, embeddings_writable,
-    is_retired_summary_metadata, source_embedding_partition, _native_evidence_reader,
+    HashingEmbeddingProvider, derived_source_cids, embedding_space_id, embeddings_writable, is_derived_evidence,
+    is_retired_summary_metadata, source_embedding_partition, _lineage, _name_period,
+    _native_evidence_reader, _raw_evidence_rows, _walk_sources,
 )
-from mnemosyne.security import SecurityPolicy, TrustTier
+from mnemosyne.security import SecurityPolicy, TrustTier, is_write_tainted
 from mnemosyne.standing import standing_from_authority_state
 from mnemosyne._callables import accepts_keywords
 from mnemosyne.retrieval_maintenance import (
@@ -60,8 +67,6 @@ from mnemosyne.text import _hashing_vector, tokenize
 from mnemosyne.user_model import LatentUserProfile, UserModel
 
 CONSOLIDATE_EVIDENCE_JOB = "consolidate_evidence"
-# Base corroboration lists memoised per source list (a batch's candidates share few lists).
-_BASE_MEMO_SIZE = 16
 CONSOLIDATE_SLEEP_JOB = "consolidate_sleep"
 DEFAULT_CONSOLIDATION_PASSES = [
     "replayer",
@@ -133,13 +138,7 @@ def _positive_int(value: object, *, default: int, minimum: int = 1) -> int:
 
 
 def _bounded_unit(value: object, *, default: float = 0.0) -> float:
-    try:
-        parsed = float(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        parsed = default
-    if parsed != parsed or parsed in {float("inf"), float("-inf")}:
-        parsed = default
-    return round(max(0.0, min(1.0, parsed)), 6)
+    return round(bounded_unit(value, default=default), 6)
 
 
 def _parse_unit_score(value: object) -> float | None:
@@ -149,7 +148,7 @@ def _parse_unit_score(value: object) -> float | None:
         return None
     try:
         parsed = float(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if parsed != parsed or not 0.0 <= parsed <= 1.0:
         return None
@@ -294,53 +293,41 @@ def _safe_merge_observation_policies(
     return merged
 
 
-def _evidence_custody_allowed(
-    ev: Evidence,
-    *,
-    tenant_id: str,
-    policy_max_sensitivity: int,
-    owner_id: str | None = None,
-    allowed_owner_ids: set[str] | None = None,
-) -> bool:
-    ev_tenant = str(getattr(ev, "tenant_id", "") or "").strip()
-    if ev_tenant != tenant_id:
-        return False
-    ev_user = str(getattr(ev, "user_id", "") or "").strip()
-    if allowed_owner_ids:
-        if not ev_user or ev_user not in allowed_owner_ids:
+def _source_reader(tenant, owner, ceiling, owners):
+    """Share a reader context, never an authorization decision. Recheck expiry on every use."""
+    ctx = {"tenant_id": tenant, "role": "reader", "user_id": owner, "principal": owner}
+    if alt := next((uid for uid in owners if uid != owner), None):
+        ctx["subject"] = alt
+    limit = effective_max_sensitivity(ctx, ceiling)
+
+    def readable(item, now=None, *, observation=False):
+        if item is None or (owners and item.user_id not in owners):
             return False
-    ev_policy = getattr(ev, "access_policy", None)
-    if ev_policy is not None and not isinstance(ev_policy, Mapping):
-        return False
-    if _policy_has_restriction(ev_policy):
-        return False
-    try:
-        sensitivity = int(getattr(ev, "sensitivity", 0))
-    except (TypeError, ValueError):
-        return False
-    if sensitivity >= 4 or sensitivity > policy_max_sensitivity:
-        return False
-    principals = _policy_principals(ev_policy)
-    if principals and allowed_owner_ids and principals.isdisjoint(allowed_owner_ids):
-        return False
-    ctx: dict[str, Any] = {"tenant_id": tenant_id, "role": "reader"}
-    principal = str(owner_id or ev_user or "").strip()
-    if principal:
-        ctx["user_id"] = principal
-        ctx["principal"] = principal
-        if allowed_owner_ids:
-            alt = next((item for item in allowed_owner_ids if item != principal), None)
-            if alt:
-                ctx["subject"] = alt
-    decision = may_read_item(
-        item_tenant_id=tenant_id,
-        sensitivity=sensitivity,
-        access_policy=ev_policy,
-        context=ctx,
-        policy_max_sensitivity=policy_max_sensitivity,
-        erased=bool(getattr(ev, "erased", False)),
-    )
-    return bool(decision.allowed and not decision.redacted)
+        if item.tenant_id != tenant and not (observation and item.tenant_id == _pg_stable_uuid("tenant", tenant)):
+            return False
+        if not observation and (item.erased or item.retired_at is not None):
+            return False
+        deadline = evidence_expiry_deadline(item.access_policy if now else None, None if observation else item.metadata)
+        if deadline is not None and deadline <= (now or utc_now()):
+            return False
+        try:
+            sensitivity = int(item.sensitivity)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if sensitivity > limit:
+            return False
+        policy = item.access_policy
+        if policy is None or (type(policy) is dict and not policy):
+            return True
+        if not isinstance(policy, Mapping):
+            return False
+        if owners and (principals := _policy_principals(policy)) and principals.isdisjoint(owners):
+            return False
+        decision = may_read_item(item_tenant_id=tenant, sensitivity=sensitivity, access_policy=policy,
+                                 context=ctx, policy_max_sensitivity=ceiling)
+        return decision.allowed and not decision.redacted
+
+    return readable
 
 
 def _as_utc_dt(value: Any) -> datetime | None:
@@ -357,67 +344,13 @@ def _as_utc_dt(value: Any) -> datetime | None:
     return parsed.astimezone(UTC)
 
 
-def _observation_custody_allowed(
-    obs: Any,
-    *,
-    tenant_id: str,
-    policy_max_sensitivity: int,
-    owner_id: str,
-    allowed_owner_ids: set[str],
-) -> bool:
-    if obs is None:
-        return False
-    allowed_tenants = {tenant_id, _pg_stable_uuid("tenant", tenant_id)}
-    obs_tenant = str(getattr(obs, "tenant_id", "") or "").strip()
-    if not obs_tenant or obs_tenant not in allowed_tenants:
-        return False
-    obs_user = str(getattr(obs, "user_id", "") or "").strip()
-    if not obs_user or (allowed_owner_ids and obs_user not in allowed_owner_ids):
-        return False
-    obs_policy = getattr(obs, "access_policy", None)
-    if obs_policy is not None and not isinstance(obs_policy, Mapping):
-        return False
-    if _policy_has_restriction(obs_policy):
-        return False
-    obs_principals = _policy_principals(obs_policy)
-    if obs_principals and allowed_owner_ids and obs_principals.isdisjoint(allowed_owner_ids):
-        return False
-    try:
-        obs_sens = int(getattr(obs, "sensitivity", 0) or 0)
-    except (TypeError, ValueError):
-        return False
-    if obs_sens >= 4 or obs_sens > policy_max_sensitivity:
-        return False
-    ctx: dict[str, Any] = {
-        "tenant_id": tenant_id,
-        "user_id": owner_id,
-        "principal": owner_id,
-        "role": "reader",
-    }
-    if allowed_owner_ids:
-        alt = next((item for item in allowed_owner_ids if item != owner_id), None)
-        if alt:
-            ctx["subject"] = alt
-    decision = may_read_item(
-        item_tenant_id=tenant_id,
-        sensitivity=obs_sens,
-        access_policy=obs_policy,
-        context=ctx,
-        policy_max_sensitivity=policy_max_sensitivity,
-        status="active",
-        erased=False,
-    )
-    return bool(decision.allowed and not decision.redacted)
+def _latest_evidence_time(rows: Iterable[Evidence | None]) -> datetime | None:
+    return max((stamp for ev in rows if (stamp := _as_utc_dt(getattr(ev, "created_at", None)))), default=None)
 
 
-def _access_policy_expired_at(access_policy: Mapping[str, Any] | None, now: datetime) -> bool:
-    raw = None if access_policy is None else access_policy.get("expires_at")
-    if not raw:
-        return False
-    deadline = expiry_deadline(raw)
-    if deadline is None:
-        return True
-    return now >= deadline
+def _source_expired(item: Evidence, clock: Callable[[], datetime]) -> bool:
+    deadline = evidence_expiry_deadline(item.access_policy, item.metadata)
+    return deadline is not None and clock() >= deadline
 
 
 def _valid_to_expired_at(valid_to: datetime | str | None, now: datetime) -> bool:
@@ -649,8 +582,9 @@ def _support_by_cid(engine, tenant, branch, cids=None):
 class _SourceCustody:
     """Shared generation-time source snapshot for summaries and proposal replay."""
 
-    def __init__(self, engine: Any):
+    def __init__(self, engine: Any, clock: Callable[[], datetime] | None = None):
         self.engine = engine
+        self._clock = clock or utc_now
 
     @staticmethod
     def fingerprint(snapshot: _SummarySourceSnapshot) -> str:
@@ -690,30 +624,23 @@ class _SourceCustody:
             lineage: dict[str, set[str]] = {}
             pending = list(expected)
             while pending:
-                cid = pending.pop()
-                if cid in states:
-                    continue
-                item = self.engine.get_evidence(tenant_id, cid, branch)
-                if (item is None or item.tenant_id != tenant_id or item.branch != branch
-                        or item.erased or item.retired_at is not None):
-                    return None
-                state = self.evidence_state(item)
-                if cid in expected and state != expected[cid]:
-                    return None
-                if (
-                    item.metadata.get("derived_source_custody") == "incomplete"
-                    or is_retired_summary_metadata(item.metadata)
-                    or (reject_data_only and ConsolidationWorker._contains_no_write_data([item], {}))
-                ):
-                    return None
-                states[cid] = state
-                sources, valid = derived_source_cids(item)
-                if not valid or (
-                    not sources and (item.source_type == "consolidation-summary" or isinstance(item.metadata.get("summary"), dict))
-                ):
-                    return None
-                lineage[cid] = set(sources)
-                pending.extend(source for source in sources if source not in states)
+                ancestors = {}
+                for cid, item in _raw_evidence_rows(self.engine, tenant_id, branch, pending):
+                    if (item is None or item.tenant_id != tenant_id or item.branch != branch
+                            or item.erased or item.retired_at is not None or _source_expired(item, self._clock)):
+                        return None
+                    state = self.evidence_state(item)
+                    if cid in expected and state != expected.pop(cid):
+                        return None
+                    sources = _lineage(item)
+                    if (sources is None or item.metadata.get("quarantine_reason") or _restricted(item.access_policy or {})
+                            or is_retired_summary_metadata(item.metadata)
+                            or (reject_data_only and ConsolidationWorker._contains_no_write_data([item], {}))):
+                        return None
+                    states[cid] = state
+                    lineage[cid] = set(sources)
+                    ancestors.update(dict.fromkeys(sources))
+                pending = [cid for cid in ancestors if cid not in states]
             # Reject cycles instead of letting derived summaries corroborate
             # themselves through another derived row.
             for cid in TopologicalSorter(lineage).static_order():
@@ -739,9 +666,8 @@ class _SourceCustody:
         try:
             if any(self.evidence_state(item) != snapshot.evidence.get(item.cid) for item in evidence):
                 return False
-            for cid, expected in snapshot.evidence.items():
-                item = self.engine.get_evidence(tenant_id, cid, branch)
-                if item is None or self.evidence_state(item) != expected:
+            for cid, item in _raw_evidence_rows(self.engine, tenant_id, branch, snapshot.evidence):
+                if item is None or _source_expired(item, self._clock) or self.evidence_state(item) != snapshot.evidence[cid]:
                     return False
             return self.assertion_states(tenant_id, branch, set(snapshot.evidence)) == snapshot.assertions
         except (AttributeError, KeyError, TypeError, ValueError):
@@ -1072,7 +998,7 @@ class ConsolidationWorker:
             self._tenant_last_pass_call[tenant_id] = current_step
             self._tenant_last_pass_at[tenant_id] = now
 
-        evidence, missing = self._load_evidence(tenant_id, work_cids, branch)
+        evidence, missing, revoked = self._load_evidence(tenant_id, work_cids, branch, payload.get("user_id"))
         mutation_budget = self._new_mutation_rail_budget(tenant_id, branch)
         workspace_advisory = self._workspace_advisory_report(
             payload,
@@ -1243,7 +1169,10 @@ class ConsolidationWorker:
                 )
                 continue
             if pass_name == "summarizer":
-                summary = self._run_summarizer_pass(tenant_id, branch, evidence, payload, mutation_budget)
+                summary = (
+                    {"materialized": False, "reason": "source_changed"} if revoked and not evidence
+                    else self._run_summarizer_pass(tenant_id, branch, evidence, payload, mutation_budget)
+                )
                 if summary:
                     status = "complete" if summary.get("materialized", True) else "skipped"
                     if status == "skipped":
@@ -1562,7 +1491,7 @@ class ConsolidationWorker:
                 item, tenant_id=tenant_id, user_id=owner, branch=branch
             )
 
-        loaded, _ = self._load_evidence(tenant_id, selected, branch)
+        loaded, _, _ = self._load_evidence(tenant_id, selected, branch, user_id)
         touched: dict[tuple[str, str], list[str]] = defaultdict(list)
         for item in loaded:
             if eligible(item):
@@ -1630,19 +1559,14 @@ class ConsolidationWorker:
                 for row in prior.get(key, [])
                 for cid in (row["metadata"]["summary"].get("source_evidence_cids") or [])
             ]
-            admitted = [
-                cid
-                # Episodes hold user and assistant turns: twice the cap still reaches the newest turns.
-                for cid in dict.fromkeys(
-                    [*cited, *session_turns.get(key, [])[-2 * _SESSION_DIGEST_MAX_SOURCES :], *touched.get(key, [])]
-                )
-                if cid in admitted_now
-                or self._sleep_cid_reason(
-                    tenant_id, branch, cid, assertions=assertions.get(cid, []), now=now, user_id=user_id
-                )
-                is None
-            ]
-            sources, _ = self._load_evidence(tenant_id, admitted, branch)
+            # Episodes include assistant turns. Read twice the cap to reach the most recent user turns.
+            tail = session_turns.get(key, [])[-2 * _SESSION_DIGEST_MAX_SOURCES:]
+            cids = dict.fromkeys([*cited, *tail, *touched.get(key, [])])
+            sources = (
+                item for cid, item, reason in self._replay_sources(
+                    tenant_id, branch, cids, user_id, now=now, assertions=assertions, admitted=admitted_now
+                ) if not reason
+            )
             sources = sorted(
                 (item for item in sources if eligible(item) and (str(item.user_id or ""), str(item.session_id)) == key),
                 key=lambda item: (item.created_at, str(item.cid)),
@@ -1670,7 +1594,7 @@ class ConsolidationWorker:
                 report["unchanged"] += 1
                 continue
             with getattr(self.engine, "_lock", nullcontext()):
-                snapshot = _SourceCustody(self.engine).capture(tenant_id, branch, sources, reject_data_only=True)
+                snapshot = _SourceCustody(self.engine, self._clock).capture(tenant_id, branch, sources, reject_data_only=True)
             if snapshot is None:
                 report.setdefault("source_changed", []).append(key[1])
                 continue
@@ -1740,15 +1664,9 @@ class ConsolidationWorker:
         selected: list[str] = []
         exclusions: dict[str, str] = {}
         fail_closed: str | None = None
-        for cid in source_evidence_cids:
-            reason = self._sleep_cid_reason(
-                tenant_id,
-                branch,
-                cid,
-                assertions=assertions.get(cid, []),
-                now=now,
-                user_id=user_id,
-            )
+        for cid, _, reason in self._replay_sources(
+            tenant_id, branch, source_evidence_cids, user_id, now=now, assertions=assertions,
+        ):
             if reason is None:
                 selected.append(cid)
                 continue
@@ -1765,46 +1683,59 @@ class ConsolidationWorker:
             return selected, exclusions, None
         return [], exclusions, fail_closed or "sleep consolidation refused: no admissible source"
 
-    def _sleep_cid_reason(
-        self,
-        tenant_id: str,
-        branch: str,
-        cid: str,
-        *,
-        assertions: list[dict[str, Any]],
-        now: datetime,
-        user_id: str | None = None,
+    def _replay_sources(self, tenant, branch, cids, owner, *, now=None, assertions=None, admitted=None):
+        """Share the admission pass across queue replay, sleep selection and session digests."""
+        sleep = assertions is not None
+        missing = "erased" if callable(getattr(self.engine, "evidence_is_erased", None)) else "missing"
+        for cid, item in _raw_evidence_rows(self.engine, tenant, branch, cids, check_erased=sleep, vectors=not sleep):
+            if item is None or item.erased or item.retired_at is not None:
+                yield cid, None, missing
+                continue
+            # A digest reuses the sleep cutoff for assertions, but source access
+            # must still be valid when the digest is refreshed.
+            at = max(now, self._clock()) if admitted is not None else now
+            reason = self._replay_denial(item, tenant, branch, owner, at)
+            if sleep and not reason and (admitted is None or cid not in admitted):
+                reason = self._sleep_assertion_reason(assertions.get(cid, ()), now)
+            yield cid, item, reason
+
+    def _replay_denial(
+        self, item: Evidence, tenant_id: str, branch: str, user_id: str | None, now: datetime | None = None,
     ) -> str | None:
-        erased_probe = getattr(self.engine, "evidence_is_erased", None)
-        if callable(erased_probe) and erased_probe(tenant_id, cid, branch):
-            return "erased"
-        evidence, missing = self._load_evidence(tenant_id, [cid], branch)
-        if missing or not evidence:
-            return "erased" if callable(erased_probe) else "missing"
-        item = evidence[0]
-        policy = dict(item.access_policy or {})
-        if _access_policy_expired_at(policy, now):
-            return "access_policy_expired"
-        read_policy = dict(policy)
-        read_policy.pop("expires_at", None)
-        if user_id and item.user_id and str(item.user_id) != user_id:
+        """Apply the same owner, policy and expiry rules to ordinary and sleep queues."""
+        principal = user_id or item.user_id
+        context = {"tenant_id": tenant_id, "role": "consolidator", "user_id": principal, "principal": principal}
+
+        def denial(row):
+            if (row.erased or row.retired_at is not None or row.branch != branch
+                    or row.metadata.get("quarantine_reason") or is_retired_summary_metadata(row.metadata)):
+                return "unauthorized"
+            if row.user_id != principal:
+                if row.user_id not in _allowed_owner_ids(principal):
+                    return "unauthorized"
+                context["subject"] = row.user_id
+            policy = row.access_policy
+            deadline = evidence_expiry_deadline(policy, row.metadata)
+            if deadline is not None and deadline <= (now or self._clock()):
+                return "access_policy_expired"
+            # The policy clock above may be injected for an explicit sleep pass.
+            if deadline is not None and isinstance(policy, Mapping) and "expires_at" in policy:
+                policy = dict(policy)
+                policy.pop("expires_at")
+            decision = may_read_item(
+                item_tenant_id=row.tenant_id, sensitivity=row.sensitivity, access_policy=policy,
+                context=context, policy_max_sensitivity=_policy_max_sensitivity(self.policy),
+            )
+            return None if decision.allowed and not decision.redacted else "unauthorized"
+
+        if reason := denial(item):
+            return reason
+        if is_derived_evidence(item) and not _walk_sources(
+            [(item.cid, item, False)], lambda cid: self.engine.get_evidence(tenant_id, cid, branch),
+            lambda row: row is item or denial(row) is None,
+        ):
             return "unauthorized"
-        read_context: dict[str, Any] = {"tenant_id": tenant_id, "role": "consolidator"}
-        principal = user_id or (str(item.user_id) if item.user_id else None)
-        if principal:
-            read_context["user_id"] = principal
-            read_context["principal"] = principal
-        decision = may_read_item(
-            item_tenant_id=item.tenant_id,
-            sensitivity=int(item.sensitivity),
-            access_policy=read_policy,
-            context=read_context,
-            policy_max_sensitivity=_policy_max_sensitivity(self.policy),
-            erased=bool(item.erased),
-        )
-        if not decision.allowed or decision.redacted:
-            return "unauthorized"
-        return self._sleep_assertion_reason(assertions, now)
+        return None
 
     @staticmethod
     def _sleep_assertion_reason(sourced: list[dict[str, Any]], now: datetime) -> str | None:
@@ -1859,19 +1790,20 @@ class ConsolidationWorker:
             "policy_fingerprint": policy.cadence_policy_fingerprint(),
         }
 
-    def _load_evidence(self, tenant_id: str, source_evidence_cids: list[str], branch: str) -> tuple[list[Evidence], list[str]]:
-        get_evidence = getattr(self.engine, "get_evidence", None)
-        if not callable(get_evidence):
-            return [], ["engine_get_evidence_unavailable"]
-        evidence: list[Evidence] = []
-        missing: list[str] = []
-        for cid in source_evidence_cids:
-            item = get_evidence(tenant_id, cid, branch)
-            if item is None or item.retired_at is not None:
+    def _load_evidence(
+        self, tenant_id: str, source_evidence_cids: list[str], branch: str, user_id: str | None = None,
+    ) -> tuple[list[Evidence], list[str], bool]:
+        if not callable(getattr(self.engine, "get_evidence", None)):
+            return [], ["engine_get_evidence_unavailable"], False
+        evidence, missing = [], []
+        revoked = False
+        for cid, item, reason in self._replay_sources(tenant_id, branch, source_evidence_cids, user_id):
+            if reason:
                 missing.append(cid)
+                revoked |= item is not None
             else:
                 evidence.append(item)
-        return evidence, missing
+        return evidence, missing, revoked
 
     def _cadence_step(self, tenant_id: str, payload: dict[str, Any]) -> int:
         raw_step = payload.get("consolidation_step", payload.get("step"))
@@ -1955,32 +1887,14 @@ class ConsolidationWorker:
             "mutation_rail": mutation_rail,
         }
 
-    @staticmethod
-    def _is_derived_evidence_record(item: Evidence | Mapping[str, Any]) -> bool:
-        if isinstance(item, Evidence):
-            source_type = str(item.source_type or "")
-            tags = list(item.capability_tags or [])
-            metadata = item.metadata if isinstance(item.metadata, dict) else {}
-        else:
-            source_type = str(item.get("source_type") or "")
-            tags = [str(tag) for tag in (item.get("capability_tags") or [])]
-            metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
-        lowered = source_type.lower()
-        if any(marker in lowered for marker in ("summary", "consolidation")):
-            return True
-        if any(
-            str(tag).startswith("derived-") or str(tag) in {"consolidation-gist", "source:consolidation"}
-            for tag in tags
-        ):
-            return True
-        summary_meta = metadata.get("summary") if isinstance(metadata, dict) else None
-        if isinstance(summary_meta, dict) and summary_meta.get("kind") == "abstractive_gist":
-            return True
-        return metadata.get("kind") == "abstractive_gist"
-
-    def _cid_is_derived_for_job(self, job: ConsolidationJob, cid: str) -> bool:
-        rows = self._load_evidence_rows_for_corroboration(job, [cid])
-        return any(self._is_derived_evidence_record(item) for item in rows)
+    def _observation_evidence_eligible(self, ev):
+        if not ev or not ev.cid or ev.actor == "assistant" or int(ev.trust_tier) > 3:
+            return False
+        metadata = ev.metadata or {}
+        return (not derived_fact_source(ev) and ev.source_type not in OPERATIONAL_SOURCE_TYPES
+                and not metadata.get("quarantine_reason") and metadata.get("memory_role") not in NON_FACT_ROLES
+                and metadata.get("reality_class") not in {"self_generated", "simulated"}
+                and not is_write_tainted(ev.capability_tags) and bool((ev.content or "").strip()))
 
     def _new_mutation_rail_budget(self, tenant_id: str, branch: str) -> MutationRailBudget:
         # The safety limits count current IDs. A full export can be dominated by years of audit history.
@@ -2019,9 +1933,10 @@ class ConsolidationWorker:
         tenant_id: str,
         budget: MutationRailBudget,
         candidate_branch: str,
+        engine=None,
     ) -> set[str]:
         """Only charge the original active facts that the candidate would supersede."""
-        lookup = getattr(self.engine, "superseded_fact_ids_on_branch", None)
+        lookup = getattr(engine or self.engine, "superseded_fact_ids_on_branch", None)
         if callable(lookup):
             return lookup(tenant_id, candidate_branch, budget.active_fact_ids)
         return budget.branch_superseded_ids(self._export_snapshot(tenant_id), candidate_branch)
@@ -2626,116 +2541,82 @@ class ConsolidationWorker:
 
     @staticmethod
     def _obs_content_tokens(text: str) -> set[str]:
-        stop = {"a", "an", "the", "is", "are", "was", "were", "to", "of", "in", "on", "for", "and", "or", "with", "at", "by"}
-        return {tok for tok in re.findall(r"[a-z0-9_+#.-]+", (text or "").lower()) if len(tok) >= 2 and tok not in stop}
+        return {
+            word for word in re.findall(r"[a-z0-9_+#.-]+", (text or "").lower())
+            if len(word) >= 2 and word not in {
+                "an", "the", "is", "are", "was", "were", "to", "of", "in", "on", "for", "and", "or", "with", "at", "by",
+            }
+        }
 
     @staticmethod
-    def _verbatim_proof_quote(ev: Evidence, subject_text: str, object_text: str) -> Any | None:
+    def _verbatim_proof_quote(ev: Evidence, subject_text: str, object_text: str, *, require=None, predicate="") -> Any | None:
+        """Use the strongest supported sentence. An extractor may paraphrase an original, never a neighbor."""
         from mnemosyne.observations import ProofQuote
 
-        content = ev.content or ""
-        if not ev.cid or not content.strip():
-            return None
-        subj_l = (subject_text or "").strip().lower()
-        obj_l = (object_text or "").strip().lower()
-        spans: list[tuple[int, int, str, int]] = []
-        cursor = 0
-        for line in content.splitlines(keepends=True):
-            line_start = cursor
-            cursor += len(line)
-            stripped_line = line.strip()
-            if not stripped_line:
+        rank = require or _claim_matcher(subject_text, predicate, object_text, extracted=True)
+        best = None
+        best_score = 0
+        for start, text in _statement_spans(ev.content or ""):
+            score = rank(text)
+            if score <= best_score:
                 continue
-            local_pos = 0
-            for seg in re.split(r"(?<=[.!?])\s+", stripped_line):
-                piece = seg.strip()
-                if not piece:
+            if len(text) > 400:
+                # Retain a late claim in a long statement. Never use an unrelated prefix as the quote.
+                anchor = re.search(re.escape(subject_text), text, re.I)
+                offset = max(0, min(anchor.start() - 48, len(text) - 400)) if anchor else 0
+                text = text[offset:offset + 400].rstrip()
+                start += offset
+                if rank(text) < score:
                     continue
-                idx = content.find(piece, line_start + local_pos)
-                if idx < 0:
-                    continue
-                local_pos = (idx - line_start) + len(piece)
-                if len(piece) > 400:
-                    piece = content[idx : idx + 400].rstrip()
-                if not piece or content[idx : idx + len(piece)] != piece:
-                    continue
-                low = piece.lower()
-                score = (2 if subj_l and subj_l in low else 0) + (2 if obj_l and obj_l in low else 0)
-                spans.append((score, -idx, piece, idx))
-        if spans:
-            spans.sort(reverse=True)
-            _, _, best_piece, best_idx = spans[0]
-            return ProofQuote(cid=ev.cid, quote=best_piece, start=best_idx, end=best_idx + len(best_piece))
-        stripped = content.strip()[:400].rstrip()
-        idx = content.find(stripped)
-        if idx < 0 or not stripped:
+            best = ProofQuote(cid=ev.cid, quote=text, start=start, end=start + len(text))
+            best_score = score
+            if score == 4:
+                break
+        return best
+
+    @classmethod
+    def _reinforcement_mode(cls, prior: str, statement: str, topic: str, *, negative: bool | None = None) -> str | None:
+        """Use identical polarity and qualifier rules when collecting neighbors and committing a belief."""
+        old, new = (" ".join(text.split()).casefold() for text in (prior, statement))
+        if old == new:
+            return "corroborate"
+        if negative is None:
+            negative = bool(_NEGATION_CUE_RE.search(statement))
+        if bool(_NEGATION_CUE_RE.search(prior)) != negative:
             return None
-        return ProofQuote(cid=ev.cid, quote=stripped, start=idx, end=idx + len(stripped))
+        phrase = topic.replace("_", " ").strip().casefold()
+        if phrase:
+            _, found_old, left = old.partition(f" {phrase} ")
+            _, found_new, right = new.partition(f" {phrase} ")
+            if found_old and found_new:
+                punctuation = ".,!?;:"
+                if left.rstrip(punctuation) == right.rstrip(punctuation):
+                    return "corroborate"
+                before, after = (
+                    {word.rstrip(punctuation) for word in cls._obs_content_tokens(tail)} - {""}
+                    for tail in (left, right)
+                )
+                if before and before < after:
+                    return "refine"
+        tokens = cls._obs_content_tokens(prior)
+        return "refine" if tokens and tokens < cls._obs_content_tokens(statement) else None
 
     @classmethod
     def _classify_observation_reconciliation_mode(
-        cls,
-        existing_obs: Any,
-        incoming_obs: Any,
-        supporting_evs: Sequence[Evidence],
-        prior_created_at: Any = None,
+        cls, existing_obs: Any, incoming_obs: Any, supporting_evs: Sequence[Evidence], prior_created_at: Any = None,
+        *, newest_created: datetime | None = None,
     ) -> str:
-        existing_norm = " ".join(str(existing_obs.content).split()).casefold()
-        incoming_norm = " ".join(str(incoming_obs.content).split()).casefold()
-        if existing_norm == incoming_norm:
-            return "corroborate"
-        neg_re = _NEGATION_CUE_RE
-        neg_existing = bool(neg_re.search(str(existing_obs.content)))
-        neg_incoming = bool(neg_re.search(str(incoming_obs.content)))
-        topic_phrase = str(getattr(existing_obs, "topic", "") or "").replace("_", " ").strip().casefold()
-        if (
-            topic_phrase
-            and getattr(existing_obs, "subject", None) == getattr(incoming_obs, "subject", None)
-            and getattr(existing_obs, "topic", None) == getattr(incoming_obs, "topic", None)
-            and neg_existing == neg_incoming
-        ):
-            _, sep_e, tail_e = existing_norm.partition(f" {topic_phrase} ")
-            _, sep_i, tail_i = incoming_norm.partition(f" {topic_phrase} ")
-            if sep_e and sep_i:
-                if tail_e.rstrip(".,!?;:") == tail_i.rstrip(".,!?;:"):
-                    return "corroborate"
-                tok_tail_e = {
-                    t.rstrip(".,!?;:")
-                    for t in cls._obs_content_tokens(tail_e)
-                    if t.rstrip(".,!?;:")
-                }
-                tok_tail_i = {
-                    t.rstrip(".,!?;:")
-                    for t in cls._obs_content_tokens(tail_i)
-                    if t.rstrip(".,!?;:")
-                }
-                if tok_tail_e and tok_tail_e < tok_tail_i:
-                    return "refine"
-        tok_existing = cls._obs_content_tokens(str(existing_obs.content))
-        tok_incoming = cls._obs_content_tokens(str(incoming_obs.content))
-        if neg_existing == neg_incoming and tok_existing and tok_existing < tok_incoming:
-            return "refine"
-        evolve_re = re.compile(
-            r"\b(?:switched|migrated|moved|updated|upgraded|changed|replaced|transitioned|now)\b", re.I
-        )
-        created_dts = [
-            dt
-            for dt in (_as_utc_dt(getattr(ev, "created_at", None)) for ev in supporting_evs)
-            if dt is not None
-        ]
-        newest_created = max(created_dts, default=None)
-        prior_dt = _as_utc_dt(prior_created_at)
-        existing_ref = (
-            prior_dt
-            if prior_dt is not None
-            else _as_utc_dt(getattr(existing_obs, "updated_at", None))
-        )
-        if (
-            newest_created is not None
-            and existing_ref is not None
-            and newest_created > existing_ref
-            and any(evolve_re.search(ev.content or "") for ev in supporting_evs)
-        ):
+        topic = str(getattr(existing_obs, "topic", "") or "")
+        if (topic != getattr(incoming_obs, "topic", None)
+                or getattr(existing_obs, "subject", None) != getattr(incoming_obs, "subject", None)):
+            topic = ""
+        mode = cls._reinforcement_mode(str(existing_obs.content), str(incoming_obs.content), topic)
+        if mode:
+            return mode
+        existing_ref = _as_utc_dt(prior_created_at) or _as_utc_dt(getattr(existing_obs, "updated_at", None))
+        newest = newest_created or _latest_evidence_time(supporting_evs)
+        if (newest and existing_ref and newest > existing_ref
+                and any(_EVOLUTION_CUE_RE.search(ev.content or "") for ev in supporting_evs)):
             return "supersede_evolved"
         return "auto"
 
@@ -2779,6 +2660,7 @@ class ConsolidationWorker:
 
         from mnemosyne.observations import (
             Observation,
+            apply_synthesis_standing,
             compute_dynamic_standing,
             compute_independent_source_count,
             reconcile_observation,
@@ -2787,27 +2669,9 @@ class ConsolidationWorker:
         policy_max_sens = _policy_max_sensitivity(self.policy)
 
         def _is_eligible_obs_evidence(ev: Evidence | None) -> bool:
-            if ev is None or not ev.cid or ev.erased or ev.retired_at is not None:
+            if not self._observation_evidence_eligible(ev):
                 return False
-            if self._is_derived_evidence_record(ev) or ev.source_type in OPERATIONAL_SOURCE_TYPES:
-                return False
-            if ev.actor == "assistant" or int(ev.trust_tier) > 3:
-                return False
-            if ev.metadata.get("quarantine_reason"):
-                return False
-            if ev.metadata.get("memory_role") in {"operational", "conversational_request", "host_generated", "phatic"}:
-                return False
-            if ev.metadata.get("reality_class") in {"self_generated", "simulated"}:
-                return False
-            if self._contains_no_write_data([ev], {}):
-                return False
-            if not (ev.content or "").strip():
-                return False
-            return _evidence_custody_allowed(
-                ev,
-                tenant_id=tenant_id,
-                policy_max_sensitivity=policy_max_sens,
-            )
+            return _source_reader(tenant_id, ev.user_id, policy_max_sens, ())(ev)
 
         evidence_by_cid: dict[str, Evidence] = {
             ev.cid: ev for ev in evidence if ev is not None and ev.cid
@@ -2842,14 +2706,15 @@ class ConsolidationWorker:
             if not callable(get_ev):
                 return None
             try:
-                return get_ev(tenant_id, cid_val, branch=branch)
-            except TypeError:
                 try:
-                    return get_ev(tenant_id, cid_val)
-                except Exception:
-                    return None
+                    row = get_ev(tenant_id, cid_val, branch=branch)
+                except TypeError:
+                    row = get_ev(tenant_id, cid_val)
             except Exception:
                 return None
+            if row is not None:
+                evidence_by_cid[cid_val] = row
+            return row
 
         unmerged_pairs: set[tuple[str, str]] = set(getattr(resolver, "_unmerged_pairs", set()) or ())
         custom_aliases: dict[str, str] = dict(getattr(resolver, "custom_aliases", {}) or {})
@@ -2886,6 +2751,7 @@ class ConsolidationWorker:
 
         list_obs = getattr(self.engine, "list_observation_records", None)
         upsert_obs = getattr(self.engine, "observation_upsert", None)
+        commit_change = getattr(self.engine, "_reconcile_observation_change", None)
         add_contra = getattr(self.engine, "add_contradiction", None)
         synthesized = 0
         corroborated = 0
@@ -2924,8 +2790,10 @@ class ConsolidationWorker:
                 ev = eligible_by_cid.get(cid_str)
                 if ev is None:
                     ev = self.engine.get_evidence(tenant_id, cid_str, branch=branch)
-                if _is_eligible_obs_evidence(ev):
-                    sources[cid_str] = (ev, subj_label, obj_label)  # type: ignore[assignment]
+                    if ev is None or not _is_eligible_obs_evidence(ev):
+                        continue
+                    eligible_by_cid[cid_str] = ev
+                sources[cid_str] = (ev, subj_label, obj_label)
             if not sources:
                 continue
 
@@ -2934,16 +2802,11 @@ class ConsolidationWorker:
                 continue
             owner_id = next(iter(owners))
             allowed_owners = _allowed_owner_ids(owner_id)
+            readable = _source_reader(tenant_id, owner_id, policy_max_sens, allowed_owners)
             sources = {
                 cid_str: (ev, s_lbl, o_lbl)
                 for cid_str, (ev, s_lbl, o_lbl) in sources.items()
-                if _evidence_custody_allowed(
-                    ev,
-                    tenant_id=tenant_id,
-                    policy_max_sensitivity=policy_max_sens,
-                    owner_id=owner_id,
-                    allowed_owner_ids=allowed_owners,
-                )
+                if readable(ev)
             }
             if not sources:
                 continue
@@ -2972,7 +2835,7 @@ class ConsolidationWorker:
                     "obj_norm": obj_norm,
                     "neg_flag": neg_flag,
                     "sources": sources,
-                    "search_pairs": [(subj_label, obj_label)],
+                    "search_pairs": {(subj_label, obj_label): None},
                     "min_dt": min_dt,
                     "max_dt": max_dt,
                     "sort_key": (sort_min_dt, sort_max_dt, cid_pos, cand_idx),
@@ -2995,9 +2858,7 @@ class ConsolidationWorker:
                     prev = merged_group[-1]
                     for cid_str, entry in item["sources"].items():
                         prev["sources"].setdefault(cid_str, entry)
-                    for pair in item["search_pairs"]:
-                        if pair not in prev["search_pairs"]:
-                            prev["search_pairs"].append(pair)
+                    prev["search_pairs"].update(item["search_pairs"])
                     if item["min_dt"] is not None:
                         prev["min_dt"] = item["min_dt"] if prev["min_dt"] is None else min(prev["min_dt"], item["min_dt"])
                     if item["max_dt"] is not None:
@@ -3008,25 +2869,18 @@ class ConsolidationWorker:
                         prev["subj_label"] = item["subj_label"]
                     continue
                 merged_group.append(item)
-            for idx, step_item in enumerate(merged_group):
-                step_item["other_step_cids"] = {
-                    cid
-                    for j, other in enumerate(merged_group)
-                    if j != idx
-                    for cid in other["sources"]
-                }
-                prev_dts = [
-                    other["max_dt"]
-                    for other in merged_group[:idx]
-                    if other["max_dt"] is not None
-                ]
-                next_dts = [
-                    other["min_dt"]
-                    for other in merged_group[idx + 1 :]
-                    if other["min_dt"] is not None
-                ]
-                step_item["prev_conflict_max_dt"] = max(prev_dts) if prev_dts else None
-                step_item["next_conflict_min_dt"] = min(next_dts) if next_dts else None
+            # A step already excludes its own sources. The same union therefore
+            # excludes sibling sources for every step without a set per pair.
+            group_cids = {cid for item in merged_group for cid in item["sources"]}
+            prior_max = None
+            for step in merged_group:
+                step["group_cids"] = group_cids
+                step["prev_conflict_max_dt"] = prior_max
+                if (end := step["max_dt"]) is not None and (prior_max is None or end > prior_max):
+                    prior_max = end
+            # Sorted by minimum date, with undated groups last.
+            for idx in range(len(merged_group) - 1):
+                merged_group[idx]["next_conflict_min_dt"] = merged_group[idx + 1]["min_dt"]
             ordered_steps.extend(merged_group)
 
         with self._pg_consolidation_advisory_lock(tenant_id, branch):
@@ -3035,6 +2889,7 @@ class ConsolidationWorker:
                     break
                 owner_id = step["owner_id"]
                 allowed_owners = _allowed_owner_ids(owner_id)
+                readable = _source_reader(tenant_id, owner_id, policy_max_sens, allowed_owners)
                 subject_key = step["subject_key"]
                 topic_key = step["topic_key"]
                 subj_label = step["subj_label"]
@@ -3042,26 +2897,21 @@ class ConsolidationWorker:
                 obj_label = step["obj_label"]
                 sources = step["sources"]
                 step_max_dt: datetime | None = step.get("max_dt")
-                other_step_cids: set[str] = set(step.get("other_step_cids") or ())
+                group_cids = step["group_cids"]
                 prev_conflict_max_dt: datetime | None = step.get("prev_conflict_max_dt")
                 next_conflict_min_dt: datetime | None = step.get("next_conflict_min_dt")
 
                 statement = f"{subj_label} {pred_label.replace('_', ' ')} {obj_label}".strip()
-                step_norm = " ".join(statement.split()).casefold()
-                topic_phrase = topic_key.replace("_", " ").strip().casefold()
-                step_tokens = self._obs_content_tokens(statement)
-                step_neg = bool(step.get("neg_flag"))
 
                 def _inspect_obs_rows(
                     subj_to_check: str, base_prev_conflict_dt: datetime | None
-                ) -> tuple[bool, Observation | None, bool, set[str], datetime | None]:
-                    rows_found = False
+                ) -> tuple[Observation | None, bool, set[str], datetime | None]:
                     obs_match: Observation | None = None
                     restricted = False
                     blocked: set[str] = set()
                     conflict_dt = base_prev_conflict_dt
                     if not callable(list_obs):
-                        return rows_found, obs_match, restricted, blocked, conflict_dt
+                        return obs_match, restricted, blocked, conflict_dt
                     try:
                         try:
                             rows = list_obs(
@@ -3071,7 +2921,6 @@ class ConsolidationWorker:
                             rows = list_obs(
                                 tenant_id, branch=branch, subject=subj_to_check, topic=topic_key, status="active"
                             )
-                        rows_found = bool(rows)
                         for row in rows or []:
                             row_status = str(row.get("status") or "active").strip().lower()
                             row_user = str(row.get("user_id") or "").strip()
@@ -3081,88 +2930,44 @@ class ConsolidationWorker:
                             is_conflicting_row = row_status != "active"
                             if row_status == "active":
                                 cand_existing = Observation.from_dict(row)
-                                if not _observation_custody_allowed(
-                                    cand_existing,
-                                    tenant_id=tenant_id,
-                                    policy_max_sensitivity=policy_max_sens,
-                                    owner_id=owner_id,
-                                    allowed_owner_ids=allowed_owners,
-                                ):
+                                if not readable(cand_existing, observation=True):
                                     restricted = True
                                     break
                                 if obs_match is None:
                                     obs_match = cand_existing
-                                cand_norm = " ".join(str(cand_existing.content).split()).casefold()
-                                cand_neg = bool(neg_re.search(str(cand_existing.content)))
-                                cand_tokens = self._obs_content_tokens(str(cand_existing.content))
-                                same_tail = False
-                                refine_tail = False
-                                if topic_phrase and cand_neg == step_neg:
-                                    _, sep_e, tail_e = cand_norm.partition(f" {topic_phrase} ")
-                                    _, sep_i, tail_i = step_norm.partition(f" {topic_phrase} ")
-                                    if sep_e and sep_i:
-                                        same_tail = tail_e.rstrip(".,!?;:") == tail_i.rstrip(".,!?;:")
-                                        tok_tail_e = {
-                                            t.rstrip(".,!?;:")
-                                            for t in self._obs_content_tokens(tail_e)
-                                            if t.rstrip(".,!?;:")
-                                        }
-                                        tok_tail_i = {
-                                            t.rstrip(".,!?;:")
-                                            for t in self._obs_content_tokens(tail_i)
-                                            if t.rstrip(".,!?;:")
-                                        }
-                                        refine_tail = bool(tok_tail_e) and tok_tail_e < tok_tail_i
-                                is_reinforcement = (
-                                    cand_norm == step_norm
-                                    or same_tail
-                                    or refine_tail
-                                    or (cand_neg == step_neg and bool(cand_tokens) and cand_tokens < step_tokens)
-                                )
-                                is_conflicting_row = not is_reinforcement
+                                is_conflicting_row = self._reinforcement_mode(
+                                    str(cand_existing.content), statement, topic_key, negative=step["neg_flag"],
+                                ) is None
                             if is_conflicting_row and row_cids:
                                 blocked.update(row_cids)
-                                for rc_cid in row_cids:
-                                    rc_ev = _get_evidence_compat(rc_cid)
-                                    rc_dt = _as_utc_dt(getattr(rc_ev, "created_at", None)) if rc_ev is not None else None
-                                    if rc_dt is not None and (conflict_dt is None or rc_dt > conflict_dt):
-                                        conflict_dt = rc_dt
+                                latest = _latest_evidence_time(_get_evidence_compat(cid) for cid in row_cids)
+                                if latest and (not conflict_dt or latest > conflict_dt):
+                                    conflict_dt = latest
                     except Exception:
                         obs_match = None
-                    return rows_found, obs_match, restricted, blocked, conflict_dt
+                    return obs_match, restricted, blocked, conflict_dt
 
-                (
-                    _exact_rows_seen,
-                    existing_obs,
-                    restricted_existing,
-                    blocked_prior_cids,
-                    prev_conflict_max_dt,
-                ) = _inspect_obs_rows(subject_key, prev_conflict_max_dt)
+                existing_obs, restricted_existing, blocked_prior_cids, prev_conflict_max_dt = _inspect_obs_rows(
+                    subject_key, prev_conflict_max_dt,
+                )
 
-                if existing_obs is None and not restricted_existing:
+                if restricted_existing:
+                    continue
+                if existing_obs is None:
                     for alias_subj in _alias_subject_candidates(subject_key):
-                        (
-                            _a_rows,
-                            a_obs,
-                            a_restricted,
-                            a_blocked,
-                            a_conflict_dt,
-                        ) = _inspect_obs_rows(alias_subj, prev_conflict_max_dt)
+                        a_obs, a_restricted, a_blocked, a_conflict_dt = _inspect_obs_rows(alias_subj, prev_conflict_max_dt)
                         if a_restricted or a_obs is None:
                             continue
                         existing_obs = a_obs
                         subject_key = str(a_obs.subject or alias_subj).strip() or alias_subj
-                        blocked_prior_cids = blocked_prior_cids | a_blocked
+                        blocked_prior_cids.update(a_blocked)
                         prev_conflict_max_dt = a_conflict_dt
                         break
 
-                if restricted_existing:
-                    continue
-
                 read_filt = {"tenant_id": tenant_id, "user_id": owner_id, "principal": owner_id, "role": "reader"}
+                neighbor_quotes = {}
                 for s_lbl, o_lbl in step["search_pairs"]:
-                    needle = self._obs_content_tokens(f"{s_lbl} {o_lbl}")
-                    if len(needle) < 2:
+                    if len(_claim_terms(s_lbl, o_lbl)) < 2:
                         continue
                     try:
                         neighbor_hits = self.find_consolidation_neighbors(
@@ -3170,21 +2975,16 @@ class ConsolidationWorker:
                         )
                     except Exception:
                         neighbor_hits = []
+                    if not neighbor_hits:
+                        continue
+                    matches = _claim_matcher(s_lbl, pred_label, o_lbl)
                     for hit in neighbor_hits:
                         if hit.kind != "evidence" or not hit.id or hit.id in sources:
                             continue
-                        if hit.id in other_step_cids or hit.id in blocked_prior_cids:
+                        if hit.id in group_cids or hit.id in blocked_prior_cids:
                             continue
                         nb = self.engine.get_evidence(tenant_id, hit.id, branch=branch)
-                        if not _is_eligible_obs_evidence(nb):
-                            continue
-                        if not _evidence_custody_allowed(
-                            nb,  # type: ignore[arg-type]
-                            tenant_id=tenant_id,
-                            policy_max_sensitivity=policy_max_sens,
-                            owner_id=owner_id,
-                            allowed_owner_ids=allowed_owners,
-                        ):
+                        if not self._observation_evidence_eligible(nb) or not readable(nb):
                             continue
                         nb_dt = _as_utc_dt(getattr(nb, "created_at", None))
                         if nb_dt is not None:
@@ -3194,15 +2994,17 @@ class ConsolidationWorker:
                                 continue
                             if prev_conflict_max_dt is not None and nb_dt <= prev_conflict_max_dt:
                                 continue
-                        if needle <= self._obs_content_tokens(nb.content or ""):  # type: ignore[union-attr]
-                            sources[nb.cid] = (nb, s_lbl, o_lbl)  # type: ignore[union-attr,index]
+                        pq = self._verbatim_proof_quote(nb, s_lbl, o_lbl, require=matches)
+                        if pq is not None:
+                            sources[nb.cid] = (nb, s_lbl, o_lbl)
+                            neighbor_quotes[nb.cid] = pq
                             neighbors_used += 1
 
                 proof_quotes = []
                 valid_cids: list[str] = []
                 valid_evs: list[Evidence] = []
                 for cid_str, (ev, s_lbl, o_lbl) in sources.items():
-                    pq = self._verbatim_proof_quote(ev, s_lbl, o_lbl)
+                    pq = neighbor_quotes.get(cid_str) or self._verbatim_proof_quote(ev, s_lbl, o_lbl, predicate=pred_label)
                     if pq is not None and ev.cid:
                         proof_quotes.append(pq)
                         valid_cids.append(ev.cid)
@@ -3240,36 +3042,19 @@ class ConsolidationWorker:
 
                 try:
                     if existing_obs is None:
-                        _, is_contra = reconcile_fn(tenant_id, branch, observation=incoming)
+                        _, is_contra = (commit_change(incoming, None, "auto") if callable(commit_change) else
+                                        reconcile_fn(tenant_id, branch, observation=incoming))
                         if is_contra:
                             contradictions += 1
                         else:
                             synthesized += 1
                     else:
-                        prior_created_dts: list[datetime] = []
-                        for prior_cid in (getattr(existing_obs, "source_evidence_cids", None) or []):
-                            if not prior_cid:
-                                continue
-                            prior_ev = _get_evidence_compat(str(prior_cid))
-                            if prior_ev is None:
-                                continue
-                            prior_dt = _as_utc_dt(getattr(prior_ev, "created_at", None))
-                            if prior_dt is not None:
-                                prior_created_dts.append(prior_dt)
-                        prior_created_at = max(prior_created_dts, default=None)
-                        newest_created = max(
-                            (
-                                dt
-                                for dt in (_as_utc_dt(getattr(ev, "created_at", None)) for ev in valid_evs)
-                                if dt is not None
-                            ),
-                            default=None,
+                        prior_created_at = _latest_evidence_time(
+                            _get_evidence_compat(str(cid)) for cid in existing_obs.source_evidence_cids if cid
                         )
+                        newest_created = _latest_evidence_time(valid_evs)
                         mode = self._classify_observation_reconciliation_mode(
-                            existing_obs,
-                            incoming,
-                            valid_evs,
-                            prior_created_at=prior_created_at,
+                            existing_obs, incoming, valid_evs, prior_created_at=prior_created_at, newest_created=newest_created,
                         )
                         if (
                             mode in {"auto", "supersede_evolved"}
@@ -3283,170 +3068,57 @@ class ConsolidationWorker:
                                 incoming.updated_at = utc_now()
                                 upsert_obs(incoming, branch=branch)
                             continue
-                        if mode == "auto" or not callable(upsert_obs):
-                            reconciled, is_contra = reconcile_fn(tenant_id, branch, observation=incoming)
-                            if is_contra:
-                                if (
-                                    reconciled is not existing_obs
-                                    and getattr(reconciled, "status", "active") == "active"
-                                ):
-                                    history = list(
-                                        getattr(reconciled, "contradiction_history", None)
-                                        or getattr(existing_obs, "contradiction_history", None)
-                                        or ()
-                                    )
-                                    last_evolved_idx = -1
-                                    for h_idx, snap in enumerate(history):
-                                        rationale = str(
-                                            snap.get("rationale", "")
-                                            if isinstance(snap, dict)
-                                            else getattr(snap, "rationale", "") or ""
-                                        )
-                                        if rationale.startswith("Belief evolved from "):
-                                            last_evolved_idx = h_idx
-                                    if last_evolved_idx >= 0:
-                                        post_evolution_contradictions = sum(
-                                            1
-                                            for snap in history[last_evolved_idx + 1 :]
-                                            if not str(
-                                                snap.get("rationale", "")
-                                                if isinstance(snap, dict)
-                                                else getattr(snap, "rationale", "") or ""
-                                            ).startswith("Belief evolved from ")
-                                        )
-                                        expected_standing = compute_dynamic_standing(
-                                            independent_source_count=reconciled.independent_source_count,
-                                            corroboration_velocity=reconciled.corroboration_velocity,
-                                            contradiction_count=post_evolution_contradictions,
-                                            access_velocity=reconciled.access_velocity,
-                                        )
-                                        reconciled.standing = float(expected_standing)
-                                        self._preserve_evolved_observation_standing(
-                                            tenant_id, branch, reconciled
-                                        )
-                                contradictions += 1
-                                if callable(add_contra):
-                                    try:
-                                        add_contra(
-                                            Contradiction(
-                                                tenant_id=tenant_id,
-                                                a=existing_obs.observation_id,
-                                                b=reconciled.observation_id,
-                                                status="open",
-                                            )
-                                        )
-                                    except Exception:
-                                        self._record_observation_assertion_contradiction(
-                                            add_contra=add_contra,
-                                            tenant_id=tenant_id,
-                                            branch=branch,
-                                            owner_id=owner_id,
-                                            subject_key=subject_key,
-                                            topic_key=topic_key,
-                                            existing_obs=existing_obs,
-                                            reconciled=reconciled,
-                                        )
-                            else:
-                                corroborated += 1
+                        if callable(commit_change):
+                            reconciled, is_contra = commit_change(incoming, existing_obs, mode)
+                            if not is_contra and reconciled.version == existing_obs.version:
+                                continue
                         else:
-                            reconciled, is_contra = reconcile_observation(
-                                existing_obs,
-                                incoming,
-                                evidence_getter=lambda cid: self.engine.get_evidence(tenant_id, cid, branch=branch),
-                                reconciliation_mode=mode,  # type: ignore[arg-type]
-                            )
-                            if is_contra:
-                                evolved_standing = float(reconciled.standing)
-                                existing_obs.status = "superseded"
-                                existing_obs.superseded_by = reconciled.observation_id
-                                existing_obs.updated_at = utc_now()
-                                upsert_obs(existing_obs, branch=branch)
-                                upsert_obs(reconciled, branch=branch)
-                                if mode == "supersede_evolved":
-                                    # Preserve non-penalized evolved standing computed by
-                                    # reconcile_observation(..., reconciliation_mode="supersede_evolved")
-                                    # after observation_upsert verifies proof quotes and persists.
-                                    reconciled.standing = evolved_standing
-                                    self._preserve_evolved_observation_standing(
-                                        tenant_id, branch, reconciled
-                                    )
-                                    self._reconcile_observation_atms_assertions(
-                                        add_contra=None,
-                                        tenant_id=tenant_id,
-                                        branch=branch,
-                                        owner_id=owner_id,
-                                        subject_key=subject_key,
-                                        topic_key=topic_key,
-                                        existing_obs=existing_obs,
-                                        reconciled=reconciled,
-                                        evolved_only=True,
-                                    )
-                                    evolved += 1
-                                else:
-                                    contradictions += 1
+                            # Compatibility with adapters exposing only the public observation API.
+                            if mode == "auto" or not callable(upsert_obs):
+                                reconciled, is_contra = reconcile_fn(tenant_id, branch, observation=incoming)
                             else:
+                                reconciled, is_contra = reconcile_observation(
+                                    existing_obs, incoming, evidence_getter=_get_evidence_compat, reconciliation_mode=mode,
+                                )
                                 if reconciled is existing_obs:
-                                    # Duplicate CID replay / no-op corroboration: keep
-                                    # existing standing, authority, and version untouched.
                                     continue
-                                no_new_source_refine = (
-                                    mode == "refine"
-                                    and int(reconciled.independent_source_count)
-                                    == int(existing_obs.independent_source_count)
-                                    and float(reconciled.corroboration_velocity)
-                                    == float(existing_obs.corroboration_velocity)
-                                )
+                                if is_contra:
+                                    existing_obs.status = "superseded"
+                                    existing_obs.superseded_by = reconciled.observation_id
+                                    existing_obs.updated_at = utc_now()
+                                    upsert_obs(existing_obs, branch=branch)
                                 upsert_obs(reconciled, branch=branch)
-                                history = list(
-                                    getattr(reconciled, "contradiction_history", None)
-                                    or getattr(existing_obs, "contradiction_history", None)
-                                    or ()
-                                )
-                                last_evolved_idx = -1
-                                for h_idx, snap in enumerate(history):
-                                    rationale = str(
-                                        snap.get("rationale", "")
-                                        if isinstance(snap, dict)
-                                        else getattr(snap, "rationale", "") or ""
+                            if reconciled is not existing_obs and reconciled.status == "active":
+                                saved_standing = reconciled.standing
+                                apply_synthesis_standing(existing_obs, reconciled, mode)
+                                if saved_standing != reconciled.standing:
+                                    self._preserve_evolved_observation_standing(tenant_id, branch, reconciled)
+
+                        if is_contra and mode == "supersede_evolved":
+                            self._reconcile_observation_atms_assertions(
+                                add_contra=None, tenant_id=tenant_id, branch=branch, owner_id=owner_id,
+                                subject_key=subject_key, topic_key=topic_key, existing_obs=existing_obs,
+                                reconciled=reconciled, evolved_only=True,
+                            )
+                            evolved += 1
+                        elif is_contra:
+                            contradictions += 1
+                            if callable(add_contra):
+                                try:
+                                    add_contra(Contradiction(
+                                        tenant_id=tenant_id, a=existing_obs.observation_id,
+                                        b=reconciled.observation_id, status="open",
+                                    ))
+                                except Exception:
+                                    self._record_observation_assertion_contradiction(
+                                        add_contra=add_contra, tenant_id=tenant_id, branch=branch, owner_id=owner_id,
+                                        subject_key=subject_key, topic_key=topic_key, existing_obs=existing_obs,
+                                        reconciled=reconciled,
                                     )
-                                    if rationale.startswith("Belief evolved from "):
-                                        last_evolved_idx = h_idx
-                                if last_evolved_idx >= 0:
-                                    post_evolution_contradictions = sum(
-                                        1
-                                        for snap in history[last_evolved_idx + 1 :]
-                                        if not str(
-                                            snap.get("rationale", "")
-                                            if isinstance(snap, dict)
-                                            else getattr(snap, "rationale", "") or ""
-                                        ).startswith("Belief evolved from ")
-                                    )
-                                    expected_standing = compute_dynamic_standing(
-                                        independent_source_count=reconciled.independent_source_count,
-                                        corroboration_velocity=reconciled.corroboration_velocity,
-                                        contradiction_count=post_evolution_contradictions,
-                                        access_velocity=reconciled.access_velocity,
-                                    )
-                                    target_standing = (
-                                        max(float(existing_obs.standing), float(expected_standing))
-                                        if no_new_source_refine
-                                        else float(expected_standing)
-                                    )
-                                    reconciled.standing = float(target_standing)
-                                    self._preserve_evolved_observation_standing(
-                                        tenant_id, branch, reconciled
-                                    )
-                                elif no_new_source_refine and float(existing_obs.standing) != float(
-                                    reconciled.standing
-                                ):
-                                    reconciled.standing = float(existing_obs.standing)
-                                    self._preserve_evolved_observation_standing(
-                                        tenant_id, branch, reconciled
-                                    )
-                                if mode == "refine":
-                                    refined += 1
-                                else:
-                                    corroborated += 1
+                        elif mode == "refine":
+                            refined += 1
+                        else:
+                            corroborated += 1
                 except Exception:
                     continue
 
@@ -3505,19 +3177,8 @@ class ConsolidationWorker:
         allowed_owner_ids = _allowed_owner_ids(clean_owner)
         allowed_tenant_ids = {tenant_id, _pg_stable_uuid("tenant", tenant_id)}
         policy_max_sens = _policy_max_sensitivity(self.policy)
-        if not _observation_custody_allowed(
-            existing_obs,
-            tenant_id=tenant_id,
-            policy_max_sensitivity=policy_max_sens,
-            owner_id=clean_owner,
-            allowed_owner_ids=allowed_owner_ids,
-        ) or not _observation_custody_allowed(
-            reconciled,
-            tenant_id=tenant_id,
-            policy_max_sensitivity=policy_max_sens,
-            owner_id=clean_owner,
-            allowed_owner_ids=allowed_owner_ids,
-        ):
+        readable = _source_reader(tenant_id, clean_owner, policy_max_sens, allowed_owner_ids)
+        if not readable(existing_obs, observation=True) or not readable(reconciled, observation=True):
             return
 
         existing_obs_id = str(getattr(existing_obs, "observation_id", "") or "").strip()
@@ -3936,32 +3597,8 @@ class ConsolidationWorker:
                         continue
                     if str(getattr(ev, "branch", "main") or "main") != branch:
                         continue
-                    if bool(getattr(ev, "erased", False)) or getattr(ev, "retired_at", None) is not None:
-                        continue
-                    if int(getattr(ev, "trust_tier", 0)) > 3 or str(getattr(ev, "actor", "") or "") == "assistant":
-                        continue
-                    if self._is_derived_evidence_record(ev) or getattr(ev, "source_type", "") in OPERATIONAL_SOURCE_TYPES:
-                        continue
-                    ev_meta = ev.metadata if isinstance(getattr(ev, "metadata", None), Mapping) else {}
-                    if ev_meta.get("quarantine_reason"):
-                        continue
-                    if ev_meta.get("memory_role") in {"operational", "conversational_request", "host_generated", "phatic"}:
-                        continue
-                    if ev_meta.get("reality_class") in {"self_generated", "simulated"}:
-                        continue
-                    if self._contains_no_write_data([ev], {}):
-                        continue
-                    if not (getattr(ev, "content", "") or "").strip():
-                        continue
-                    if not _evidence_custody_allowed(
-                        ev,
-                        tenant_id=tenant_id,
-                        policy_max_sensitivity=policy_max_sens,
-                        owner_id=clean_owner,
-                        allowed_owner_ids=allowed_owner_ids,
-                    ):
-                        continue
-                    verified.append(ev)
+                    if self._observation_evidence_eligible(ev) and readable(ev):
+                        verified.append(ev)
                 return verified
 
             def _build_backing_assertion(
@@ -4246,7 +3883,7 @@ class ConsolidationWorker:
         if not evidence:
             return None
         with getattr(self.engine, "_lock", nullcontext()):
-            source_snapshot = _SourceCustody(self.engine).capture(tenant_id, branch, evidence, reject_data_only=True)
+            source_snapshot = _SourceCustody(self.engine, self._clock).capture(tenant_id, branch, evidence, reject_data_only=True)
         if source_snapshot is None:
             return {"materialized": False, "reason": "source_changed"}
         cluster_size = _positive_int(payload.get("raptor_cluster_size"), default=4)
@@ -4416,7 +4053,7 @@ class ConsolidationWorker:
         # generation and keep Local/SQLite's shared-instance writers out through
         # the derived write. This is not a cross-process database transaction.
         with getattr(self.engine, "_lock", nullcontext()):
-            if not _SourceCustody(self.engine).unchanged(tenant_id, branch, source_snapshot, evidence):
+            if not _SourceCustody(self.engine, self._clock).unchanged(tenant_id, branch, source_snapshot, evidence):
                 return {"materialized": False, "reason": "source_changed"}
             allowed_sources: set[str] = set()
             pending = [item.cid for item in evidence if item.cid]
@@ -4872,171 +4509,65 @@ class ConsolidationWorker:
 
     @staticmethod
     def _contains_no_write_data(evidence: list[Evidence], payload: dict[str, Any]) -> bool:
-        payload_tags = set(str(tag) for tag in payload.get("capability_tags", []))
-        evidence_tags = {str(tag) for item in evidence for tag in item.capability_tags}
-        tags = payload_tags | evidence_tags
-        if tags & {"data-only", "no-write-authority", "sanitize-as-data", "quarantined"}:
-            return True
-        trust_values = [int(payload.get("trust_tier", TrustTier.NORMAL)), *(item.trust_tier for item in evidence)]
-        return any(value >= int(TrustTier.UNTRUSTED_EXTERNAL) for value in trust_values)
-
-    def _load_evidence_rows_for_corroboration(
-        self, job: ConsolidationJob, cids: list[str]
-    ) -> list[Evidence]:
-        """Load Evidence objects via public get_evidence (Local + Postgres)."""
-
-        rows: list[Evidence] = []
-        engine = self.engine
-        if not hasattr(engine, "get_evidence"):
-            return rows
-        for cid in cids:
-            if not cid:
-                continue
-            try:
-                ev = engine.get_evidence(job.tenant_id, str(cid), branch="main")
-            except TypeError:
-                try:
-                    ev = engine.get_evidence(job.tenant_id, str(cid))
-                except Exception:
-                    ev = None
-            except Exception:
-                ev = None
-            if ev is not None:
-                rows.append(ev)
-        return rows
-
-    def _independent_corroboration_report_for_job(
-        self, job: ConsolidationJob, cids: list[str]
-    ) -> dict[str, Any]:
-        """Independent-source report portable across LocalMemoryEngine and Postgres.
-
-        Prefer the engine's keyword oracle when it matches the Local signature.
-        Postgres requires a DB cursor for that method, so fall back to loading
-        Evidence via get_evidence and classifying with the Local from-evidence
-        oracle (same Standing-shaped independent-count semantics).
-        """
-
-        engine = self.engine
-        fn = getattr(engine, "_independent_corroboration_report", None)
-        if callable(fn):
-            try:
-                return dict(
-                    fn(
-                        tenant_id=job.tenant_id,
-                        branch="main",
-                        source_evidence_cids=cids,
-                    )
-                )
-            except TypeError:
-                # PostgresEngine signature requires cur/db_tenant_id — fall through.
-                pass
-        rows = self._load_evidence_rows_for_corroboration(job, cids)
-        from_evidence = getattr(engine, "_independent_corroboration_report_from_evidence", None)
-        if callable(from_evidence):
-            return dict(from_evidence(rows))
-        # Reuse LocalMemoryEngine classifier on already-loaded Evidence rows.
-        return dict(LocalMemoryEngine()._independent_corroboration_report_from_evidence(rows))
-
-    @staticmethod
-    def _content_tokens(text: str) -> set[str]:
-        return {tok.lower() for tok in re.findall(r"[A-Za-z0-9]{3,}", text or "")}
-
-    @staticmethod
-    def _row_asserts_claim(content: str, needle: set[str]) -> bool:
-        """A row supports a claim only where it states it: not as a question or a retraction."""
-        sentences = [part for part in re.split(r"(?<=[.!?])\s+|\n+", content or "") if part.strip()]
-        covering = [s for s in sentences if needle <= ConsolidationWorker._content_tokens(s)] or [content or ""]
-        return any(not s.rstrip().endswith("?") and not _NEGATION_CUE_RE.search(s) for s in covering)
+        limit = TrustTier.UNTRUSTED_EXTERNAL
+        return (is_write_tainted(payload.get("capability_tags"))
+                or int(payload.get("trust_tier", TrustTier.NORMAL)) >= limit
+                or any(item.trust_tier >= limit or is_write_tainted(item.capability_tags) for item in evidence))
 
     def _local_corroboration_index(self, tenant_id: str) -> dict[str, Any] | None:
-        """Lookups ``_corroboration_cids_for_job`` repeats for every candidate, built once.
-
-        Valid while nothing in the tenant's evidence changes: the main-branch rows the scan
-        would consider, in store order, with their content tokens and an inverted index from
-        token to row; plus memos of the per-CID derived check and of the per-source-list base
-        list. The in-memory engine is watched through the global evidence epoch (every tracked
-        row's attribute writes move it - see mnemosyne.cid_lists). A row store is watched
-        through its own ``write_fingerprint`` and read with ``main_evidence``, instead of
-        exporting the whole tenant once per candidate. Tokenizing is memoised per CID across
-        rebuilds, so a rebuild after a write is one pass over the rows, not a regex over every
-        text again.
-        """
+        """Index live originals in store order. Never cache a reader's permission to use one."""
         engine = self.engine
-        read_rows = getattr(engine, "evidence_rows_for_reading", None)
-        store: Any = None
-        rows_iter: Any = None
-        if isinstance(engine, LocalMemoryEngine) and callable(read_rows):
+        store = None
+        if isinstance(engine, LocalMemoryEngine):
             if not evidence_caching_safe():
                 return None
-            store = read_rows()
-            in_branch = getattr(store, "in_branch", None)
-            # The scan treats a row with no branch as main; such rows sit outside the main view.
-            if not callable(in_branch) or in_branch(tenant_id, None) or in_branch(tenant_id, ""):
+            store = engine.evidence_rows_for_reading()
+            by_branch = getattr(store, "in_branch", None)
+            if not by_branch or by_branch(tenant_id, None) or by_branch(tenant_id, ""):
                 return None
-            epoch: Any = ("local", evidence_epoch())
-            rows_iter = in_branch(tenant_id, "main").values()
+            epoch = evidence_epoch()
         else:
-            fingerprint = getattr(engine, "write_fingerprint", None)
-            main_evidence = getattr(engine, "main_evidence", None)
-            if not callable(fingerprint) or not callable(main_evidence):
+            fingerprint = (getattr(engine, "_corroboration_revision", None)
+                           or getattr(engine, "mental_model_source_revision", None)
+                           or getattr(engine, "write_fingerprint", None))
+            if not callable(fingerprint) or not callable(getattr(engine, "main_evidence", None)):
                 return None
-            epoch = ("store", fingerprint(tenant_id))
-        cache = getattr(self, "_corroboration_index", None)
-        same_source = cache is not None and cache["tenant"] == tenant_id and cache["engine"] is engine
-        if same_source and cache["epoch"] == epoch and cache["store"] is store:
+            epoch = fingerprint(tenant_id)
+            if epoch is None:  # legacy store without complete change tracking
+                self._corroboration_index = None
+                return None
+
+        cache = self._corroboration_index
+        same = cache is not None and cache["tenant"] == tenant_id and cache["engine"] is engine
+        if same and cache["epoch"] == epoch and cache["store"] is store:
             return cache
-        if rows_iter is None:
-            rows_iter = main_evidence(tenant_id)
-        # cid -> (content, tokens); the content is compared so an edited row is re-tokenized.
-        tokens_memo: dict[str, tuple[str, frozenset[str]]] = cache["tokens"] if same_source else {}
-        rows: list[tuple[Any, frozenset[str]]] = []
-        postings: dict[str, set[int]] = defaultdict(set)
-        by_cid: dict[str, Any] = {}
-        for ev in rows_iter:
-            if getattr(ev, "tenant_id", None) != tenant_id or getattr(ev, "erased", False):
-                continue
-            cid = getattr(ev, "cid", None)
-            if store is None and cid:
-                by_cid[str(cid)] = ev
-            if self._is_derived_evidence_record(ev):
-                continue
-            content = getattr(ev, "content", "") or ""
-            memo = tokens_memo.get(cid) if cid else None
-            if memo is not None and memo[0] == content:
-                tokens = memo[1]
-            else:
-                tokens = frozenset(self._content_tokens(content))
-                if cid:
-                    tokens_memo[cid] = (content, tokens)
-            for token in tokens:
-                postings[token].add(len(rows))
-            rows.append((cid, tokens))
-        if store is not None:
-            def lookup(cid: str) -> Any:
-                return engine._evidence_row(tenant_id, "main", cid)
-        else:
-            lookup = by_cid.get
-        cache = {
-            "epoch": epoch, "tenant": tenant_id, "engine": engine, "store": store,
-            "rows": rows, "postings": postings, "lookup": lookup, "tokens": tokens_memo,
-            "derived": {}, "base": OrderedDict(),
-        }
-        self._corroboration_index = cache
-        return cache
 
-    def _cid_is_derived_cached(self, cache: dict[str, Any], tenant_id: str, cid: str) -> bool:
-        """``_cid_is_derived_for_job`` from the index, memoised per evidence epoch.
-
-        ``get_evidence`` hands back a deep copy of the resolved, non-erased row; the derived
-        test reads only fields the copy keeps, so the row itself gives the same answer.
-        """
-        derived = cache["derived"]
-        found = derived.get(cid)
-        if found is None:
-            ev = cache["lookup"](cid)
-            found = bool(ev is not None and not ev.erased and self._is_derived_evidence_record(ev))
-            derived[cid] = found
-        return found
+        rows = by_branch(tenant_id, "main").values() if store is not None else self._main_sources(tenant_id)
+        previous = cache["tokens"] if same else {}
+        tokens = {}
+        postings = defaultdict(dict)
+        vocabulary = {}
+        sources = {}
+        for ev in rows:
+            cid = ev.cid
+            if (not cid or ev.tenant_id != tenant_id or (ev.branch or "main") != "main"
+                    or ev.erased or ev.retired_at is not None or ev.source_type in OPERATIONAL_SOURCE_TYPES):
+                continue
+            sources[cid] = ev
+            if derived_fact_source(ev):
+                continue
+            memo = previous.get(cid)
+            if memo is None or memo.content != ev.content:
+                # Share terms within this build only. Keep one posting per source.
+                words = dict.fromkeys(_PHRASE_WORDS.findall((ev.content or "").casefold()))
+                memo = _IndexedText(ev.content, [vocabulary.setdefault(w, w) for w in words])
+            tokens[cid] = memo
+            for token in memo.terms:
+                postings[token][cid] = None
+        index = {"epoch": epoch, "tenant": tenant_id, "engine": engine, "store": store,
+                 "sources": sources, "postings": postings, "tokens": tokens}
+        self._corroboration_index = index
+        return index
 
     def find_consolidation_neighbors(
         self,
@@ -5070,194 +4601,130 @@ class ConsolidationWorker:
             return []
         return interleave_fusion(lists, k=k)
 
+    def _main_sources(self, tenant):
+        if read := getattr(self.engine, "_read_main_evidence", None):
+            return read(tenant, witnesses=True)
+        read = getattr(self.engine, "main_evidence", None)
+        if callable(read):
+            return read(tenant)
+        reader = getattr(self.engine, "evidence_rows_for_reading", None)
+        items = reader() if callable(reader) else getattr(self.engine, "evidence", None)
+        if isinstance(items, dict):
+            return items.values()
+        return (Evidence.from_dict(row) for row in self.engine.export_tenant(tenant).get("evidence") or ())
+
     def _corroboration_cids_for_job(self, job: ConsolidationJob) -> list[str]:
-        """CIDs used for external corroboration counting.
+        return list(self._corroborating_sources(job))
 
-        Starts from ``job.source_evidence_cids`` only. Optionally unions other
-        tenant/main evidence containing all subject/object tokens. Two incidental
-        shared words (often just the entity name) are not corroboration.
-        """
+    def _corroborating_sources(self, job: ConsolidationJob) -> dict[str, Evidence]:
+        """Check supplied and discovered witnesses under one owner and one time boundary."""
+        if not job.source_evidence_cids:
+            return {}
+        tenant = job.tenant_id
+        cache = self._local_corroboration_index(tenant)
+        sources = cache["sources"] if cache else {
+            ev.cid: ev for ev in self._main_sources(tenant) if ev.cid and ev.tenant_id == tenant
+            and (ev.branch or "main") == "main" and not ev.erased and ev.retired_at is None
+        }
+        first = sources.get(job.source_evidence_cids[0])
+        if first is None:
+            return {}
+        owner = job.user_id or first.user_id
+        if not owner:
+            return {}
+        ceiling = _policy_max_sensitivity(self.policy)
+        scope = cache.get("reader") if cache else None
+        if scope and scope[0] == owner and scope[1] == ceiling:
+            readable = scope[2]
+        else:
+            readable = _source_reader(tenant, owner, ceiling, _allowed_owner_ids(owner))
+            if cache is not None:
+                cache["reader"] = owner, ceiling, readable
+        now = self._clock()
 
-        cache = self._local_corroboration_index(job.tenant_id)
-        if cache is not None:
-            return self._corroboration_cids_indexed(job, cache)
-        base = [
-            cid
-            for cid in dict.fromkeys(str(item) for item in (job.source_evidence_cids or []) if item)
-            if not self._cid_is_derived_for_job(job, cid)
-        ]
-        needle = self._content_tokens(f"{job.candidate_subject} {job.candidate_object}")
+        def allowed(ev):
+            meta = ev.metadata
+            return (ev.source_type not in OPERATIONAL_SOURCE_TYPES and not is_write_tainted(ev.capability_tags)
+                    and (not meta or (meta.get("memory_role") not in NON_FACT_ROLES
+                                      and not meta.get("quarantine_reason") and not is_retired_summary_metadata(meta)))
+                    and readable(ev, now))
+
+        # The promotion writes every supplied citation, including derived material.
+        # All must be readable, but a summary cannot corroborate its own source.
+        claim = job.candidate_subject, job.candidate_predicate, job.candidate_object
+        key = sha256(repr(claim).encode()).digest() if cache else None
+        match = None
+
+        def support(ev):
+            # One claim digest per indexed text, with no retained prompt or permission.
+            # An edit discards the score along with the source tokens.
+            nonlocal match
+            if cache:
+                memo = cache["tokens"][ev.cid]
+                if memo.support and memo.support[0] == key:
+                    return memo.support[1]
+            if match is None:
+                match = _claim_matcher(*claim, extracted=True)
+            score = 0
+            for _, text in _statement_spans(ev.content or ""):
+                score = max(score, match(text))
+                if score >= 3:
+                    break
+            if cache:
+                memo.support = key, score
+            return score
+
+        found = {}
+        for cid in job.source_evidence_cids:
+            ev = sources.get(cid)
+            if ev is None or not allowed(ev):
+                return {}
+            derived = cid not in cache["tokens"] if cache else derived_fact_source(ev)
+            if derived:
+                if not _walk_sources([(cid, ev, False)], sources.get, allowed):
+                    return {}
+            else:
+                if not support(ev):
+                    return {}
+                found[cid] = ev
+        if not found:
+            return {}
+        needle = _claim_terms(job.candidate_subject, job.candidate_object)
         if len(needle) < 2:
-            return base
-        # A negative claim is corroborated by negative rows, so only positive claims screen.
-        screen = not _NEGATION_CUE_RE.search(
-            f"{job.candidate_subject} {job.candidate_predicate} {job.candidate_object}")
-        found = list(base)
-        seen = set(found)
-
-        def _maybe_add(cid: object, content: str, record: Evidence | Mapping[str, Any] | None = None) -> None:
-            if not cid:
-                return
-            key = str(cid)
-            if key in seen:
-                return
-            if record is not None and self._is_derived_evidence_record(record):
-                return
-            if record is None and self._cid_is_derived_for_job(job, key):
-                return
-            if not needle <= self._content_tokens(content):
-                return
-            if screen and not self._row_asserts_claim(content, needle):
-                return
-            seen.add(key)
-            found.append(key)
-
-        engine = self.engine
-        read_rows = getattr(engine, "evidence_rows_for_reading", None)
-        evidence_map = read_rows() if callable(read_rows) else getattr(engine, "evidence", None)
-        if isinstance(evidence_map, dict):
-            for ev in evidence_map.values():
-                if getattr(ev, "tenant_id", None) != job.tenant_id:
-                    continue
-                if getattr(ev, "erased", False):
-                    continue
-                if (getattr(ev, "branch", "main") or "main") != "main":
-                    continue
-                if self._is_derived_evidence_record(ev):
-                    continue
-                _maybe_add(getattr(ev, "cid", None), getattr(ev, "content", "") or "", ev)
             return found
-
-        export_tenant = getattr(engine, "export_tenant", None)
-        if callable(export_tenant):
-            try:
-                exported = export_tenant(job.tenant_id)
-            except Exception:
-                return found
-            for item in exported.get("evidence") or []:
-                if not isinstance(item, dict) or item.get("erased"):
-                    continue
-                if (item.get("branch") or "main") != "main":
-                    continue
-                if self._is_derived_evidence_record(item):
-                    continue
-                _maybe_add(item.get("cid"), item.get("content") or "", item)
+        if cache is not None:
+            # The shortest posting is already in source order. Avoid building and sorting a set intersection.
+            candidates, *others = sorted((cache["postings"].get(word, ()) for word in needle), key=len)
+            for group in others:
+                if not candidates or len(group) == len(cache["tokens"]):
+                    break
+                candidates = [cid for cid in candidates if cid in group]
+        else:
+            candidates = (cid for cid, ev in sources.items() if not derived_fact_source(ev)
+                          and needle.issubset(_PHRASE_WORDS.findall((ev.content or "").casefold())))
+        for cid in candidates:
+            ev = sources[cid]
+            if cid not in found and allowed(ev) and support(ev) >= 3:
+                found[cid] = ev
         return found
 
-    def _corroboration_cids_indexed(self, job: ConsolidationJob, cache: dict[str, Any]) -> list[str]:
-        """``_corroboration_cids_for_job`` from the per-epoch index: the same list, in order.
-
-        The scan visits the tenant's main rows in store order and appends a row's CID when it
-        contains all candidate subject/object tokens and is not already listed. The
-        inverted index yields exactly those rows; visiting them in
-        store order with the same ``seen`` test appends the same CIDs in the same order.
-        """
-        tenant_id = job.tenant_id
-        raw_sources = job.source_evidence_cids
-        # A shared read-only list is keyed by identity (no per-job pass over thousands of CIDs).
-        shared = type(raw_sources) is CidList
-        sources: Any = ("shared", id(raw_sources)) if shared else tuple(raw_sources or ())
-        memo: OrderedDict[Any, tuple[Any, list[str], frozenset[str]]] = cache["base"]
-        try:
-            entry = memo.get(sources)
-        except TypeError:  # unhashable CIDs: no memo
-            sources, entry = None, None
-        if entry is not None and shared and entry[0] is not raw_sources:
-            entry = None
-        if entry is None:
-            # The base list is shared read-only: callers only read the CIDs they are given.
-            base = intern_cids([
-                cid
-                for cid in dict.fromkeys(str(item) for item in (raw_sources or []) if item)
-                if not self._cid_is_derived_cached(cache, tenant_id, cid)
-            ])
-            entry = (raw_sources, base, frozenset(base))
-            if sources is not None:
-                memo[sources] = entry
-                while len(memo) > _BASE_MEMO_SIZE:
-                    memo.popitem(last=False)
-        elif sources is not None:
-            memo.move_to_end(sources)
-        base, base_members = entry[1], entry[2]
-        needle = self._content_tokens(f"{job.candidate_subject} {job.candidate_object}")
-        if len(needle) < 2:
-            return base
-        # The scan appends, in store order, each row covering the claim terms whose CID is not yet
-        # listed. Membership in the base list is the memoised set; only new CIDs are collected.
-        # The rows covering every term are the intersection of the terms' posting sets, taken
-        # from the rarest term outwards, so a claim about one named entity costs that entity's
-        # few rows rather than a walk over every row that says 'born' or 'located'.
-        extra: list[str] = []
-        extra_seen: set[str] = set()
-        screen = not _NEGATION_CUE_RE.search(
-            f"{job.candidate_subject} {job.candidate_predicate} {job.candidate_object}")
-        postings = cache["postings"]
-        sets = [postings.get(token) for token in needle]
-        if any(members is None for members in sets):
-            return base
-        sets.sort(key=len)
-        covering = set(sets[0])
-        for members in sets[1:]:
-            covering &= members
-            if not covering:
-                return base
-        rows = cache["rows"]
-        for index in sorted(covering):
-            cid = rows[index][0]
-            if not cid:
-                continue
-            key = str(cid)
-            if key in base_members or key in extra_seen:
-                continue
-            if screen and not self._row_asserts_claim(cache["tokens"].get(cid, ("",))[0], needle):
-                continue
-            extra_seen.add(key)
-            extra.append(key)
-        return [*base, *extra] if extra else base
-
     def _fact_unit_signals_for_job(self, job: ConsolidationJob) -> dict[str, Any]:
-        """Build Standing-shaped unit_signals from the engine independent-corroboration oracle.
-
-        Uses independent-source classification (not raw CID cardinality) so
-        self-generated / duplicate-root sources never inflate the external count
-        (§23.3 / §7 #17). Portable across Local and Postgres engines.
-        """
-
-        cids = self._corroboration_cids_for_job(job)
-        report = self._independent_corroboration_report_for_job(job, cids)
-        independent = int(report.get("independent_corroboration_count", 0) or 0)
-        self_echo = int(report.get("self_generated_corroboration_count", 0) or 0)
-        # Reality class: grounded when independent external sources exist; self_generated
-        # when only self-echo remains; unknown when empty.
-        if independent > 0:
-            reality = "grounded"
-        elif self_echo > 0:
-            reality = "self_generated"
-        elif cids:
-            reality = "unknown"
-        else:
-            reality = "unknown"
-        # Prefer engine projection monitoring when it accepts Local-style kwargs.
-        mon_fn = getattr(self.engine, "_projection_reality_monitoring_for_sources", None)
-        if callable(mon_fn):
-            try:
-                monitoring = mon_fn(
-                    tenant_id=job.tenant_id,
-                    branch="main",
-                    source_evidence_cids=cids,
-                )
-                reality = str(monitoring.get("reality_class") or reality)
-            except TypeError:
-                pass
+        """Use the engine's external-source classifier without fetching each SQL row again."""
+        sources = self._corroborating_sources(job)
+        # Standing visits CIDs in order. Duplicate roots must get the same weight regardless of job order.
+        report = independent_corroboration_report_from_evidence([sources[cid] for cid in sorted(sources)])
+        independent = report["independent_corroboration_count"]
+        # Every accepted witness is grounded. Otherwise all the classes are already in the rejections.
+        reality = "grounded" if independent else reality_monitoring_report({
+            row["cid"]: row["reality_class"] for row in report["rejected_corroborators"]
+        })["reality_class"]
         return {
             "reality_class": reality,
             "trust_tier": int(getattr(job, "trust_tier", 0) or 0),
             "independent_corroboration_count": independent,
-            "independent_corroboration_weight": float(
-                report.get("independent_corroboration_weight", 0.0) or 0.0
-            ),
-            "self_generated_corroboration_count": self_echo,
-            "rejected_corroboration_count": int(report.get("rejected_corroboration_count", 0) or 0),
+            "independent_corroboration_weight": report["independent_corroboration_weight"],
+            "self_generated_corroboration_count": report["self_generated_corroboration_count"],
+            "rejected_corroboration_count": report["rejected_corroboration_count"],
         }
 
     def run_job(self, job: ConsolidationJob, mutation_budget: MutationRailBudget | None = None) -> GateResult:
@@ -5293,6 +4760,13 @@ class ConsolidationWorker:
         run on the exact state it lands on, and every rejection is a per-candidate verdict.
         Returns the results in job order and the group statistics (None per candidate).
         """
+        series = getattr(self.engine, "_fact_series", None)
+        share = (series and isinstance(jobs, Sequence) and len(jobs) > 1
+                 and len({(job.tenant_id, job.user_id) for job in jobs}) == 1)
+        with series() if share else nullcontext():
+            return self._gate_jobs(jobs, mutation_budget, batch_size)
+
+    def _gate_jobs(self, jobs, mutation_budget, batch_size):
         if batch_size <= 1 or not self.gate.supports_group_evaluation():
             return [self.run_job(job, mutation_budget=mutation_budget) for job in jobs], None
         stats: dict[str, Any] = {
@@ -5358,20 +4832,15 @@ class ConsolidationWorker:
             for item in items:
                 item.apply(engine, branch)
 
-        def pre_merge_check(engine: LocalMemoryEngine, branch: str) -> str | None:
-            # The group's supersessions are charged only when they fit: a group that would
-            # breach the rail is split, and its parts are charged (or refused) one by one.
-            superseded = self._branch_superseded_fact_ids(tenant_id, budget, branch)
-            if len(budget.superseded_fact_ids | superseded) > budget.supersessions_allowed:
-                return "rail_violation:max_supersession_rate (group)"
-            return budget.record_branch_supersessions(superseded, branch)
-
         stats["group_evaluations"] += 1
+        staged = replace(budget)
         outcome = self.gate.evaluate_group(
-            tenant_id, [item.candidate for item in items], apply, pre_merge_check=pre_merge_check,
-            reader=items[0].job.user_id,
+            tenant_id, [item.candidate for item in items], apply,
+            pre_merge_check=lambda engine, branch: self._check_fact_changes(items, staged, engine, branch),
+            reader=items[0].job.user_id, _recheck=lambda name: self._recheck_facts(items, name),
         )
         if outcome.promoted:
+            budget.superseded_fact_ids = staged.superseded_fact_ids
             stats["group_promotions"] += 1
             results = []
             for item in items:
@@ -5397,6 +4866,29 @@ class ConsolidationWorker:
             items[middle:], budget, stats
         )
 
+    def _recheck_facts(self, items, branch):
+        """A peer may withdraw a witness while the protected cases run. Revalidate on every snapshot."""
+        for item in items:
+            fresh = self._prepare_fact_job(item.job, recheck=True)
+            if isinstance(fresh, GateResult):
+                if len(items) == 1:
+                    return fresh
+                return GroupGateResult(branch, [i.candidate.id for i in items], False, [], fresh.failed_cases, [], 0.)
+            item.candidate.unit_signals = fresh.candidate.unit_signals
+            if len(items) > 1 and not self.gate.group_eligible(item.candidate):
+                return GroupGateResult(branch, [i.candidate.id for i in items], False, [],
+                                       ["fact_external_corroboration"], [], 0.)
+
+    def _check_fact_changes(self, items, budget, engine, branch):
+        # Protected cases can outlive a witness. Recheck before spending the budget.
+        if refused := self._recheck_facts(items, branch):
+            return refused.failed_cases[0]
+        superseded = self._branch_superseded_fact_ids(items[0].job.tenant_id, budget, branch, engine)
+        if len(items) > 1 and len(budget.superseded_fact_ids | superseded) > budget.supersessions_allowed:
+            # A failing group splits, and its parts are charged or refused individually.
+            return "rail_violation:max_supersession_rate (group)"
+        return budget.record_branch_supersessions(superseded, branch)
+
     def _gate_prepared_fact(
         self, prepared: _PreparedFact, mutation_budget: MutationRailBudget | None = None
     ) -> GateResult:
@@ -5404,16 +4896,16 @@ class ConsolidationWorker:
         job = prepared.job
         budget = mutation_budget or self._new_mutation_rail_budget(job.tenant_id, "main")
 
-        def pre_merge_check(engine: LocalMemoryEngine, branch: str) -> str | None:
-            return budget.record_branch_supersessions(
-                self._branch_superseded_fact_ids(job.tenant_id, budget, branch),
-                branch,
-            )
-
+        # record_branch_supersessions assigns a new set. Share violations, but
+        # commit the new set only after every veto and the merge have succeeded.
+        staged = replace(budget)
         result = self.gate.evaluate(
-            job.tenant_id, prepared.candidate, prepared.apply, pre_merge_check=pre_merge_check, reader=job.user_id
+            job.tenant_id, prepared.candidate, prepared.apply, reader=job.user_id,
+            pre_merge_check=lambda engine, branch: self._check_fact_changes([prepared], staged, engine, branch),
+            _recheck=lambda name: self._recheck_facts([prepared], name),
         )
         if result.promoted:
+            budget.superseded_fact_ids = staged.superseded_fact_ids
             self._register_promoted_fact(prepared)
         return result
 
@@ -5430,7 +4922,7 @@ class ConsolidationWorker:
                 access_policy=prepared.access_policy,
             )
 
-    def _prepare_fact_job(self, job: ConsolidationJob) -> GateResult | _PreparedFact:
+    def _prepare_fact_job(self, job: ConsolidationJob, *, recheck=False) -> GateResult | _PreparedFact:
         """The rails :meth:`run_job` checks before the gate, in its order.
 
         A :class:`GateResult` when one refuses the job; otherwise the gate candidate and
@@ -5471,7 +4963,7 @@ class ConsolidationWorker:
             )
         # §21: cadence-bound anti-thrash — skip re-consolidating the same
         # (tenant, signature) within the configured minimum interval.
-        if self.consolidation_min_interval_seconds > 0.0:
+        if not recheck and self.consolidation_min_interval_seconds > 0.0:
             cadence_key = (job.tenant_id, job.signature)
             now = self._clock()
             last = self._last_consolidation_at.get(cadence_key)
@@ -5520,6 +5012,118 @@ class ConsolidationWorker:
         return _PreparedFact(job=job, candidate=candidate, access_policy=validated_access_policy)
 
 
+@dataclass(slots=True)
+class _IndexedText:
+    content: str
+    terms: list[str]
+    support: tuple[bytes, int] | None = None
+
+
+_PHRASE_WORDS = re.compile(r"\w+(?:[.'’/-]\w+)*[+#]*")
+# Separate independent clauses but keep a trailing retraction with what it negates.
+_STATEMENT_END = re.compile(
+    r"[.!?]\s+|[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]+"
+    r"|;(?!\s*(?:no longer|not (?:any ?more|now|true|correct|really))\b)", re.I,
+)
+_HYPOTHETICAL = re.compile(r"\b(?:if|unless|whether|suppose|imagine|hypothetically|perhaps|maybe|(?:false|incorrect|untrue) that)\b", re.I)
+
+
+def _statement_spans(content: str):
+    """Yield verbatim, trimmed sentences and their source offsets without sorting or searching again."""
+    start = 0
+    for boundary in chain(_STATEMENT_END.finditer(content), (None,)):
+        end = boundary.start() if boundary else len(content)
+        if boundary and content[end] in ".!?":
+            if (content[end] == "." and boundary.end() < len(content)
+                    and _name_period(content, start, end) and not boundary[0].strip(". \t")):
+                continue
+            end += 1
+        raw = content[start:end]
+        text = raw.strip()
+        if text:
+            yield start if text is raw else start + len(raw) - len(raw.lstrip()), text
+        start = boundary.end() if boundary else end
+
+
+def _question(text: str) -> bool:
+    return text.rstrip("!.…\"'”’)]}").endswith("?")
+
+
+def _claim_terms(subject, obj):
+    """Use the same word boundaries for discovery and verification, including short names."""
+    return set(_PHRASE_WORDS.findall(f"{subject} {obj}".casefold()))
+
+
+def _claim_words(text: str) -> str:
+    words = text.casefold().rstrip(".!?")
+    if words.replace(" ", "").isalnum() and "  " not in words:
+        return words.strip()
+    return " ".join(_PHRASE_WORDS.findall(words))
+
+
+def _claim_matcher(subject: str, predicate: str, obj: str, *, extracted=False) -> Callable[[str], int]:
+    """Score a statement for quotation or corroboration.
+
+    A complete clause scores 4, an extended or qualified clause 3. Only the
+    extractor's own source can use a paraphrase (1 or 2 matching labels).
+    Questions, denials of a positive claim and unrelated text score zero.
+    """
+    link = predicate.replace("_", " ").casefold()
+    claim = _claim_words(f"{subject} {link} {obj}")
+    negative = bool(_NEGATION_CUE_RE.search(claim))
+    literal = f" {claim} "
+    alternate = reverse = None
+    if extracted or link in _SYMMETRIC_LINKS:
+        reverse = " " + _claim_words(f"{obj} {link} {subject}") + " "
+    if link in _SYMMETRIC_LINKS:
+        alternate = reverse
+    elif link in {"is", "are"}:
+        alias = "remains" if link == "is" else "remain"
+        alternate = " " + _claim_words(f"{subject} {alias} {obj}") + " "
+    plain = extracted and subject.isalnum() and obj.isalnum()
+    left, right = _claim_words(subject), _claim_words(obj)
+    # A provider can cite a shorthand field ("runtime target" as "target/local CLI").
+    # Never split slash-bearing names or infer a verb from a shared value.
+    field = f" {left.rpartition(' ')[2]}/{right} " if extracted and link in {"is", "are"} else None
+
+    def matches(sentence: str) -> int:
+        # Avoid tokenizing unrelated lines. A plain name survives normalization unchanged.
+        if plain:
+            folded = sentence.casefold()
+            if left not in folded and right not in folded:
+                return 0
+        if _question(sentence) or _HYPOTHETICAL.search(sentence):
+            return 0
+        if bool(_NEGATION_CUE_RE.search(sentence)) != negative:
+            return 0
+        words = f" {_claim_words(sentence)} "
+        if literal in words:
+            return 4 if words.endswith(literal) else 3
+        if alternate and alternate in words:
+            return 4 if words.endswith(alternate) else 3
+        # A qualifier at the verb can reaffirm the same claim. Preserve words inside names.
+        for qualifier in ("now", "still", "currently"):
+            if f" {qualifier} " in words:
+                if f" {left} {qualifier} {link} {right} " in words or f" {left} {link} {qualifier} {right} " in words:
+                    return 3
+        if not extracted or (reverse and reverse in words):
+            return 0
+        if field and field in words:
+            return 2
+        has_subject, has_object = f" {left} " in words, f" {right} " in words
+        if link and ((not has_object and f" {left} {link} " in words)
+                     or (not has_subject and f" {link} {right} " in words)):
+            return 0
+        return 4 if not link and has_subject and has_object else has_subject + has_object
+
+    return matches
+
+
+_SYMMETRIC_LINKS = frozenset({"met", "meet", "married", "marry"})
+
+_EVOLUTION_CUE_RE = re.compile(
+    r"\b(?:switched|migrated|moved|updated|upgraded|changed|replaced|transitioned|now)\b", re.I
+)
 _NEGATION_CUE_RE = re.compile(r"\b(?:not|never|no longer|cannot|disabled|stopped|removed|dropped)\b|n['’]t\b", re.I)
 
 
@@ -5820,7 +5424,7 @@ class ProviderProposalLedger:
         guard = _SourceCustody(self.engine)
         input_cids = _provider_request_input_cids(request)
         with getattr(self.engine, "_lock", nullcontext()):
-            inputs = [self.engine.get_evidence(tenant_id, cid, branch) for cid in input_cids]
+            inputs = [item for _, item in _raw_evidence_rows(self.engine, tenant_id, branch, input_cids)]
             snapshot = guard.capture(tenant_id, branch, inputs) if input_cids and all(inputs) else None
             if input_cids and snapshot is None:
                 raise ValueError("provider proposal source changed or unavailable")
@@ -5851,24 +5455,12 @@ class ProviderProposalLedger:
                 cached = self.engine.get_evidence(tenant_id, cid, branch)
                 cached_snapshot = guard.capture(tenant_id, branch, [cached]) if cached is not None else None
                 requested_policy = _provider_request_access_policy(request, tenant_id=tenant_id)
-                if cached_snapshot is None:
-                    raise ValueError("provider proposal cached record changed or unavailable")
-                cached_sources, _ = derived_source_cids(cached)
                 if (
-                    set(cached_sources) != set(input_cids)
+                    cached_snapshot is None or set(derived_source_cids(cached)[0]) != set(input_cids)
                     or int(cached.sensitivity) > _provider_request_max_sensitivity(request)
                     or merge_access_policies(
                         [requested_policy, cached.access_policy], tenant_id=tenant_id,
                     ) != requested_policy
-                    or any(
-                        row["metadata"].get("quarantine_reason")
-                        or _access_policy_expired_at(row["access_policy"], utc_now())
-                        or any(
-                            bool(value) for key, value in row["access_policy"].items()
-                            if key in {"restricted", "hold"} or key.startswith("hold:")
-                        )
-                        for row in cached_snapshot.evidence.values()
-                    )
                 ):
                     raise ValueError("provider proposal cached record controls changed or unavailable")
                 if snapshot is not None and (
@@ -6416,6 +6008,13 @@ def _provider_request_access_policy(request: dict[str, Any], *, tenant_id: str) 
     return merge_access_policies(policies, tenant_id=tenant_id)
 
 
+def _provider_metadata(response, provider):
+    metadata = response.get("metadata")
+    if metadata is not None and not isinstance(metadata, dict):
+        raise ValueError(f"{provider} metadata must be a JSON object")
+    return dict(metadata or {})
+
+
 class _CommandRoleTransport:
     """Shared subprocess transport for the ``Command*`` consolidation role
     adapters.
@@ -6426,6 +6025,45 @@ class _CommandRoleTransport:
     ``provider_kind`` is surfaced through the role pipeline report."""
 
     provider_kind = "command"
+
+    def __init__(
+        self,
+        command: str | Sequence[str],
+        *,
+        timeout_seconds: float = 30.0,
+        disclosure_policy: ProviderDisclosurePolicy | None = None,
+    ):
+        self.command = _command_argv(command)
+        self.timeout_seconds = timeout_seconds
+        self.disclosure_policy = disclosure_policy or ProviderDisclosurePolicy()
+        self.proposal_ledger: ProviderProposalLedger | None = None
+        self.proposal_branch = "main"
+
+    def _candidate_request(self, tenant_id, candidates, role):
+        return self._role_transport(
+            {
+                "tenant_id": tenant_id,
+                "prompt_boundary": _provider_prompt_boundary(role, self.disclosure_policy),
+                "candidates": [dict(candidate) for candidate in candidates],
+            },
+            tenant_id=tenant_id, role=role, provider_name=role.replace("_", " "),
+        )
+
+    def _candidate_rows(self, tenant_id, candidates, role, key, normalize):
+        parsed = self._candidate_request(tenant_id, candidates, role)
+        record = _provider_pop_proposal_record(parsed)
+        rows = parsed.get(key)
+        provider = role.replace("_", " ")
+        if not isinstance(rows, list):
+            raise ValueError(f"{provider} response requires {key} array")
+        details = {
+            "strategy": self.strategy,
+            "candidate_count": len(candidates),
+            "metadata": _provider_metadata(parsed, provider),
+        }
+        if record:
+            details["proposal_record"] = record
+        return {key: [normalize(row) for row in rows], "details": details}
 
     def _role_transport(
         self,
@@ -6453,19 +6091,6 @@ class CommandCandidateExtractor(_CommandRoleTransport):
 
     strategy = "command_candidate_extractor"
 
-    def __init__(
-        self,
-        command: str | Sequence[str],
-        *,
-        timeout_seconds: float = 30.0,
-        disclosure_policy: ProviderDisclosurePolicy | None = None,
-    ):
-        self.command = _command_argv(command)
-        self.timeout_seconds = timeout_seconds
-        self.disclosure_policy = disclosure_policy or ProviderDisclosurePolicy()
-        self.proposal_ledger: ProviderProposalLedger | None = None
-        self.proposal_branch = "main"
-
     def extract(self, tenant_id: str, payload: dict[str, Any], evidence: Sequence[Evidence]) -> dict[str, Any]:
         # One request per window index keeps each request small for a local model; the
         # default (no windows) is a single request exactly as before.
@@ -6476,13 +6101,16 @@ class CommandCandidateExtractor(_CommandRoleTransport):
         signatures: set[str] = set()
         metadata: dict[str, Any] = {}
         proposal_record: dict[str, Any] = {}
+        limits = None
         for index in sorted(groups) or [0]:
+            window = groups.get(index, [])
+            available = {item["cid"] for item in window if item["cid"]}
             parsed = self._role_transport(
                 {
                     "tenant_id": tenant_id,
                     "prompt_boundary": _provider_prompt_boundary("candidate_extractor", self.disclosure_policy),
                     "payload": _provider_payload_view(payload, self.disclosure_policy),
-                    "evidence": groups.get(index, []),
+                    "evidence": window,
                 },
                 tenant_id=tenant_id,
                 role="candidate_extractor",
@@ -6493,17 +6121,17 @@ class CommandCandidateExtractor(_CommandRoleTransport):
             rows = parsed.get("candidates")
             if not isinstance(rows, list):
                 raise ValueError("candidate extractor response requires candidates array")
-            for candidate in (_normalize_candidate(row, evidence, payload) for row in rows):
+            if rows and limits is None:
+                limits = _candidate_limits(evidence, payload)
+            for row in rows:
+                candidate = _normalize_candidate(row, evidence, payload, available=available, limits=limits)
                 if candidate["signature"] in signatures:
                     continue
                 signatures.add(candidate["signature"])
                 if record.get("cid"):
                     candidate["proposal_cids"] = [str(record["cid"])]
                 candidates.append(candidate)
-            window_metadata = parsed.get("metadata", {})
-            if window_metadata is not None and not isinstance(window_metadata, dict):
-                raise ValueError("candidate extractor metadata must be a JSON object")
-            metadata.update(window_metadata or {})
+            metadata.update(_provider_metadata(parsed, "candidate extractor"))
         details = {
             "strategy": self.strategy,
             "evidence_count": len(evidence),
@@ -6592,19 +6220,6 @@ class CommandEvidenceSummarizer(_CommandRoleTransport):
 
     strategy = "command_evidence_summarizer"
 
-    def __init__(
-        self,
-        command: str | Sequence[str],
-        *,
-        timeout_seconds: float = 30.0,
-        disclosure_policy: ProviderDisclosurePolicy | None = None,
-    ):
-        self.command = _command_argv(command)
-        self.timeout_seconds = timeout_seconds
-        self.disclosure_policy = disclosure_policy or ProviderDisclosurePolicy()
-        self.proposal_ledger: ProviderProposalLedger | None = None
-        self.proposal_branch = "main"
-
     def summarize(self, tenant_id: str, evidence: Sequence[Evidence]) -> dict[str, Any] | None:
         if not evidence:
             return None
@@ -6622,10 +6237,7 @@ class CommandEvidenceSummarizer(_CommandRoleTransport):
         summary = str(parsed.get("summary") or "").strip()
         if not summary:
             raise ValueError("evidence summarizer response requires non-empty summary")
-        metadata = parsed.get("metadata", {})
-        if metadata is not None and not isinstance(metadata, dict):
-            raise ValueError("evidence summarizer metadata must be a JSON object")
-        metadata = dict(metadata or {})
+        metadata = _provider_metadata(parsed, "evidence summarizer")
         result: dict[str, Any] = {
             "strategy": self.strategy,
             "evidence_count": len(evidence),
@@ -6675,49 +6287,8 @@ class CommandLessonDistiller(_CommandRoleTransport):
 
     strategy = "command_lesson_distiller"
 
-    def __init__(
-        self,
-        command: str | Sequence[str],
-        *,
-        timeout_seconds: float = 30.0,
-        disclosure_policy: ProviderDisclosurePolicy | None = None,
-    ):
-        self.command = _command_argv(command)
-        self.timeout_seconds = timeout_seconds
-        self.disclosure_policy = disclosure_policy or ProviderDisclosurePolicy()
-        self.proposal_ledger: ProviderProposalLedger | None = None
-        self.proposal_branch = "main"
-
     def distill(self, tenant_id: str, candidates: Sequence[dict[str, Any]]) -> dict[str, Any]:
-        parsed = self._role_transport(
-            {
-                "tenant_id": tenant_id,
-                "prompt_boundary": _provider_prompt_boundary("lesson_distiller", self.disclosure_policy),
-                "candidates": [dict(candidate) for candidate in candidates],
-            },
-            tenant_id=tenant_id,
-            role="lesson_distiller",
-            provider_name="lesson distiller",
-        )
-        proposal_record = _provider_pop_proposal_record(parsed)
-        rows = parsed.get("lessons")
-        if not isinstance(rows, list):
-            raise ValueError("lesson distiller response requires lessons array")
-        metadata = parsed.get("metadata", {})
-        if metadata is not None and not isinstance(metadata, dict):
-            raise ValueError("lesson distiller metadata must be a JSON object")
-        metadata = dict(metadata or {})
-        details = {
-            "strategy": self.strategy,
-            "candidate_count": len(candidates),
-            "metadata": metadata,
-        }
-        if proposal_record:
-            details["proposal_record"] = proposal_record
-        return {
-            "lessons": [_normalize_lesson_row(row) for row in rows],
-            "details": details,
-        }
+        return self._candidate_rows(tenant_id, candidates, "lesson_distiller", "lessons", _normalize_lesson_row)
 
 
 class ProcedureInducer(Protocol):
@@ -6762,49 +6333,8 @@ class CommandProcedureInducer(_CommandRoleTransport):
 
     strategy = "command_skill_inducer"
 
-    def __init__(
-        self,
-        command: str | Sequence[str],
-        *,
-        timeout_seconds: float = 30.0,
-        disclosure_policy: ProviderDisclosurePolicy | None = None,
-    ):
-        self.command = _command_argv(command)
-        self.timeout_seconds = timeout_seconds
-        self.disclosure_policy = disclosure_policy or ProviderDisclosurePolicy()
-        self.proposal_ledger: ProviderProposalLedger | None = None
-        self.proposal_branch = "main"
-
     def induce(self, tenant_id: str, candidates: Sequence[dict[str, Any]]) -> dict[str, Any]:
-        parsed = self._role_transport(
-            {
-                "tenant_id": tenant_id,
-                "prompt_boundary": _provider_prompt_boundary("skill_inducer", self.disclosure_policy),
-                "candidates": [dict(candidate) for candidate in candidates],
-            },
-            tenant_id=tenant_id,
-            role="skill_inducer",
-            provider_name="skill inducer",
-        )
-        proposal_record = _provider_pop_proposal_record(parsed)
-        rows = parsed.get("procedures")
-        if not isinstance(rows, list):
-            raise ValueError("skill inducer response requires procedures array")
-        metadata = parsed.get("metadata", {})
-        if metadata is not None and not isinstance(metadata, dict):
-            raise ValueError("skill inducer metadata must be a JSON object")
-        metadata = dict(metadata or {})
-        details = {
-            "strategy": self.strategy,
-            "candidate_count": len(candidates),
-            "metadata": metadata,
-        }
-        if proposal_record:
-            details["proposal_record"] = proposal_record
-        return {
-            "procedures": [_normalize_procedure_row(row) for row in rows],
-            "details": details,
-        }
+        return self._candidate_rows(tenant_id, candidates, "skill_inducer", "procedures", _normalize_procedure_row)
 
 
 class EntityResolver(Protocol):
@@ -7455,31 +6985,8 @@ class CommandEntityResolver(_CommandRoleTransport):
 
     strategy = "command_entity_resolver"
 
-    def __init__(
-        self,
-        command: str | Sequence[str],
-        *,
-        timeout_seconds: float = 30.0,
-        disclosure_policy: ProviderDisclosurePolicy | None = None,
-    ):
-        self.command = _command_argv(command)
-        self.timeout_seconds = timeout_seconds
-        self.disclosure_policy = disclosure_policy or ProviderDisclosurePolicy()
-        self.proposal_ledger: ProviderProposalLedger | None = None
-        self.proposal_branch = "main"
-
     def resolve(self, tenant_id: str, candidates: Sequence[dict[str, Any]]) -> dict[str, Any]:
-        payload = {
-            "tenant_id": tenant_id,
-            "prompt_boundary": _provider_prompt_boundary("entity_resolver", self.disclosure_policy),
-            "candidates": [dict(candidate) for candidate in candidates],
-        }
-        parsed = self._role_transport(
-            payload,
-            tenant_id=tenant_id,
-            role="entity_resolver",
-            provider_name="entity resolver",
-        )
+        parsed = self._candidate_request(tenant_id, candidates, "entity_resolver")
         proposal_record = _provider_pop_proposal_record(parsed)
         result = _apply_resolver_response(candidates, parsed)
         if proposal_record:
@@ -7597,7 +7104,7 @@ def _deterministic_candidates(payload: dict[str, Any], evidence: Sequence[Eviden
     if required_candidate_fields <= set(payload):
         return [dict(payload)]
     from mnemosyne.context_composer import _single_request_only, _split_request_sentences
-    from mnemosyne.memory_formation import _USER_SOURCE_TYPES
+    from mnemosyne.models import DIRECT_SOURCE_TYPES
 
     candidates: list[dict[str, Any]] = []
     for item in evidence:
@@ -7606,7 +7113,7 @@ def _deterministic_candidates(payload: dict[str, Any], evidence: Sequence[Eviden
             and item.metadata.get("content_layout") == "title-newline-body"
         )
         content = item.content
-        if item.actor == "user" and item.source_type in _USER_SOURCE_TYPES:
+        if item.actor == "user" and item.source_type in DIRECT_SOURCE_TYPES:
             # Requests inside a conversational turn are instructions, not facts about the world.
             content = "\n".join(
                 sentence for sentence in _split_request_sentences(content)
@@ -7641,7 +7148,21 @@ def _deterministic_candidates(payload: dict[str, Any], evidence: Sequence[Eviden
     )
 
 
-def _normalize_candidate(row: Any, evidence: Sequence[Evidence], payload: dict[str, Any]) -> dict[str, Any]:
+def _candidate_limits(evidence, payload):
+    """Source restrictions apply to every proposal. Compute them just once per batch."""
+    trust = max((int(item.trust_tier) for item in evidence), default=int(TrustTier.NORMAL))
+    sensitivity = max((int(item.sensitivity) for item in evidence), default=0)
+    policies = [item.access_policy for item in evidence]
+    if policy := payload.get("access_policy"):
+        policies.append(policy)
+    return (max(trust, int(payload.get("trust_tier", trust))),
+            max(sensitivity, int(payload.get("sensitivity", sensitivity))),
+            merge_access_policies(policies))
+
+
+def _normalize_candidate(
+    row: Any, evidence: Sequence[Evidence], payload: dict[str, Any], *, available=None, limits=None,
+) -> dict[str, Any]:
     if not isinstance(row, dict):
         raise ValueError("candidate extractor candidates must be JSON objects")
     required = ["signature", "query", "candidate_subject", "candidate_predicate", "candidate_object"]
@@ -7649,7 +7170,8 @@ def _normalize_candidate(row: Any, evidence: Sequence[Evidence], payload: dict[s
     missing = [key for key, value in candidate.items() if not value]
     if missing:
         raise ValueError(f"candidate extractor candidate missing fields: {', '.join(missing)}")
-    available = {item.cid for item in evidence if item.cid}
+    if available is None:
+        available = {item.cid for item in evidence if item.cid}
     sources = row.get("source_evidence_cids")
     # A single input is unambiguous; a multi-document extractor must cite its
     # sources explicitly instead of silently attributing the entire batch.
@@ -7660,10 +7182,15 @@ def _normalize_candidate(row: Any, evidence: Sequence[Evidence], payload: dict[s
     ):
         raise ValueError("candidate extractor requires source_evidence_cids from the supplied evidence")
     candidate["source_evidence_cids"] = list(dict.fromkeys(sources))
-    candidate["confidence"] = float(row.get("confidence", payload.get("confidence", 0.72)))
-    candidate["trust_tier"] = int(row.get("trust_tier", payload.get("trust_tier", _max_evidence_trust(evidence))))
-    candidate["sensitivity"] = int(row.get("sensitivity", payload.get("sensitivity", _max_evidence_sensitivity(evidence))))
-    candidate["access_policy"] = row.get("access_policy") or payload.get("access_policy") or _merged_access_policy(evidence)
+    confidence = _parse_unit_score(row.get("confidence", payload.get("confidence", 0.72)))
+    if confidence is None:
+        raise ValueError("candidate confidence must be a finite number in [0, 1]")
+    candidate["confidence"] = confidence
+    trust, sensitivity, policy = limits or _candidate_limits(evidence, payload)
+    candidate["trust_tier"] = max(trust, int(row.get("trust_tier", trust)))
+    candidate["sensitivity"] = max(sensitivity, int(row.get("sensitivity", sensitivity)))
+    proposal = row.get("access_policy")
+    candidate["access_policy"] = merge_access_policies([policy, proposal]) if proposal else deepcopy(policy)
     entity_key = str(row.get("entity_key") or row.get("entityKey") or "").strip()
     if entity_key:
         candidate["entity_key"] = entity_key
@@ -7714,18 +7241,6 @@ def _normalize_procedure_row(row: Any) -> dict[str, Any]:
     }
 
 
-def _max_evidence_trust(evidence: Sequence[Evidence]) -> int:
-    if not evidence:
-        return int(TrustTier.NORMAL)
-    return max(int(item.trust_tier) for item in evidence)
-
-
-def _max_evidence_sensitivity(evidence: Sequence[Evidence]) -> int:
-    if not evidence:
-        return 0
-    return max(int(item.sensitivity) for item in evidence)
-
-
 def _merged_access_policy(evidence: Sequence[Evidence], *, tenant_id: str | None = None) -> dict[str, Any]:
     return merge_access_policies([item.access_policy for item in evidence], tenant_id=tenant_id)
 
@@ -7752,7 +7267,10 @@ def _dispatch_role_request(
             request=payload,
             run=raw_runner,
         )
-    return raw_runner()
+    # Only a local ledger can attest to a proposal or its replay.
+    result = raw_runner()
+    result.pop("_proposal_record", None)
+    return result
 
 
 def _run_json_command(
@@ -8241,9 +7759,6 @@ def _command_argv(command: str | Sequence[str]) -> list[str]:
 
 _HOST_CONSOLIDATION_WATERMARK_VERSION = 1
 _MAX_WATERMARK_ENQUEUED_CIDS = 50_000
-_NO_WRITE_CAPABILITY_TAGS = frozenset(
-    {"data-only", "no-write-authority", "sanitize-as-data", "quarantined"}
-)
 _EPHEMERAL_REV_UNSET = object()
 _EPHEMERAL_ENGINE_SCAN_REVISIONS: WeakKeyDictionary[Any, dict[tuple[str, str, str | None], Any]] = WeakKeyDictionary()
 
@@ -8288,12 +7803,11 @@ def _is_eligible_host_evidence(
         return False
     if trust_tier > 3:
         return False
-    tags = _ev_field(ev, "capability_tags") or ()
-    if any(str(tag) in _NO_WRITE_CAPABILITY_TAGS for tag in tags):
+    if is_write_tainted(_ev_field(ev, "capability_tags")):
         return False
     metadata = _ev_field(ev, "metadata")
     meta = metadata if isinstance(metadata, Mapping) else {}
-    if meta.get("memory_role") in {"operational", "conversational_request", "host_generated", "phatic"}:
+    if meta.get("memory_role") in NON_FACT_ROLES:
         return False
     if meta.get("reality_class") in {"self_generated", "simulated"}:
         return False
@@ -8470,16 +7984,7 @@ def _save_consolidation_watermark(checkpoint_path: Path | None, state: dict[str,
     if checkpoint_path is None:
         return
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = checkpoint_path.with_suffix(checkpoint_path.suffix + f".{os.getpid()}.tmp")
-    try:
-        with temporary.open("w", encoding="utf-8") as stream:
-            os.chmod(temporary, 0o600)
-            json.dump(state, stream, separators=(",", ":"))
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, checkpoint_path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    write_private_json(checkpoint_path, state, separators=(",", ":"))
 
 
 def enqueue_host_consolidation(

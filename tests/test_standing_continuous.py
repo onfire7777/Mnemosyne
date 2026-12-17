@@ -10,6 +10,16 @@ from mnemosyne.standing import (
 )
 
 
+def test_invalid_counts_and_oversize_scores_cannot_grant_authority():
+    defaults = standing({"reality_class": "self_generated"})
+    for bad in (float("inf"), float("-inf"), float("nan")):
+        score = standing({
+            "reality_class": "self_generated", "trust_tier": bad, "corroboration_count": bad,
+            "calibrated_confidence": 10**400, "birth_groundedness": 10**400,
+        })
+        assert score == defaults and not score.authority
+
+
 def test_salience_never_changes_standing_authority() -> None:
     low_salience = standing(
         {

@@ -35,6 +35,18 @@ def digest(value: object) -> str:
     return hashlib.sha256(_canonical(value).encode()).hexdigest()
 
 
+def task_keys(tasks):
+    """Batch the exact digest([kind, target, revision, task]) wire format."""
+    # Keep JSON's escaping and item order. Encode each common part only once.
+    tails = tuple(b"," + _canonical(task).encode() + b"]" for task in tasks)
+
+    def keys(kind, target, revision):
+        prefix = _canonical([kind, target, revision])[:-1].encode()
+        return (hashlib.sha256(prefix + tail).hexdigest() for tail in tails)
+
+    return keys
+
+
 def reporting_references(items):
     """Give each served item its reporting field and an unambiguous receipt-local ID."""
     fields = {"item": "used_items", "lesson": "used_lessons", "skill": "used_skills",
@@ -66,9 +78,10 @@ def reporting_aliases(references):
     return aliases
 
 
-def source_segment_id(tenant: str, user: str, session: str, actor: str) -> str:
-    """Stable custody for inline host text without inventing a blob pointer."""
-    return "learning:" + digest([tenant, user, session, actor])
+def source_segment_id(tenant: str, user: str, session: str, actor: str, *, workspace=None, origin=None) -> str:
+    """Keep the original turn address unless the workspace or source restricts reuse."""
+    base = "learning:" + digest([tenant, user, session, actor])
+    return base + ":scope:" + digest([workspace, origin]) if workspace or origin else base
 
 
 @dataclass(frozen=True)

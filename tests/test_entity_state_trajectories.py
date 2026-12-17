@@ -219,67 +219,27 @@ def test_graph_ppr_prevents_diffusion_leakage_after_supersession() -> None:
     ev3 = seed_evidence(engine, tenant_id, "u1", "I moved to San Diego.", source_type="conversation")
 
     # Initial state: User lives in Boise, Boise in Idaho
-    engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant_id,
-            branch=branch,
-            subject="user",
-            predicate="residence",
-            object="Boise",
-            valid_from=t_old,
-            source_evidence_cids=[ev1],
-        ),
-        branch=branch,
+    seed_assertion(
+        engine, tenant_id, "user", "residence", "Boise",
+        branch=branch, valid_from=t_old, source_evidence_cids=[ev1], store_branch=branch,
     )
-    engine.add_relation(
-        Relation(
-            tenant_id=tenant_id,
-            branch=branch,
-            source="user",
-            predicate="lives_in",
-            target="Boise",
-            valid_from=t_old,
-            source_evidence_cids=[ev1],
-        ),
-        branch=branch,
+    seed_relation(
+        engine, tenant_id, "user", "lives_in", "Boise",
+        branch=branch, valid_from=t_old, source_evidence_cids=[ev1], store_branch=branch,
     )
-    engine.add_relation(
-        Relation(
-            tenant_id=tenant_id,
-            branch=branch,
-            source="Boise",
-            predicate="located_in",
-            target="Idaho",
-            valid_from=t_old,
-            source_evidence_cids=[ev2],
-        ),
-        branch=branch,
+    seed_relation(
+        engine, tenant_id, "Boise", "located_in", "Idaho",
+        branch=branch, valid_from=t_old, source_evidence_cids=[ev2], store_branch=branch,
     )
 
     # User moves to San Diego
-    engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant_id,
-            branch=branch,
-            subject="user",
-            predicate="residence",
-            object="San Diego",
-            valid_from=t_new,
-            source_evidence_cids=[ev3],
-        ),
-        branch=branch,
+    seed_assertion(
+        engine, tenant_id, "user", "residence", "San Diego",
+        branch=branch, valid_from=t_new, source_evidence_cids=[ev3], store_branch=branch,
     )
-    engine.add_relation(
-        Relation(
-            tenant_id=tenant_id,
-            branch=branch,
-            source="user",
-            predicate="lives_in",
-            target="San Diego",
-            valid_from=t_new,
-            source_evidence_cids=[ev3],
-        ),
-        branch=branch,
+    seed_relation(
+        engine, tenant_id, "user", "lives_in", "San Diego",
+        branch=branch, valid_from=t_new, source_evidence_cids=[ev3], store_branch=branch,
     )
 
     # Query graph as of 2024-06-01 (post-move):
@@ -323,43 +283,21 @@ def test_historical_superseded_relation_synchronization() -> None:
     t_old = datetime(2020, 1, 1, tzinfo=UTC)
 
     # 1. First insert current state: San Diego in 2024
-    engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant_id,
-            branch=branch,
-            subject="user",
-            predicate="residence",
-            object="San Diego",
-            valid_from=t_new,
-        ),
-        branch=branch,
+    seed_assertion(
+        engine, tenant_id, "user", "residence", "San Diego",
+        branch=branch, valid_from=t_new, store_branch=branch,
     )
 
     # 2. Also register relation for Boise (2020)
-    engine.add_relation(
-        Relation(
-            tenant_id=tenant_id,
-            branch=branch,
-            source="user",
-            predicate="lives_in",
-            target="Boise",
-            valid_from=t_old,
-            valid_to=None,
-        ),
-        branch=branch,
+    seed_relation(
+        engine, tenant_id, "user", "lives_in", "Boise",
+        branch=branch, valid_from=t_old, valid_to=None, store_branch=branch,
     )
 
     # 3. Older assertion arrives out of order: Boise in 2020
-    engine.upsert_assertion(
-        Assertion(
-            tenant_id=tenant_id,
-            branch=branch,
-            subject="user",
-            predicate="residence",
-            object="Boise",
-            valid_from=t_old,
-        ),
-        branch=branch,
+    seed_assertion(
+        engine, tenant_id, "user", "residence", "Boise",
+        branch=branch, valid_from=t_old, store_branch=branch,
     )
 
     # Verify Boise relation valid_to is synchronized to current.valid_from (2024-01-01)

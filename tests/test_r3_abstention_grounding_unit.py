@@ -118,6 +118,445 @@ def _make_backend_engine(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("fact, supported", [
+    ("Nora designed the bridge. Avery built the bridge.", False),
+    ("Nora designed the bridge. Dr. M. King built it.", False),
+    ("Nora designed the bridge; Avery built it.", False),
+    ("Nora visited the bridge. Dr. S. J. Avery designed and built the bridge.", False),
+    ("Nora reviewed the bridge. Avery did design and build it.", False),
+    ("Prof. S. J. Avery inspected the bridge. Nora designed and built the bridge.", True),
+    ("Nora designed the bridge. She built the bridge.", True),
+    ("Nora and Avery designed and built the bridge.", True),
+    ("Nora designed the bridge. Avery and Nora built it.", True),
+    ("Nora designed the bridge. Nora and Avery built it.", True),
+    ("Nora designed the bridge. She did not build it.", True),
+    ("Nora designed the bridge. The bridge was built by Nora.", True),
+    ("Nora designed the bridge. The bridge was built by Avery.", False),
+    ("Nora designed the bridge. Avery built it with Nora.", True),
+])
+def test_each_action_in_a_question_tracks_its_subject(fact, supported):
+    # An explicit negative is evidence for answering a yes/no question.
+    result = query_support("Did Nora design and build the bridge?", [_hit("event", fact)])
+    assert (result["score"] >= QUERY_SUPPORT_THRESHOLD) is supported
+
+
+@pytest.mark.parametrize("fact, supported", [
+    ("User: Gene did clean the guitar.", True),
+    ("Assistant: Gene did not clean the guitar.", True),
+    ("User: Gene visited the studio.\nUser: Avery cleaned the guitar.", False),
+    ("User: Gene visited the studio.\nUser: Gene cleaned the guitar.", True),
+    ("User: Avery cleaned the guitar for Gene.", False),
+])
+def test_role_tag_is_not_part_of_the_actors_name(fact, supported):
+    result = query_support("Did Gene clean the guitar?", [_hit("event", fact)])
+    assert (result["score"] >= QUERY_SUPPORT_THRESHOLD) is supported
+
+
+@pytest.mark.parametrize("name, fact, supported", [
+    ("Mr. Jones", "Mr. Jones talks about the budget.", True),
+    ("Bethany Reed", "Assistant: Bethany Reed talks about the budget.", True),
+    ("Mr. Jones", "Mr. Jones attended the talks about the budget.", False),
+    ("Bethany Reed", "Bethany Reed's talks about the budget were popular.", False),
+    ("Bethany Reed", "Bethany Reed heard Mr. Jones talk about the budget.", False),
+])
+def test_last_name_resembling_a_verb_does_not_turn_an_action_into_a_noun(name, fact, supported):
+    result = query_support(f"Did {name} talk about the budget?", [_hit("event", fact)])
+    assert (result["score"] >= QUERY_SUPPORT_THRESHOLD) is supported
+
+
+@pytest.mark.parametrize("fact, supported", [
+    ("Avery built the bridge.", False),
+    ("I visited the bridge. Avery built it.", False),
+    ("Avery designed and built the bridge.", False),
+    ("Avery and I built the bridge.", True),
+    ("I built the bridge with Avery.", True),
+    ("I did not build the bridge.", True),
+    ("I saw Dr. A. Paul. I built the bridge.", True),
+    ("Avery built the bridge with me.", True),
+    ("The bridge was built by me.", True),
+    ("The bridge was built by Avery.", False),
+    ("The bridge was built by Avery and me.", True),
+    ("Avery didn't build the bridge. I did.", True),
+    ("Avery built the bridge. Did you visit the river? I did.", False),
+    ("My name is Avery. Avery built the bridge.", True),
+    ("I watched Avery. She built the bridge.", False),
+    ("I saw Avery build the bridge.", False),
+    ("My brother built the bridge.", False),
+    ("The engineers built the bridge.", False),
+    ("I and my brother built the bridge.", True),
+    ("I helped my brother build the bridge.", True),
+])
+def test_action_by_someone_else_cannot_answer_an_owners_question(fact, supported):
+    result = query_support("Did I build the bridge?", [_hit("event", fact)])
+    assert (result["score"] >= QUERY_SUPPORT_THRESHOLD) is supported
+
+
+def test_joint_actions_can_be_supported_by_separate_records_only_for_the_right_person():
+    query = "Did Nora design and build the bridge?"
+    design = _hit("design", "Nora designed the bridge.")
+    other = _hit("other", "Avery built the bridge.")
+    built = _hit("built", "Nora built the bridge.")
+    for hits in ([design, other], [other, design]):
+        assert query_support(query, hits)["score"] < QUERY_SUPPORT_THRESHOLD
+        assert query_support(query, [*hits, built])["score"] >= QUERY_SUPPORT_THRESHOLD
+
+
+@pytest.mark.parametrize("fact, supported", [
+    ("Nora watched Avery build the bridge.", False),
+    ("Avery built the bridge for Nora.", False),
+    ("I built the bridge for Nora.", False),
+    ("Nora built the bridge for Avery.", True),
+    ("I watched Nora build the bridge.", True),
+    ("Nora, my oldest friend, built the bridge.", True),
+    ("My friend Nora built the bridge.", True),
+    ("The bridge was built by Dr. Nora King.", True),
+    ("The bridge was built by Avery for Nora.", False),
+    ("The bridge was built by Avery and Nora.", True),
+])
+def test_owner_bystander_and_beneficiary_are_not_interchangeable(fact, supported):
+    result = query_support("Did Nora build the bridge?", [_hit("event", fact)])
+    assert (result["score"] >= QUERY_SUPPORT_THRESHOLD) is supported
+
+
+@pytest.mark.parametrize("action, past, item", [
+    ("create", "created", "proposal"),
+    ("make", "made", "reservation"),
+    ("recommend", "recommended", "book"),
+    ("take", "took", "exam"),
+    ("get", "got", "invitation"),
+    ("leave", "left", "party"),
+])
+def test_a_common_word_can_be_the_action_being_asked_about(action, past, item):
+    question = f"Did I {action} the {item}?"
+    present = _hit("mine", f"I {past} the {item}.")
+    absent = _hit("other", f"Lee {past} the {item}.")
+    assert query_support(question, [present])["score"] >= QUERY_SUPPORT_THRESHOLD
+    assert query_support(question, [absent])["score"] < QUERY_SUPPORT_THRESHOLD
+
+
+@pytest.mark.parametrize("person, supported", [("me", True), ("Lee", False)])
+def test_the_person_who_found_an_item_can_be_named_after_the_verb(person, supported):
+    hit = _hit("receipt", f"The receipt was found by {person}.")
+    result = query_support("Did I find the receipt?", [hit])
+    assert (result["score"] >= QUERY_SUPPORT_THRESHOLD) is supported
+
+
+@pytest.mark.parametrize("fact, supported", [
+    ("I left the room.", True),
+    ("I entered the room on the left.", False),
+    ("The left room was pink.", False),
+    ("Lauren left the room.", False),
+])
+def test_direction_is_not_recalled_as_a_departure(fact, supported):
+    result = query_support("Did I leave the room?", [_hit("move", fact)])
+    assert (result["score"] >= QUERY_SUPPORT_THRESHOLD) is supported
+
+
+@pytest.mark.parametrize(("question", "fact", "distractor"), [
+    ("Where did I leave my passport?", "I left my passport in the hotel safe.", "I left my passport at 4 pm."),
+    ("Where did Marta leave the red bike?", "Marta left the red bike outside the library.",
+     "Marta saw that Lou left the red bike outside the library."),
+    ("When did I leave the lab?", "I left the lab on Friday.", "I left the lab on foot."),
+    ("When did I leave the lab?", "I left the lab at 3:15 PM.", "I left the lab by the side door."),
+    ("Where did we leave the van?", "We left the van behind the museum.", "We kept the van on the left."),
+    ("Where did we leave the van?", "We left the van at 42 South Road.", "We left the van in 2012."),
+    ("Where did I leave the keys?", "I didn't leave the keys at home. I left the keys in the car.",
+     "I left the keys by mistake."),
+    ("When did I leave the lab?", "I left the lab in 2012.", "I left the lab at 42 South Road."),
+    ("Where did J. R. Lee leave my bag?", "Did J. R. Lee leave my bag at home? J. R. Lee left my bag on the desk.",
+     "Assistant: J. R. Lee left my bag on the desk."),
+    ("Where did José leave my passport?", "José left my passport in the trunk.",
+     "José left my passport in the garage sale."),
+    ("When did I leave the lab?", "I left the lab at 8.30 a.m.", "I left the lab at 23:78."),
+    ("Where did I leave my wallet?", "I left my wallet near Berlin.", "I left my wallet in May."),
+    ("Where did I leave my keys?", "I left my keys next to the sink.", "I left my keys next Tuesday."),
+    ("When did I leave the office?", "I left the office on 29 February 2024.", "I left the office on 2023-02-29."),
+    ("When did I leave the lab?", "I left the lab at midnight on Friday.", "I left the lab at the main gate."),
+    ("Where did I leave my coat?", "After lunch, I left my coat on the chair.",
+     "In a dream, I left my coat on the chair."),
+    ("Where did I leave my coat?", "I left my coat on the chair. We ate lunch.",
+     "I left my coat on the chair. No, I was mistaken."),
+    ("When did I leave the lab?", "Yesterday at 10 PM, I left the lab.",
+     "I left the lab yesterday. Actually, I didn't."),
+])
+def test_irregular_action_must_supply_the_detail_being_asked_for(question, fact, distractor):
+    assert query_support(question, [_hit("wrong", distractor)])["score"] < QUERY_SUPPORT_THRESHOLD
+    for text in (fact, f"User: {fact}"):
+        result = query_support(question, [_hit("wrong", distractor), _hit("fact", text)])
+        assert result["score"] >= QUERY_SUPPORT_THRESHOLD
+        assert "leave" in result["matched_terms"] and "leave" not in result["missing_terms"]
+
+
+@pytest.mark.parametrize("question, proposed, confirmed", [
+    ("When did I get my passport?", "I was going to get my passport in February.", "I got my passport last weekend."),
+    ("When did I get my passport?", "I wish I had gotten my passport on Monday.", "I got my passport yesterday."),
+    ("When did I get my passport?", "I had not got my passport at the time.", "I got my passport in April."),
+    ("Where did I find my keys?", "I would have found my keys at home.", "I found my keys at home."),
+    ("Where did I find my keys?", "User: I looked for my keys.\nAssistant: I found my keys in the car.",
+     "User: I found my keys in the car.\nAssistant: Good news!"),
+    ("Where did I see the bear?", "The sign read “I saw the bear at the zoo.”", "I saw the bear at the zoo."),
+    ("Where did I see the bear?", "I saw the bear last weekend.", "I saw the bear in the park last weekend."),
+    ("Where did we find the ring?", "A stranger found the ring at the station.",
+     "My sister and I found the ring at the station."),
+    ("Where did I buy coffee?", "Did I buy coffee at the station? I have no idea.",
+     "Did I buy coffee at the station? Yes."),
+])
+def test_personal_events_require_an_account_of_the_actual_event(question, proposed, confirmed):
+    for text, expected in ((proposed, False), (confirmed, True)):
+        report = query_support(question, [_hit("account", text)])
+        assert (report["score"] >= QUERY_SUPPORT_THRESHOLD) is expected, text
+
+
+@pytest.mark.parametrize("account, supported", [
+    ("Nora didn't buy the tickets and the passes.", False),
+    ("Nora did not buy the tickets and Liam left.", False),
+    ("Nora planned to buy the tickets and the passes on Monday.", False),
+    ("Nora planned to buy the tickets and did not.", False),
+    ("Nora planned to buy the tickets and did laundry on Friday.", False),
+    ("Nora planned to buy the tickets and bought coffee instead of food.", False),
+    ("Nora planned to buy the tickets and Liam did on Monday.", False),
+    ("Nora hoped to buy the tickets on Friday, but she never did.", False),
+    ("Nora planned to buy the tickets on Friday but bought them on Saturday.", True),
+    ("Nora planned to buy the tickets and did so on Friday.", True),
+    ("Nora planned to buy the tickets and did buy the tickets that night.", True),
+    ("Nora planned to buy the tickets on Friday, but ended up doing so on Saturday.", True),
+    ("Nora wanted to buy the tickets and managed to buy them on Friday.", True),
+    ("Nora hoped to buy the tickets on Monday and she did.", True),
+    ("Nora wanted to buy the tickets and actually bought them yesterday.", True),
+])
+def test_a_joined_clause_must_confirm_the_same_action_for_the_same_person(account, supported):
+    result = query_support("When did Nora buy the tickets?", [_hit("tickets", account)])
+    assert (result["score"] >= QUERY_SUPPORT_THRESHOLD) is supported
+
+
+@pytest.mark.parametrize("ending", ["but I never did", "and I did not buy them", "but I never bought them"])
+def test_a_cancellation_after_a_plan_is_not_a_confirmation(ending):
+    text = f"I planned to buy the tickets on Friday {ending}."
+    assert query_support("When did I buy the tickets?", [_hit("cancellation", text)])["score"] < QUERY_SUPPORT_THRESHOLD
+
+
+@pytest.mark.parametrize("account", [
+    "I found the suitcase at the station. My keys? No.",
+    "I found a letter at the station. Then I read about my keys.",
+    "I found my phone at the station but Alex lost my keys.",
+    "I found a map at the airport. Grace asked about my keys.",
+])
+def test_an_unrelated_object_cannot_supply_the_place_of_a_discovery(account):
+    query = "Where did I find my keys?"
+    unrelated = _hit("other", account)
+    assert query_support(query, [unrelated])["score"] < QUERY_SUPPORT_THRESHOLD
+    answer = _hit("answer", "I found my keys on the kitchen table.")
+    assert query_support(query, [unrelated, answer])["score"] >= QUERY_SUPPORT_THRESHOLD
+
+
+@pytest.mark.parametrize("account, supported", [
+    ("The wallet? I left it at the station.", True),
+    ("The wallet? I definitely left it in the car.", True),
+    ("The wallet? Actually, I left it at home.", True),
+    ("The wallet? I left it by the door yesterday.", True),
+    ("The wallet? I definitely didn't leave it at home.", False),
+    ("I left the wallet. It was under the desk.", True),
+    ("I left the books at the library. Then I left the wallet by the door.", True),
+    ("I left the wallet at the station. I was there with Pete.", True),
+    ("I left a folder and the wallet at the station.", True),
+    ("I left the wallet and my phone under the desk.", True),
+    ("I left the wallet at the station. I left a folder at home too.", True),
+    ("I left the wallet at the station. Pat asked about the wallet.", True),
+    ("I left the wallet and my sister waited at the station.", False),
+    ("I left a folder and Pat took the wallet to the station.", False),
+    ("The wallet? I left them at the station.", False),
+    ("I left the wallet. They were under the desk.", False),
+    ("The wallet? I never left it at the station.", False),
+    ("The wallet? I did not leave it at home.", False),
+    ("I planned to leave the wallet. It was under the desk.", False),
+    ("I was going to leave the wallet. It was at the station.", False),
+    ("I planned to leave the wallet. I did leave it at home.", True),
+    ("I planned to leave the wallet. It was at the station where I left it.", True),
+    ("I was going to leave the wallet. It was under the desk when I left it.", True),
+    ("I planned to leave the wallet. I did not leave it at the station.", False),
+    ("I planned to leave the wallet. I forgot to leave it at home.", False),
+    ("I planned to leave the wallet. It was at the station when Pat left it.", False),
+    ("I planned to leave the wallet. It was at home when I forgot to leave it.", False),
+    ("I planned to leave the wallet. It was in my room where I had left it.", True),
+    ("I planned to leave the wallet. It was at home where I'd left it.", True),
+    ("I planned to leave the wallet. It was by the door where we left it.", True),
+    ("I planned to leave the wallet. It was by the door where I thought I left it.", False),
+    ("I planned to leave the wallet there and I did. It was at the park.", True),
+    ("I didn't leave the wallet at home. It was at the station.", True),
+    ("I left the wallet at home. I didn't leave it at home.", False),
+    ("I left the wallet at home. I didn't leave it at the station.", True),
+    ("I left the wallet at home. I didn't leave the folder at home.", True),
+    ("User: The wallet?\nAssistant: And the bag?\nUser: I left it under the desk.", False),
+    ("The wallet? My sister left it at the station.", False),
+    ("I left the wallet. It was in good condition.", False),
+    ("I left the wallet at the station. I was mistaken.", False),
+    ("I left the wallet. My phone was under the desk.", False),
+    ("I left a folder at home. I asked about the wallet.", False),
+    ("User: The wallet?\nAssistant: I left it at home.", False),
+])
+def test_a_follow_up_can_locate_the_same_object_for_the_same_person(account, supported):
+    result = query_support("Where did I leave the wallet?", [_hit("wallet", account)])
+    assert (result["score"] >= QUERY_SUPPORT_THRESHOLD) is supported
+
+
+def test_a_repeated_joint_subject_cannot_supply_a_location():
+    query = "Where did Nora and I leave the wallet?"
+    hit = _hit("fragment", "Nora and I left the wallet. Nora and I.")
+    assert query_support(query, [hit])["score"] < QUERY_SUPPORT_THRESHOLD
+
+
+@pytest.mark.parametrize("topic", ["my son", "the keys and the phone", "yesterday", "these", "the kids I know"])
+def test_it_must_refer_to_a_single_item(topic):
+    query = f"Where did I leave {topic}?"
+    hit = _hit("ambiguous", f"{topic.capitalize()}? I left it at home.")
+    assert query_support(query, [hit])["score"] < QUERY_SUPPORT_THRESHOLD
+
+
+def test_an_extra_hit_cannot_turn_an_intention_into_a_completed_event():
+    question = "When did I get my passport?"
+    plan = _hit("intent", "I planned to get my passport on Monday.")
+    for other in ("Assistant: You got it on Monday.", "I saw an apple.", "I paid for lunch on Tuesday."):
+        hits = [plan, _hit("unrelated", other)]
+        for order in (hits, hits[::-1]):
+            assert query_support(question, order)["score"] < QUERY_SUPPORT_THRESHOLD
+    for reply in ("I got my passport on Thursday.", "I finally received my passport at noon."):
+        assert query_support(question, [plan, _hit("answer", reply)])["score"] >= QUERY_SUPPORT_THRESHOLD
+
+
+@pytest.mark.parametrize("fact", [
+    "I left the maple guitar.", "I put the maple guitar in the left room.",
+    "I left the maple guitar case in the garage.", "Lauren left the maple guitar at school.",
+    "I left the concert with the maple guitar.", "If I left the maple guitar at school, please call.",
+    "I never left the maple guitar at school.", "I might have left the maple guitar at school.",
+    "I left my notebook at home. The maple guitar was outside.",
+    "Assistant: I left the maple guitar in the locker.",
+    "I left the maple guitar at the last minute.", "I left the maple guitar in good condition.",
+    "I left the maple guitar in the summer.", "I left the maple guitar on 14 November 2024.",
+    "I left the maple guitar with a note.", "I left the maple guitar on purpose.",
+    "I left the maple guitar on the table, I think.", "I left the maple guitar on the table. I was wrong.",
+    "Where did I leave the maple guitar? I forgot.",
+    "I didn't leave the maple guitar in the locker.", "Did I leave the maple guitar in the locker?",
+])
+def test_an_unconfirmed_action_cannot_locate_an_item(fact):
+    question = "Where did I leave the maple guitar?"
+    hit = _hit("guitar", fact)
+    assert query_support(question, [hit])["score"] < QUERY_SUPPORT_THRESHOLD
+
+
+@pytest.mark.parametrize("fact", [
+    "I didn't leave my keys in the bedroom. They are in my pocket.",
+    "Did I leave my keys on the table? No, under the chair.",
+    "I didn't leave my keys at home. I left my keys with Marie.",
+])
+def test_an_earlier_question_or_denial_does_not_hide_a_correction(fact):
+    result = query_support("Where did I leave my keys?", [_hit("location", fact)])
+    assert result["score"] >= QUERY_SUPPORT_THRESHOLD
+
+
+@pytest.mark.parametrize("query, fact", [
+    ("Where did I leave the maple guitar?", "I left the maple guitar in the garage."),
+    ("Where did I find the gift?", "I found the gift at the airport."),
+    ("When did I buy the table?", "I bought the table on Monday."),
+])
+def test_an_assistant_source_cannot_supply_the_users_action_even_without_a_text_label(query, fact):
+    hit = _hit("suggestion", fact, metadata={"actor": "assistant"})
+    assert query_support(query, [hit])["score"] < QUERY_SUPPORT_THRESHOLD
+    assert query_support(query, [hit, _hit("mine", fact)])["score"] >= QUERY_SUPPORT_THRESHOLD
+
+
+@pytest.mark.parametrize("query, fact", [
+    ("Where did I see the fox?", "Lauren saw the fox and so did I at the park."),
+    ("Where did I see the bear?", "I never saw the bear outside of the zoo."),
+    ("Where did I see the bear?", "I saw the bear aboard the old ship near the saw."),
+    ("Where did I see the bear?", "I saw the bear. I was near the river."),
+    ("When did Sam and Lee get the ticket?",
+     "Sam and Lee planned to get the ticket on Friday but Sam and Lee got the ticket on Wednesday."),
+    ("Where did I buy coffee?", "I did not buy coffee online — only in a cafe."),
+    ("When did I get the book?", "Mom got the book for me. I opened it on my birthday, May 12."),
+    ("When did I get my passport?", "I didn't get my passport until last weekend."),
+    ("Where did I buy the gift?", "I never bought the gift at the mall. I bought it at the airport."),
+    ("When did I get my passport?", "I was going to get my passport on Friday, but I got it on Thursday."),
+    ("When did I get my passport?", "I hoped to get my passport in April and I did."),
+    ("When did I get my passport?", "I got my passport last weekend. I was wrong to apply so late."),
+])
+def test_event_grounding_preserves_indirect_and_corrected_answers(query, fact):
+    assert query_support(query, [_hit("mine", fact)])["score"] >= QUERY_SUPPORT_THRESHOLD
+
+
+@pytest.mark.parametrize("name", ["José", "Zoë", "O’Neill"])
+def test_same_person_must_be_with_the_gift_even_when_the_name_needs_normalization(name):
+    query = f"Where did {name} leave the gift?"
+    reply = _hit("yes", f"Did {name} leave the gift at the office? Yes.")
+    assert query_support(query, [reply])["score"] >= QUERY_SUPPORT_THRESHOLD
+    mixed = [_hit("person", f"{name} left a card."), _hit("gift", "Leo left the gift at the office.")]
+    assert query_support(query, mixed)["score"] < QUERY_SUPPORT_THRESHOLD
+
+
+def test_short_motion_verb_keeps_its_actor():
+    query = "Did I go to Milan?"
+    assert query_support(query, [_hit("mine", "I went to Milan.")])["score"] >= QUERY_SUPPORT_THRESHOLD
+    assert query_support(query, [_hit("other", "Lauren went to Milan.")])["score"] < QUERY_SUPPORT_THRESHOLD
+
+
+@pytest.mark.parametrize("question,wrong,right", [
+    ("Where did I see the bear?", "Leo saw the bear that I have been tracking.", "I saw the bear by the lake."),
+    ("Where did I see the bear?", "The bear wandered past the saw.", "I saw the red bear by the lake."),
+    ("Where did I see the bear?", "I never saw the bear by the lake.", "I saw the bear at the zoo."),
+    ("Where did I find the gift?", "My son found the gift. I was at the airport.", "I found the gift in the car."),
+    ("Where did I find the gift?", "I found my book and he opened the gift.", "I found the gift under my desk."),
+    ("Where did I find my keys?", "I found a notebook in the garage. Leo packed my keys.",
+     "I found a notebook. Then I found my keys in the garage."),
+    ("Where did I find my keys?", "I found an umbrella. My keys lay in the garage.",
+     "I found them in the garage. They were my keys."),
+    ("When did I get my passport?", "I got home. You know I have my passport.",
+     "I got it in May. It was my passport."),
+    ("Where did we find our keys?", "My son found our keys at home.", "My son and I found our keys at home."),
+    ("Where did we find our keys?", "Toby found our keys. We watched him.", "Our team found our keys at the airport."),
+    ("When did I leave the office?", "I left the office on Friday. Actually I did not.",
+     "I left the office on Friday. Then I went home."),
+    ("Where did I leave the bag?", "I left the bag at home. No, I was wrong.",
+     "I remember that I left the bag at home."),
+    ("Where did I leave my keys?", "Where did I leave my keys? Who knows?", "I left my keys at home."),
+    ("Where did I leave my keys?", "I did not leave my keys in the garage. Sorry.", "I left my keys at school."),
+    ("When did I leave the lab?", "On Friday I left the office. The lab was closed.", "On Friday, I left the lab."),
+])
+def test_detail_requires_the_requested_action(question, wrong, right):
+    miss, fact = _hit("miss", wrong), _hit("fact", right)
+    assert query_support(question, [miss])["score"] < QUERY_SUPPORT_THRESHOLD
+    assert query_support(question, [fact])["score"] >= QUERY_SUPPORT_THRESHOLD
+    assert query_support(question, [miss, fact])["score"] >= QUERY_SUPPORT_THRESHOLD
+
+
+@pytest.mark.parametrize("fact, supported", [
+    ("My bicycle is made of steel.", True),
+    ("Our bicycle is built from solid copper.", True),
+    ("My bicycle is made of steel?", False),
+    ("I don't know if my bicycle is made of steel.", False),
+    ("I'm not sure my bicycle is made of steel.", False),
+    ("Someone suggested my bicycle is made of steel.", False),
+    ("My bicycle seems made of steel.", False),
+    ("My bicycle is made of steel. That was incorrect.", False),
+    ("My bicycle is red. My helmet is made of steel.", False),
+    ("My bicycle is red. My bicycle is made of steel.", True),
+    ("My bicycle is red. My bicycle is titanium.", True),
+    ("Assistant: My bicycle is made of steel.", False),
+])
+def test_material_support_requires_affirmative_evidence_about_the_subject(fact, supported):
+    result = query_support("What material is my bicycle?", [_hit("claim", fact)])
+    assert (result["score"] >= QUERY_SUPPORT_THRESHOLD) is supported
+
+
+@pytest.mark.parametrize("giver", ["Jon, a lifelong neighbor,", "Maya (my oldest cousin)", "Nina — a local artist —"])
+def test_color_evidence_stays_attached_to_the_gift_across_appositions(giver):
+    question = "What color is my bicycle?"
+    tail = f"gift {giver} bought during the first week of the annual fair."
+    missing = query_support(question, [_hit("gift", f"My bicycle is a {tail}")])
+    present = query_support(question, [_hit("gift", f"My bicycle is a bright red {tail}")])
+    assert "color" in missing["anchor_grounding"]["missing_focal"]
+    assert missing["score"] <= 0.35 < QUERY_SUPPORT_THRESHOLD <= present["score"]
+    assert present["anchor_grounding"]["satisfied"]
+
+
 def test_query_support_asked_attribute_grounding_and_non_regression() -> None:
     # Unanswerable asked attribute with focal entity overlap abstains
     ride_hit = _hit("h1", "I rode my bicycle through the river park yesterday.")
@@ -2690,6 +3129,49 @@ def test_quantified_sources_prefer_firsthand_measurements(question, text, wish):
     assert [hit.id for hit in hits] == ["actual", "wish", "advice", "extra"]
 
 
+def test_ambiguous_past_tense_still_requires_the_subject_and_action_together():
+    query = "Which member outside the board meetings bet on the race?"
+    direct = [_hit("event", "Nora, a member outside the board meetings, bet on the race.")]
+    split = [_hit("who", "The member outside the board meetings left."), _hit("what", "Ben bet on the race.")]
+    assert query_support(query, direct)["score"] >= QUERY_SUPPORT_THRESHOLD
+    assert query_support(query, split)["score"] < QUERY_SUPPORT_THRESHOLD
+
+
+def test_deeply_nested_question_preserves_the_action_and_rejects_unrelated_text():
+    # Repeated context from a pasted outline used to exhaust the call stack.
+    query = "Which member" + " of the team" * 1200 + " joined?"
+    correct = query_support(query, [_hit("ok", "Nora joined as a member of the team.")])
+    unrelated = query_support(query, [_hit("other", "The club closed on Monday.")])
+    assert correct["score"] >= QUERY_SUPPORT_THRESHOLD > unrelated["score"]
+    assert "join" in correct["matched_terms"] and "join" in unrelated["missing_terms"]
+
+
+def test_ambiguous_phrase_lookahead_does_not_revisit_every_parse(monkeypatch):
+    import mnemosyne.retrieval as retrieval
+
+    original = retrieval._is_finite_past_tok
+    calls = 0
+
+    def count(word):
+        nonlocal calls
+        calls += 1
+        return original(word)
+
+    monkeypatch.setattr(retrieval, "_is_finite_past_tok", count)
+    hit = _hit("e", "Nora, a member of the club work place, voted for a new gate.")
+    # Doubling the chain used to take ~80x as many verb checks. Count work
+    # instead of timing it so slower machines have the same budget.
+    def checks(n):
+        nonlocal calls
+        calls = 0
+        report = query_support("Which members" + " of the club work place" * n + " voted?", [hit])
+        assert report["score"] >= QUERY_SUPPORT_THRESHOLD
+        return calls
+
+    short, long = checks(4), checks(8)
+    assert 0 < short <= long <= 3 * short
+
+
 def test_predicate_checks_share_tokenization_only_within_one_question(monkeypatch):
     from mnemosyne import retrieval
 
@@ -2764,3 +3246,27 @@ def test_single_date_comparison_reuses_only_its_own_evidence(monkeypatch, month,
     assert result["anchor_grounding"]["satisfied"] is supported
     assert (result["score"] >= result["threshold"]) is supported
     assert windows == [(nora, sam) if supported else (nora,)]
+
+@pytest.mark.parametrize("digit, padding", [("9", ""), ("2", "0"), ("1", "0"), ("0", "0")])
+def test_long_number_in_an_unrelated_sentence_cannot_crash_or_support_an_answer(digit, padding):
+    question = "Did Nora wind the clock in February 2026?"
+
+    def support(number):
+        hit = _hit("quantity", f"{number} tree blocks wind near Nora in February 2026.")
+        return query_support(question, [hit])
+
+    actual = support((padding or digit) * 5000 + digit)
+    assert actual == support(digit)
+    assert "clock" in actual["missing_terms"] and actual["score"] < QUERY_SUPPORT_THRESHOLD
+
+@pytest.mark.parametrize("note, supported", [
+    ("Nora played the piano.", True),
+    ("Nora considered singing and playing the piano.", False),
+    ("A teacher prevented Nora from playing the piano.", False),
+    ("Nora avoided playing the piano.", False),
+    ("Nora couldn't avoid playing the piano.", True),
+])
+def test_possible_and_prevented_actions_do_not_prove_the_event(note, supported):
+    result = query_support("Did Nora play the piano?", [_hit("music", note)])
+    assert (result["score"] >= QUERY_SUPPORT_THRESHOLD) is supported
+    assert ("play" in result["anchor_grounding"]["missing_focal"]) is not supported

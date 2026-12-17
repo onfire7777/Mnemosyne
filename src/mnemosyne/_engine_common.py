@@ -18,7 +18,7 @@ from typing import Any, Literal
 
 from mnemosyne import text as text_kernels
 from mnemosyne._engine_prospective import Intention, IntentionChange
-from mnemosyne._engine_working_memory import WorkingMemoryItem, WorkingReader, working_values
+from mnemosyne._engine_working_memory import WorkingMemoryItem, WorkingReader, working_datetime, working_values
 from mnemosyne.access_policy import (
     effective_max_sensitivity,
     expiry_deadline,
@@ -30,12 +30,13 @@ from mnemosyne.access_policy import (
     may_use_stored_embedding,
     merge_access_policies,
     validate_access_policy,
+    same_access_policy,
     vector_partition_for_item,
     VECTOR_PARTITION_NONE,
     VECTOR_PARTITION_PUBLIC,
     VECTOR_PARTITION_PRIVATE,
 )
-from mnemosyne.algorithms import ppr_power_iteration, fit_budget, mmr_from_vectors, rrf_fuse, u_curve_order
+from mnemosyne.algorithms import ppr_power_iteration, fit_budget, mmr_from_vectors, mmr_uses_query, rrf_fuse, u_curve_order
 from mnemosyne.assertion_semantics import (
     assertion_predicate_key,
     assertion_replacement_id,
@@ -51,10 +52,11 @@ from mnemosyne.calibration import (
     conformal_prediction_set_size_for_hits,
     fuse_calibrated_confidence_from_hit,
 )
-from mnemosyne.cid_lists import CidList, intern_cids, shared_or_copy
+from mnemosyne.cid_lists import CidList, JSON_LISTS, JSON_MAPS, copy_field, intern_cids, shared_or_copy
 from mnemosyne.consciousness import RealityMonitor
 from mnemosyne.ids import new_id
 from mnemosyne.models import (
+    OPERATIONAL_SOURCE_TYPES,
     Assertion,
     MergeReport,
     Contradiction,
@@ -91,6 +93,7 @@ from mnemosyne.retrieval import (
     embed_query,
     embedding_space_id,
     evidence_current_for_context,
+    declares_lineage,
     is_raptor_summary_item,
     is_retired_summary_metadata,
     marginal_gain_cutoff,
@@ -110,6 +113,7 @@ from mnemosyne.security import (
     trust_weight,
 )
 from mnemosyne.standing import (
+    normalise_reality_class,
     self_generation_budget_report,
     summary_sources,
     standing,
@@ -657,43 +661,22 @@ def writer_metadata(metadata: Mapping[str, Any] | None) -> dict[str, str]:
     return {"agent_id": writer} if isinstance(writer, str) and writer.strip() else {}
 
 
-def normalise_reality_class(value: object) -> str | None:
-    if value is None:
-        return None
-    normalized = str(value).strip().lower().replace("-", "_")
-    aliases = {
-        "grounded": "grounded",
-        "evidence_grounded": "grounded",
-        "external": "externally_suggested",
-        "external_grounded": "grounded",
-        "observed": "grounded",
-        "user_grounded": "grounded",
-        "self_generated": "self_generated",
-        "self": "self_generated",
-        "generated": "self_generated",
-        "assistant_generated": "self_generated",
-        "simulation": "simulated",
-        "simulated": "simulated",
-        "externally_suggested": "externally_suggested",
-        "suggested": "externally_suggested",
-        "untrusted_suggestion": "externally_suggested",
-    }
-    return aliases.get(normalized)
-
-
 RECORD_FIELDS = {
     cls: tuple(f.name for f in fields(cls))
     for cls in (Evidence, Assertion, Relation, Preference, Intention, WorkingMemoryItem, Contradiction, Justification)
 }
 
 
-def clone_record[T](row: T) -> T:
-    """Detach a stored row, preserving aliases and bypassing construction and mutation hooks."""
+def clone_record[T](row: T, *, access_policy=None) -> T:
+    """Detach a row, preserving aliases. A supplied policy is already a private snapshot."""
     cls = type(row)
     names = RECORD_FIELDS.get(cls)
     if names is None:  # Preserve subclass copy protocols.
-        return copy.deepcopy(row)
-    clone = object.__new__(cls)
+        clone = copy.deepcopy(row)
+        if access_policy is not None:
+            clone.access_policy = access_policy
+        return clone
+    clone = cls.__new__(cls)
     memo: dict[int, Any] = {id(row): clone}
     if isinstance(row, Evidence) and type(vector := row.embedding) is list:
         snapshot = text_kernels.plain_float_snapshot(vector)
@@ -701,12 +684,17 @@ def clone_record[T](row: T) -> T:
             memo[id(vector)] = snapshot
     for name in names:
         value = getattr(row, name)
-        if type(value) is datetime and value.tzinfo is UTC:
-            value = memo.setdefault(id(value), value)
-        elif (type(value) is list or type(value) is dict) and not value:
-            value = memo.setdefault(id(value), value.copy())
-        elif value is not None and type(value) is not str:
-            value = copy.deepcopy(value, memo)
+        if access_policy is not None and name == "access_policy":
+            object.__setattr__(clone, name, access_policy)
+            continue
+        kind = type(value)
+        if value is not None and kind is not str and kind is not int and kind is not float and kind is not bool:
+            if kind is datetime and value.tzinfo is UTC:
+                value = memo.setdefault(id(value), value)
+            elif kind in JSON_MAPS or kind in JSON_LISTS:
+                value = copy_field(value, memo) if value else memo.setdefault(id(value), value.copy())
+            else:
+                value = copy.deepcopy(value, memo)
         object.__setattr__(clone, name, value)
     return clone
 
@@ -718,33 +706,25 @@ def classify_evidence_reality(ev: Evidence) -> str:
 def classify_source(actor: str, source_type: str, trust_tier: int, metadata: dict[str, Any]) -> str:
     if not isinstance(metadata, dict):
         return "unknown"
-    explicit = normalise_reality_class(metadata.get("reality_class"))
-    source_type = source_type.lower()
+    explicit = normalise_reality_class(metadata["reality_class"]) if "reality_class" in metadata else None
+    if explicit and explicit != "grounded":
+        return explicit
+    source = source_type.lower()
     actor = actor.lower()
-    if any(
-        marker in source_type
-        for marker in ("simulation", "synthetic", "generated", "hypothesis")
-    ):
+    if "simulation" in source or "synthetic" in source or "generated" in source or "hypothesis" in source:
         base_class = "simulated"
-    elif any(
-        marker in source_type
-        for marker in ("summary", "trace", "analysis", "consolidation")
-    ):
-        base_class = "self_generated"
-    elif actor == "assistant":
+    elif actor == "assistant" or "summary" in source or "trace" in source or "analysis" in source or "consolidation" in source:
         base_class = "self_generated"
     elif actor in {"system", "tool"} and any(
-        marker in source_type
-        for marker in ("scratchpad", "workspace", "thought", "reflection")
+        marker in source for marker in ("scratchpad", "workspace", "thought", "reflection")
     ):
         base_class = "self_generated"
     elif actor == "external" or trust_tier >= int(TrustTier.LOW):
         base_class = "externally_suggested"
     else:
-        base_class = "grounded"
-    if explicit == "grounded" and base_class != "grounded":
-        return "unknown"
-    return explicit or base_class
+        return "grounded"
+    # An explicit label cannot promote a source to grounded.
+    return "unknown" if explicit else base_class
 
 
 #: Media-extraction lineage a derived-text hit carries, so the agent can fetch the original.
@@ -767,31 +747,86 @@ def is_textless_media_without_vector(content: str | None, modality: str, metadat
     return not content and modality != "text" and not isinstance(metadata.get("media_embedding"), dict)
 
 
+_SELF_ANCESTORS = ("self_generated_ancestor_cids", "self_generated_ancestors", "derived_from_self_cids", "source_self_cids")
+_SELF_KEYS = frozenset((*_SELF_ANCESTORS, "provenance"))
+
+
 def has_self_generated_ancestor(metadata: Mapping[str, Any]) -> bool:
-    keys = (
-        "self_generated_ancestor_cids",
-        "self_generated_ancestors",
-        "derived_from_self_cids",
-        "source_self_cids",
-    )
-    for key in keys:
+    if not metadata or _SELF_KEYS.isdisjoint(metadata):
+        return False
+    for key in _SELF_ANCESTORS:
         value = metadata.get(key)
-        if isinstance(value, list | tuple | set) and any(str(item) for item in value):
+        if value is None:
+            continue
+        if isinstance(value, (list, tuple, set)) and any(str(item) for item in value):
             return True
         if isinstance(value, str) and value.strip():
             return True
     provenance = metadata.get("provenance")
-    if isinstance(provenance, dict):
-        return bool(
-            provenance.get("self_generated")
-            or provenance.get("self_generated_ancestor")
-        )
+    return isinstance(provenance, dict) and bool(provenance.get("self_generated") or provenance.get("self_generated_ancestor"))
+
+
+NON_FACT_ROLES = frozenset({"operational", "conversational_request", "host_generated", "phatic"})
+
+
+def derived_fact_source(ev) -> bool:
+    """A restatement may carry useful text but is never a new witness."""
+    name = (getattr(ev, "source_type", "") or "").lower()
+    meta = getattr(ev, "metadata", None)
+    if declares_lineage(name, meta) or "summary" in name or "consolidation" in name:
+        return True
+    if meta and (not isinstance(meta, dict) or meta.get("kind") == "abstractive_gist"):
+        return True
+    for tag in getattr(ev, "capability_tags", None) or ():
+        if str(tag).startswith("derived-") or str(tag) in {"consolidation-gist", "source:consolidation"}:
+            return True
     return False
+
+
+def corroboration_rejection(ev, reality_class: str) -> str | None:
+    """Same reasons for an independent vote in a fact, graph edge or observation."""
+    metadata = getattr(ev, "metadata", None) or {}
+    if getattr(ev, "erased", False):
+        return "erased"
+    if getattr(ev, "retired_at", None) is not None:
+        return "retired"
+    if not isinstance(metadata, dict):
+        return "not_grounded:unknown"
+    if metadata.get("quarantine_reason"):
+        return "quarantined"
+    if is_retired_summary_metadata(metadata):
+        return "retired"
+    if is_write_tainted(getattr(ev, "capability_tags", None)):
+        return "sanitized_data_only"
+    deadline = evidence_expiry_deadline(getattr(ev, "access_policy", None), metadata)
+    if deadline is not None and deadline <= utc_now():
+        return "expired"
+    if reality_class != "grounded":
+        return f"not_grounded:{reality_class}"
+    if has_self_generated_ancestor(metadata):
+        return "shares_self_generated_ancestor"
+    if getattr(ev, "source_type", None) in OPERATIONAL_SOURCE_TYPES or metadata.get("memory_role") in NON_FACT_ROLES:
+        return "operational"
+    if derived_fact_source(ev):
+        return "derived"
+    return None
 
 
 def independent_source_key_from_evidence(ev: Evidence) -> str:
     identity = ev.source_identity or ev.content_pointer or ev.cid or ev.content
     return f"{ev.source_type}:{identity}"
+
+
+@lru_cache(maxsize=16)
+def _source_weights(tier: int) -> tuple[float, float]:
+    weight = trust_weight(tier)
+    return weight, round(weight, 6)
+
+
+def source_vote(cid: str, root: str, tier: int) -> tuple[float, dict]:
+    """Accumulate full precision. Only the published weight is rounded."""
+    weight, display = _source_weights(tier)
+    return weight, {"cid": cid, "root": root, "trust_tier": tier, "weight": display}
 
 
 def independent_corroboration_report_from_evidence(
@@ -804,25 +839,10 @@ def independent_corroboration_report_from_evidence(
     trust_sum = 0.0
     for ev in rows:
         cid = ev.cid or ""
-        metadata = ev.metadata if isinstance(ev.metadata, dict) else {}
-        reason = None
-        if ev.erased:
-            reason = "erased"
-        elif ev.retired_at is not None:
-            reason = "retired"
-        elif metadata.get("quarantine_reason"):
-            reason = "quarantined"
-        elif is_retired_summary_metadata(metadata):
-            reason = "retired"
-        elif is_write_tainted(ev.capability_tags):
-            reason = "sanitized_data_only"
         reality_class = classify_evidence_reality(ev)
-        if reason is None and reality_class != "grounded":
-            reason = f"not_grounded:{reality_class}"
-            if reality_class in {"self_generated", "simulated"}:
-                self_generated_count += 1
-        if reason is None and has_self_generated_ancestor(metadata):
-            reason = "shares_self_generated_ancestor"
+        reason = corroboration_rejection(ev, reality_class)
+        if reason in {"not_grounded:self_generated", "not_grounded:simulated"}:
+            self_generated_count += 1
         root = independent_source_key_from_evidence(ev)
         if reason is None and root in roots:
             reason = "duplicate_source_root"
@@ -832,16 +852,9 @@ def independent_corroboration_report_from_evidence(
             )
             continue
         roots.add(root)
-        weight = trust_weight(int(ev.trust_tier))
+        weight, vote = source_vote(cid, root, int(ev.trust_tier))
         trust_sum += weight
-        accepted.append(
-            {
-                "cid": cid,
-                "root": root,
-                "trust_tier": int(ev.trust_tier),
-                "weight": round(weight, 6),
-            }
-        )
+        accepted.append(vote)
     for cid in missing_cids:
         rejected.append({"cid": cid, "reason": "missing", "reality_class": "unknown"})
     return {
@@ -872,7 +885,7 @@ def hit_embedding_partition(hit: Hit) -> str:
     return partition
 
 
-def stored_embedding_from_record(hit: Hit, row, vector, filt, adapters, max_sensitivity, stamp=None):
+def stored_embedding_from_record(hit: Hit, row, vector, filt, adapters, max_sensitivity, stamp=None, *, segment_dims=None):
     """Check a stored vector without copying it. Packed input is always in f64 units."""
     if row is None or hit.metadata.get("embedding_partition") == VECTOR_PARTITION_NONE or hit_is_redacted(hit):
         return None
@@ -899,8 +912,14 @@ def stored_embedding_from_record(hit: Hit, row, vector, filt, adapters, max_sens
     if stamp and stamp != embedding_space_id(embedder):
         return None
     if type(embedder) is HashingEmbeddingProvider and not media:
-        width = 8 if isinstance(vector, (bytes, memoryview)) else 1
-        if len(vector) != embedder.dims * width:
+        # A packed parent can be a presence marker. Segment scoring checks
+        # each individual buffer against the query's exact width.
+        expected = embedder.dims
+        if segment_dims is None:
+            segment_dims = len(vector)
+            if isinstance(vector, (bytes, memoryview)):
+                expected *= 8
+        if segment_dims != expected:
             return None
     sensitivity = int(_item_field(row, "sensitivity") or 0)
     policy = _item_field(row, "access_policy")
@@ -924,12 +943,13 @@ def dense_segment_metadata(index: int, start: int, end: int, score: float) -> di
     return {"index": int(index), "char_start": int(start), "char_end": int(end), "score": float(score)}
 
 
-def prepare_preference(preference: Preference) -> Preference:
-    pref = clone_record(preference)
-    pref.access_policy = validate_access_policy(
-        pref.access_policy, tenant_id=pref.tenant_id, location="preference.access_policy",
-    )
-    return pref
+def prepare_write[T](row: T, kind: str, branch: str | None = None) -> T:
+    """Detach a write once, including the private policy snapshot made by validation."""
+    policy = validate_access_policy(row.access_policy, tenant_id=row.tenant_id, location=f"{kind}.access_policy")
+    item = clone_record(row, access_policy=policy)
+    if branch is not None:
+        item.branch = branch
+    return item
 
 
 def check_preference_owner(pref: Preference, stored: Preference | None) -> None:
@@ -948,7 +968,7 @@ def apply_preference_replay(pref: Preference, existing_preferences: Iterable[Pre
             and item.scope == pref.scope
             and item.statement == pref.statement
             and item.exceptions == pref.exceptions
-            and item.access_policy == pref.access_policy
+            and same_access_policy(item.access_policy, pref.access_policy)
             and set(item.source_evidence_cids) == set(pref.source_evidence_cids)
         ):
             pref.id = item.id
@@ -961,7 +981,7 @@ def preference_vector_current(previous: Preference, current: Preference) -> bool
     return (
         current.status == previous.status == "active"
         and previous.statement == current.statement
-        and previous.access_policy == current.access_policy
+        and same_access_policy(previous.access_policy, current.access_policy)
         and set(previous.source_evidence_cids) == set(current.source_evidence_cids)
     )
 
@@ -1708,27 +1728,32 @@ class _EngineCommonMixin:
         index = getattr(self, "_passage_bm25_index", None)
         return index.passage_graph if index is not None else None
 
-    def _embeddings_for_hits(self, hits: Sequence[Hit], filt: dict[str, Any] | None = None):
-        """Resolve stored vectors, batch public misses and keep private text out of shared caches."""
+    def _resolve_vectors(self, hits, filt):
+        """Return vectors and their origin without annotating shared candidate rows."""
         vectors = self._stored_vectors(hits, filt) if self.adapters.reuse_stored_embeddings else [None] * len(hits)
+        stored = [True if vector is not None else None for vector in vectors]
 
         def missing():
             for i, hit in enumerate(hits):
-                if vectors[i] is not None:
-                    hit.metadata["stored_embedding_used"] = True
-                elif self.adapters.embed_missing_on_read:
-                    partition = hit_embedding_partition(hit)
-                    if partition != VECTOR_PARTITION_NONE:
-                        hit.metadata["stored_embedding_used"] = False
-                        yield i, hit.text, partition
+                if vectors[i] is None and (partition := hit_embedding_partition(hit)) != VECTOR_PARTITION_NONE:
+                    stored[i] = False
+                    yield i, hit.text, partition
 
-        fill_embeddings(self.adapters.embedding, vectors, missing())
+        if self.adapters.embed_missing_on_read:
+            fill_embeddings(self.adapters.embedding, vectors, missing())
+        return vectors, stored
+
+    def _embeddings_for_hits(self, hits: Sequence[Hit], filt: dict[str, Any] | None = None):
+        vectors, stored = self._resolve_vectors(hits, filt)
+        for hit, used in zip(hits, stored, strict=True):
+            if used is not None:
+                hit.metadata["stored_embedding_used"] = used
         return vectors
 
     def _mmr(self, query: str, hits: list[Hit], k: int, filt: dict[str, Any] | None = None) -> list[Hit]:
         if not hits or k <= 0:
             return []
-        query_vec = embed_query(self.adapters.embedding, query)
+        query_vec = embed_query(self.adapters.embedding, query) if mmr_uses_query() else []
         return mmr_from_vectors(hits, k, query_vec, self._embeddings_for_hits(hits, filt), self.policy.mmr_lambda)
 
     def _purge_erased_embedding_cache(self: Any) -> None:
@@ -1962,6 +1987,16 @@ class _EngineCommonMixin:
                 self, tenant_id, cid, branch, access_context=access_context
             )
 
+    def touch_working(
+        self: Any, tenant_id: str, session_id: str, item_id: str, *,
+        accessed_at: datetime | None = None, touched_at: datetime | None = None,
+        salience: float | None = None, salience_delta: float | None = None, extend_ttl_seconds: float = 0.0,
+    ) -> WorkingMemoryItem | None:
+        """Rehearse a live working item. A keep-alive may renew it exactly at its deadline."""
+        at = accessed_at if accessed_at is not None else touched_at
+        clock = utc_now() if at is None else working_datetime(at, "accessed_at")
+        return self._touch_working(tenant_id, session_id, item_id, clock, salience, salience_delta, extend_ttl_seconds)
+
     def put_working(
         self, item: WorkingMemoryItem, *, max_working_items_per_session: int | None = None,
     ) -> str:
@@ -2152,28 +2187,6 @@ class _EngineCommonMixin:
                 "retrieved_text": sanitize_retrieved_text(hit.text, hit.trust_tier),
             }
         return hits
-
-    @staticmethod
-    def _dedup_expanded_hits(hits: list[Hit]) -> list[Hit]:
-        """Avoid duplicate (kind, id) when a derived item already has a stored embedding."""
-        best: dict[tuple[str, str], Hit] = {}
-        order: list[tuple[str, str]] = []
-        for hit in hits:
-            key = (hit.kind, hit.id)
-            prev = best.get(key)
-            if prev is None:
-                best[key] = hit
-                order.append(key)
-            elif (
-                bool(hit.metadata.get("stored_embedding_used"))
-                and not bool(prev.metadata.get("stored_embedding_used"))
-            ) or (
-                bool(hit.metadata.get("stored_embedding_used"))
-                == bool(prev.metadata.get("stored_embedding_used"))
-                and hit.score > prev.score
-            ):
-                best[key] = hit
-        return [best[key] for key in order]
 
     @staticmethod
     def _u_curve_order(hits: list[Hit]) -> list[Hit]:
@@ -2471,21 +2484,18 @@ class _EngineCommonMixin:
         self, ev: Evidence, cid: str, branch: str, access_policy: dict[str, Any],
         reality_class: str, budget_report: dict[str, Any] | None,
     ) -> Evidence:
-        stored = clone_record(ev)
-        stored.cid, stored.branch, stored.access_policy = cid, branch, access_policy
+        stored = clone_record(ev, access_policy=access_policy)
+        stored.cid, stored.branch = cid, branch
         partition = vector_partition_for_item(sensitivity=int(stored.sensitivity), access_policy=access_policy)
         if stored.embedding and partition == VECTOR_PARTITION_NONE:
             stored.embedding = None
-        stored.metadata = dict(stored.metadata)
+        if type(stored.metadata) is not dict:
+            stored.metadata = dict(stored.metadata)
         stored.metadata.setdefault("reality_class", reality_class)
         stored.metadata["embedding_partition"] = partition
         if budget_report is not None:
             self._record_generation_budget(stored.metadata, budget_report, ev, cid)
         return stored
-
-    @staticmethod
-    def _has_self_generated_ancestor(metadata: dict[str, Any]) -> bool:
-        return has_self_generated_ancestor(metadata)
 
     @staticmethod
     def _aggregate_reality_classes(classes: list[str]) -> str:
@@ -2546,10 +2556,6 @@ class _EngineCommonMixin:
             return _normalized_sources(hit.provenance)
         return [str(cid) for cid in hit.provenance if str(cid)]
 
-    @staticmethod
-    def _independent_source_key_from_evidence(ev: Evidence) -> str:
-        return independent_source_key_from_evidence(ev)
-
     def _independent_corroboration_report_from_evidence(
         self: Any, rows: Sequence[Evidence], *, missing_cids: Sequence[str] = ()
     ) -> dict[str, Any]:
@@ -2559,7 +2565,9 @@ class _EngineCommonMixin:
 
     def _standing_cids(self, hit: Hit) -> list[str]:
         cids = self._hit_source_evidence_cids(hit)
-        return sorted(set(cids + [hit.id])) if hit.kind == "evidence" and hit.id else cids
+        if hit.kind != "evidence" or not hit.id or len(cids) == 1 and cids[0] == hit.id:
+            return cids
+        return sorted({*cids, hit.id})
 
     def _standing_sources(self, hits):
         """Batch live SQL checks by scope for this pass. Ranking and the decision read independently."""
@@ -2577,7 +2585,7 @@ class _EngineCommonMixin:
         self: Any, hit: Hit, reality_class: str, sources=None,
     ) -> dict[str, Any]:
         source_cids, corroboration = sources if sources is not None else next(self._standing_sources([hit]))
-        meta = {**hit.metadata, "independent_corroboration": corroboration}
+        meta = hit.metadata
         lifecycle = meta.get("lifecycle")
         lifecycle = lifecycle if isinstance(lifecycle, dict) else {}
         activation = meta.get("activation")
@@ -2587,8 +2595,7 @@ class _EngineCommonMixin:
             "reality_class": reality_class,
             "trust_tier": hit.trust_tier,
             "calibrated_confidence": fuse_calibrated_confidence_from_hit(
-                metadata=meta,
-                reality_class=reality_class,
+                metadata=meta, corroboration=corroboration, reality_class=reality_class,
                 trust_tier=int(hit.trust_tier) if hit.trust_tier is not None else 5,
             ),
             "corroboration_count": len(source_cids),

@@ -164,6 +164,7 @@ class _PostgresConnectionPool:
                 conn = self._factory()
                 try:
                     self._clear_tenant(conn)
+                    conn.commit()
                 except BaseException:
                     self.discard(conn)
                     raise
@@ -178,16 +179,21 @@ class _PostgresConnectionPool:
             # One round trip. The empty session-level setting survives commit
             # and maps to NULL in mnemosyne_current_tenant().
             cur.execute("RESET ALL; RESET ROLE; SELECT set_config('mnemosyne.tenant_id', '', false)")
-        conn.commit()
 
     def _reset_for_reuse(self, conn: Any) -> bool:
         try:
             if getattr(conn, "closed", False):
                 return False
             conn.rollback()  # drop any aborted-transaction state before reuse
+            # RESET ALL cannot reset psycopg's own transaction defaults. Run
+            # the reset outside the next caller's transaction and avoid a
+            # separate BEGIN and COMMIT on every checkout.
+            conn.autocommit = True
+            conn.read_only = conn.deferrable = conn.isolation_level = None
             self._clear_tenant(conn)
             if self._require_safe_role:
                 assert_postgres_safe_role(conn, surface="PostgresEngine")
+            conn.autocommit = False
         except Exception:
             return False
         return True

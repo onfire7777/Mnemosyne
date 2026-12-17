@@ -17,7 +17,9 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime
 from typing import Any, Literal
 
+from mnemosyne.text import _word_in
 from mnemosyne._temporal_anchors import (
+    _past_forms,
     _WEEKDAY_NIGHT_TITLE_FOLLOWS,
     _TEMPORAL_INTERVENING_MODS,
     _MONTH_MAP,
@@ -28,6 +30,7 @@ from mnemosyne.episodic_facts import (
     EntityAttributeTrajectory,
     EpisodicUserDigest,
 )
+from mnemosyne.event_ledger import _user_ranges
 from mnemosyne.models import Assertion
 
 MismatchType = Literal[
@@ -122,7 +125,7 @@ def _is_instruction(query: str) -> bool:
     words = [w.lower() for w in re.findall(r"[A-Za-z']+", query)]
     if words[:1] == ["please"]:
         words = words[1:]
-    return bool(words) and words[0] not in (_SENTENCE_LEAD_CAP_SKIP | _RECALL_LEAD_VERBS | {"am"})
+    return bool(words) and not _word_in(words[0], _SENTENCE_LEAD_CAP_SKIP, _RECALL_LEAD_VERBS, ('am',))
 
 _TEMPORAL_MODIFIER_PREFIXES = frozenset(
     {"last", "next", "this", "every", "each", "past", "previous", "following", "coming"}
@@ -143,16 +146,8 @@ _TEMPORAL_PREP_SKIP = frozenset(
 _DAY_PARTS_LOWER = frozenset({"morning", "afternoon", "evening", "night"})
 _FULL_WEEKDAYS_OR_DEICTIC_LOWER = frozenset(
     {
-        "monday",
-        "tuesday",
-        "wednesday",
-        "thursday",
-        "friday",
-        "saturday",
-        "sunday",
-        "today",
-        "yesterday",
-        "tomorrow",
+        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "today",
+        "yesterday", "tomorrow",
     }
 )
 _ABBR_WEEKDAYS_LOWER = frozenset({"mon", "tue", "wed", "thu", "fri", "sat", "sun"})
@@ -282,62 +277,34 @@ _GENERIC_PERSON_ANCHORS = frozenset(
         "captain", "captains", "newcomer", "newcomers", "passerby", "passersby",
     }
 )
-_DISJOINT_ENTITY_KINDS: dict[str, tuple[str, str]] = {
-    **{w: ("animal_species", "dog") for w in (
-        "dog", "puppy", "pup", "hound", "mutt", "retriever", "terrier", "poodle",
-        "beagle", "bulldog", "collie", "corgi", "dachshund", "husky", "labrador",
-        "spaniel", "pug", "shepherd", "chihuahua", "dalmatian", "boxer", "greyhound",
-    )},
-    **{w: ("animal_species", "cat") for w in (
-        "cat", "kitten", "kitty", "tabby", "feline", "siamese", "persian", "calico", "shorthair",
-    )},
-    "ferret": ("animal_species", "ferret"),
-    **{w: ("animal_species", "bird") for w in (
-        "bird", "parrot", "parakeet", "cockatiel", "canary", "finch", "budgie",
-        "macaw", "owl", "pigeon", "dove", "cockatoo", "lovebird", "chick",
-    )},
-    **{w: ("animal_species", "rabbit") for w in ("rabbit", "bunny", "hare")},
-    "hamster": ("animal_species", "hamster"),
-    "guinea": ("animal_species", "guinea"),
-    "gerbil": ("animal_species", "gerbil"),
-    "mouse": ("animal_species", "mouse"),
-    "rat": ("animal_species", "rat"),
-    **{w: ("animal_species", "fish") for w in ("fish", "goldfish", "betta", "guppy", "koi", "tetra")},
-    **{w: ("animal_species", "turtle") for w in ("turtle", "tortoise")},
-    **{w: ("animal_species", "lizard") for w in ("lizard", "gecko", "iguana", "chameleon")},
-    **{w: ("animal_species", "snake") for w in ("snake", "boa")},
-    **{w: ("animal_species", "horse") for w in (
-        "horse", "pony", "mare", "stallion", "foal", "colt", "filly", "mustang",
-    )},
-    "hedgehog": ("animal_species", "hedgehog"),
-    "chinchilla": ("animal_species", "chinchilla"),
-    **{w: ("animal_species", "frog") for w in ("frog", "toad")},
-    **{w: ("animal_species", "duck") for w in ("duck", "duckling")},
-    **{w: ("animal_species", "chicken") for w in ("chicken", "hen", "rooster")},
-    "goat": ("animal_species", "goat"),
-    **{w: ("animal_species", "pig") for w in ("pig", "piglet")},
-    **{w: ("vehicle_type", "bicycle") for w in ("bicycle", "bike", "ebike", "tricycle")},
-    **{w: ("vehicle_type", "car") for w in (
-        "car", "sedan", "suv", "coupe", "hatchback", "minivan", "truck", "pickup", "van",
-    )},
-    **{w: ("vehicle_type", "motorcycle") for w in ("motorcycle", "motorbike", "moped")},
-    **{w: ("vehicle_type", "boat") for w in ("boat", "kayak", "canoe", "sailboat", "yacht")},
-    "scooter": ("vehicle_type", "scooter"),
-    "brother": ("kinship", "brother"),
-    "sister": ("kinship", "sister"),
-    **{w: ("kinship", "father") for w in ("father", "dad")},
-    **{w: ("kinship", "mother") for w in ("mother", "mom")},
-    "husband": ("kinship", "husband"),
-    "wife": ("kinship", "wife"),
-    "son": ("kinship", "son"),
-    "daughter": ("kinship", "daughter"),
-    "uncle": ("kinship", "uncle"),
-    "aunt": ("kinship", "aunt"),
-    **{w: ("kinship", "grandfather") for w in ("grandfather", "grandpa")},
-    **{w: ("kinship", "grandmother") for w in ("grandmother", "grandma")},
-    "cousin": ("kinship", "cousin"),
-    "nephew": ("kinship", "nephew"),
-    "niece": ("kinship", "niece"),
+# Each group starts with its canonical term. The same aliases expand a
+# personal lookup and decide whether an answer is about the requested subject.
+_ENTITY_TERMS = {
+    "animal_species": (
+        "dog puppy pup hound mutt retriever terrier poodle beagle bulldog collie corgi dachshund husky "
+        "labrador spaniel pug shepherd chihuahua dalmatian boxer greyhound",
+        "cat kitten kitty tabby feline siamese persian calico shorthair", "ferret",
+        "bird parrot parakeet cockatiel canary finch budgie macaw owl pigeon dove cockatoo lovebird chick",
+        "rabbit bunny hare", "hamster", "guinea", "gerbil", "mouse", "rat",
+        "fish goldfish betta guppy koi tetra", "turtle tortoise", "lizard gecko iguana chameleon",
+        "snake boa", "horse pony mare stallion foal colt filly mustang", "hedgehog", "chinchilla",
+        "frog toad", "duck duckling", "chicken hen rooster", "goat", "pig piglet",
+    ),
+    "vehicle_type": (
+        "bicycle bike ebike tricycle", "car sedan suv coupe hatchback minivan truck pickup van",
+        "motorcycle motorbike moped", "boat kayak canoe sailboat yacht", "scooter",
+    ),
+    "kinship": (
+        "brother", "sister", "father dad", "mother mom", "husband", "wife", "son", "daughter", "uncle", "aunt",
+        "grandfather grandpa", "grandmother grandma", "cousin", "nephew", "niece",
+    ),
+}
+_ANIMAL_TERMS = {group.partition(" ")[0]: group for group in _ENTITY_TERMS["animal_species"]}
+_DISJOINT_ENTITY_KINDS = {
+    word: (kind, group[0])
+    for kind, groups in _ENTITY_TERMS.items()
+    for group in map(str.split, groups)
+    for word in group
 }
 _PRONOUN_CONT_RE = re.compile(
     r"^\s*(?:(?:then|later|eventually|soon|afterward|afterwards|meanwhile|next|finally|and|but),?\s+)?"
@@ -397,48 +364,13 @@ def _utc(value: Any) -> datetime | None:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
-_IRREGULAR_VERB_BASE: dict[str, str] = {
-    "ran": "run",
-    "won": "win",
-    "bought": "buy",
-    "took": "take", "taken": "take",
-    "wrote": "write", "written": "write",
-    "rode": "ride", "ridden": "ride",
-    "drove": "drive", "driven": "drive",
-    "flew": "fly", "flown": "fly",
-    "swam": "swim", "swum": "swim",
-    "ate": "eat", "eaten": "eat",
-    "drank": "drink", "drunk": "drink",
-    "sang": "sing", "sung": "sing",
-    "spoke": "speak", "spoken": "speak",
-    "broke": "break", "broken": "break",
-    "chose": "choose", "chosen": "choose",
-    "gave": "give", "given": "give",
-    "built": "build",
-    "spent": "spend",
-    "sent": "send",
-    "kept": "keep",
-    "slept": "sleep",
-    "met": "meet",
-    "made": "make",
-    "paid": "pay",
-    "sold": "sell",
-    "told": "tell",
-    "taught": "teach",
-    "caught": "catch",
-    "brought": "bring",
-    "thought": "think",
-    "fought": "fight",
-    "sought": "seek",
-    "heard": "hear",
-    "held": "hold",
-    "lost": "lose",
-    "began": "begin", "begun": "begin",
-    "forgot": "forget", "forgotten": "forget",
-    "wore": "wear", "worn": "wear",
-    "fell": "fall", "fallen": "fall",
-    "left": "leave",
-}
+_IRREGULAR_VERB_BASE = _past_forms(
+    "ran won bought took taken wrote written rode ridden drove driven flew flown swam swum ate "
+    "eaten drank drunk sang sung spoke spoken broke broken chose chosen gave given built spent sent "
+    "kept slept met made paid sold told taught caught brought thought fought sought heard held lost "
+    "began begun forgot forgotten wore worn fell fallen left",
+    told="tell", thought="think", left="leave",
+)
 
 
 def _simple_stem(word: str) -> str:
@@ -491,6 +423,53 @@ def _content_tokens(text: str) -> set[str]:
     return out
 
 
+_CHOICE = re.compile(r"\b(?:" + "|".join(sorted(_COMPARATIVE_CHOICE_CUES)) + r")\b", re.I)
+_CHOICE_FILLER = {"and", *map(_simple_stem, _COMPARATIVE_CHOICE_CUES)}
+_PET_NAME = re.compile(
+    r"\b(?:name (?:of )?my (?:pet )?(\w+)|my (?:pet )?(\w+)['’]s name)\s*[?.!]*$", re.I,
+)
+
+
+def _self_facts(facts, at, *, historical=False):
+    for f in facts:
+        if f.speaker_role.lower() != "user" or f.subject.lower() not in {"user", "self", "i"}:
+            continue
+        if historical or (at is None and f.is_current):
+            yield f
+        elif at is not None:
+            start, end = _utc(f.valid_from), _utc(f.valid_to)
+            if (start is None or start <= at) and (end is None or at < end):
+                yield f
+
+
+def _pet_name_mismatch(query, facts, texts, at):
+    if not facts or not (name := _PET_NAME.search(query)):
+        return None
+    animal = (name[1] or name[2]).lower()
+    kind = _DISJOINT_ENTITY_KINDS.get(animal)
+    if not kind or kind[0] != "animal_species":
+        return None
+    # A name from another species cannot ground the request. Do not infer
+    # the user has no such pet, especially if another record supports it.
+    different = False
+    for f in _self_facts(facts, at):
+        if f.predicate not in {"family_pet", "has_pet"}:
+            continue
+        species = f.scope.get("species") or str(f.value).partition(" ")[0]
+        known = _DISJOINT_ENTITY_KINDS.get(str(species).lower())
+        if known == kind:
+            return None
+        if known and known[0] == "animal_species":
+            different = True
+    if not different or any(_DISJOINT_ENTITY_KINDS.get(w) == kind
+                            for text in texts for w in re.findall(r"\w+", text.lower())):
+        return None
+    return PremiseMismatch(
+        "missing_entity", animal, None, 0.88,
+        f"The available records do not establish the name of your {animal}.",
+    )
+
+
 def _user_role_entries(
     rows: Sequence[Mapping[str, Any] | Any],
 ) -> list[tuple[str, datetime | None]]:
@@ -501,26 +480,112 @@ def _user_role_entries(
         subject = str(get("subject") or "user").lower()
         if subject not in {"user", "self", "i"}:
             continue
-        # Canonical evidence actor wins over client-supplied role aliases or
-        # quoted transcript labels. AnswerEvidence preserves this field.
-        speaker = str(get("actor") or get("speaker_role") or get("role") or get("speaker") or "").lower()
-        if speaker and speaker != "user":
-            continue
-        stamp = _utc(get("created_at"))
-        content = str(get("content") or "")
-        parts = re.split(r"(?im)^\s*(user|assistant|system|tool)\s*:\s*", content)
-        if len(parts) > 1:
-            for i in range(1, len(parts), 2):
-                if parts[i].lower() == "user":
-                    entries.append((parts[i + 1], stamp))
-        elif speaker == "user":
-            entries.append((content, stamp))
+        content, offset = str(get("content") or ""), get("content_start", 0)
+        if ranges := _user_ranges(content, get, offset):
+            stamp = _utc(get("created_at"))
+            for start, end in ranges:
+                entries.append((content[start - offset:end - offset], stamp))
     return entries
 
 
-def _user_role_texts(rows: Sequence[Mapping[str, Any] | Any]) -> list[str]:
-    """Keep speaker and subject attribution when reading legacy text evidence."""
-    return [text for text, _stamp in _user_role_entries(rows)]
+_CALENDAR_TERMS = _WEEKDAYS_AND_UNITS_LOWER | _TEMPORAL_WORDS_LOWER
+_WEEKDAY_NAMES = _FULL_WEEKDAYS_OR_DEICTIC_LOWER | _ABBR_WEEKDAYS_LOWER
+_NUMBERED_PERIOD = re.compile(
+    rf"\b(?:{'|'.join(sorted(_TEMPORAL_MODIFIER_PREFIXES))})\s+\d+(?:\s+of)?\s+$", re.IGNORECASE,
+)
+
+
+def _daypart_title(words: list[str], day: int) -> bool:
+    """Keep 'Friday Night' at the end of a span and titles like 'Friday Night News'."""
+    return (
+        day + 1 < len(words) and words[day + 1] in _DAY_PARTS_LOWER
+        and (day + 2 == len(words) or words[day + 2] in _WEEKDAY_NIGHT_TITLE_FOLLOWS)
+    )
+
+
+def _after_period(words: list[str], day: int, *, bare: bool = False) -> int:
+    """Skip a time expression including coordinated periods, stopping before a title."""
+    end = len(words)
+    while True:
+        i = day + 1
+        if i < end and words[i] in _DAY_PARTS_LOWER:
+            i += 1
+        day = i + 1
+        if day >= end or words[i] not in {"and", "or"}:
+            return i
+        if bare:
+            if words[day] not in _WEEKDAY_NAMES or _daypart_title(words, day):
+                return i
+        elif words[day] not in _CALENDAR_TERMS or (
+            day + 2 < end and words[day] in _FULL_WEEKDAYS_OR_DEICTIC_LOWER and _daypart_title(words, day)
+        ):
+            return i
+
+
+def _entity_name_tokens(
+    tokens: list[str], prefix: str, all_evidence_texts: list[str], combined_norm: str,
+) -> list[str]:
+    """Trim leading dates and sentence framing without discarding words inside names."""
+    words = [token.lower() for token in tokens]
+    end = len(words)
+    sentence_start = not prefix or bool(re.search(r"[.!?;\n]\s*$", prefix))
+    i = 0
+    while i < end:
+        head = words[i]
+        first = i == 0 and sentence_start
+        if (
+            i == 0 and prefix and head in _CALENDAR_TERMS
+            and not (head in _FULL_WEEKDAYS_OR_DEICTIC_LOWER and _daypart_title(words, i))
+            and (_NUMBERED_PERIOD.search(prefix) or _TEMPORAL_COMMA_PREFIX_BEFORE_RE.search(prefix))
+        ):
+            i = _after_period(words, i)
+            continue
+        if head in _SENTENCE_LEAD_CAP_SKIP or (first and head in _UNQUOTED_LEAD_VERB_SKIP):
+            i += 1
+            if (
+                head in _TEMPORAL_PREP_SKIP and i < end and words[i] in _WEEKDAYS_AND_UNITS_LOWER
+                and not _daypart_title(words, i)
+            ):
+                i += 1
+                if i < end and words[i] in _DAY_PARTS_LOWER:
+                    i += 1
+            continue
+        if i + 1 == end:
+            break
+        following = words[i + 1]
+        if head in _TEMPORAL_MODIFIER_PREFIXES:
+            # 'every Monday', 'every other Monday', 'every couple of Mondays'
+            day = i + 1
+            if following in _TEMPORAL_INTERVENING_MODS or following.isdigit():
+                day += 1
+                if day < end and words[day] == "of":
+                    day += 1
+            if day < end and words[day] in _CALENDAR_TERMS:
+                if words[day] not in _FULL_WEEKDAYS_OR_DEICTIC_LOWER or not _daypart_title(words, day):
+                    i = _after_period(words, day)
+                    continue
+                if day == i + 3 and day + 2 < end:
+                    i = day  # 'Every Couple of Friday Night News' names a show.
+                    continue
+        if (
+            head in _WEEKDAY_NAMES
+            and (following in _DAY_PARTS_LOWER or (
+                first and head in _FULL_WEEKDAYS_OR_DEICTIC_LOWER and following not in _TITLE_CONNECTORS
+            ))
+            and not _daypart_title(words, i) and " ".join(words[i:]) not in combined_norm
+        ):
+            i = _after_period(words, i, bare=True)
+            continue
+        # Sentence-initial capitalization alone is not evidence of a name.
+        if first and not any(re.search(rf"\b{re.escape(tokens[i])}\b", text) for text in all_evidence_texts):
+            i += 1
+            continue
+        break
+    while i < end and words[i] in {"and", "or"}:
+        i += 1
+    while end > i and words[end - 1] in _TITLE_CONNECTORS:
+        end -= 1
+    return tokens[i:end]
 
 
 class PremiseConsistencyVerifier:
@@ -543,7 +608,6 @@ class PremiseConsistencyVerifier:
                 mismatches=(),
                 clean_abstention_text=None,
             )
-        mismatches: list[PremiseMismatch] = []
         at = _utc(evaluated_at)
         if at is not None:
             eligible_rows = []
@@ -555,69 +619,25 @@ class PremiseConsistencyVerifier:
                 eligible_rows.append(row)
             evidence_rows = eligible_rows
 
-        # 1. Gather all fact records and evidence text
-        distilled_facts, raw_trajectories, all_evidence_texts = self._normalize_inputs(
-            facts=facts,
-            evidence_rows=evidence_rows,
-            trajectories=trajectories,
+        records, history, texts = self._normalize_inputs(facts, evidence_rows, trajectories)
+        entries = _user_role_entries(evidence_rows or ())
+        user_texts = [text for text, _ in entries]
+        # Keep the established order. The first mismatch determines the public reply.
+        checks = (
+            self._check_role_title(query, records, history, user_texts, at),
+            self._check_quoted_entity(query, texts),
+            self._check_location_conflict(query, user_texts),
+            _pet_name_mismatch(query, records, user_texts, at) or self._check_entity_conflict(query, user_texts),
+            self._check_unquoted_entity(query, user_texts, texts),
+            self._check_temporal_event_conflict(query, entries, at),
+            self._check_counterfactual_comparison(query, user_texts),
         )
-
-        user_texts = _user_role_texts(evidence_rows or [])
-
-        # 2. Check Role / Title presuppositions
-        role_mismatch = self._check_role_title(
-            query, distilled_facts, raw_trajectories, user_texts, at
-        )
-        if role_mismatch is not None:
-            mismatches.append(role_mismatch)
-
-        # 3. Check explicit quoted proper-entity presuppositions when evidence is provided
-        quoted_mismatch = self._check_quoted_entity(query, all_evidence_texts)
-        if quoted_mismatch is not None:
-            mismatches.append(quoted_mismatch)
-
-        # 4. Check location presuppositions
-        loc_mismatch = self._check_location_conflict(query, user_texts)
-        if loc_mismatch is not None:
-            mismatches.append(loc_mismatch)
-
-        # 5. Check entity / category presuppositions
-        entity_mismatch = self._check_entity_conflict(query, user_texts)
-        if entity_mismatch is not None:
-            mismatches.append(entity_mismatch)
-
-        # 6. Check unquoted multi-word capitalized title / entity presuppositions
-        unquoted_mismatch = self._check_unquoted_entity(query, user_texts, all_evidence_texts)
-        if unquoted_mismatch is not None:
-            mismatches.append(unquoted_mismatch)
-
-        # 7. Check temporal event anchor conflicts (including resolved relative expressions)
-        temporal_mismatch = self._check_temporal_event_conflict(query, evidence_rows or [], at)
-        if temporal_mismatch is not None:
-            mismatches.append(temporal_mismatch)
-
-        # 8. Check counterfactual comparative choices ("A or B" / "between A and B")
-        cmp_mismatch = self._check_counterfactual_comparison(query, user_texts)
-        if cmp_mismatch is not None:
-            mismatches.append(cmp_mismatch)
-
-        if not mismatches:
-            return PremiseVerificationResult(
-                is_consistent=True,
-                abstention_recommended=False,
-                mismatches=(),
-                clean_abstention_text=None,
-            )
-
-        # Build clean direct abstention text from primary mismatch
-        primary = mismatches[0]
-        clean_text = primary.candidate_unanswerability_signal
-
+        mismatches = tuple(m for m in checks if m is not None)
         return PremiseVerificationResult(
-            is_consistent=False,
-            abstention_recommended=True,
-            mismatches=tuple(mismatches),
-            clean_abstention_text=clean_text,
+            is_consistent=not mismatches,
+            abstention_recommended=bool(mismatches),
+            mismatches=mismatches,
+            clean_abstention_text=mismatches[0].candidate_unanswerability_signal if mismatches else None,
         )
 
     def _normalize_inputs(
@@ -656,7 +676,8 @@ class PremiseConsistencyVerifier:
                             value=val,
                             valid_from=f.valid_from,
                             valid_to=f.valid_to,
-                            is_current=bool(f.valid_to is None),
+                            is_current=f.valid_to is None,
+                            scope=f.scope,
                         )
                     )
 
@@ -722,14 +743,8 @@ class PremiseConsistencyVerifier:
                 if curr and curr.value:
                     titles.add(_clean_str(str(curr.value)))
 
-        for f in facts:
-            if f.speaker_role.lower() != "user" or f.subject.lower() not in {"user", "self", "i"}:
-                continue
-            start, end = _utc(f.valid_from), _utc(f.valid_to)
-            active = f.is_current if evaluated_at is None else (
-                (start is None or start <= evaluated_at) and (end is None or evaluated_at < end)
-            )
-            if f.predicate.lower() in {"career_title", "job_title", "role", "position", "promoted_to"} and (active or past_tense) and f.value:
+        for f in _self_facts(facts, evaluated_at, historical=past_tense):
+            if f.value and f.predicate.lower() in {"career_title", "job_title", "role", "position", "promoted_to"}:
                 titles.add(_clean_str(str(f.value)))
 
         # Raw self-reports can corroborate structured facts or expose ambiguity.
@@ -985,298 +1000,7 @@ class PremiseConsistencyVerifier:
             s_start, s_end = m.span("span")
             if any(not (s_end <= rs or s_start >= re_idx) for rs, re_idx in role_spans):
                 continue
-            tokens = m.group("span").split()
-            at_sent_start = s_start == 0 or bool(re.search(r"[.!?;\n]\s*$", query[:s_start]))
-            at_span_start = True
-            while tokens:
-                head_low = tokens[0].lower()
-                is_num_weekday_night_title = (
-                    head_low in _FULL_WEEKDAYS_OR_DEICTIC_LOWER
-                    and len(tokens) >= 2
-                    and tokens[1].lower() in _DAY_PARTS_LOWER
-                    and (
-                        len(tokens) == 2
-                        or tokens[2].lower() in _WEEKDAY_NIGHT_TITLE_FOLLOWS
-                    )
-                )
-                if (
-                    at_span_start
-                    and s_start > 0
-                    and head_low in (_WEEKDAYS_AND_UNITS_LOWER | _TEMPORAL_WORDS_LOWER)
-                    and not is_num_weekday_night_title
-                    and (
-                        re.search(
-                            r"\b(?:last|next|this|every|each|past|previous|following|coming)\s+\d+(?:\s+of)?\s+$",
-                            query[:s_start],
-                            re.IGNORECASE,
-                        )
-                        or _TEMPORAL_COMMA_PREFIX_BEFORE_RE.search(query[:s_start])
-                    )
-                ):
-                    tokens.pop(0)
-                    if tokens and tokens[0].lower() in _DAY_PARTS_LOWER:
-                        tokens.pop(0)
-                    while (
-                        len(tokens) >= 2
-                        and tokens[0].lower() in {"and", "or"}
-                        and tokens[1].lower()
-                        in (_WEEKDAYS_AND_UNITS_LOWER | _TEMPORAL_WORDS_LOWER)
-                        and not (
-                            tokens[1].lower() in _FULL_WEEKDAYS_OR_DEICTIC_LOWER
-                            and len(tokens) >= 4
-                            and tokens[2].lower() in _DAY_PARTS_LOWER
-                            and tokens[3].lower() in _WEEKDAY_NIGHT_TITLE_FOLLOWS
-                        )
-                    ):
-                        tokens.pop(0)
-                        tokens.pop(0)
-                        if tokens and tokens[0].lower() in _DAY_PARTS_LOWER:
-                            tokens.pop(0)
-                    at_span_start = False
-                    at_sent_start = False
-                    continue
-                if head_low in _SENTENCE_LEAD_CAP_SKIP or (
-                    at_sent_start and head_low in _UNQUOTED_LEAD_VERB_SKIP
-                ):
-                    tokens.pop(0)
-                    is_weekday_night_title = (
-                        len(tokens) >= 2
-                        and tokens[1].lower() in _DAY_PARTS_LOWER
-                        and (
-                            len(tokens) == 2
-                            or tokens[2].lower() in _WEEKDAY_NIGHT_TITLE_FOLLOWS
-                        )
-                    )
-                    if (
-                        head_low in _TEMPORAL_PREP_SKIP
-                        and tokens
-                        and tokens[0].lower() in _WEEKDAYS_AND_UNITS_LOWER
-                        and not is_weekday_night_title
-                    ):
-                        tokens.pop(0)
-                        if tokens and tokens[0].lower() in _DAY_PARTS_LOWER:
-                            tokens.pop(0)
-                    at_span_start = False
-                    at_sent_start = False
-                    continue
-                is_mod_weekday_night_title = (
-                    len(tokens) >= 3
-                    and tokens[1].lower() in _FULL_WEEKDAYS_OR_DEICTIC_LOWER
-                    and tokens[2].lower() in _DAY_PARTS_LOWER
-                    and (
-                        len(tokens) == 3
-                        or tokens[3].lower() in _WEEKDAY_NIGHT_TITLE_FOLLOWS
-                    )
-                )
-                if (
-                    len(tokens) >= 2
-                    and head_low in _TEMPORAL_MODIFIER_PREFIXES
-                    and (
-                        tokens[1].lower() in _WEEKDAYS_AND_UNITS_LOWER
-                        or tokens[1].lower() in _TEMPORAL_WORDS_LOWER
-                    )
-                    and not is_mod_weekday_night_title
-                ):
-                    tokens.pop(0)
-                    tokens.pop(0)
-                    if tokens and tokens[0].lower() in _DAY_PARTS_LOWER:
-                        tokens.pop(0)
-                    while (
-                        len(tokens) >= 2
-                        and tokens[0].lower() in {"and", "or"}
-                        and tokens[1].lower() in (_WEEKDAYS_AND_UNITS_LOWER | _TEMPORAL_WORDS_LOWER)
-                        and not (
-                            tokens[1].lower() in _FULL_WEEKDAYS_OR_DEICTIC_LOWER
-                            and len(tokens) >= 4
-                            and tokens[2].lower() in _DAY_PARTS_LOWER
-                            and tokens[3].lower() in _WEEKDAY_NIGHT_TITLE_FOLLOWS
-                        )
-                    ):
-                        tokens.pop(0)
-                        tokens.pop(0)
-                        if tokens and tokens[0].lower() in _DAY_PARTS_LOWER:
-                            tokens.pop(0)
-                    at_span_start = False
-                    at_sent_start = False
-                    continue
-                is_intervening_weekday_night_title = (
-                    len(tokens) >= 4
-                    and tokens[2].lower() in _FULL_WEEKDAYS_OR_DEICTIC_LOWER
-                    and tokens[3].lower() in _DAY_PARTS_LOWER
-                    and (
-                        len(tokens) == 4
-                        or tokens[4].lower() in _WEEKDAY_NIGHT_TITLE_FOLLOWS
-                    )
-                )
-                if (
-                    len(tokens) >= 3
-                    and head_low in _TEMPORAL_MODIFIER_PREFIXES
-                    and (
-                        tokens[1].lower() in _TEMPORAL_INTERVENING_MODS
-                        or tokens[1].isdigit()
-                    )
-                    and (
-                        tokens[2].lower() in _WEEKDAYS_AND_UNITS_LOWER
-                        or tokens[2].lower() in _TEMPORAL_WORDS_LOWER
-                    )
-                    and not is_intervening_weekday_night_title
-                ):
-                    tokens.pop(0)
-                    tokens.pop(0)
-                    tokens.pop(0)
-                    if tokens and tokens[0].lower() in _DAY_PARTS_LOWER:
-                        tokens.pop(0)
-                    while (
-                        len(tokens) >= 2
-                        and tokens[0].lower() in {"and", "or"}
-                        and tokens[1].lower()
-                        in (_WEEKDAYS_AND_UNITS_LOWER | _TEMPORAL_WORDS_LOWER)
-                        and not (
-                            tokens[1].lower() in _FULL_WEEKDAYS_OR_DEICTIC_LOWER
-                            and len(tokens) >= 4
-                            and tokens[2].lower() in _DAY_PARTS_LOWER
-                            and tokens[3].lower() in _WEEKDAY_NIGHT_TITLE_FOLLOWS
-                        )
-                    ):
-                        tokens.pop(0)
-                        tokens.pop(0)
-                        if tokens and tokens[0].lower() in _DAY_PARTS_LOWER:
-                            tokens.pop(0)
-                    at_span_start = False
-                    at_sent_start = False
-                    continue
-                is_of_weekday_night_title = (
-                    len(tokens) >= 5
-                    and tokens[3].lower() in _FULL_WEEKDAYS_OR_DEICTIC_LOWER
-                    and tokens[4].lower() in _DAY_PARTS_LOWER
-                    and (
-                        len(tokens) == 5
-                        or tokens[5].lower() in _WEEKDAY_NIGHT_TITLE_FOLLOWS
-                    )
-                )
-                if (
-                    is_of_weekday_night_title
-                    and len(tokens) >= 6
-                    and head_low in _TEMPORAL_MODIFIER_PREFIXES
-                    and (
-                        tokens[1].lower() in _TEMPORAL_INTERVENING_MODS
-                        or tokens[1].isdigit()
-                    )
-                    and tokens[2].lower() == "of"
-                    and tokens[5].lower() in _WEEKDAY_NIGHT_TITLE_FOLLOWS
-                ):
-                    tokens.pop(0)
-                    tokens.pop(0)
-                    tokens.pop(0)
-                    at_span_start = False
-                    at_sent_start = False
-                    continue
-                if (
-                    len(tokens) >= 4
-                    and head_low in _TEMPORAL_MODIFIER_PREFIXES
-                    and (
-                        tokens[1].lower() in _TEMPORAL_INTERVENING_MODS
-                        or tokens[1].isdigit()
-                    )
-                    and tokens[2].lower() == "of"
-                    and (
-                        tokens[3].lower() in _WEEKDAYS_AND_UNITS_LOWER
-                        or tokens[3].lower() in _TEMPORAL_WORDS_LOWER
-                    )
-                    and not is_of_weekday_night_title
-                ):
-                    tokens.pop(0)
-                    tokens.pop(0)
-                    tokens.pop(0)
-                    tokens.pop(0)
-                    if tokens and tokens[0].lower() in _DAY_PARTS_LOWER:
-                        tokens.pop(0)
-                    while (
-                        len(tokens) >= 2
-                        and tokens[0].lower() in {"and", "or"}
-                        and tokens[1].lower()
-                        in (_WEEKDAYS_AND_UNITS_LOWER | _TEMPORAL_WORDS_LOWER)
-                        and not (
-                            tokens[1].lower() in _FULL_WEEKDAYS_OR_DEICTIC_LOWER
-                            and len(tokens) >= 4
-                            and tokens[2].lower() in _DAY_PARTS_LOWER
-                            and tokens[3].lower() in _WEEKDAY_NIGHT_TITLE_FOLLOWS
-                        )
-                    ):
-                        tokens.pop(0)
-                        tokens.pop(0)
-                        if tokens and tokens[0].lower() in _DAY_PARTS_LOWER:
-                            tokens.pop(0)
-                    at_span_start = False
-                    at_sent_start = False
-                    continue
-                is_bare_weekday_daypart_title = (
-                    len(tokens) >= 2
-                    and tokens[1].lower() in _DAY_PARTS_LOWER
-                    and (
-                        len(tokens) == 2
-                        or tokens[2].lower() in _WEEKDAY_NIGHT_TITLE_FOLLOWS
-                    )
-                )
-                if (
-                    len(tokens) >= 2
-                    and (
-                        (
-                            head_low in _FULL_WEEKDAYS_OR_DEICTIC_LOWER
-                            and (
-                                tokens[1].lower() in _DAY_PARTS_LOWER
-                                or (
-                                    at_sent_start
-                                    and tokens[1].lower() not in _TITLE_CONNECTORS
-                                )
-                            )
-                        )
-                        or (
-                            head_low in _ABBR_WEEKDAYS_LOWER
-                            and tokens[1].lower() in _DAY_PARTS_LOWER
-                        )
-                    )
-                    and not is_bare_weekday_daypart_title
-                    and " ".join(t.lower() for t in tokens) not in combined_norm
-                ):
-                    tokens.pop(0)
-                    if tokens and tokens[0].lower() in _DAY_PARTS_LOWER:
-                        tokens.pop(0)
-                    while (
-                        len(tokens) >= 2
-                        and tokens[0].lower() in {"and", "or"}
-                        and tokens[1].lower()
-                        in (_FULL_WEEKDAYS_OR_DEICTIC_LOWER | _ABBR_WEEKDAYS_LOWER)
-                    ):
-                        if (
-                            len(tokens) >= 3
-                            and tokens[2].lower() in _DAY_PARTS_LOWER
-                            and (
-                                len(tokens) == 3
-                                or tokens[3].lower() in _WEEKDAY_NIGHT_TITLE_FOLLOWS
-                            )
-                        ):
-                            break
-                        tokens.pop(0)
-                        tokens.pop(0)
-                        if tokens and tokens[0].lower() in _DAY_PARTS_LOWER:
-                            tokens.pop(0)
-                    at_span_start = False
-                    at_sent_start = False
-                    continue
-                # Sentence-initial capitalisation is not evidence of a name ("Fix", "Migrate", "As").
-                if at_sent_start and len(tokens) >= 2 and not any(
-                    re.search(rf"\b{re.escape(tokens[0])}\b", text) for text in all_evidence_texts
-                ):
-                    tokens.pop(0)
-                    at_span_start = False
-                    at_sent_start = False
-                    continue
-                break
-            while tokens and tokens[0].lower() in {"and", "or"}:
-                tokens.pop(0)
-            while tokens and tokens[-1].lower() in _TITLE_CONNECTORS:
-                tokens.pop()
+            tokens = _entity_name_tokens(m.group("span").split(), query[:s_start], all_evidence_texts, combined_norm)
             # "Redis for the Orders API" names two entities; "Night at the Museum" is one title.
             parts: list[list[str]] = [[]]
             for tok in tokens:
@@ -1439,11 +1163,11 @@ class PremiseConsistencyVerifier:
     def _check_temporal_event_conflict(
         self,
         query: str,
-        evidence_rows: Sequence[Mapping[str, Any] | Any],
+        entries: Sequence[tuple[str, datetime | None]],
         evaluated_at: datetime | None,
     ) -> PremiseMismatch | None:
         q_dates = self._extract_explicit_dates(query)
-        if len(q_dates) != 1:
+        if not entries or len(q_dates) != 1:
             return None
         (qy, qm, qd), q_date_label, q_span = q_dates[0]
         q_without_date = (query[: q_span[0]] + " " + query[q_span[1] :]).strip()
@@ -1454,10 +1178,6 @@ class PremiseConsistencyVerifier:
         }
         q_stems = _content_tokens(q_without_date)
         if not q_propers and len(q_stems) < 2:
-            return None
-
-        entries = _user_role_entries(evidence_rows)
-        if not entries:
             return None
 
         any_compatible = False
@@ -1529,10 +1249,7 @@ class PremiseConsistencyVerifier:
         query: str,
         user_texts: list[str],
     ) -> PremiseMismatch | None:
-        if not user_texts:
-            return None
-        q_low = query.lower()
-        if not any(re.search(rf"\b{re.escape(cue)}\b", q_low) for cue in _COMPARATIVE_CHOICE_CUES):
+        if not user_texts or not _CHOICE.search(query):
             return None
 
         entities: list[str] = []
@@ -1557,7 +1274,9 @@ class PremiseConsistencyVerifier:
         pred_stems = _content_tokens(query)
         for ent in entities:
             pred_stems -= _content_tokens(ent)
-        pred_stems -= {_simple_stem(c) for c in _COMPARATIVE_CHOICE_CUES}
+        pred_stems -= _CHOICE_FILLER
+        if pred_stems & {"purchas", "buy"}:
+            pred_stems.update(("purchas", "buy"))
         if not pred_stems:
             return None
 
@@ -1582,29 +1301,24 @@ class PremiseConsistencyVerifier:
                 else:
                     active_ent = None
 
-        entity_has_mention: dict[str, bool] = {}
-        entity_has_pred: dict[str, bool] = {}
-        for ent in entities:
-            ent_sents = ent_sents_map[ent]
-            entity_has_mention[ent] = bool(ent_sents)
-            entity_has_pred[ent] = any(
-                bool(_content_tokens(s) & pred_stems) and not _NEGATION_RE.search(s)
-                for s in ent_sents
+        # The two alternatives may both be mentioned for unrelated reasons.
+        # Keep the actual predicate attached to its own subject.
+        missing = [
+            ent for ent, sentences in ent_sents_map.items()
+            if sentences and not any(
+                _content_tokens(sent) & pred_stems and not _NEGATION_RE.search(sent) for sent in sentences
             )
-
-        # Trigger when at least one entity has evidence mentioning it WITHOUT the shared predicate,
-        # while at least one other entity grounds the predicate (or evidence mentions both entities).
-        if any(entity_has_pred.values()):
-            for ent in entities:
-                if entity_has_mention[ent] and not entity_has_pred[ent]:
-                    pred_desc = " ".join(sorted(pred_stems))
-                    return PremiseMismatch(
-                        mismatch_type="counterfactual_comparison",
-                        query_premise=f"{ent} ({pred_desc})",
-                        factual_grounding=f"{ent} lacks {pred_desc}",
-                        confidence=0.88,
-                        candidate_unanswerability_signal=(
-                            f"The chat history does not establish that {ent} shares that comparison premise."
-                        ),
-                    )
+        ]
+        if len(missing) == len(entities):
+            # Require an explicit action before ruling out both alternatives.
+            # A role or state may be established by entirely different words.
+            verb = re.search(r"\bwho\s+(\w+)\b", query.lower())
+            if not verb or not (verb[1].endswith("ed") or verb[1] in _IRREGULAR_VERB_BASE):
+                return None
+        if missing and all(ent_sents_map.values()):
+            names = " and ".join(missing)
+            return PremiseMismatch(
+                "counterfactual_comparison", f"{names} ({' '.join(sorted(pred_stems))})",
+                None, 0.88, f"The chat history does not establish the comparison premise for {names}.",
+            )
         return None

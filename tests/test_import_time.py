@@ -53,15 +53,32 @@ def test_package_import_stays_light() -> None:
 
 
 def test_package_lazy_exports_all_resolve() -> None:
-    """Every name in mnemosyne.__all__ must still resolve (PEP 562 lazy)."""
-    proc = _run(
-        "import mnemosyne\n"
-        "missing = [n for n in mnemosyne.__all__ if getattr(mnemosyne, n, None) is None]\n"
-        "assert not missing, f'unresolvable exports: {missing}'\n"
-        "from mnemosyne import LocalMemoryEngine, route, semantic_entropy\n"
-        "assert 'LocalMemoryEngine' in dir(mnemosyne)\n"
-    )
+    """Detect a dropped public name even if both the registry and __all__ lose it."""
+    expected = """
+        Assertion AnticipatoryPrefetcher AutoMemorySession BeliefRevisionCore CalibrationSet
+        CALIBRATE_JOB CommandMediaEmbeddingProvider ContextualBanditLearner Evidence EVAL_SUITE_JOB
+        FidelityTier GraphBenchmarkResult Hit HashingEmbeddingProvider InProcessQueue LifecycleState
+        LocalMemoryEngine LocalSimilarityReranker LocalRelationGraphAdapter LocalObjectStore
+        LatentUserProfile LatencyBenchmarkResult LearningSystem LIFECYCLE_SWEEP_JOB
+        LongHorizonDegradationResult LongHorizonNoDegradationTracker MemoryEngine
+        NoDegradationResult OBSERVABILITY_SNAPSHOT_JOB OperatingPolicy ObjectRecord
+        ParametricArtifact ParametricPromotionDecision ParametricTier PolicyOutcome Preference
+        PredictabilityGate PrefetchCandidate PrefetchResult PrivacyClassification ProvenanceDecision
+        QueueJob QueueWorker Relation RetrievalAdapters RoutePlan RuntimeJobHandlers SecurityPolicy
+        SignedProvenanceVerifier SelfModelStore ShadowPolicyOptimizer TrustTier Trajectory
+        UserMemoryKind UserModel UserModelEntry EventLedger EventLedgerEntry SetAggregationResult
+        PremiseConsistencyVerifier PremiseMismatch PremiseVerificationResult route semantic_entropy
+        wrap_chat_callable
+    """.split()
+    proc = _run("""
+import json, mnemosyne
+from mnemosyne import *
+assert all(globals()[n] is getattr(mnemosyne, n) is not None for n in mnemosyne.__all__)
+assert set(mnemosyne.__all__) <= set(dir(mnemosyne))
+print(json.dumps(mnemosyne.__all__))
+""")
     assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == expected
 
 
 def test_package_unknown_attribute_raises() -> None:
@@ -92,5 +109,23 @@ for _ in range(2):
     assert "testopolis" in single and "port quill" in multi
     assert "jordan" not in single
 assert len(scans) == 1
+""")
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_assertion_qualifiers_do_not_depend_on_importing_the_parser():
+    proc = _run("""
+from mnemosyne import Assertion
+from dataclasses import fields
+
+original = Assertion.__init__
+fact = Assertion('t', 'user', 'work_at', 'shop', qualifiers={'speaker_role': 'user'})
+before = fact.to_dict()
+assert before['calibration']['qualifiers'] == {'speaker_role': 'user'}
+assert 'qualifiers' not in {field.name for field in fields(fact)}
+import mnemosyne.episodic_facts
+assert original is Assertion.__init__
+assert Assertion.from_dict(before).to_dict() == before
+assert fact.qualifiers is fact.calibration['qualifiers']
 """)
     assert proc.returncode == 0, proc.stderr

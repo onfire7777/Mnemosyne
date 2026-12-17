@@ -249,7 +249,7 @@ def _retract_observations(conn, tenant_id: str, branch: str, observation_ids: li
 
     if not observation_ids:
         return 0
-    erase_observation_ids_sqlite(conn, tenant_id, branch, observation_ids)
+    erase_observation_ids_sqlite(conn.cursor(), tenant_id, branch, observation_ids)
     targets = set(observation_ids)
     for seq, raw in conn.execute("SELECT seq, record FROM audit_log WHERE tenant_id = ?", (tenant_id,)).fetchall():
         record = _loads(raw, {})
@@ -257,6 +257,13 @@ def _retract_observations(conn, tenant_id: str, branch: str, observation_ids: li
             record["diff"] = {"source_payload_erased": True}
             conn.execute("UPDATE audit_log SET record = ? WHERE seq = ?", (json_text(record), seq))
     return len(observation_ids)
+
+
+def _scheduled(engine, tenant_id, row):
+    from mnemosyne._engine_prospective import find_intention
+
+    item = find_intention(engine, tenant_id, row.get("calibration", {}).get("intention_id"))
+    return item if item and item.status == "scheduled" else None
 
 
 def _keep_lifecycle(engine: Any, tenant_id: str, branch: str, formed_ids: list[str],
@@ -269,7 +276,6 @@ def _keep_lifecycle(engine: Any, tenant_id: str, branch: str, formed_ids: list[s
     from mnemosyne._engine_prospective import intention_revision
     from mnemosyne.models import Assertion
 
-    scheduled = {item.intention_id: item for item in engine.list_intentions(tenant_id) if item.status == "scheduled"}
     rows = engine.knowledge_source_batch(tenant_id, branch, collection="assertions", ids=formed_ids) if formed_ids else []
     formed = {(row["subject"], row["predicate"], row["object"]) for row in rows}
     for row in rows:
@@ -281,8 +287,9 @@ def _keep_lifecycle(engine: Any, tenant_id: str, branch: str, formed_ids: list[s
             engine.upsert_assertion(Assertion.from_dict({
                 **row, **{key: old.get(key) for key in ("status", "valid_to", "superseded_by", "expired_at")},
             }), branch=branch)
-        reminder = scheduled.get(row.get("calibration", {}).get("intention_id"))
-        if reminder is not None and (closed or old.get("calibration", {}).get("intention_id") not in was_scheduled):
+        if not closed and old.get("calibration", {}).get("intention_id") in was_scheduled:
+            continue
+        if reminder := _scheduled(engine, tenant_id, row):
             engine.cancel_intention(
                 tenant_id, reminder.intention_id, cancelled_by=row.get("user_id") or "memory-repair",
                 session_id=reminder.session_id or "memory-repair", expected_revision=intention_revision(reminder),
@@ -353,8 +360,7 @@ def _rewrite_mixed_turn(engine: Any, tenant_id: str, branch: str, cid: str, forg
     person typed.
     """
     from mnemosyne.memory_formation import _scoped_rows, project_direct_user_memory
-    from mnemosyne.models import Evidence
-    from mnemosyne.sqlite_engine import _relation_from_row
+    from mnemosyne.models import Evidence, Relation
 
     source = engine.get_evidence(tenant_id, cid, branch=branch)
     if source is None or source.erased:
@@ -379,11 +385,9 @@ def _rewrite_mixed_turn(engine: Any, tenant_id: str, branch: str, cid: str, forg
         ), branch=branch)
     before = {(row["subject"], row["predicate"], row["object"]): row
               for row in _scoped_rows(engine, tenant_id, branch, citing=cid) if cid in row.get("source_evidence_cids", [])}
-    was_scheduled = {item.intention_id for item in engine.list_intentions(tenant_id) if item.status == "scheduled"}
-    with engine._lock:
-        relations = [relation for relation in map(_relation_from_row, engine._connect(tenant_id).execute(
-            "SELECT * FROM relations WHERE tenant_id = ? AND branch = ?", (tenant_id, branch)).fetchall())
-            if relation.source_evidence_cids == [cid]]
+    was_scheduled = {item.intention_id for row in before.values() if (item := _scheduled(engine, tenant_id, row))}
+    relations = [Relation.from_dict(row) for row in _scoped_rows(engine, tenant_id, branch, collection="relations", citing=cid)
+                 if row.get("source_evidence_cids") == [cid]]
     forget(cid)
     carried: list[str] = []
     if new_cid:

@@ -110,6 +110,7 @@ def test_only_the_current_version_of_an_unrequired_row_is_held_and_hosts_without
     row = {"id": "a" * 64, "kind": "evidence", "text": DEPLOY, "provenance": ["a" * 64]}
     key = context_key(annotate_hit_temporal_epistemic(row))
     assert held_in_context({"hits": [row]}, {key}) == {key: row["id"]}
+    assert held_in_context({"hits": [{**row, "related_only": True}]}, {key}) == {}
     assert held_in_context({"hits": [{**row, "text": DEPLOY + " Rollback takes 2 minutes."}]}, {key}) == {}
     assert held_in_context({"hits": [{**row, "required": True}]}, {key}) == {}
     # Newly contested or superseded: the annotation changes, so the row is sent again in full.
@@ -119,9 +120,25 @@ def test_only_the_current_version_of_an_unrequired_row_is_held_and_hosts_without
     assert "context_key" not in plain["items"][0] and REFERENCE not in plain["text"]
     held = compile_retrieved_context("billing deploy", hits=[row], in_context=[key])
     assert held["items"] == [] and REFERENCE in held["text"] and DEPLOY[:40] in held["text"]
+    for forced in (dict(row, required=True), dict(row, metadata={"required": True})):
+        sent = compile_retrieved_context("billing deploy", hits=[forced], in_context=[key])
+        assert sent["items"] and DEPLOY in sent["text"] and REFERENCE not in sent["text"]
     # An entry cut to fit is never recorded as held: a later query may need the part left out.
     long_row = {**row, "text": " ".join([DEPLOY] * 20)}
     assert "context_key" not in compile_retrieved_context("billing deploy", hits=[long_row], in_context=[])["items"][0]
+
+
+def test_replaced_citations_and_revised_dates_force_redelivery_of_identical_text():
+    row = {"id": "note", "text": DEPLOY, "source_cids": ["a" * 64]}
+    first = compile_retrieved_context("billing deploy", hits=[row], in_context=[])
+    key = first["items"][0]["context_key"]
+    for update in ({"source_cids": ["b" * 64]}, {"metadata": {"mentioned_at": "2026-03-03T00:00:00Z"}},
+                   {"metadata": {"status": "superseded"}}):
+        revised = {**row, **update}
+        assert not held_in_context({"hits": [revised]}, {key})
+        current = compile_retrieved_context("billing deploy", hits=[revised], in_context=[key])
+        assert current["items"][0]["context_key"] != key
+        assert set(current["citations"].values()) == set(revised["source_cids"])
 
 
 def test_high_risk_prompt_gets_everything_in_full():

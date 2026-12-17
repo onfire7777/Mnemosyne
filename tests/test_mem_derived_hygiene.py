@@ -389,12 +389,19 @@ def test_maintenance_trigger_runs_at_most_once_per_interval(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("indexed", [True, False])
-@pytest.mark.parametrize("second, counted", [
-    ("Actually the preferred database is not Postgres anymore.", False),
-    ("Is the preferred database Postgres?", False),
-    ("Independent confirmation: preferred database remains Postgres.", True),
+@pytest.mark.parametrize("second, positive, negative", [
+    ("Actually the preferred database is not Postgres anymore.", False, True),
+    ("Is the preferred database not Postgres anymore?", False, False),
+    ("Is the preferred database Postgres?", False, False),
+    ("We changed our preferred database. Postgres lost the vote.", False, False),
+    ("The preferred database replaces Postgres.", False, False),
+    ("The preferred database is Postgres?! MariaDB won.", False, False),
+    ("The preferred database is still Postgres.", True, False),
+    ("If the preferred database is Postgres, buy storage.", False, False),
+    ("The preferred database is Postgres.", True, False),
+    ("Independent confirmation: preferred database remains Postgres.", True, False),
 ])
-def test_retractions_and_questions_do_not_corroborate(monkeypatch, indexed, second, counted):
+def test_retractions_and_questions_do_not_corroborate(monkeypatch, indexed, second, positive, negative):
     from mnemosyne.consolidation import ConsolidationJob, ConsolidationWorker
 
     engine = LocalMemoryEngine()
@@ -403,20 +410,20 @@ def test_retractions_and_questions_do_not_corroborate(monkeypatch, indexed, seco
         return engine.append_evidence(Evidence(tenant_id="t", user_id="u", actor="user", source_type=source_type,
                                                content=text, trust_tier=0, access_policy={"tenant": "t"}))
 
-    base = ev("The preferred database is Postgres.", "episode")
     other = ev(second, "chat")
     worker = ConsolidationWorker(engine, [])
     if not indexed:
         monkeypatch.setattr(worker, "_local_corroboration_index", lambda tenant_id: None)
-    job = ConsolidationJob(tenant_id="t", signature="s", query="preferred database",
-                           candidate_subject="preferred database", candidate_predicate="is",
-                           candidate_object="Postgres", source_evidence_cids=[base])
-    assert (other in worker._corroboration_cids_for_job(job)) is counted
-    negative = ConsolidationJob(tenant_id="t", signature="n", query="preferred database",
-                                candidate_subject="preferred database", candidate_predicate="is",
-                                candidate_object="not Postgres anymore", source_evidence_cids=[base])
-    if "not" in second:
-        assert other in worker._corroboration_cids_for_job(negative)
+    prior = None
+    for obj, counted in (("Postgres", positive), ("not Postgres anymore", negative)):
+        base = ev(f"The preferred database is {obj}.", "episode")
+        job = ConsolidationJob("t", "s", "preferred database", "preferred database", "is", obj, [base])
+        assert worker._corroboration_cids_for_job(job) == ([base, other] if counted else [base])
+        if prior:
+            # A positive primary statement cannot anchor the opposite claim, even with a second witness.
+            job.source_evidence_cids = [prior]
+            assert worker._corroboration_cids_for_job(job) == []
+        prior = base
 
 
 def test_gate_with_no_relevant_cases_names_the_reason():

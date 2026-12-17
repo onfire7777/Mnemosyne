@@ -33,22 +33,25 @@ def seed_orphan_receipt(engine: MemoryEngine, tenant: str, event_id: str) -> Non
 
 def seed_evidence(
     engine: MemoryEngine, tenant: str, user: str, content: str, *,
-    actor: Actor = "user", source_type: str = "chat", **fields: Any,
+    actor: Actor = "user", source_type: str = "chat", store_branch: str = "main", **fields: Any,
 ) -> str:
-    """Store one chat turn by default, preserving the engine's normal admission rules."""
-    return engine.append_evidence(Evidence(tenant, user, actor, source_type, content, **fields))
+    """The destination store_branch can differ from the branch declared on the record."""
+    row = Evidence(tenant, user, actor, source_type, content, **fields)
+    return engine.append_evidence(row, branch=store_branch)
 
 
 def seed_assertion(
-    engine: MemoryEngine, tenant: str, subject: str, predicate: str, value: str, **fields: Any,
+    engine: MemoryEngine, tenant: str, subject: str, predicate: str, value: str, *,
+    store_branch: str = "main", **fields: Any,
 ) -> str:
-    return engine.upsert_assertion(Assertion(tenant, subject, predicate, value, **fields))
+    return engine.upsert_assertion(Assertion(tenant, subject, predicate, value, **fields), branch=store_branch)
 
 
 def seed_relation(
-    engine: MemoryEngine, tenant: str, source: str, predicate: str, target: str, **fields: Any,
+    engine: MemoryEngine, tenant: str, source: str, predicate: str, target: str, *,
+    store_branch: str = "main", **fields: Any,
 ) -> str:
-    return engine.add_relation(Relation(tenant, source, predicate, target, **fields))
+    return engine.add_relation(Relation(tenant, source, predicate, target, **fields), branch=store_branch)
 
 
 def reference_relation_security(engine, relation, *, branch, include_quarantined, max_trust,

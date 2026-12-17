@@ -3,14 +3,21 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
+import operator
 import os
 import sqlite3
 import threading
+import weakref
+from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
 from uuid import uuid4
 
 from mnemosyne.postgres_security import bind_tenant
+from mnemosyne.sqlite_schema import AUDIT_TABLES, save_audit_map
+
+from .receipts import digest
 
 TABLES = {
     "receipts": "learning_receipts",
@@ -21,6 +28,9 @@ TABLES = {
     "defects": "learning_defects",
     "policy": "learning_policy_state",
 }
+_SQLITE_TABLES = TABLES | AUDIT_TABLES
+_LAZY_EVENTS = 16 * 1024
+_LARGE_RECORD = 256 * 1024
 
 
 def empty_state() -> dict:
@@ -39,45 +49,187 @@ def _large_record(raw):
     return json.loads(raw)
 
 
-def _sqlite_rows(conn, tenant, table, keys=()):
-    # octet_length reads the record header. Within the same transaction, open large
-    # traces by rowid to avoid SQLite materializing a second full copy as SQL text.
-    field = "CASE WHEN octet_length(payload) <= 262144 THEN payload END" if sqlite3.sqlite_version_info >= (3, 43) else "payload"
-    query = f"SELECT record_key, rowid, {field} FROM {table} WHERE tenant_id = ?"
-    if keys:
-        query += f" AND record_key IN ({','.join('?' * len(keys))})"
-    for key, rowid, payload in conn.execute(query, (tenant, *keys)):
-        if payload is None:
-            with conn.blobopen(table, "payload", rowid, readonly=True) as blob:
-                record = _large_record(blob.read())
+def _decode_episode(raw):
+    # The standard decoder shares repeated field names within one record.
+    return json.loads(raw) if len(raw) <= _LARGE_RECORD else _large_record(raw)
+
+
+class _EventArray:
+    """Share one immutable transcript across views, including the first decode."""
+
+    __slots__ = ("data", "may_have_experiments")
+
+    def __init__(self, raw):
+        self.data = raw
+        self.may_have_experiments = None
+
+    def read(self):
+        raw = self.data
+        if type(raw) is bytes:
+            value = _decode_episode(raw)
+            self.data = value["tool_events"] if isinstance(value, dict) else value
+        return self.data
+
+    def __repr__(self):
+        return repr(self.read())
+
+    def __eq__(self, other):
+        return self is other or self.read() == other
+
+    def __deepcopy__(self, memo):
+        return copy.deepcopy(self.read(), memo)
+
+
+class _StoredEpisode(Mapping):
+    """Private snapshot. A read never has to reopen a row that a peer may have replaced."""
+
+    __slots__ = ("fields",)
+
+    def __init__(self, raw, start, end):
+        header = raw[:start] + b"null" + raw[end:]
+        self.fields = _decode_episode(header)
+        # Avoid a second transcript-sized allocation. Keep at most 1/32 of the
+        # row as extra encoded metadata, otherwise retain only the array.
+        self.fields["tool_events"] = _EventArray(raw if len(header) * 32 < len(raw) else raw[start:end])
+
+    def __len__(self):
+        return len(self.fields)
+
+    def __iter__(self):
+        return iter(self.fields)
+
+    def __contains__(self, key):
+        return key in self.fields
+
+    def __getitem__(self, key):
+        value = self.fields[key]
+        return value.read() if type(value) is _EventArray else value
+
+    def copy(self):
+        return dict(self)
+
+    def __deepcopy__(self, memo):
+        return copy.deepcopy(dict(self), memo)
+
+
+def experiment_events(episode):
+    """Skip encoded transcripts only when the ASCII key cannot occur."""
+    if type(episode) is _StoredEpisode or type(episode) is _CowDict:
+        fields = episode.fields if type(episode) is _StoredEpisode else episode
+        events = dict.get(fields, "tool_events")
+        if type(events) is _EventArray and type(raw := events.data) is bytes:
+            # Any JSON escape for a letter or underscore in this key starts
+            # with \u00. A possible match always goes through the normal parser.
+            if events.may_have_experiments is None:
+                events.may_have_experiments = b'"experiment_environment"' in raw or b"\\u00" in raw
+            if not events.may_have_experiments:
+                return ()
+    return [event for event in episode.get("tool_events", ()) if event.get("experiment_environment")]
+
+
+def _episode(raw):
+    from mnemosyne.text import NATIVE
+
+    locate = getattr(NATIVE, "tool_events_range", None)
+    span = locate and locate(raw)
+    if span and span[1] - span[0] > _LAZY_EVENTS:
+        return _StoredEpisode(raw, *span)
+    return _decode_episode(raw)
+
+
+def _sqlite_json(conn, table, where, args, *, limit, decode):
+    # octet_length reads the record header. Within this snapshot, open large
+    # values by rowid to avoid materializing a second full copy as SQL text.
+    key, field = ("seq", "record") if table == "audit_log" else ("record_key", "payload")
+    inline = field
+    if sqlite3.sqlite_version_info >= (3, 43):
+        inline = f"CASE WHEN octet_length({field}) <= {limit} THEN {field} END"
+    for name, rowid, raw in conn.execute(f"SELECT {key},rowid,{inline} FROM {table} WHERE {where}", args):
+        if raw is None:
+            with conn.blobopen(table, field, rowid, readonly=True) as blob:
+                record = decode(blob.read())
         else:
-            record = json.loads(payload)
-        yield key, record
+            record = json.loads(raw)
+        yield name, record
+
+
+def _sqlite_rows(conn, tenant, table, keys=()):
+    from mnemosyne.text import NATIVE
+
+    episode = table == TABLES["episodes"]
+    limit = _LAZY_EVENTS if episode and getattr(NATIVE, "tool_events_range", None) else _LARGE_RECORD
+    where = "tenant_id = ?"
+    if keys:
+        where += f" AND record_key IN ({','.join('?' * len(keys))})"
+    return _sqlite_json(conn, table, where, (tenant, *keys), limit=limit, decode=_episode if episode else _large_record)
+
+
+class _HistoryKeys:
+    """Only open keys cited by this history request, inside its read transaction."""
+
+    def __init__(self, conn, tenant):
+        self.conn, self.tenant, self.keys = conn, tenant, {}
+
+    def get(self, key):
+        if not isinstance(key, str):  # SQLite text affinity would turn an integer into a valid key.
+            return None
+        if key not in self.keys:
+            rows = _sqlite_rows(self.conn, self.tenant, AUDIT_TABLES["audit_keys"], (key,))
+            self.keys[key] = next((value for _, value in rows), None)
+        return self.keys[key]
+
+
+def read_audit_maps(conn, tenant, policy, tables=_SQLITE_TABLES.values(), *, selective=False):
+    """Reassemble the portable policy shape without creating absent maps."""
+    for name, table in AUDIT_TABLES.items():
+        if table not in tables:
+            if name in policy and not isinstance(policy[name], dict):
+                raise ValueError(f"invalid learning {name} map")
+        elif name not in policy:
+            if conn.execute(f"SELECT 1 FROM {table} WHERE tenant_id=? LIMIT 1", (tenant,)).fetchone():
+                raise ValueError(f"missing learning {name} marker")
+        elif policy[name] is not None:
+            raise ValueError(f"unexpected inline learning {name}")
+        elif selective:
+            if name == "audit_keys":
+                policy[name] = _HistoryKeys(conn, tenant)
+        else:
+            policy[name] = dict(_sqlite_rows(conn, tenant, table))
 
 
 class _CowView:
     """Copy on write over a private, immutable snapshot. Each child invalidates its parent."""
 
-    __slots__ = ()
+    __slots__ = ("__weakref__",)
 
     def __init__(self, origin, on_mutate=None):
-        super().__init__(origin)
+        # Iterating through the mapping would decode every historical transcript
+        # just to inspect a status or timestamp. Wrap events only on access.
+        super().__init__(origin.fields if type(origin) is _StoredEpisode else origin)
         self._origin = origin
         self._dirty = self._wrapped_all = False
         self._on_mutate = on_mutate
 
     def _mark_dirty(self) -> None:
-        if not self._dirty:
-            self._dirty = True
-            if self._on_mutate is not None:
-                self._on_mutate()
+        node = self
+        while node is not None and not node._dirty:
+            node._dirty = True
+            # A parent's weak reference returns the next view. A root edit
+            # callback (used by the compatibility API) returns None.
+            node = node._on_mutate() if node._on_mutate is not None else None
 
     def _child(self, value):
-        if type(value) is dict:
-            return _CowDict(value, self._mark_dirty)
-        if type(value) is list:
-            return _CowList(value, self._mark_dirty)
-        return value
+        # One retained record should never pin an entire ledger. Siblings
+        # share their parent's weakref, and dropping a view leaves no cycles.
+        if type(value) is _EventArray:
+            value = value.read()
+        child = _CowList if type(value) is list else _CowDict
+        return child(value, weakref.ref(self))
+
+    def __reduce__(self):
+        # Export just the selected data, without snapshot or parent references.
+        data = self.copy()
+        return type(data), (data,)
 
     def __eq__(self, other):
         if not self._dirty and (
@@ -92,27 +244,44 @@ class _CowView:
 
 
 _MISSING = object()
+_COW_VALUES = (dict, list, _StoredEpisode, _EventArray)
 
 
 class _CowDict(_CowView, dict):
     """Expose a normal dict while leaving untouched records and large tool outputs shared."""
 
-    __slots__ = ("_origin", "_dirty", "_on_mutate", "_wrapped_all")
+    __slots__ = ("_origin", "_dirty", "_on_mutate", "_wrapped_all", "_touched")
+
+    def __init__(self, origin, on_mutate=None):
+        super().__init__(origin, on_mutate)
+        # A key may change through a retained child long after it was read.
+        # Bulk edits or removals fall back to the full, insertion-ordered diff.
+        self._touched = {} if type(origin) is dict and len(origin) >= 64 else None
 
     def __iter__(self):
         # Force dict(view), unpacking and unions through __getitem__ rather than
         # copying CPython's raw table, which contains private snapshot children.
         return dict.__iter__(self)
 
-    def _wrap_entry(self, key, value):
-        if type(value) is not dict and type(value) is not list:
+    def _wrap_entry(self, key, value, *, detached=False):
+        if self._wrapped_all or type(value) not in _COW_VALUES:
             return value
+        # Only snapshot children need a private view. Replacing a newly inserted
+        # dict on read disconnects the caller's reference (e.g. setdefault).
+        if self._dirty and type(value) in (list, dict):
+            origin = self._origin
+            if (origin.fields if type(origin) is _StoredEpisode else origin).get(key) is not value:
+                return value
         child = self._child(value)
-        dict.__setitem__(self, key, child)
+        if not detached:
+            if self._touched is not None:
+                self._touched[key] = None
+            dict.__setitem__(self, key, child)
         return child
 
     def _ensure_wrapped_all(self) -> None:
         if not self._wrapped_all:
+            self._touched = None
             for key, value in dict.items(self):
                 self._wrap_entry(key, value)
             self._wrapped_all = True
@@ -135,55 +304,50 @@ class _CowDict(_CowView, dict):
 
     def __setitem__(self, key, value) -> None:
         self._mark_dirty()
-        self._wrapped_all = False
         dict.__setitem__(self, key, value)
+        if self._touched is not None:
+            self._touched[key] = None
+
+    def _edit_all(self):
+        self._touched = None
+        self._mark_dirty()
 
     def __delitem__(self, key) -> None:
-        self._mark_dirty()
+        self._edit_all()
         dict.__delitem__(self, key)
 
     def pop(self, key, *args):
-        if dict.__contains__(self, key):
-            value = self._wrap_entry(key, dict.__getitem__(self, key))
-            self._mark_dirty()
-            dict.__delitem__(self, key)
-            return value
-        return dict.pop(self, key, *args)
+        if not dict.__contains__(self, key):
+            return dict.pop(self, key, *args)
+        value = dict.pop(self, key, *args)
+        self._edit_all()
+        return self._wrap_entry(key, value, detached=True)
 
     def popitem(self):
         key, value = dict.popitem(self)
-        self._mark_dirty()
-        t = type(value)
-        if t is dict:
-            return key, _CowDict(value, None)
-        if t is list:
-            return key, _CowList(value, None)
-        return key, value
+        self._edit_all()
+        return key, self._wrap_entry(key, value, detached=True)
 
     def clear(self) -> None:
         if dict.__len__(self):
-            self._mark_dirty()
+            self._edit_all()
             self._wrapped_all = True
             dict.clear(self)
 
     def update(self, *args, **kwargs) -> None:
         if args or kwargs:
-            self._mark_dirty()
-            self._wrapped_all = False
+            self._edit_all()
             dict.update(self, *args, **kwargs)
 
     def setdefault(self, key, default=None):
         if dict.__contains__(self, key):
             return self[key]
-        self._mark_dirty()
-        self._wrapped_all = False
-        dict.__setitem__(self, key, default)
+        self[key] = default
         return default
 
     def __ior__(self, other):
         if other:
-            self._mark_dirty()
-            self._wrapped_all = False
+            self._edit_all()
             return dict.__ior__(self, other)
         return self
 
@@ -203,10 +367,18 @@ class _CowList(_CowView, list):
     __slots__ = ("_origin", "_dirty", "_on_mutate", "_wrapped_all")
 
     def _wrap_index(self, idx: int):
+        idx = operator.index(idx)
         value = list.__getitem__(self, idx)
+        if self._wrapped_all or type(value) not in _COW_VALUES:
+            return value
+        # Index-shifting operations below wrap existing entries before moving
+        # them. Appends and replacements can keep using the original slots.
+        if self._dirty:
+            pos = idx if idx >= 0 else idx + len(self)
+            if pos >= len(self._origin) or self._origin[pos] is not value:
+                return value
         child = self._child(value)
-        if child is not value:
-            list.__setitem__(self, idx, child)
+        list.__setitem__(self, idx, child)
         return child
 
     def _ensure_wrapped_all(self) -> None:
@@ -227,38 +399,42 @@ class _CowList(_CowView, list):
         return list.__iter__(self)
 
     def __setitem__(self, index, value) -> None:
+        if isinstance(index, slice):
+            self._ensure_wrapped_all()
         self._mark_dirty()
-        self._wrapped_all = False
         list.__setitem__(self, index, value)
 
     def __delitem__(self, index) -> None:
+        self._ensure_wrapped_all()
         self._mark_dirty()
         list.__delitem__(self, index)
 
     def append(self, value) -> None:
         self._mark_dirty()
-        self._wrapped_all = False
         list.append(self, value)
 
     def extend(self, values) -> None:
         items = list(values)
         if items:
             self._mark_dirty()
-            self._wrapped_all = False
             list.extend(self, items)
 
     def insert(self, index: int, value) -> None:
+        self._ensure_wrapped_all()
         self._mark_dirty()
-        self._wrapped_all = False
         list.insert(self, index, value)
 
     def pop(self, index: int = -1):
+        index = operator.index(index)
+        if index not in (-1, len(self) - 1):
+            self._ensure_wrapped_all()
         value = self._wrap_index(index)
         self._mark_dirty()
         list.__delitem__(self, index)
         return value
 
     def remove(self, value) -> None:
+        self._ensure_wrapped_all()
         self._mark_dirty()
         list.remove(self, value)
 
@@ -270,6 +446,7 @@ class _CowList(_CowView, list):
 
     def reverse(self) -> None:
         if list.__len__(self) > 1:
+            self._ensure_wrapped_all()
             self._mark_dirty()
             list.reverse(self)
 
@@ -284,8 +461,8 @@ class _CowList(_CowView, list):
 
     def __imul__(self, n: int):
         if list.__len__(self) and n != 1:
+            self._ensure_wrapped_all()
             self._mark_dirty()
-            self._wrapped_all = False
         return list.__imul__(self, n)
 
     def copy(self) -> list:
@@ -321,13 +498,24 @@ class _CowList(_CowView, list):
         return out
 
 
+def _touched_keys(value, previous):
+    return value._touched if type(value) is _CowDict and value._origin is previous else None
+
+
 def _to_plain(value, previous=None):
     """Only reuse subtrees from the committed snapshot. A new clean view can wrap caller data."""
+    if type(value) is _EventArray:
+        value = value.read()
     if value is previous or value is None or type(value) in (str, int, float, bool):
         return value
     if isinstance(value, _CowView) and not value._dirty and value._origin is previous:
         return previous
-    if isinstance(value, dict) and isinstance(previous, dict):
+    if (keys := _touched_keys(value, previous)) is not None:
+        saved = previous.copy()
+        for key in keys:
+            saved[key] = _to_plain(dict.__getitem__(value, key), previous.get(key))
+        return saved
+    if isinstance(value, dict) and isinstance(previous, (dict, _StoredEpisode)):
         return {k: _to_plain(v, previous.get(k)) for k, v in dict.items(value)}
     if isinstance(value, list) and isinstance(previous, list):
         return [_to_plain(v, previous[i] if i < len(previous) else None)
@@ -343,17 +531,80 @@ _APPEND_FORMAT = "fernet-zlib-append-v3"
 _APPEND_FIELDS = ("tool_events", "late_event_source_cids", "source_cids")
 
 
+def _audit_ref(value):
+    return hashlib.sha256(value.encode("utf-8", "surrogatepass")).digest()
+
+
+def _audit_refs(event):
+    refs = {_audit_ref(event["id"])}
+    for change in event["changes"]:
+        if isinstance(key := change.get("key"), str):
+            refs.add(_audit_ref(key))
+        # Replaying a partial episode also needs prior encrypted appends
+        # under that generation of the key, never a different episode.
+        if (event.get("encryption") == _APPEND_FORMAT and change["collection"] == "episodes"
+                and change.get("partial")):
+            refs.add(b"+" + _audit_ref(change["before"]["key_id"]))
+    return refs
+
+
+def _index_audit(conn):
+    """Populate only dirty headers. Never take the writer lock to scan old history."""
+    if not conn.audit_lookup_available():
+        return False
+    legacy = conn.execute("SELECT value FROM meta WHERE key='audit_lookup_legacy'").fetchone()
+    where = "seq IN (SELECT seq FROM learning_audit_lookup WHERE ref=x'')"
+    if legacy:
+        where += " OR seq<=?"
+    entries = []
+    dirty = bool(legacy)
+    for seq, row in _sqlite_json(conn, "audit_log", where, tuple(legacy or ()), limit=65536, decode=_large_record):
+        dirty = True
+        if row.get("source") == "experience":
+            entries.extend((ref, seq) for ref in _audit_refs(row["diff"]))
+    if not dirty:
+        return True
+    # A writer may have committed since the snapshot began. SQLite then
+    # rejects the upgrade and this read stays on the original log.
+    conn.execute("SAVEPOINT audit_index")
+    try:
+        conn.execute("DELETE FROM learning_audit_lookup WHERE ref=x''")
+        conn.executemany("INSERT INTO learning_audit_lookup VALUES (?,?)", entries)
+        if legacy:
+            conn.execute("DELETE FROM meta WHERE key='audit_lookup_legacy'")
+    except sqlite3.OperationalError as error:
+        conn.execute("ROLLBACK TO audit_index")
+        if error.sqlite_errorcode & 255 not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_READONLY):
+            raise
+        return False
+    finally:
+        conn.execute("RELEASE audit_index")
+    return True
+
+
+def _sqlite_events(conn, tenant, needle):
+    """The index narrows the read. Check the actual envelope and key on every hit."""
+    args = [tenant]
+    where = "tenant_id=?"
+    if isinstance(needle, str) and _index_audit(conn):
+        where += """ AND seq IN (
+            WITH wanted AS (SELECT seq FROM learning_audit_lookup WHERE ref=?)
+            SELECT seq FROM wanted UNION
+            SELECT seq FROM learning_audit_lookup WHERE ref IN (
+              SELECT ref FROM learning_audit_lookup WHERE seq IN wanted AND length(ref)=33))"""
+        args.append(_audit_ref(needle))
+    for _, row in _sqlite_json(conn, "audit_log", where + " ORDER BY seq", args, limit=_LARGE_RECORD, decode=json.loads):
+        if row.get("tenant_id") == tenant and row.get("source") == "experience":
+            yield row["diff"]
+
+
 def _audit_parts(name, values):
     """Bound temporary JSON to one tool result while hashing a transcript."""
-    from .receipts import digest
-
     return [digest(event) for event in values] if name == "tool_events" else values
 
 
 def _seal_appends(change, key):
     """Store a single encrypted anchor, then exact append-only deltas per key generation."""
-    from .receipts import digest
-
     old, new = change["before"].copy(), change["after"].copy()
     bases, additions = {}, {}
     for name in _APPEND_FIELDS:
@@ -391,8 +642,6 @@ def _seal_appends(change, key):
 
 def _open_appends(change, key_id, prefixes, *, retain):
     """Never substitute live state or another episode for a missing audit prefix."""
-    from .receipts import digest
-
     before, after = change["before"], change["after"]
     if "bases" not in before:
         return
@@ -451,7 +700,7 @@ class LearningStore:
         return int(row[0] or 0) if row else 0
 
     @staticmethod
-    def _patched_state(snapshot: dict, changed, fetch) -> dict | None:
+    def _patched_state(snapshot: dict, changed, fetch, tables=TABLES) -> dict | None:
         """Apply rows changed since ``snapshot``; None asks for a full reload.
 
         ``changed`` lists (table, key) pairs and ``fetch(table, keys)`` returns
@@ -462,11 +711,18 @@ class LearningStore:
         if len(changed) > 5000:  # shortcut: a bulk rewrite reloads, raise if large patches beat a reload
             return None
         snapshot = dict(snapshot)
-        for key, table in TABLES.items():
+        for key, table in tables.items():
             keys = sorted({record_key for name, record_key in changed if name == table})
             if not keys:
                 continue
-            rows = dict(snapshot[key])
+            if key in AUDIT_TABLES:
+                if key not in snapshot["policy"]:
+                    return None  # A missing marker needs the full consistency check.
+                snapshot["policy"] = snapshot["policy"].copy()
+                collection = snapshot["policy"]
+            else:
+                collection = snapshot
+            rows = dict(collection[key])
             found = {}
             for start in range(0, len(keys), 500):
                 found.update(fetch(table, keys[start:start + 500]))
@@ -475,7 +731,7 @@ class LearningStore:
                     rows[record_key] = found[record_key]
                 else:
                     rows.pop(record_key, None)
-            snapshot[key] = rows
+            collection[key] = rows
         return snapshot
 
     def _patched_sqlite_state(self, conn, tenant: str, cached: dict, seq: int | None) -> dict | None:
@@ -485,8 +741,11 @@ class LearningStore:
             "SELECT record_table, record_key FROM learning_changes WHERE tenant_id = ? AND seq > ?",
             (tenant, cached["seq"]),
         ).fetchall()
+        # A whole map was created or removed, e.g. the tenant's first write.
+        if any(table == TABLES["policy"] and key in AUDIT_TABLES for table, key in changed):
+            return None
         return self._patched_state(cached["snapshot"], changed,
-                                   lambda table, keys: _sqlite_rows(conn, tenant, table, keys))
+                                   lambda table, keys: _sqlite_rows(conn, tenant, table, keys), _SQLITE_TABLES)
 
     @staticmethod
     def _postgres_learning_revision(cursor, db_tenant) -> int | None:
@@ -502,11 +761,16 @@ class LearningStore:
         row = cursor.fetchone()
         return int(row[0]) if row else 0
 
-    def _cached_postgres_snapshot(self, cursor, tenant: str, db_tenant, rev: int | None) -> dict:
+    def _cached_postgres_snapshot(self, cursor, tenant: str, db_tenant, rev: int | None, *, selective=False) -> dict:
         cache = self._cache
         cached = cache.get(tenant) if rev is not None else None
         if cached is not None and cached["rev"] == rev:
             return cached["snapshot"]
+        if selective:
+            cursor.execute("SELECT payload FROM learning_policy_state WHERE tenant_id=%s AND record_key='audit_keys'",
+                           (db_tenant,))
+            row = cursor.fetchone()
+            return {"policy": {"audit_keys": row[0] if row else {}}}
         snapshot = None
         if cached is not None and cached["rev"] < rev:
             cursor.execute(
@@ -537,14 +801,16 @@ class LearningStore:
 
     @staticmethod
     def _load_sqlite_state(conn, tenant: str) -> dict:
-        return {key: dict(_sqlite_rows(conn, tenant, table)) for key, table in TABLES.items()}
+        snapshot = {key: dict(_sqlite_rows(conn, tenant, table)) for key, table in TABLES.items()}
+        read_audit_maps(conn, tenant, snapshot["policy"])
+        return snapshot
 
-    def _cached_sqlite_snapshot(self, conn, tenant: str, *, nested: bool) -> dict:
-        if nested:
+    def _cached_sqlite_snapshot(self, conn, tenant: str, *, nested: bool, selective=False) -> dict:
+        if nested and not selective:
             return self._load_sqlite_state(conn, tenant)
-        rev = self._sqlite_counter(conn, tenant, "revision", "learning_revisions")
+        rev = None if nested else self._sqlite_counter(conn, tenant, "revision", "learning_revisions")
         cache = self._cache
-        cached = cache.get(tenant)
+        cached = None if nested else cache.get(tenant)
         if cached is not None and cached["conn_id"] == id(conn):
             if rev is not None and rev > 0 and cached["rev"] == rev:
                 return cached["snapshot"]
@@ -552,6 +818,11 @@ class LearningStore:
                 dv = int(conn.execute("PRAGMA data_version").fetchone()[0])
                 if cached["fp"] == (conn.total_changes, dv):
                     return cached["snapshot"]
+        if selective:
+            # A partial view must never populate the shared full-state cache.
+            policy = dict(_sqlite_rows(conn, tenant, TABLES["policy"], AUDIT_TABLES))
+            read_audit_maps(conn, tenant, policy, selective=True)
+            return {"policy": policy}
         # Read the counters before the rows: a write in between is fetched again next time.
         seq = self._sqlite_counter(conn, tenant, "MAX(seq)", "learning_changes")
         snapshot = None
@@ -593,16 +864,13 @@ class LearningStore:
                         raise RuntimeError(
                             "learning cannot join an unmanaged transaction"
                         )
-                    if not nested and nowait:
-                        from mnemosyne.sqlite_schema import BUSY_TIMEOUT_MS
+                    if not nested:
+                        from mnemosyne.sqlite_schema import begin_immediate
 
-                        conn.execute("PRAGMA busy_timeout=0")
-                        try:
-                            conn.execute("BEGIN IMMEDIATE")
-                        finally:
-                            conn.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
-                    elif not nested:
-                        conn.execute("BEGIN" if defer_write else "BEGIN IMMEDIATE")
+                        if defer_write and not nowait:
+                            conn.execute("BEGIN")
+                        else:
+                            begin_immediate(conn, nowait=nowait)
                     pending_snapshot = None
                     try:
                         snapshot = self._cached_sqlite_snapshot(conn, tenant, nested=nested)
@@ -694,7 +962,8 @@ class LearningStore:
         # Sealing and revocation can also change policy rows after validation.
         # Copy only the affected collections, detaching each newly supplied value.
         snapshot = before.copy()
-        for key, records in changed_records(before, state).items():
+        changes = changed_records(before, state)
+        for key, records in changes.items():
             if not records:
                 continue
             table = TABLES[key]
@@ -705,7 +974,10 @@ class LearningStore:
                 ordered = [k for k in records if k not in state[key]]
                 ordered.extend(k for k in state[key] if k in records)
             for record_key in ordered:
+                split = self.backend == "sqlite" and key == "policy" and record_key in AUDIT_TABLES
                 if record_key not in state[key]:
+                    if split:
+                        save_audit_map(handle, tenant, record_key, {}, updated[record_key])
                     del updated[record_key]
                     if handle is not None:
                         handle.execute(
@@ -713,9 +985,15 @@ class LearningStore:
                             (db_tenant, record_key),
                         )
                     continue
-                payload = _to_plain(dict.__getitem__(state[key], record_key), updated.get(record_key))
+                value, prior = dict.__getitem__(state[key], record_key), updated.get(record_key)
+                payload = _to_plain(value, prior)
                 updated[record_key] = payload
                 if handle is not None:
+                    if split:
+                        save_audit_map(handle, tenant, record_key, payload, prior, _touched_keys(value, prior))
+                        if record_key in before[key]:
+                            continue
+                        payload = None  # Preserve absent versus empty on export.
                     encoded = json.dumps(payload, sort_keys=True, allow_nan=False)
                     handle.execute(
                         f"INSERT INTO {table}(tenant_id,record_key,payload) VALUES ({param},{param},{param}) "
@@ -728,7 +1006,15 @@ class LearningStore:
             self.engine._learning_data[tenant] = snapshot
             try:
                 self.engine._audit(tenant, "learning", event["op"], event["id"], event, source="experience")
-                self.engine._persist()
+                # Saving a context receipt does not change its evidence. A capture
+                # that also writes an episode, feedback or policy still invalidates.
+                if event["op"] == "learning.capture" and all(
+                    key == "receipts" or key == "policy" and records <= {"revision", *AUDIT_TABLES}
+                    for key, records in changes.items() if records
+                ):
+                    self.engine._persist(receipt_only=True)
+                else:
+                    self.engine._persist()
             except BaseException:
                 if old is None:
                     self.engine._learning_data.pop(tenant, None)
@@ -742,7 +1028,7 @@ class LearningStore:
         self._pending_save = snapshot
 
     @contextmanager
-    def _snapshot(self, tenant):
+    def _snapshot(self, tenant, *, selective=False):
         """Read all collections and audit keys at one committed revision, or join the caller's lease."""
         with self.lock:
             if self.backend == "local":
@@ -755,7 +1041,7 @@ class LearningStore:
                 with nullcontext() if nested else conn:
                     if not nested:
                         conn.execute("BEGIN")
-                    yield self._cached_sqlite_snapshot(conn, tenant, nested=nested), conn, tenant
+                    yield self._cached_sqlite_snapshot(conn, tenant, nested=nested, selective=selective), conn, tenant
                 return
 
             from mnemosyne.ids import stable_uuid
@@ -770,7 +1056,7 @@ class LearningStore:
                     cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
                 if bind_tenant(cursor, tenant, db_tenant):
                     rev = None if nested else self._postgres_learning_revision(cursor, db_tenant)
-                    state = self._cached_postgres_snapshot(cursor, tenant, db_tenant, rev)
+                    state = self._cached_postgres_snapshot(cursor, tenant, db_tenant, rev, selective=selective)
                 else:
                     state = empty_state()
                 yield state, cursor, db_tenant
@@ -781,34 +1067,25 @@ class LearningStore:
 
     def history(self, tenant: str, *, audit_id=_ALL, target=_ALL) -> list[dict]:
         """Open only requested history and its encrypted dependencies in commit order."""
-        with self._snapshot(tenant) as (state, handle, owner):
+        selective = audit_id is not _ALL or target is not _ALL
+        with self._snapshot(tenant, selective=selective) as (state, handle, owner):
             if self.backend == "postgres":
                 from mnemosyne.postgres_engine import MIGRATED_RECORD_KEY
 
                 query = ("SELECT diff FROM audit_log WHERE tenant_id=%s AND actor='learning' "
                          "AND diff->>'source'='experience'")
                 args = [owner]
-                if audit_id is not _ALL or target is not _ALL:
+                if selective:
                     match = "diff->>'id'=%s" if audit_id is not _ALL else "diff->'changes' @> %s::jsonb"
                     query += f" AND (diff->>'encryption'=%s OR {match})"
                     args.extend((_APPEND_FORMAT, audit_id if audit_id is not _ALL else json.dumps([{"key": target}])))
                 handle.execute(query + " ORDER BY (diff->>'revision')::bigint, at", args)
                 events = ({k: v for k, v in row[0].items() if k != MIGRATED_RECORD_KEY} for row in handle)
-            else:
-                if handle is None:
-                    rows = self.engine.audit_log
-                else:
-                    query = "SELECT record FROM audit_log WHERE tenant_id=?"
-                    args = [tenant]
-                    # SQLite writes canonical JSON. Use a literal prefilter for
-                    # ordinary IDs, then check exact ownership and keys below.
-                    needle = audit_id if audit_id is not _ALL else target
-                    if isinstance(needle, str) and needle.isascii() and needle.isprintable():
-                        query += " AND (instr(record,?) OR instr(record,?))"
-                        args.extend((json.dumps(needle), _APPEND_FORMAT))
-                    rows = (json.loads(row[0]) for row in handle.execute(query + " ORDER BY seq", args))
-                events = (row["diff"] for row in rows
+            elif handle is None:
+                events = (row["diff"] for row in self.engine.audit_log
                           if row.get("tenant_id") == tenant and row.get("source") == "experience")
+            else:
+                events = _sqlite_events(handle, tenant, audit_id if audit_id is not _ALL else target)
             result, prefixes, pending = [], {}, {}
             for event in events:
                 wanted = ((audit_id is _ALL or event["id"] == audit_id)
@@ -832,8 +1109,6 @@ class LearningStore:
 
     @staticmethod
     def _redacted(event: dict) -> dict:
-        from .receipts import digest
-
         return {
             "id": event["id"],
             "op": event["op"],
@@ -847,8 +1122,6 @@ class LearningStore:
     @staticmethod
     def _retention_event(event: dict) -> dict:
         """Retention never re-copies dropped history into the audit log; it records counts and a hash."""
-        from .receipts import digest
-
         dropped = {"episodes": 0, "receipts": 0}
         for change in event["changes"]:
             if change["collection"] in dropped and change["after"] is None:
@@ -866,8 +1139,6 @@ class LearningStore:
     @staticmethod
     def _retire_audit_slots(state: dict, records) -> None:
         """Shred earlier audit copies of dropped records: one key seals each record's history."""
-        from .receipts import digest
-
         keyring = state["policy"].get("audit_keys", {})
         slots = state["policy"].get("audit_key_slots", {})
         for collection, key in records:
@@ -876,27 +1147,27 @@ class LearningStore:
                 keyring.pop(key_id, None)
 
     @staticmethod
-    def _references(value, field="") -> set[str]:
-        from .receipts import digest
-
+    def _references(value, field="", found=None) -> set[str]:
+        """Collect erasure references in one set, including nested IDs in non-ID lists."""
+        if found is None:
+            found = set()
         if isinstance(value, dict):
-            return set().union(
-                *(LearningStore._references(item, key) for key, item in value.items()),
-                set(),
-            )
-        if isinstance(value, (list, tuple)):
-            return set().union(
-                *(LearningStore._references(item, field) for item in value), set()
-            )
-        if isinstance(value, str) and (field.endswith("id") or field.endswith("ids")):
-            return {digest(value)}
-        return set()
+            for key, item in value.items():
+                LearningStore._references(item, key, found)
+        elif isinstance(value, (list, tuple)):
+            # A tool manifest can contain thousands of unrelated strings.
+            skip_strings = isinstance(field, str) and not field.endswith(("id", "ids"))
+            for item in value:
+                if not (skip_strings and isinstance(item, str)):
+                    LearningStore._references(item, field, found)
+        elif isinstance(value, str) and field.endswith(("id", "ids")):
+            found.add(digest(value))
+        return found
 
     @staticmethod
     def _seal_event(state: dict, event: dict) -> dict:
         import zlib
         from cryptography.fernet import Fernet
-        from .receipts import digest
 
         sealed = dict(event, changes=[], encryption="fernet-zlib-v2")
         keyring = state["policy"].setdefault("audit_keys", {})
@@ -922,8 +1193,9 @@ class LearningStore:
             if (event["op"] == "learning.outcome_reprocess" and change["collection"] == "episodes"
                     and change.get("partial") and _seal_appends(change, key)):
                 sealed["encryption"] = _APPEND_FORMAT
-            references = LearningStore._references(change) | {digest(change["key"])}
-            key["references"] = sorted(set(key["references"]) | references)
+            references = LearningStore._references(change, found=set(key["references"]))
+            references.add(digest(change["key"]))
+            key["references"] = sorted(references)
             cipher = Fernet(key["secret"].encode())
             for side in ("before", "after"):
                 value = change[side]
@@ -971,15 +1243,13 @@ class LearningStore:
 
     @staticmethod
     def _revoke_audit_keys(state: dict, terms: list[str]) -> None:
-        from .receipts import digest
-
         references = {digest(term) for term in terms}
         keyring = state["policy"].get("audit_keys", {})
-        for key_id, key in list(keyring.items()):
-            if references.intersection(key["references"]):
-                del keyring[key_id]
-                for slot, generation in list(
-                    state["policy"].get("audit_key_slots", {}).items()
-                ):
-                    if generation == key_id:
-                        del state["policy"]["audit_key_slots"][slot]
+        revoked = {kid for kid, key in dict.items(keyring) if not references.isdisjoint(key["references"])}
+        if revoked:
+            for kid in revoked:
+                del keyring[kid]
+            slots = state["policy"].get("audit_key_slots", {})
+            for slot, generation in list(slots.items()):
+                if generation in revoked:
+                    del slots[slot]

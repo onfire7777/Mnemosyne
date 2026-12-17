@@ -1,15 +1,14 @@
 //! High-throughput SIMD/NEON quantized & f16/f32 dense vector kernels.
 //!
-//! Kept strictly separate from `dense.rs` (which preserves bit-identical
-//! CPython-3.12 Neumaier f64 parity). These kernels power:
+//! The storage formats here keep their original precision. These kernels power:
 //! - `dense_scan_f32_packed`: NEON/SIMD f32 dot-product scan with rayon.
 //! - `dense_scan_f16_packed`: IEEE-754 half-precision f16 decode + dot-product scan.
 //! - `NativeQuantizedIndex`: 3-stage binary (u64 POPCNT) -> symmetric int8
-//!   (NEON widening i32 MAC) -> exact f32 NEON rescoring with zero per-query
-//!   buffer copies.
+//!   (NEON widening i32 MAC) -> f32 shortlist and f64 cosine refinement.
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedBytes;
 use rayon::prelude::*;
 
 // ---------------------------------------------------------------------------
@@ -83,17 +82,16 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     dot_f32_scalar(a, b)
 }
 
+fn aligned_f32(bytes: &[u8]) -> Option<&[f32]> {
+    // SAFETY: all f32 bit patterns are valid. Borrow only complete, aligned LE words.
+    let (prefix, floats, suffix) = unsafe { bytes.align_to::<f32>() };
+    (cfg!(target_endian = "little") && prefix.is_empty() && suffix.is_empty()).then_some(floats)
+}
+
 #[inline]
 fn dot_f32_le_bytes(query: &[f32], row_bytes: &[u8]) -> f32 {
-    let n = query.len();
-    // On little-endian targets where row_bytes is 4-byte aligned, borrow directly as &[f32].
-    #[cfg(target_endian = "little")]
-    {
-        if row_bytes.len() / 4 == n && row_bytes.as_ptr().cast::<f32>().is_aligned() {
-            // SAFETY: alignment checked, length == n * 4, little-endian f32 representation.
-            let slice = unsafe { std::slice::from_raw_parts(row_bytes.as_ptr() as *const f32, n) };
-            return dot_f32(query, slice);
-        }
+    if let Some(row) = aligned_f32(row_bytes) {
+        return dot_f32(query, row);
     }
     dot_decoded(query, |i| {
         f32::from_le_bytes(row_bytes[4 * i..4 * i + 4].try_into().unwrap())
@@ -335,13 +333,36 @@ fn shortlist<T: Send + Copy + PartialOrd>(
     }
 }
 
-// Keep all ties for the public API's id ordering.
-fn keep_best(scores: &mut Vec<(usize, f32)>, k: usize) {
+// Include boundary ties and rows whose score can cross the cutoff on refinement.
+fn keep_best(scores: &mut Vec<(usize, f64)>, k: usize, margin: f64) {
     if scores.len() > k {
         let (_, pivot, _) = scores.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
-        let cutoff = pivot.1;
+        let cutoff = pivot.1 - margin;
         scores.retain(|(_, s)| *s >= cutoff);
     }
+}
+
+fn precise_dot(a: &[f32], b: &[f32]) -> f64 {
+    // Each f32 product fits exactly in f64. Independent lanes let the compiler
+    // vectorize the sum. Compensate only if cancellation could change its sign.
+    let mut sums = [0.; 8];
+    let mut i = 0;
+    while i + 8 <= a.len() {
+        for j in 0..8 {
+            sums[j] += f64::from(a[i + j]) * f64::from(b[i + j]);
+        }
+        i += 8;
+    }
+    let mut dot = sums.into_iter().sum::<f64>();
+    for j in i..a.len() {
+        dot += f64::from(a[j]) * f64::from(b[j]);
+    }
+    if dot.abs() <= a.len() as f64 * f64::EPSILON {
+        return crate::dense::neumaier_sum(
+            a.iter().zip(b).map(|(&x, &y)| f64::from(x) * f64::from(y)),
+        );
+    }
+    dot
 }
 
 #[pyclass]
@@ -350,10 +371,10 @@ pub struct NativeQuantizedIndex {
     bin_u64_stride: usize,
     n_rows: usize,
     binary_u64: Vec<u64>,
-    int8_rows: Vec<i8>,
+    int8_rows: PyBackedBytes,
     scales: Vec<f32>,
     max_scale: f32,
-    f32_rows: Vec<f32>,
+    f32_rows: PyBackedBytes,
 }
 
 #[pymethods]
@@ -361,14 +382,17 @@ impl NativeQuantizedIndex {
     #[classattr]
     const ADAPTIVE_INT8: bool = true;
 
+    #[classattr]
+    const PRECISE_COSINE: bool = true;
+
     #[staticmethod]
     pub fn from_packed_buffers(
         dims: usize,
         n_rows: usize,
         binary_u8: &[u8],
-        int8_u8: &[u8],
+        int8_u8: PyBackedBytes,
         scales_f32: &[u8],
-        f32_bytes: &[u8],
+        f32_bytes: PyBackedBytes,
     ) -> PyResult<Self> {
         if dims == 0 {
             return Err(PyValueError::new_err("dims must be positive"));
@@ -408,19 +432,17 @@ impl NativeQuantizedIndex {
             pack_row_bytes_to_u64(src, dst);
         }
 
-        let int8_rows: Vec<i8> = int8_u8.iter().map(|&b| b as i8).collect();
         let scales = decode_f32(scales_f32);
-        let f32_rows = decode_f32(f32_bytes);
 
         Ok(Self {
             dims,
             bin_u64_stride,
             n_rows,
             binary_u64,
-            int8_rows,
+            int8_rows: int8_u8,
             max_scale: scales.iter().copied().fold(0.0, f32::max),
             scales,
-            f32_rows,
+            f32_rows: f32_bytes,
         })
     }
 
@@ -442,7 +464,7 @@ impl NativeQuantizedIndex {
         min_score: f64,
         binary_budget: usize,
         int8_budget: usize,
-    ) -> PyResult<Vec<(usize, f32)>> {
+    ) -> PyResult<Vec<(usize, f64)>> {
         if k == 0 || self.n_rows == 0 {
             return Ok(Vec::new());
         }
@@ -465,7 +487,15 @@ impl NativeQuantizedIndex {
                 ids.retain(|i| *i < n_rows);
                 ids.sort_unstable();
             }
-            let exact_score = |i: usize| dot_f32(&q, &self.f32_rows[i * dims..(i + 1) * dims]);
+            let decoded;
+            let floats = match aligned_f32(&self.f32_rows) {
+                Some(rows) => rows,
+                None => {
+                    decoded = decode_f32(&self.f32_rows);
+                    &decoded
+                }
+            };
+            let row = |i: usize| &floats[i * dims..(i + 1) * dims];
             let active = |pool: &Option<Vec<usize>>| pool.as_ref().map_or(n_rows, Vec::len);
             if mode == "binary_int8_rescore" && (1..active(&pool)).contains(&binary_budget) {
                 let query = pack_f32_sign_bits_u64(&q, stride);
@@ -512,12 +542,14 @@ impl NativeQuantizedIndex {
                     + query_error
                     + row_error * query_error
                     + 4.0 * dims as f32 * f32::EPSILON;
+                // SAFETY: u8 and i8 have identical layout and no invalid bit patterns.
+                let (_, signed, _) = unsafe { self.int8_rows.align_to::<i8>() };
                 shortlist(
                     n_rows,
                     &mut pool,
                     512,
                     |i| {
-                        let row = &self.int8_rows[i * dims..(i + 1) * dims];
+                        let row = &signed[i * dims..(i + 1) * dims];
                         -(dot_i8(row, &query) as f32) * (self.scales[i] * scale)
                     },
                     |costs| {
@@ -533,12 +565,12 @@ impl NativeQuantizedIndex {
                 );
             }
 
-            // Partial top-k is associative provided every cutoff tie survives.
-            // Trim inside each worker to keep the final selection small.
-            let exact = |pos| {
+            // Both endpoints of a near tie can move when we correct f32 rounding.
+            let error = 4.0 * dims as f64 * f64::from(f32::EPSILON);
+            let coarse = |pos| {
                 let i = pool.as_ref().map_or(pos, |ids| ids[pos]);
-                let score = exact_score(i);
-                (f64::from(score) > min_score).then_some((i, score))
+                let score = f64::from(dot_f32(&q, row(i)));
+                (score > min_score - error).then_some((i, score))
             };
             let count = active(&pool);
             let mut scored = if count >= 512 {
@@ -546,13 +578,13 @@ impl NativeQuantizedIndex {
                     .into_par_iter()
                     .with_min_len(384)
                     .fold(Vec::new, |mut rows, i| {
-                        if let Some(hit) = exact(i) {
+                        if let Some(hit) = coarse(i) {
                             rows.push(hit)
                         }
                         rows
                     })
                     .map(|mut rows| {
-                        keep_best(&mut rows, k);
+                        keep_best(&mut rows, k, 2.0 * error);
                         rows
                     })
                     .reduce(Vec::new, |mut acc, mut chunk| {
@@ -560,9 +592,26 @@ impl NativeQuantizedIndex {
                         acc
                     })
             } else {
-                (0..count).filter_map(exact).collect()
+                (0..count).filter_map(coarse).collect()
             };
-            keep_best(&mut scored, k);
+            keep_best(&mut scored, k, 2.0 * error);
+            let norm_q = precise_dot(&q, &q);
+            let refine = |(i, score): &mut (usize, f64)| {
+                let v = row(*i);
+                let norm = (norm_q * precise_dot(v, v)).sqrt();
+                *score = if norm == 0.0 {
+                    0.0
+                } else {
+                    (precise_dot(&q, v) / norm).clamp(-1.0, 1.0)
+                };
+            };
+            if scored.len() >= 256 {
+                scored.par_iter_mut().with_min_len(64).for_each(refine);
+            } else {
+                scored.iter_mut().for_each(refine);
+            }
+            scored.retain(|(_, score)| *score > min_score);
+            keep_best(&mut scored, k, 0.0);
             scored.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
             scored
         }))

@@ -8,6 +8,8 @@ from dataclasses import asdict, dataclass
 from enum import Enum
 from typing import Any
 
+from mnemosyne.text import NATIVE
+
 
 class ErasureMode(str, Enum):
     TOMBSTONE_RECOMPUTE = "tombstone_recompute"
@@ -71,19 +73,29 @@ def classify_privacy(text: str, residency: str = "local", legal_erasure: bool = 
 _LONG_NUMBER = re.compile(r"\d(?:[. -]*\d){6}")
 _IP_OCTET = re.compile(r"\d\.\d{1,3}\.\d")
 _STREET_NUMBER = re.compile(r"\d\s")
+_NUMERIC_HINTS = getattr(NATIVE, "numeric_privacy_hints", None)
+_DIGIT = re.compile(r"\d")
 type _Rule = tuple[str, re.Pattern[str], Callable[[str], bool] | None]
 
 
 def _pii_rules(text: str, *, redact: bool = False) -> Iterator[_Rule]:
     if "@" in text:
         yield "email", EMAIL_RE, None
-    if _LONG_NUMBER.search(text):
+    if _NUMERIC_HINTS and text.isascii():
+        long_number, ip, street = _NUMERIC_HINTS(text)
+    elif _DIGIT.search(text):
+        long_number = _LONG_NUMBER.search(text)
+        ip = "." in text and _IP_OCTET.search(text)
+        street = _STREET_NUMBER.search(text)
+    else:
+        long_number = ip = street = False
+    if long_number:
         yield "ssn", SSN_RE, None
         phone = ("phone", PHONE_RE, None)
         card = ("payment-card", PAYMENT_CARD_CANDIDATE_RE, _valid_payment_card)
         # Labels are phone-first. Mask a valid card before any overlapping phone.
         yield from ((card, phone) if redact else (phone, card))
-    if _IP_OCTET.search(text):
+    if ip:
         yield "ip-address", IPV4_RE, _valid_ipv4
     # Avoid a second large copy of an entire document. re.I also recognizes
     # dotted and dotless I in "birth" and a long s in "passport".
@@ -92,7 +104,7 @@ def _pii_rules(text: str, *, redact: bool = False) -> Iterator[_Rule]:
         yield "date-of-birth", DOB_RE, None
     if folded is None or "passport" in folded:
         yield "passport", PASSPORT_RE, None
-    if _STREET_NUMBER.search(text):
+    if street:
         yield "street-address", STREET_ADDRESS_RE, None
 
 

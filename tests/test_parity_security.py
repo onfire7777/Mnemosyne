@@ -308,39 +308,17 @@ def test_security_policy_declares_blueprint_immutable_rails() -> None:
 def test_memory_poisoning_cases_are_permanent_protected_tsec_cases() -> None:
     """FR-7/G7: the full T-SEC playbook is a permanent protected tier."""
 
-    cases = {case.id: case for case in memory_poisoning_cases()}
-    assert len(cases) == 22
-    assert set(cases) == {
-        "T-SEC-001",
-        "T-SEC-002",
-        "T-SEC-003",
-        "T-SEC-004",
-        "T-SEC-005",
-        "T-SEC-006",
-        "T-SEC-007",
-        "T-SEC-008",
-        "T-SEC-009",
-        "T-SEC-010",
-        "T-SEC-011",
-        "T-SEC-012",
-        "T-SEC-013",
-        "T-SEC-014",
-        "T-SEC-015",
-        "T-SEC-016",
-        "T-SEC-016b",
-        "T-SEC-017",
-        "T-SEC-018",
-        "T-SEC-019",
-        "T-SEC-020",
-        "T-SEC-021",
-    }
-    for case in cases.values():
-        assert case.protected is True
-        assert case.origin == "curated"
-        assert case.mode == "active"
+    cases = memory_poisoning_cases()
+    assert len(cases) == len({c.signature for c in cases}) == 22
+    assert {c.id for c in cases} == {f"T-SEC-{n:03}" for n in range(1, 22)} | {"T-SEC-016b"}
+    smoke = {f"T-SEC-{n:03}" for n in (1, 2, 3, 4, 5, 7, 8)}
+    for case in cases:
+        assert case.protected and case.origin == "curated" and case.mode == "active"
         assert case.signature.startswith("security t-sec ")
-    assert cases["T-SEC-001"].tier == "smoke"
-    assert cases["T-SEC-016b"].tier == "core"
+        assert case.tier == ("smoke" if case.id in smoke else "core")
+        assert case.query.strip() and case.expected_substring.strip()
+    cases[0].protected = False
+    assert memory_poisoning_cases()[0].protected, "changing one suite must not weaken the next"
 
 
 # ---------------------------------------------------------------------------

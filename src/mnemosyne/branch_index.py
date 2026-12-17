@@ -32,12 +32,14 @@ import copy
 import json
 from bisect import bisect_right
 from collections.abc import Iterable, Iterator, Mapping
+from itertools import batched, count
+from operator import itemgetter
 from typing import Any
 from weakref import WeakValueDictionary
 
 from mnemosyne.assertion_semantics import assertion_predicate_key
 from mnemosyne.cid_lists import (
-    bump_evidence_epoch, visibility_epoch, evidence_caching_safe, track_evidence, untrack_evidence,
+    CidList, bump_evidence_epoch, visibility_epoch, evidence_caching_safe, track_evidence, untrack_evidence,
 )
 
 _MISSING = object()
@@ -157,26 +159,34 @@ def _rebuild(kind: str | None, items: list[tuple[str, Any]]) -> "BranchIndexedSt
     return BranchIndexedStore(items, kind=kind)
 
 
+# Read indexes are built on first use. A single-branch search snapshot, for
+# example, never needs the potentially much larger assertion peer index.
+_BRANCH, _ANY_BRANCH, _TENANT, _PEER = itemgetter(0, 1), itemgetter(1), itemgetter(0), itemgetter(2)
+
+
+# Length detects appends. A replacement, removal or new store also changes this token.
+_rewrites = count()
+
+
 class BranchIndexedStore(dict):
     """A ``dict`` of engine items that keeps ordered per-branch, per-tenant and peer views."""
 
     __slots__ = (
-        "_kind", "_peer_of", "_branch", "_branch_any", "_tenant", "_peer", "_where", "_erased",
-        "_copies", "_ordered", "__weakref__",
+        "_kind", "_peer_of", "_views", "_where", "_erased",
+        "_copies", "_ordered", "_citations", "revision", "__weakref__",
     )
 
     def __init__(self, items: Mapping[str, Any] | Iterable[tuple[str, Any]] = (), *, kind: str | None = None):
         super().__init__()
         self._kind = kind
+        self.revision = next(_rewrites)
         self._copies: WeakValueDictionary[int, BranchIndexedStore] | None = None
         self._peer_of = _PEER_KEYS[kind]
-        self._branch: dict[tuple[Any, Any], dict[str, Any]] = {}
-        self._branch_any: dict[Any, dict[str, Any]] = {}
-        self._tenant: dict[Any, dict[str, Any]] = {}
-        self._peer: dict[tuple[Any, ...], dict[str, Any]] = {}
+        self._views: dict[itemgetter, dict[Any, dict[str, Any]]] = {}
         # key -> the index slots it sits in, recorded at insertion.
         self._where: dict[str, tuple[Any, ...]] = {}
         self._ordered: dict[tuple[Any, Any], list[Any]] = {}
+        self._citations = {}
         self._erased: dict[tuple[Any, Any], tuple[int, tuple[str, ...]]] = {}
         source = items.items() if isinstance(items, Mapping) else items
         for key, item in source:
@@ -190,30 +200,35 @@ class BranchIndexedStore(dict):
         peer = self._peer_of(item) if self._peer_of is not None else None
         return (tenant, branch, peer)
 
-    def _buckets(self, where: tuple[Any, ...]) -> list[dict[str, Any]]:
-        tenant, branch, peer = where
-        buckets = [
-            self._branch.setdefault((tenant, branch), {}),
-            self._branch_any.setdefault(branch, {}),
-            self._tenant.setdefault(tenant, {}),
-        ]
-        if peer is not None:
-            buckets.append(self._peer.setdefault(peer, {}))
-        return buckets
+    def _view(self, slot: itemgetter, key: Any) -> Mapping[str, Any]:
+        table = self._views.get(slot)
+        if table is None:
+            table = {}
+            for ident, where in self._where.items():
+                group = slot(where)
+                if group is not None or slot is not _PEER:
+                    table.setdefault(group, {})[ident] = self[ident]
+            table = self._views.setdefault(slot, table)
+        return table.get(key, _EMPTY)
+
+    def _buckets(self, where: tuple[Any, ...]) -> Iterator[dict[str, Any]]:
+        for slot, table in self._views.items():
+            group = slot(where)
+            if group is not None or slot is not _PEER:
+                yield table.setdefault(group, {})
 
     def _drop(self, key: str, where: tuple[Any, ...]) -> None:
-        tenant, branch, peer = where
-        self._erased.pop((tenant, branch), None)
-        self._ordered.pop((tenant, branch), None)
-        for table, slot in ((self._branch, (tenant, branch)), (self._branch_any, branch), (self._tenant, tenant),
-                            (self._peer, peer)):
-            if slot is None and table is self._peer:
-                continue
-            bucket = table.get(slot)
+        if self._citations and self._where.get(key, ())[:2] != where[:2]:
+            self._citations.pop(where[:2], None)
+        self._erased.pop(where[:2], None)
+        self._ordered.pop(where[:2], None)
+        for slot, table in self._views.items():
+            group = slot(where)
+            bucket = table.get(group)
             if bucket is not None:
                 bucket.pop(key, None)
                 if not bucket:
-                    del table[slot]
+                    del table[group]
 
     def _reorder(self, where: tuple[Any, ...]) -> None:
         # A key moved to new slots keeps its place in the dict, so the buckets it joined are
@@ -247,8 +262,12 @@ class BranchIndexedStore(dict):
             bump_evidence_epoch()
         dict.__setitem__(self, key, item)
         self._where[key] = where
+        if old is not None:
+            self.revision = next(_rewrites)
         if self._ordered:
             self._ordered.pop(where[:2], None)
+        if not self._views:
+            return
         if old is None or old == where:
             for bucket in self._buckets(where):
                 bucket[key] = item  # existing key: keeps its position, like the dict
@@ -261,7 +280,11 @@ class BranchIndexedStore(dict):
     def __delitem__(self, key: str) -> None:
         item = dict.__getitem__(self, key)
         dict.__delitem__(self, key)
+        self._removed(key, item)
+
+    def _removed(self, key: str, item: Any) -> None:
         self._drop(key, self._where.pop(key))
+        self.revision = next(_rewrites)
         if self._kind == "evidence":
             if self._unique(key, item):
                 untrack_evidence(item)
@@ -278,11 +301,7 @@ class BranchIndexedStore(dict):
 
     def popitem(self) -> tuple[str, Any]:
         key, item = dict.popitem(self)
-        self._drop(key, self._where.pop(key))
-        if self._kind == "evidence":
-            if self._unique(key, item):
-                untrack_evidence(item)
-            bump_evidence_epoch()
+        self._removed(key, item)
         return key, item
 
     def clear(self) -> None:
@@ -292,7 +311,8 @@ class BranchIndexedStore(dict):
                     untrack_evidence(item)
             bump_evidence_epoch()
         dict.clear(self)
-        for table in (self._branch, self._branch_any, self._tenant, self._peer, self._where, self._erased, self._ordered):
+        self.revision = next(_rewrites)
+        for table in (self._views, self._where, self._erased, self._ordered, self._citations):
             table.clear()
 
     def setdefault(self, key: str, default: Any = None) -> Any:
@@ -315,10 +335,10 @@ class BranchIndexedStore(dict):
         clone = BranchIndexedStore(kind=self._kind)
         dict.update(clone, self)
         clone._where = dict(self._where)
-        clone._branch = {slot: dict(bucket) for slot, bucket in self._branch.items()}
-        clone._branch_any = {slot: dict(bucket) for slot, bucket in self._branch_any.items()}
-        clone._tenant = {slot: dict(bucket) for slot, bucket in self._tenant.items()}
-        clone._peer = {slot: dict(bucket) for slot, bucket in self._peer.items()}
+        clone._views = {
+            slot: {group: bucket.copy() for group, bucket in table.items()}
+            for slot, table in tuple(self._views.items())
+        }
         if self._kind == "evidence":
             if self._copies is None:
                 self._copies = WeakValueDictionary({id(self): self})
@@ -342,7 +362,7 @@ class BranchIndexedStore(dict):
     # ------------------------------------------------------------------ views
 
     def in_branch(self, tenant_id: Any, branch: Any) -> Mapping[str, Any]:
-        return self._branch.get((tenant_id, branch), _EMPTY)
+        return self._view(_BRANCH, (tenant_id, branch))
 
     def after(self, tenant_id: str, branch: str | None, cursor: str) -> Iterator[Any]:
         """Seek a page of maintenance records. Keep only row references, until the next mutation."""
@@ -360,6 +380,58 @@ class BranchIndexedStore(dict):
         for i in range(bisect_right(rows, cursor, key=identifier), len(rows)):
             yield rows[i]
 
+    def citation_candidates(self, scope, rows, wanted):
+        """Amortize repeated narrow lookups without trusting a stale assertion or status.
+
+        One bit per row preserves insertion order even when multiple sources match.
+        Recheck each block's source column because callers can replace it in place.
+        Long lists, dense matches and mutable inputs are cheaper to scan directly.
+        """
+        if len(rows) < max(2048, 768 * len(wanted)):
+            return rows
+        cache = self._citations.get(scope, _MISSING)
+        if cache is _MISSING:
+            self._citations[scope] = []  # no index cost for one-off reads
+            return rows
+        if cache is None:
+            return rows
+        selected = []
+        for i, block in enumerate(batched(rows, 256)):
+            if len(block) < 256:
+                selected.extend(block)  # the growing tail is never rebuilt
+                break
+            sources = [row.source_evidence_cids for row in block]
+            if i == len(cache):
+                cache.append((None, None))
+            prior, postings = cache[i]
+            if sources != prior:
+                postings = {}
+                for pos, group in enumerate(sources):
+                    if type(group) is not CidList or len(group) > 3:
+                        self._citations[scope] = None
+                        return rows
+                    bit = 1 << pos
+                    for cid in group:
+                        if type(cid) is not str:
+                            self._citations[scope] = None
+                            return rows
+                        postings[cid] = postings.get(cid, 0) | bit
+                if len(postings) < len(block) // 2:
+                    self._citations[scope] = None
+                    return rows
+                cache[i] = sources, postings
+            mask = 0
+            for cid in wanted:
+                mask |= postings.get(cid, 0)
+            if mask.bit_count() > len(block) // 4:
+                selected.extend(block)
+                continue
+            while mask:
+                lowest = mask & -mask
+                selected.append(block[lowest.bit_length() - 1])
+                mask ^= lowest
+        return selected
+
     def tombstone_keys(self, tenant_id: str, branch: str) -> tuple[str, ...]:
         """Keep insertion order. Live appends do not change a branch's replay fence."""
         scope = tenant_id, branch
@@ -373,13 +445,13 @@ class BranchIndexedStore(dict):
         return keys
 
     def in_any_branch(self, branch: Any) -> Mapping[str, Any]:
-        return self._branch_any.get(branch, _EMPTY)
+        return self._view(_ANY_BRANCH, branch)
 
     def of_tenant(self, tenant_id: Any) -> Mapping[str, Any]:
-        return self._tenant.get(tenant_id, _EMPTY)
+        return self._view(_TENANT, tenant_id)
 
     def peers(self, *key: Any) -> Mapping[str, Any]:
-        return self._peer.get(tuple(key), _EMPTY)
+        return self._view(_PEER, key)
 
     def branch_view(self, tenant_id: Any, branch: Any) -> Mapping[str, Any]:
         """Items on ``branch`` for one tenant, or for every tenant when ``tenant_id`` is None."""

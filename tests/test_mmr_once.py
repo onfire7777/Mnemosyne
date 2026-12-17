@@ -7,7 +7,7 @@ import random
 import pytest
 
 from mnemosyne import text
-from mnemosyne.algorithms import mmr_select
+from mnemosyne.algorithms import mmr_from_vectors, mmr_select, normalized_mmr_context
 from mnemosyne.models import Hit
 from mnemosyne.text import hashing_embedding
 
@@ -84,3 +84,47 @@ def test_normalized_mmr_uses_all_prior_choices_and_text_when_vectors_missing():
         selected = mmr_select(hits, 3, query_vec=[], embed_hit=lambda h: vectors[int(h.id)],
                               mmr_lambda=0.5, normalized_relevance=True)
         assert [h.id for h in selected] == ["0", "2", "3"]
+
+
+def test_normalized_selection_does_not_resend_the_question(engine, monkeypatch):
+    from mnemosyne import _engine_common, postgres_engine
+
+    calls = []
+
+    def record(_provider, query):
+        calls.append(query)
+        return [0.0, 1.0]
+
+    hits = _hits(random.Random(42))[:2]
+    hits[0].score, hits[1].score = 0.9, 0.1
+    vectors = [[1.0, 0.0], [0.0, 1.0]]
+    monkeypatch.setenv("MNEMOSYNE_PG_MMR_SPACE", "stored")
+    for module in (_engine_common, postgres_engine):
+        monkeypatch.setattr(module, "embed_query", record)
+    monkeypatch.setattr(engine, "_embeddings_for_hits", lambda *args: vectors)
+    monkeypatch.setattr(engine, "_stored_hit_vectors", lambda *args: vectors, raising=False)
+    with normalized_mmr_context():
+        assert engine._mmr("normalized", hits, 2) == hits
+    assert calls == []
+    engine._mmr("ordinary", hits, 2)
+    assert calls == ["ordinary"]
+
+
+@pytest.mark.parametrize("special", [
+    None, [], [float("inf"), 0.0], (0., float("nan")), ("0", 1.), ["bad"], [0.0], (0, 1 << 1800),
+])
+def test_normalized_mmr_prefers_compatible_vectors_to_text(special):
+    hits = _hits(random.Random(42))[:4]
+    for hit, score in zip(hits, (10., 8., 7., 6.), strict=True):
+        hit.score = score
+    hits[2].text = hits[0].text
+    vectors = [[1., 0.], [1., 0.], special, [0., 1.]]
+    assert mmr_from_vectors(hits, 2, [], vectors, 0.5, normalized=True) == [hits[0], hits[3]]
+    vectors[2] = (0., 1.)
+    assert mmr_from_vectors(hits, 2, [], vectors, 0.5, normalized=True) == [hits[0], hits[2]]
+
+
+def test_normalized_mmr_treats_overflowing_scores_like_infinity():
+    hits = _hits(random.Random(42))[:3]
+    hits[0].score, hits[1].score, hits[2].score = 1 << 1800, float("inf"), 1.
+    assert mmr_from_vectors(hits, 1, [], [None] * 3, .7, normalized=True) == [hits[2]]

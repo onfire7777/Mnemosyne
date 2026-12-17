@@ -72,37 +72,57 @@ def test_local_memo_entry_goes_stale_at_policy_expiry(monkeypatch, expiry_clock)
     # Pre-deadline repeats still HIT the memo — expiry awareness must not
     # degrade the memo into a per-call rescan.
     assert {hit.id for hit in engine._candidate_hits(dict(filt))} == {cid}
+    assert [h.id for h in engine.passage_candidates(filt)] == [cid]
     assert scans == 1
 
     expiry_clock[0] += timedelta(minutes=1)
 
-    post = engine._candidate_hits(dict(filt))
-    assert post == []
+    assert engine.passage_candidates(filt) == []
+    assert engine._candidate_hits(filt) == []
     assert scans == 2  # stale entry was discarded and rescanned
     monkeypatch.setenv("MNEMOSYNE_CANDIDATE_MEMO", "0")
     assert engine._candidate_hits(dict(filt)) == []  # parity with uncached
 
 
-def test_local_memo_without_expiries_still_caches(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("record", [False, True])
+def test_local_memo_survives_authorization_but_not_a_new_answer(monkeypatch, tmp_path, record):
+    from contextlib import closing
+    from unittest.mock import patch
+
+    from mnemosyne.mcp_tools import MemoryTools
+
     monkeypatch.setenv("MNEMOSYNE_CANDIDATE_MEMO", "1")
-    engine = LocalMemoryEngine()
-    seed_evidence(engine, TENANT, "u1", "a durable fact with no expiry", access_policy={"tenant": TENANT})
-    filt = {"tenant_id": TENANT, "branch": "main"}
+    path = tmp_path / "store.json"
+    issued = set()
 
-    scans = 0
-    real_scan = LocalMemoryEngine._candidate_hits_uncached
+    def prepare():
+        packet = tools.prepare_context(TENANT, "u1", "s", "Who is my employer?", record=record)
+        if record:
+            assert packet["receipt_id"] not in issued
+            issued.add(packet["receipt_id"])
+        return [h["id"] for h in packet["hits"]]
 
-    def counting_scan(self: LocalMemoryEngine, f: dict) -> list:
-        nonlocal scans
-        scans += 1
-        return real_scan(self, f)
+    with closing(LocalMemoryEngine(store_path=path)) as engine:
+        tools = MemoryTools(engine)
+        first = seed_evidence(engine, TENANT, "u1", "I work for Coast.", access_policy={"tenant": TENANT})
+        with patch.object(engine, "_candidate_hits_uncached", wraps=engine._candidate_hits_uncached) as scan:
+            before = prepare()
+            calls = scan.call_count
+            assert first in before and calls
+            assert prepare() == before
+            assert scan.call_count == calls
+            filt = {"tenant_id": TENANT, "branch": "main"}
+            snapshot = [h.to_dict() for h in engine._candidate_hits(filt)]
+            assert [h.to_dict() for h in engine._candidate_hits(dict(filt))] == snapshot
+            assert scan.call_count == calls + 1
+        latest = seed_evidence(engine, TENANT, "u1", "I now work for Ridge.", access_policy={"tenant": TENANT})
+        assert prepare()[0] == latest
 
-    monkeypatch.setattr(LocalMemoryEngine, "_candidate_hits_uncached", counting_scan)
-
-    first = engine._candidate_hits(dict(filt))
-    second = engine._candidate_hits(dict(filt))
-    assert scans == 1
-    assert [hit.to_dict() for hit in first] == [hit.to_dict() for hit in second]
+    with closing(LocalMemoryEngine(store_path=path)) as reopened:
+        ledger = MemoryTools(reopened)._learning_runtime().writer.read(TENANT)
+        assert set(ledger["receipts"]) == issued
+        receipts = [row["diff"] for row in reopened.audit_log if row["op"] == "authorize_write"]
+        assert [(r["operation"], r["allowed"]) for r in receipts] == [("prepare_context", True)] * 3
 
 
 def test_sqlite_scan_oracle_respects_policy_expiry(
@@ -147,3 +167,51 @@ def test_retrieve_never_serves_expired_item_from_memo(monkeypatch, expiry_clock,
     assert memo_on.hits == []
     monkeypatch.setenv("MNEMOSYNE_CANDIDATE_MEMO", "0")
     assert engine.retrieve("helios deadline", TENANT).hits == []
+
+
+@pytest.mark.parametrize("cause", ["revoke", "expire"])
+def test_shared_scan_rechecks_both_readers(monkeypatch, expiry_clock, cause):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    monkeypatch.setenv("MNEMOSYNE_CANDIDATE_MEMO", "1")
+    engine = LocalMemoryEngine()
+    policy = {"allow_principals": ["alice", "bob"], "expires_at": (expiry_clock[0] + timedelta(minutes=1)).isoformat()}
+    cid = seed_evidence(engine, TENANT, "alice", "helios", access_policy=policy)
+    row = engine.evidence[engine._evidence_key(TENANT, "main", cid)]
+    scope = {"tenant_id": TENANT, "principal": "bob", "user_id": "bob", "role": "reader"}
+    scanned, waiting, release = Event(), Event(), Event()
+    scan = engine._candidate_hits_uncached
+
+    def pause(*args, **kwargs):
+        rows = scan(*args, **kwargs)
+        if not scanned.is_set():
+            assert [hit.id for hit in rows] == [cid]
+            scanned.set()
+            assert release.wait(10)
+        return rows
+
+    monkeypatch.setattr(engine, "_candidate_hits_uncached", pause)
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(engine.lexical_search, "helios", 1, scope)
+        try:
+            assert scanned.wait(10)
+            [(ready, _)] = engine._candidate_memo_inflight.values()
+            wait = ready.wait
+
+            def join():
+                waiting.set()
+                return wait(10)
+
+            monkeypatch.setattr(ready, "wait", join)
+            second = pool.submit(engine.lexical_search, "helios", 1, scope)
+            assert waiting.wait(10)
+            if cause == "expire":
+                expiry_clock[0] += timedelta(minutes=1)
+            else:
+                row.access_policy["allow_principals"].remove("bob")
+        finally:
+            release.set()
+        assert second.result(timeout=10) == []
+        assert first.result(timeout=10) == []
+    assert engine.lexical_search("helios", 1, scope) == []

@@ -104,6 +104,52 @@ def test_reflect_preserves_deterministic_synthesis_provenance():
     assert len(result["claims"][0]["spans"]) == 2
 
 
+@pytest.mark.parametrize("costs", ["-$12 and $3", "$12 and €3", "12 and 3.25"])
+def test_reflect_rejects_arithmetic_when_the_reader_changes_amounts_or_units(costs):
+    engine = LocalMemoryEngine()
+    cid = seed(engine, f"Invoice Zephyr charges are {costs}.")
+    provider = FixtureProvider({
+        "claims": [{"synthesis": {"operation": "add", "spans": [
+            {"cid": cid, "quote": "12"}, {"cid": cid, "quote": "3"},
+        ]}}], "unresolved": False,
+    })
+    result = MemoryTools(engine, grounded_provider_factory=lambda: provider).reflect(
+        "tenant-a", "What are Invoice Zephyr charges?", user_id="user-a",
+    )
+    assert provider.reads[0]["evidence"][0]["cid"] == cid
+    assert result["abstained"] and not result["answer"] and not result["claims"]
+
+
+@pytest.mark.parametrize(("left", "gap", "right", "valid"), [
+    ("Nora did", " not ", "wind the clock", False),
+    ("Nora", " never ", "paid", False),
+    ("Nora is", "n’t ", "ready", False),
+    ("Nora can", "'t ", "attend", False),
+    ("Nora can", "not ", "attend", False),
+    ("Nora has", " no ", "access", False),
+    ("Nora", " no longer ", "runs the lab", False),
+    ("Nora had", " NOT\tyet ", "paid", False),
+    ("Nora did not", " ", "wind the clock", True),
+    ("Nora is", " definitely ", "ready", True),
+    ("Nora", " noted the clock and ", "paid", True),
+])
+def test_reflect_filters_quotes_that_drop_negation_and_preserves_independent_claims(left, gap, right, valid):
+    engine = LocalMemoryEngine()
+    text = f"Project Zephyr meeting on Friday. {left}{gap}{right}."
+    cid = seed(engine, text)
+    provider = FixtureProvider({
+        "claims": [{"spans": [{"cid": cid, "quote": q} for q in quotes]}
+                   for quotes in [(left, right), ("Friday",)]],
+        "unresolved": False,
+    })
+    result = MemoryTools(engine, grounded_provider_factory=lambda: provider).reflect(
+        "tenant-a", "When is the Project Zephyr meeting and what did Nora do?", user_id="user-a",
+    )
+    assert result["answer"] == (f"{left} {right}\nFriday" if valid else "Friday")
+    assert result.get("dropped_claims", 0) == int(not valid)
+    assert result["claims"][-1]["spans"][0]["start"] == text.index("Friday")
+
+
 def test_reflect_uses_sqlite_engine_without_creating_generated_records(tmp_path):
     from mnemosyne.sqlite_engine import SqliteEngine
 

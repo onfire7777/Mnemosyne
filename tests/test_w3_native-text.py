@@ -10,7 +10,7 @@ from mnemosyne import passages, text as text_mod
 
 def test_passage_stemmer_golden_stems():
     # Persisted native passage sidecars hold these stems. If this fails because
-    # the stemmer changed on purpose, bump passages._PASSAGE_STEMMER_VERSION.
+    # the stemmer changed on purpose, bump passages._PASSAGE_INDEX_VERSION.
     golden = {
         "status": "status", "class": "class", "process": "process",
         "access": "access", "running": "run", "embedding": "embed",
@@ -32,6 +32,9 @@ def test_passage_sidecar_rejects_damaged_terms_and_missing_stemmer_version(tmp_p
     # A damaged term can still parse and pass the digest check on the original documents.
     intact = path.read_bytes()
     assert b"widget" in intact
+    # Previously saved postings could treat an assistant reply as user text.
+    path.write_bytes(intact[:4] + bytes([2]) + intact[5:])
+    assert passages._load_passage_sidecar(path, 7, ["s1"], texts) is None
     path.write_bytes(intact.replace(b"widget", b"widgeu", 1))
     assert passages._load_passage_sidecar(path, 7, ["s1"], texts) is None
     # Pre-stemmer-version envelope layout: MAGIC + rev + payload.
@@ -54,10 +57,7 @@ def _load_runtime_template():
     return module
 
 
-@pytest.mark.parametrize("mps, fp16_typeerror", [(False, False), (True, False), (True, True)])
-def test_reranker_daemon_returns_raw_logits_and_pins_configured_model(
-    monkeypatch, mps, fp16_typeerror
-):
+def _reranker_daemon(monkeypatch, mps=False, fp16_typeerror=False):
     import contextlib
     import sys
     import types
@@ -87,7 +87,7 @@ def test_reranker_daemon_returns_raw_logits_and_pins_configured_model(
     fastapi.FastAPI = lambda: types.SimpleNamespace(
         get=lambda *_: (lambda f: f), post=lambda *_: (lambda f: f)
     )
-    fastapi.HTTPException = Exception
+    fastapi.HTTPException = RuntimeError
     st_mod = types.ModuleType("sentence_transformers")
     st_mod.CrossEncoder = FakeCrossEncoder
     for name, mod in {
@@ -103,14 +103,85 @@ def test_reranker_daemon_returns_raw_logits_and_pins_configured_model(
 
     rt = _load_runtime_template()
     source = rt.render_reranker_service("cross-encoder/ms-marco-MiniLM-L-6-v2")
-    assert "CONFIGURED_MODEL = 'cross-encoder/ms-marco-MiniLM-L-6-v2'" in source
     namespace: dict = {"__name__": "reranker_daemon"}
     exec(compile(source, "reranker_service.py", "exec"), namespace)
+    return namespace, calls, Identity
+
+
+@pytest.mark.parametrize("mps, fp16_typeerror", [(False, False), (True, False), (True, True)])
+def test_reranker_daemon_returns_raw_logits_and_pins_configured_model(monkeypatch, mps, fp16_typeerror):
+    namespace, calls, identity = _reranker_daemon(monkeypatch, mps, fp16_typeerror)
     # Configured model wins over cached "preferred" models unless auto-select is opted into.
     assert namespace["MODEL"] == "cross-encoder/ms-marco-MiniLM-L-6-v2"
     assert [name for name, _ in calls] == ["cross-encoder/ms-marco-MiniLM-L-6-v2"]
-    assert all(isinstance(kw["activation_fn"], Identity) for _, kw in calls)
+    assert all(isinstance(kw["activation_fn"], identity) for _, kw in calls)
     assert "Qwen/Qwen3-Reranker-0.6B" not in namespace["CANDIDATE_MODELS"]
+
+
+def test_local_reranker_reuses_only_identical_owner_scoped_batches(monkeypatch):
+    daemon, _, _ = _reranker_daemon(monkeypatch)
+    calls = []
+
+    def predict(pairs, **opts):
+        calls.append(len(pairs))
+        return [len(doc) - len(q) for q, doc in pairs]
+
+    daemon["model"].predict = predict
+    query = {"query": "what", "documents": ["a", "b" * 610, "cdef"], "batch_scope": "a" * 32}
+    rank = daemon["rerank"]
+    result = rank(query)["results"]
+    assert [(r["index"], r["score"]) for r in result] == [(1, 606), (2, 0), (0, -3)]
+    result[0]["score"] = 0
+    assert rank({**query, "top_n": 1})["results"] == [{"index": 1, "score": 606}]
+    assert len(calls) == 2
+    assert rank({**query, "documents": ["cdef", "b" * 610, "a"]})["results"][1]["index"] == 0
+    assert rank({**query, "query": "which"})["results"][0]["score"] == 605
+    assert rank({**query, "documents": ["a", "b" * 610, "edited"]})["results"][1]["score"] == 2
+    before = len(calls)
+    assert rank({**query, "batch_scope": "b" * 32})["results"][0]["score"] == 606
+    assert len(calls) == before + 2
+    query.pop("batch_scope")
+    rank(query)
+    rank(query)
+    assert len(calls) == before + 6
+    # Same concatenated text, different boundaries and different model inputs.
+    query["batch_scope"] = "a" * 32
+    for docs in (["él", "an"], ["é", "lan"]):
+        scores = rank({**query, "documents": docs})["results"]
+        assert [s["score"] for s in scores] == sorted((len(d) - 4 for d in docs), reverse=True)
+
+
+def test_model_failures_are_retried_and_old_batches_leave_memory(monkeypatch):
+    daemon, _, _ = _reranker_daemon(monkeypatch)
+    predictions = iter([[], [float("nan")], [1.0], *([[2.0]] * 65)])
+    daemon["model"].predict = lambda *a, **kw: next(predictions)
+    rank = daemon["rerank"]
+    payload = {"query": "original", "documents": ["retained?"], "batch_scope": "c" * 32}
+    with pytest.raises(RuntimeError, match="incomplete reranker scores"):
+        rank(payload)
+    assert rank(payload)["results"][0]["score"] == 0
+    assert rank(payload)["results"][0]["score"] == 1
+    for i in range(64):
+        rank({**payload, "query": str(i)})
+    assert rank(payload)["results"][0]["score"] == 2
+
+
+def test_scoring_scope_never_sent_to_a_general_http_adapter(monkeypatch):
+    from mnemosyne import retrieval
+    from mnemosyne.models import Hit
+
+    sent = []
+
+    def receive(url, payload, *args, **kwargs):
+        sent.append(payload)
+        return {"results": [{"index": 0, "score": 0.9}]}
+
+    monkeypatch.setattr(retrieval, "_post_json", receive)
+    scope = "a" * 32
+    for local in (False, True):
+        provider = retrieval.HttpReranker("http://127.0.0.1:1/r", loopback_only=local, local_batch_scope=scope)
+        provider.rerank("coffee", [Hit("s", "evidence", "t", "main", "coffee", 1, "lexical")], 1)
+    assert "batch_scope" not in sent[0] and sent[1]["batch_scope"] == scope
 
 
 @pytest.mark.parametrize("native", [True, False])
@@ -291,21 +362,3 @@ def test_past_iso_day_in_non_english_question_gets_a_window_and_negatives_stay_n
         assert query_time_window(query, _utc_now(), query_timezone="UTC") is None, query
     for content in ("We met on 03/04/2026.", "Pinned certifi 2024.08.30 for the build.", "See /2026/11/20/ notes."):
         assert extract_write_time_temporal_anchors(content, created_at=_utc_now(), tz="UTC") == [], content
-
-
-def test_stale_native_passage_build_without_stem_fn_falls_back_to_pure(monkeypatch):
-    import types
-
-    class StaleNative:
-        __text_signature__ = "(raw_texts, norm_texts, session_ids)"
-
-        def __init__(self, *args):
-            raise AssertionError("stale native build must not be used")
-
-    real = text_mod.NATIVE
-    if real is None:
-        pytest.skip("native kernels not available")
-    kernels = {k: getattr(real, k) for k in dir(real) if not k.startswith("__")}
-    monkeypatch.setattr(text_mod, "NATIVE", types.SimpleNamespace(**{**kernels, "NativePassageIndex": StaleNative}))
-    idx = passages.PassageIndex(["user: we stopped shipping the old widget"])
-    assert idx._native is None and idx.scores("stop shipping")

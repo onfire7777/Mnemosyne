@@ -18,6 +18,33 @@ def _model(tier, artifact):
     return tier.trainer._load(provider["artifact_ref"], "t")
 
 
+def test_sql_adapter_checks_sources_in_batches_and_honors_later_revocation(tmp_path, monkeypatch):
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    with SqliteEngine(tmp_path / "db") as engine:
+        _, runtime, tier, artifact, cases, _ = setup_pipeline(tmp_path, engine=engine)
+        assert tier.evaluate_measured(artifact, cases).promoted
+        model, state = _model(tier, artifact), runtime.writer.read("t")
+        heldout = state["episodes"][model["provenance"]["heldout_ids"][-1]]
+        cid = next(cid for cid in heldout["source_cids"] if engine.get_evidence("t", cid).actor == "user")
+        statements = []
+        connection = engine._connect("t")
+        connection.set_trace_callback(statements.append)
+        tier.trainer._validate(model, state)
+        connection.set_trace_callback(None)
+        reads = [sql.lower() for sql in statements if "evidence" in sql.lower().split()]
+        assert 0 < len(reads) < len(state["episodes"])
+        assert all("embedding" not in sql and "select *" not in sql for sql in reads)
+
+        read = engine.get_evidence
+        with monkeypatch.context() as patch:
+            patch.setattr(engine, "get_evidence", lambda t, c, branch="main": None if c == cid else read(t, c, branch))
+            assert tier.predict("t", "u", "green", .5) is None
+        assert tier.predict("t", "u", "green", .5)["prediction"] > .5
+        assert engine.retire_evidence("t", cid)
+        assert tier.predict("t", "u", "green", .5) is None
+
+
 @pytest.mark.parametrize("partition", ["training_ids", "heldout_ids"])
 @pytest.mark.parametrize("revocation", ["expiry", "acl", "quarantine", "imported", "historical", "synthetic", "taint"])
 def test_training_and_heldout_source_revocation_disables_serving(tmp_path, partition, revocation):

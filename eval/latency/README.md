@@ -39,7 +39,7 @@ embedding measurement; that option does not configure the engine's adapters.
 
 | Report component | Measured operation |
 | --- | --- |
-| `embed_call_only` | A separate `HttpEmbeddingProvider.embed(query)` call to the warm service. |
+| `embed_call_only` | A separate `HttpEmbeddingProvider.embed_query(query)` call to the warm service with the adapter cache disabled. |
 | `engine_only` | An in-process `MemoryTools.search()` call, including any providers used by its configured adapters. |
 | `fast_path_total` | The sum of those two measured durations for each sample. |
 
@@ -47,16 +47,23 @@ The standalone embedding result is not passed into `search()`. With an HTTP
 embedding adapter configured for the engine, search can embed the query again;
 the summed total then includes both calls. Treat this as a component diagnostic,
 not an isolated engine CPU measurement or a direct production request trace.
-Each client has its own corpus and store, so this run also does not establish
-shared-store concurrent-writer safety.
+Each client runs its own requests in order against a private temporary store.
+Clients run concurrently and share a warm service. The runner removes the stores
+on exit. This does not test concurrent writers on one database.
+
+Inspect `n_errors` and `embedding_service.measured_successes` before comparing
+percentiles. Warm-up and other clients can contribute to raw service counters.
+A measured embedding must complete successfully to count. A failed embedding,
+search error or empty evidence list invalidates the run. Failed samples remain in
+the distribution, both P95 checks (300 and 400 ms) fail, and the CLI exits nonzero.
+Returning evidence alone says nothing about relevance. Evaluate that separately
+with the [quality gate](../run_quality_gate.py).
 
 Reports include P50/P95/P99, mean/min/max, bootstrap confidence intervals for
-P50/P95, throughput, startup costs, service counters, and errors. The reported
-P95 checks use 300 ms and 400 ms thresholds; inspect `n_errors` and the backend
-before interpreting those checks. The command writes timestamped JSON and
-Markdown under `eval/latency/reports/` and replaces
-`latency_bench_latest.json` and `latency_bench_latest.md`. `--json-only` changes
-stdout formatting but still writes those files.
+P50/P95, attempted throughput, startup costs, service counters and errors.
+The command writes timestamped JSON and Markdown under `eval/latency/reports/`
+and replaces `latency_bench_latest.json` and `latency_bench_latest.md`.
+`--json-only` changes stdout formatting and still writes those files.
 
 ## Synthetic concurrency receipts
 

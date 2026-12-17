@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from typing import Any, Literal
 
 from mnemosyne.access_policy import (
+    same_access_policy,
     AccessDecision,
     apply_text_redactions,
     evidence_expiry_deadline,
@@ -46,6 +47,7 @@ from mnemosyne.models import Hit, Relation, dt_to_json, iso_utc, parse_dt, utc_n
 from mnemosyne.observations import (
     Observation,
     ObservationConflict,
+    apply_synthesis_standing,
     compute_dynamic_standing,
     compute_independent_source_count,
     reconcile_observation,
@@ -54,6 +56,8 @@ from mnemosyne.observations import (
 from mnemosyne.privacy import ErasureMode
 from mnemosyne._measurements import finite_vector as _finite_vector
 from mnemosyne.retrieval import (
+    _citation_page,
+    _item_field,
     EVIDENCE_LINEAGE_KEYS,
     EmbeddingScope,
     derived_source_cids,
@@ -552,6 +556,141 @@ def observation_cited_cids(obs: Observation) -> list[str]:
     return list(dict.fromkeys([*obs.source_evidence_cids, *(q.cid for q in obs.proof_quotes)]))
 
 
+def observation_window(engine, items, context, branch, *, cur=None, db_tenant=None):
+    """Check both endpoints of every correction with a single ancestor and evidence read per window."""
+    tenant = context["tenant_id"]
+    groups = [observation_cited_cids(item) if isinstance(item, Observation) else direct_citations(item)
+              for item in items]
+    histories = [_item_field(item, "contradiction_history") or () for item in items]
+    ids = {key for history in histories for s in history if (key := _item_field(s, "prior_observation_id"))}
+    prior = {}
+    if ids:
+        if cur is not None:
+            prior = observation_records_sql(cur, db_tenant, branch, ids, postgres=True, external=tenant)
+        elif load := getattr(engine, "_observation_records", None):
+            prior = load(tenant, branch, ids)
+    citations = {
+        key: direct_citations(row) for key, row in prior.items()
+        if row["status"] == "superseded" and visible_projection_row(engine, row, context, branch, historical=True)
+    }
+    groups.extend(citations.values())
+    groups.extend(_item_field(s, "superseding_evidence_cids", ()) for h in histories for s in h)
+    sources = _citation_page(engine, tenant, branch, groups, **({"cur": cur} if cur is not None else {}))
+    if not any(histories):
+        return items, sources
+
+    def readable(cids):
+        return projection_sources_readable(
+            sources, cids, tenant_id=tenant, branch=branch, filt=context, policy=engine.policy,
+        )
+
+    visible = {key: cids for key, cids in citations.items() if readable(cids)}
+
+    def scope(item, history, direct):
+        if not history:
+            return item
+        current = _item_field(item, "observation_id")
+        # A rationale can mention the replacement as well as the old claim. The caller
+        # checks the current citations before delivery. Check any extra historical ones here.
+        allowed = []
+        for snapshot in history:
+            key = _item_field(snapshot, "prior_observation_id")
+            if key not in visible or prior[key]["content"] != _item_field(snapshot, "content"):
+                continue
+            replacement = prior[key]["superseded_by"]
+            checked = direct if replacement == current else visible.get(replacement)
+            cited = _item_field(snapshot, "superseding_evidence_cids", ())
+            if checked is not None and (cited == checked or readable(cited)):
+                allowed.append(snapshot)
+        if len(allowed) == len(history):
+            return item
+        if isinstance(item, Observation):
+            return replace(item, contradiction_history=allowed)
+        return {**item, "contradiction_history": allowed}
+
+    return [scope(item, history, groups[i]) for i, (item, history) in enumerate(zip(items, histories, strict=True))], sources
+
+
+def scoped_observation(engine, item, context, branch):
+    if not _item_field(item, "contradiction_history"):
+        return item
+    rows, _ = observation_window(engine, [item], context, branch)
+    return rows[0]
+
+
+def decode_custody_json(row, fields, decoded):
+    """Share small read-only values inside one SQLite batch. Never cache returned objects."""
+    for name in fields:
+        raw = row[name]
+        if len(raw) <= 256 and raw in decoded:
+            row[name] = decoded[raw]
+        else:
+            row[name] = json.loads(raw)
+            if len(decoded) < 16 and len(raw) <= 256:
+                decoded[raw] = row[name]
+
+
+def observation_records_sql(cur, tenant, branch, ids, *, postgres=False, external=None):
+    """Read current fields and citations without vectors or copied histories."""
+    where = "observation_id = ANY(%s::text[])" if postgres else "observation_id IN (SELECT value FROM json_each(?))"
+    slot = "%s" if postgres else "?"
+    rows = cur.execute(
+        "SELECT tenant_id, branch, user_id, observation_id, subject, topic, content, status, version, superseded_by, "
+        "trust_tier, sensitivity, access_policy, source_evidence_cids, proof_quotes FROM observations "
+        f"WHERE tenant_id = {slot} AND branch = {slot} AND {where}",
+        (tenant, branch, list(ids) if postgres else json.dumps(list(ids))),
+    )
+    result, decoded = {}, {}
+    for row in rows:
+        if postgres:
+            row["tenant_id"] = external
+        else:
+            row = dict(row)
+            decode_custody_json(row, ("access_policy", "source_evidence_cids", "proof_quotes"), decoded)
+        result[row["observation_id"]] = row
+    return result
+
+
+def current_observation_citations(engine, tenant, branch, context, rows):
+    """Recheck selected cached observations against storage before using their text or proof."""
+    lookup = getattr(engine, "observation_get", None)
+    keys = [row.get("observation_id") or row.get("id") for row in rows]
+    load = getattr(engine, "_observation_records", None)
+    native = getattr(lookup, "__func__", None) is _EngineCustodyMixin.observation_get
+    records = load(tenant, branch, keys) if native and callable(load) else None
+    groups = []
+    for key, row in zip(keys, rows, strict=True):
+        cids = direct_citations(row)
+        if records is not None:
+            live = records.get(key)
+            if (not live or not visible_projection_row(engine, live, context, branch)
+                    or any(live.get(name) != row.get(name) for name in ("version", "user_id", "subject", "topic", "content"))
+                    or direct_citations(live) != cids):
+                cids = []
+        elif callable(lookup):
+            item = lookup(tenant, key, branch=branch)
+            if item is None or not _visible_projection(engine, item, context) or item.version != row.get("version", item.version):
+                cids = []
+        groups.append(cids)
+    return groups
+
+
+def visible_projection_row(engine, row, context, branch, *, historical=False):
+    """Make the projection's own authorization decision at read time, including on cache hits."""
+    policy = getattr(engine, "policy", None)
+    if (row.get("tenant_id", context["tenant_id"]) != context["tenant_id"]
+            or row.get("branch", branch) != branch or (not historical and row.get("status", "active") != "active")
+            or not page_visible_to(row.get("user_id"), context.get("user_id"))
+            or int(row.get("trust_tier") or 0) > context.get("max_trust_tier", getattr(policy, "max_trust_tier", 4))):
+        return False
+    decision = may_read_item(
+        item_tenant_id=context["tenant_id"], sensitivity=int(row.get("sensitivity") or 0),
+        access_policy=row.get("access_policy"), context=context,
+        policy_max_sensitivity=getattr(policy, "max_sensitivity", 3),
+    )
+    return decision.allowed and not decision.redacted
+
+
 def _visible_projection(
     engine: Any, item: Any, context: Mapping[str, Any], *, management: bool = False,
 ) -> bool:
@@ -576,6 +715,7 @@ def _visible_projection(
 def _readable_citations(
     engine: Any, context: Mapping[str, Any], branch: str, direct: Sequence[str],
     observations: Sequence[str] = (), assertions: Sequence[str] = (), *, embedding: EmbeddingScope | None = None,
+    reader=None,
 ) -> list[str] | None:
     """Resolve both layers before scoring or disclosure. None means a denied dependency."""
     tenant = context["tenant_id"]
@@ -595,14 +735,15 @@ def _readable_citations(
             embedding.include(fact)
         sources.extend(fact.source_evidence_cids)
     if not projection_sources_readable(
-        engine, sources, tenant_id=tenant, branch=branch, filt=context, policy=engine.policy, embedding=embedding,
+        engine if reader is None else reader, sources, tenant_id=tenant, branch=branch, filt=context,
+        policy=engine.policy, embedding=embedding,
     ):
         return None
     return list(dict.fromkeys(sources))
 
 
 def projection_readable(
-    engine: Any, item: Any, context: Mapping[str, Any], branch: str, *, management: bool = False,
+    engine: Any, item: Any, context: Mapping[str, Any], branch: str, *, management: bool = False, reader=None,
 ) -> bool:
     if not _visible_projection(engine, item, context, management=management):
         return False
@@ -618,7 +759,10 @@ def projection_readable(
         branch = "main"
     else:
         cids = item.source_evidence_cids
-    return _readable_citations(engine, context, branch, cids) is not None
+    return projection_sources_readable(
+        engine if reader is None else reader, cids, tenant_id=context["tenant_id"], branch=branch,
+        filt=context, policy=engine.policy,
+    )
 
 
 def readable_projections(
@@ -632,8 +776,11 @@ def readable_projections(
     while True:
         rows = method(context["tenant_id"], user_id=context["user_id"], branch=branch, limit=size, **filters)
         visible = []
+        reader = None
+        if rows and isinstance(rows[0], Observation):
+            rows, reader = observation_window(engine, rows, context, branch)
         for item in rows:
-            if projection_readable(engine, item, context, branch, management=management):
+            if projection_readable(engine, item, context, branch, management=management, reader=reader):
                 visible.append(item)
                 if len(visible) == limit:
                     return visible
@@ -656,9 +803,9 @@ def direct_citations(row: Mapping[str, Any]) -> list[str]:
     if not isinstance(quotes, (list, tuple)):
         return [""]
     for quote in quotes:
-        if not isinstance(quote, Mapping):
+        if type(quote) is not dict and not isinstance(quote, Mapping):
             return [""]
-        cid = quote.get("cid") or quote.get("source_evidence_cid")
+        cid = quote.get("cid") or quote.get("source_evidence_cid") or quote.get("source_cid")
         if not isinstance(cid, str) or not cid.strip():
             return [""]
         cids.append(cid)
@@ -668,7 +815,7 @@ def direct_citations(row: Mapping[str, Any]) -> list[str]:
 def synthesized_candidate(
     engine: Any, row: Mapping[str, Any], kind: Literal["observation", "knowledge_page"],
     context: Mapping[str, Any], branch: str, max_trust: int, max_sensitivity: int,
-    fallback_id: str = "",
+    fallback_id: str = "", *, reader=None,
 ) -> tuple[Hit, AccessDecision] | None:
     """Build the same scoped, source-backed candidate for all storage and search routes."""
     tenant = context["tenant_id"]
@@ -688,7 +835,7 @@ def synthesized_candidate(
     scope = EmbeddingScope()
     cids = _readable_citations(
         engine, context, branch, direct_citations(row), row.get("source_observation_ids") or (),
-        row.get("source_assertion_ids") or (), embedding=scope,
+        row.get("source_assertion_ids") or (), embedding=scope, reader=reader,
     )
     if cids is None:
         return None
@@ -697,12 +844,14 @@ def synthesized_candidate(
         item_id = str(row.get("observation_id") or fallback_id)
         subject, topic = str(row.get("subject") or ""), str(row.get("topic") or "")
         raw = str(row.get("content") or f"{subject} {topic}".strip())
+        if reader is None and not decision.redacted and row.get("contradiction_history"):
+            row = scoped_observation(engine, row, context, branch)
         metadata = {
             "subject": "" if decision.redacted else subject,
             "topic": "" if decision.redacted else topic,
-            "standing": float(row.get("standing") or 0.51),
-            "salience": float(row.get("salience") or 0.5),
-            "contradiction_history": [] if decision.redacted else list(row.get("contradiction_history") or []),
+            "standing": float(row.get("standing", 0.51)),
+            "salience": float(row.get("salience", 0.5)),
+            "contradiction_history": [] if decision.redacted else list(row.get("contradiction_history") or ()),
         }
     else:
         item_id = str(row.get("page_id") or fallback_id)
@@ -730,7 +879,8 @@ def synthesized_candidate(
 
 
 # This is the complete evidence projection needed for quote checks and independent-source counts.
-OBSERVATION_SOURCES = "cid, actor, source_identity, session_id, content, metadata, erased, retired_at"
+OBSERVATION_SOURCES = ("cid, actor, source_identity, session_id, content, metadata, erased, retired_at, "
+                       "source_type, trust_tier, capability_tags, access_policy")
 
 
 def observation_source(row, cid: str, *, postgres=False):
@@ -738,22 +888,59 @@ def observation_source(row, cid: str, *, postgres=False):
     session = row["session_id"]
     if postgres and session:
         session = str(metadata.get("_external_session_id") or session)
+    tags = row["capability_tags"] if postgres else json.loads(row["capability_tags"])
+    policy = row["access_policy"] if postgres else json.loads(row["access_policy"])
     return SimpleNamespace(cid=cid, actor=row["actor"], source_identity=row["source_identity"], session_id=session,
-                           content=row["content"] or "", metadata=metadata, erased=bool(row["erased"]),
+                           source_type=row["source_type"], trust_tier=row["trust_tier"], capability_tags=tags,
+                           content=row["content"] or "", metadata=metadata, access_policy=policy, erased=bool(row["erased"]),
                            retired_at=row["retired_at"])
 
 
-def observation_changes(incoming, existing, load_sources):
-    """Prepare both sides of a correction against one view of their evidence."""
+@dataclass(frozen=True, slots=True)
+class _ObservationChange:
+    previous: tuple[str, int] | None
+    mode: str
+
+
+def _observation_revision(obs):
+    return (obs.observation_id, obs.version) if obs else None
+
+
+def remaining_snapshots(history, blocked, erased):
+    """The rationale names both claims. Drop just the transitions touching an erased endpoint."""
+    return [item for item in history if _item_field(item, "prior_observation_id") not in blocked
+            and erased.isdisjoint(_item_field(item, "superseding_evidence_cids") or ())]
+
+
+def observation_changes(incoming, existing, load_sources, reconcile, ancestors):
+    """Validate and replace both sides of a correction under the same write lock."""
+    change = reconcile if isinstance(reconcile, _ObservationChange) else None
+    if change and change.previous != _observation_revision(existing):
+        raise ObservationConflict("The observation changed after classification")
     ids = observation_cited_cids(incoming)
     if existing:
         ids.extend(observation_cited_cids(existing))
+    history = incoming.contradiction_history
+    if history:
+        ids.extend(cid for s in history for cid in s.superseding_evidence_cids)
     sources = load_sources(list(dict.fromkeys(ids))) if ids else {}
     erased = {cid for cid, row in sources.items() if row is not None and row.erased}
+    if history:
+        # A client can replay a pre-forget copy long after the original source was removed.
+        prior = ancestors({s.prior_observation_id for s in history if s.prior_observation_id})
+        removed = {key for key, row in prior.items() if row["status"] == "retracted" and row["content"] == "[erased]"}
+        blocked = {key for key, row in prior.items() if row["superseded_by"] in removed}
+        incoming.contradiction_history = remaining_snapshots(history, blocked | removed, erased)
     items = []
     conflict = False
     if existing:
-        incoming, conflict = reconcile_observation(existing, incoming, evidence_getter=sources.get)
+        incoming, conflict = reconcile_observation(
+            existing, incoming, evidence_getter=sources.get, reconciliation_mode=change.mode if change else "auto",
+        )
+        if incoming is existing and not erased:
+            # A repeated source earns neither a new version nor a freshness bump.
+            verify_observation_proof_quotes(existing, sources.get)
+            return [], False
         if conflict:
             if incoming.observation_id == existing.observation_id:
                 incoming.observation_id = new_id()
@@ -763,6 +950,8 @@ def observation_changes(incoming, existing, load_sources):
     items.append(incoming)
     for item in items:
         prepare_observation_for_upsert(item, sources.get, erased)
+    if change and existing and incoming.status == "active":
+        apply_synthesis_standing(existing, incoming, change.mode)
     return items, conflict
 
 
@@ -782,7 +971,7 @@ def revise_observation(obs: Observation, old, expected: int | None, *, embedded:
     fields = {k: json.loads(old[k]) if isinstance(old[k], str) else old[k]
               for k in ("access_policy", "source_evidence_cids", "proof_quotes")}
     return (obs.content != old["content"] or obs.user_id != old["user_id"] or obs.status != "active"
-            or obs.sensitivity > old["sensitivity"] or obs.access_policy != fields["access_policy"]
+            or obs.sensitivity > old["sensitivity"] or not same_access_policy(obs.access_policy, fields["access_policy"])
             or set(observation_cited_cids(obs)) != set(direct_citations(fields)))
 
 
@@ -850,7 +1039,12 @@ def write_observations(cur, tenant, obs, *, reconcile, expected, postgres, load_
                      (obs.subject, obs.topic, obs.user_id))
         if row:
             existing = decode(row)
-    items, conflict = observation_changes(obs, existing, load_sources)
+    items, conflict = observation_changes(
+        obs, existing, load_sources, reconcile,
+        lambda ids: observation_records_sql(cur, tenant, obs.branch, ids, postgres=postgres, external=obs.tenant_id),
+    )
+    if not items:
+        return existing, False
     for item in items:
         old = lookup("observation_id = ?", (item.observation_id,))
         vectors = tuple(name for name in ("embedding", "embedding_space") if old and name in old.keys())
@@ -883,7 +1077,8 @@ def prepare_observation_for_upsert(
     obs: Observation, get_evidence: Callable[[str], Any], erased: Iterable[str] = ()
 ) -> Observation:
     # ``erased``: cited cids tombstoned on the target branch. A stale copy citing one lands as forget's blank.
-    erase_observation_for_sources(obs, set(erased))
+    if erase_observation_for_sources(obs, set(erased)):
+        return obs
     verify_observation_proof_quotes(obs, get_evidence)
     obs.independent_source_count = compute_independent_source_count(
         row for cid in obs.source_evidence_cids if (row := get_evidence(cid)) is not None
@@ -990,18 +1185,28 @@ def projection_impact(changed: set[str], projections, load_metadata) -> set[str]
     return affected
 
 
-def sqlite_ids(ids):
+def _sqlite_keys(ids):
     # Older JSON1 builds truncate at NUL. Never alias a bad key to its prefix.
-    return json.dumps([key for key in ids if isinstance(key, str) and "\x00" not in key])
+    return [key for key in ids if isinstance(key, str) and "\x00" not in key]
+
+
+def sqlite_ids(ids):
+    return json.dumps(_sqlite_keys(ids))
 
 
 def sqlite_evidence_rows(conn, tenant, branch, ids, columns, clause="", *params):
     """Look up one branch's requested IDs. SQL fragments are fixed by the caller."""
+    keys = _sqlite_keys(ids)
+    if len(keys) == 1 and keys[0].isascii():
+        return conn.execute(
+            f"SELECT {columns} FROM evidence WHERE tenant_id = ? AND branch = ? AND cid = ? {clause}",
+            (tenant, branch, keys[0], *params),
+        )
     # Let each ID drive a primary-key lookup. An IN list plus erased=0 can
     # scan the entire live branch when SQLite lacks statistics.
     return conn.execute(
         f"SELECT {columns} FROM json_each(?) AS ids CROSS JOIN evidence ON cid = ids.value "
-        f"WHERE tenant_id = ? AND branch = ? {clause}", (sqlite_ids(ids), tenant, branch, *params),
+        f"WHERE tenant_id = ? AND branch = ? {clause}", (json.dumps(keys), tenant, branch, *params),
     )
 
 
@@ -1021,12 +1226,40 @@ def _overlaps(column: str, postgres: bool) -> str:
     return f"EXISTS (SELECT 1 FROM json_each({column}) WHERE value IN (SELECT value FROM json_each(?)))"
 
 
+def _erase_history_sql(cur, tenant, branch, ids, cids, postgres=False):
+    """Prune copied snapshots in the erasure transaction, without re-encoding unrelated rows."""
+    slot = "%s" if postgres else "?"
+    scope = f"tenant_id = {slot} AND branch = {slot}"
+    blocked = set(ids)
+    if ids:
+        where = "superseded_by = ANY(%s::text[])" if postgres else "superseded_by IN (SELECT value FROM json_each(?))"
+        cur.execute(f"SELECT observation_id FROM observations WHERE {scope} AND {where}",
+                    (tenant, branch, list(ids) if postgres else json.dumps(list(ids))))
+        blocked.update(row["observation_id"] for row in cur)
+    erased = set(cids)
+    cur.execute(f"SELECT observation_id, contradiction_history FROM observations WHERE {scope} "
+                "AND contradiction_history <> '[]'" + (" FOR UPDATE" if postgres else ""), (tenant, branch))
+    updates = []
+    now = utc_now() if postgres else dt_to_json(utc_now())
+    for row in cur:
+        raw = row["contradiction_history"]
+        history = raw if postgres else json.loads(raw)
+        kept = remaining_snapshots(history, blocked, erased)
+        if len(kept) != len(history):
+            updates.append((json.dumps(kept), now, tenant, branch, row["observation_id"]))
+    if updates:
+        value = "%s::jsonb" if postgres else "?"
+        cur.executemany(f"UPDATE observations SET contradiction_history = {value}, version = version + 1, "
+                        f"updated_at = {slot} WHERE {scope} AND observation_id = {slot}", updates)
+
+
 def erase_observations_sql(cur, tenant, branch, cids, *, postgres=False, clear=", embedding = NULL, embedding_space = NULL"):
     """Revoke direct and proof-only dependents in every state. Do not read unrelated vectors or text."""
     cited = _overlaps("source_evidence_cids", postgres)
     if postgres:
         proof = ("EXISTS (SELECT FROM jsonb_array_elements(proof_quotes) "
-                 "WHERE COALESCE(NULLIF(value->>'cid', ''), value->>'source_evidence_cid') = ANY(%s::text[]))")
+                 "WHERE COALESCE(NULLIF(value->>'cid', ''), NULLIF(value->>'source_evidence_cid', ''), "
+                 "value->>'source_cid') = ANY(%s::text[]))")
         refs = list(cids)
         cur.execute(
             "UPDATE observations SET status = 'retracted', standing = 0.0, subject = '[erased]', topic = 'erased', "
@@ -1035,9 +1268,12 @@ def erase_observations_sql(cur, tenant, branch, cids, *, postgres=False, clear="
             f"WHERE tenant_id = %s AND branch = %s AND ({cited} OR {proof}) RETURNING observation_id",
             (tenant, branch, refs, refs),
         )
-        return [row["observation_id"] for row in cur.fetchall()]
+        ids = [row["observation_id"] for row in cur.fetchall()]
+        _erase_history_sql(cur, tenant, branch, ids, cids, postgres=True)
+        return ids
     proof = ("EXISTS (SELECT 1 FROM json_each(proof_quotes) WHERE "
-             "COALESCE(NULLIF(json_extract(value, '$.cid'), ''), json_extract(value, '$.source_evidence_cid')) "
+             "COALESCE(NULLIF(json_extract(value, '$.cid'), ''), NULLIF(json_extract(value, '$.source_evidence_cid'), ''), "
+             "json_extract(value, '$.source_cid')) "
              "IN (SELECT value FROM json_each(?)))")
     refs = json.dumps(list(cids))
     cur.execute(
@@ -1045,11 +1281,11 @@ def erase_observations_sql(cur, tenant, branch, cids, *, postgres=False, clear="
         (tenant, branch, refs, refs),
     )
     ids = [row["observation_id"] for row in cur.fetchall()]
-    erase_observation_ids_sqlite(cur, tenant, branch, ids)
+    erase_observation_ids_sqlite(cur, tenant, branch, ids, cids)
     return ids
 
 
-def erase_observation_ids_sqlite(cur, tenant, branch, ids):
+def erase_observation_ids_sqlite(cur, tenant, branch, ids, cids=()):
     if ids:
         cur.execute(
             "UPDATE observations SET status = 'retracted', standing = 0.0, subject = '[erased]', topic = 'erased', "
@@ -1058,6 +1294,7 @@ def erase_observation_ids_sqlite(cur, tenant, branch, ids):
             "WHERE tenant_id = ? AND branch = ? AND observation_id IN (SELECT value FROM json_each(?))",
             (dt_to_json(utc_now()), tenant, branch, json.dumps(ids)),
         )
+    _erase_history_sql(cur, tenant, branch, ids, cids)
 
 
 def _manual_page_dependencies(cids, propagated):
@@ -1894,6 +2131,10 @@ class _EngineCustodyMixin:
     ) -> tuple[Observation, bool]:
         _, obs, _ = normalize_observation_arg(tenant_id, observation, branch)
         return self._store_observation(obs, reconcile=True)
+
+    def _reconcile_observation_change(self, incoming, previous, mode):
+        change = _ObservationChange(_observation_revision(previous), mode)
+        return self._store_observation(incoming, reconcile=change)
 
     def observation_get(
         self, tenant_id: str, observation_id: str, branch: str = "main", *, validate_custody: bool = True,

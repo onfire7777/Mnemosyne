@@ -1,18 +1,30 @@
-"""Small cross-platform exclusive file lock for persistent lock paths."""
+"""Cross-platform file locks and atomic publication of private checkpoints."""
 
 from __future__ import annotations
 
 import errno
+import json
 import os
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from types import SimpleNamespace
+from weakref import WeakValueDictionary
 
-_process_holds: dict[str, SimpleNamespace] = {}
+
+class _Hold:
+    def __init__(self):
+        self.gate = threading.Lock()
+        self.count = 0
+        self.release = ExitStack()
+
+
+# Each active (or waiting) context holds a strong reference. Unused store
+# paths must disappear even if opening their lock file failed.
+_process_holds: WeakValueDictionary[str, _Hold] = WeakValueDictionary()
 _process_holds_lock = threading.Lock()
 
 
@@ -31,21 +43,54 @@ def file_stamp(file: Path | int, *, private: bool = False) -> FileStamp | None:
 
 
 @contextmanager
+def atomic_writer(path: Path, *, binary: bool = False, locked: bool = False):
+    """Publish one private file. Callers still own read-modify-write locking."""
+    if locked:
+        # A reserved path bounds crash residue only under an exclusive lock.
+        # Never follow links or reuse a leftover file's permissions.
+        temporary = path.with_name(path.name + ".tmp")
+        temporary.unlink(missing_ok=True)
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    else:
+        fd, name = tempfile.mkstemp(prefix=".mnemosyne-", suffix=".tmp", dir=path.parent)
+        temporary = Path(name)
+    try:
+        with os.fdopen(fd, "wb" if binary else "w", encoding=None if binary else "utf-8") as stream:
+            yield stream
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def publish_locked_text(path: Path, payload: str) -> None:
+    """Atomically publish a private checkpoint while the caller holds its file lock."""
+    with atomic_writer(path, locked=True) as stream:
+        stream.write(payload)
+
+
+def write_private_json(path: Path, value, **options) -> None:
+    with atomic_writer(path) as stream:
+        json.dump(value, stream, **options)
+
+
+@contextmanager
 def process_shared_file_lock(path: Path) -> Iterator[None]:
     """exclusive_file_lock taken once per process: nested and concurrent entries by its threads share it.
 
     Two descriptors of one file conflict even inside one process, so a plain nested
     exclusive_file_lock on the same path would wait on itself.
     """
+    key = os.path.realpath(path)
     with _process_holds_lock:
-        hold = _process_holds.setdefault(
-            os.path.realpath(path), SimpleNamespace(gate=threading.Lock(), count=0, release=None)
-        )
+        hold = _process_holds.get(key)
+        if hold is None:
+            _process_holds[key] = hold = _Hold()
     with hold.gate:
         if not hold.count:
-            release = ExitStack()
-            release.enter_context(exclusive_file_lock(path))
-            hold.release = release
+            hold.release.enter_context(exclusive_file_lock(path))
         hold.count += 1
     try:
         yield
@@ -54,7 +99,6 @@ def process_shared_file_lock(path: Path) -> Iterator[None]:
             hold.count -= 1
             if not hold.count:
                 hold.release.close()
-                hold.release = None
 
 
 @contextmanager

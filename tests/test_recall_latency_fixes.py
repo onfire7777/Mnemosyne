@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import threading
-import time
 from dataclasses import dataclass
 
 from mnemosyne.access_policy import may_read_item
-from mnemosyne.cid_lists import CidList
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.experience.writer import LearningWriter
 from mnemosyne.hosts.query_embedding import ScopedQueryEmbeddingProvider
@@ -24,7 +22,7 @@ from mnemosyne.text import (
     lexical_score,
     tokenize,
 )
-from tests.records import sample_hit, seed_evidence, seed_relation
+from tests.records import sample_hit, seed_assertion, seed_evidence, seed_relation
 
 
 def test_separator_only_non_ascii_exact_parity():
@@ -50,13 +48,17 @@ def test_separator_only_non_ascii_exact_parity():
         assert lexical_scan(query, cases) == expected
 
 
-def test_fts_trigger_skips_metadata_only_record_access(tmp_path):
-    eng = SqliteEngine(tmp_path / "store")
-    try:
+def test_access_updates_only_changed_snapshots_and_skips_fts(tmp_path, monkeypatch):
+    monkeypatch.setenv("MNEMOSYNE_CANDIDATE_MEMO", "1")
+    filt = {"tenant_id": "t1"}
+    with SqliteEngine(tmp_path / "store") as eng:
         cid = seed_evidence(
             eng, "t1", "u1", "quantum memory latency optimization benchmark",
             source_type="note",
         )
+        aid = seed_assertion(eng, "t1", "user", "likes", "oranges", status="active", user_id="u1")
+        before = eng._scan_oracle(filt)
+        key = before._evidence_key("t1", "main", cid)
         conn = eng._connect("t1")
         changes_before = conn.total_changes
         hit = sample_hit(
@@ -64,37 +66,65 @@ def test_fts_trigger_skips_metadata_only_record_access(tmp_path):
         )
         eng._record_retrieval_access([hit])
         changes_after = conn.total_changes
-        # Metadata-only UPDATE updates evidence + memory_source_revisions +
-        # memory_source_changes without firing FTS5 delete+insert shadow table writes.
-        assert changes_after - changes_before <= 5
-        hits = eng.lexical_search("quantum latency", 5, {"tenant_id": "t1"})
+        # Write the count, without FTS5 delete+insert shadow table writes.
+        assert 0 < changes_after - changes_before <= 5
+        middle = eng._scan_oracle(filt)
+        assert middle.evidence[key].metadata["lifecycle"]["access_count"] == 1
+        assert middle.assertions is before.assertions
+        eng._record_retrieval_access([sample_hit(aid, "likes oranges", 1.0, tenant_id="t1", kind="assertion")])
+        after = eng._scan_oracle(filt)
+        assert after.assertions[aid].access_count == 1 and after.evidence is middle.evidence
+        assert not before.assertions[aid].access_count and "lifecycle" not in before.evidence[key].metadata
+        with SqliteEngine(tmp_path / "store") as peer:
+            persisted = peer._scan_oracle(filt)
+            assert persisted.evidence[key].metadata == after.evidence[key].metadata
+            assert persisted.assertions[aid].access_count == after.assertions[aid].access_count
+        hits = eng.lexical_search("quantum latency", 5, filt)
         assert [h.id for h in hits] == [cid]
-    finally:
-        eng.close()
 
 
-def test_graph_oracle_reuses_on_lifecycle_update_and_invalidates_on_custody_change(tmp_path):
-    eng = SqliteEngine(tmp_path / "store")
-    try:
-        cid = seed_evidence(eng, "t1", "u1", "apollo connects to artemis", source_type="note")
-        seed_relation(eng, "t1", "apollo", "connects_to", "artemis", source_evidence_cids=[cid])
-        oracle_1 = eng._graph_oracle("t1", "main", {"tenant_id": "t1"})
-        rel = next(iter(oracle_1.relations.values()))
-        assert type(rel.source_evidence_cids) is CidList
+def test_sqlite_recall_observes_json_type_changes_from_a_peer(tmp_path):
+    filt = {"tenant_id": "t1"}
+    with SqliteEngine(tmp_path) as reader, SqliteEngine(tmp_path) as writer:
+        def flag():
+            [hit] = reader.lexical_search("terracotta", 1, filt)
+            return hit.metadata["earned_autonomy"]["confirmed"]
 
-        # Lifecycle-only metadata write (_record_retrieval_access) keeps memoized graph oracle.
-        hit = sample_hit(cid, "apollo connects to artemis", 1.0, tenant_id="t1", provenance=[cid])
-        eng._record_retrieval_access([hit])
-        oracle_2 = eng._graph_oracle("t1", "main", {"tenant_id": "t1"})
-        assert oracle_2 is oracle_1
+        cid = seed_evidence(writer, "t1", "u1", "terracotta pot",
+                            metadata={"earned_autonomy": {"confirmed": True}})
+        assert flag() is True
+        for replacement in (1, 1.0, True):
+            assert writer.update_evidence_metadata("t1", cid, {"earned_autonomy": {"confirmed": replacement}})
+            actual = flag()
+            assert type(actual) is type(replacement) and actual == replacement
 
-        # Custody-relevant write (forget) immediately invalidates the graph oracle.
-        eng.forget("t1", cid)
-        oracle_3 = eng._graph_oracle("t1", "main", {"tenant_id": "t1"})
-        assert oracle_3 is not oracle_1
-        assert not eng.graph_ppr(["apollo"], 5, tenant_id="t1", branch="main", filt={"tenant_id": "t1"})
-    finally:
-        eng.close()
+
+def test_graph_reuses_access_checks_across_reads_but_respects_a_peer_revocation(tmp_path, monkeypatch):
+    checked = []
+    check = LocalMemoryEngine._relation_security_verdict
+
+    def track(engine, rel, **scope):
+        checked.append(rel.id)
+        return check(engine, rel, **scope)
+
+    monkeypatch.setattr(LocalMemoryEngine, "_relation_security_verdict", track)
+    with SqliteEngine(tmp_path) as eng, SqliteEngine(tmp_path) as peer:
+        text = "apollo connects to artemis"
+        cid = seed_evidence(eng, "t1", "u1", text, source_type="note", access_policy={"allow_principals": ["u1"]})
+        rid = seed_relation(eng, "t1", "apollo", "connects_to", "artemis", source_evidence_cids=[cid])
+
+        def lookup(owner):
+            return [row.id for row in eng.graph_ppr(["apollo"], 1, tenant_id="t1", filt={"principal": owner})]
+
+        assert lookup("u1") == [rid]
+        eng._scan_oracle({"tenant_id": "t1", "branch": "main"})
+        eng._record_retrieval_access([sample_hit(cid, text, 1.0, tenant_id="t1", provenance=[cid])])
+        assert lookup("u1") == [rid]
+        assert checked == [rid]
+        assert lookup("u2") == []
+        assert lookup("u1") == [rid]
+        peer.forget("t1", cid)
+        assert lookup("u1") == []
 
 
 def test_learning_store_cow_isolation_and_rollback_safety(tmp_path):
@@ -135,6 +165,8 @@ def test_learning_store_cow_isolation_and_rollback_safety(tmp_path):
 
 
 def test_scoped_query_embedding_inflight_dedup_and_prefetch():
+    import pytest
+
     calls = 0
     started = threading.Event()
     release = threading.Event()
@@ -158,7 +190,8 @@ def test_scoped_query_embedding_inflight_dedup_and_prefetch():
         def embed_sensitive(self, text: str) -> list[float]:
             return self.embed_query(text)
 
-    provider = ScopedQueryEmbeddingProvider(SlowEmbedder())
+    slow = SlowEmbedder()
+    provider = ScopedQueryEmbeddingProvider(slow)
     results: list[list[float]] = []
 
     def worker():
@@ -168,9 +201,16 @@ def test_scoped_query_embedding_inflight_dedup_and_prefetch():
     t2 = threading.Thread(target=worker)
     t1.start()
     assert started.wait(timeout=1.0)
-    t2.start()
-    time.sleep(0.05)
-    release.set()
+    try:
+        # A short-budget waiter must not inherit the first client's deadline
+        # or cancel the answer still needed by a third client.
+        slow.timeout_seconds = 0.01
+        with pytest.raises(TimeoutError):
+            provider.embed_query("shared query")
+        slow.timeout_seconds = 2
+        t2.start()
+    finally:
+        release.set()
     t1.join(timeout=2.0)
     t2.join(timeout=2.0)
 
@@ -184,6 +224,68 @@ def test_scoped_query_embedding_inflight_dedup_and_prefetch():
     vec = provider.embed_query("prefetched query")
     assert vec == [1.0, 0.0, 0.0, 0.0]
     assert calls == 2
+
+
+def test_switching_embedding_services_retires_completed_and_inflight_queries():
+    from concurrent.futures import ThreadPoolExecutor
+
+    started, release = threading.Event(), threading.Event()
+
+    @dataclass
+    class Model:
+        value: float
+        model = "same-id"
+        dims = 1
+
+        def embed_sensitive(self, text):
+            if self.value == 1 and text == "pending":
+                started.set()
+                assert release.wait(5)
+            return [self.value]
+
+    scoped = ScopedQueryEmbeddingProvider(Model(1))
+    assert scoped.embed_query("cached") == [1]
+    with ThreadPoolExecutor() as pool:
+        old = pool.submit(scoped.embed_query, "pending")
+        try:
+            assert started.wait(5)
+            scoped.provider = Model(2)
+            assert scoped.embed_query("cached") == [2]
+            assert pool.submit(scoped.embed_query, "pending").result(2) == [2]
+        finally:
+            release.set()
+        assert old.result(2) == [1]
+        assert scoped.embed_query("pending") == [2]
+
+
+def test_queued_prefetch_stays_with_its_provider_and_never_blocks_foreground(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from mnemosyne.hosts import query_embedding
+
+    from functools import partial
+    from types import SimpleNamespace
+
+    jobs, sent = [], []
+    queue = SimpleNamespace(submit=lambda f, *a, **kw: jobs.append(partial(f, *a, **kw)))
+    monkeypatch.setattr(query_embedding, "ThreadPoolExecutor", lambda **kwargs: queue)
+
+    def model(name):
+        return SimpleNamespace(model=name, dims=1, embed_sensitive=lambda text: sent.append((name, text)) or [1.0])
+
+    scoped = ScopedQueryEmbeddingProvider(model("local"))
+    for _ in range(12):
+        scoped.prefetch_query("private")
+    scoped.prefetch_query("interactive")
+    with ThreadPoolExecutor() as foreground:
+        answer = foreground.submit(scoped.embed_query, "interactive")
+        try:
+            assert answer.result(2) == [1.0]
+            scoped.provider = model("replacement")
+        finally:
+            for run in jobs:
+                run()
+    assert sent == [("local", "interactive")]
+    assert len(jobs) == 2
 
 
 def test_passage_graph_lazy_stats_materializes_on_demand():
