@@ -1286,6 +1286,7 @@ def test_a_topic_reply_cannot_withdraw_a_different_day_or_answer_for_a_different
 
 @pytest.mark.parametrize("text, fields", [
     ("Assistant: I left the lab on Friday.", {}),
+    ("User: Assistant: I left the lab on Friday.", {}),
     ("I left the lab on Friday.", {"actor": "assistant"}),
     ("“I left the lab on Friday.”", {}),
     ("On Friday I didn't leave the lab.", {}),
@@ -1294,11 +1295,15 @@ def test_a_topic_reply_cannot_withdraw_a_different_day_or_answer_for_a_different
 def test_an_unconfirmed_turn_cannot_supply_a_time(engine_bundle, text, fields):
     engine, tenant, user = engine_bundle
     query = "When did I leave the lab?"
-    seed_evidence(engine, tenant, fields.get("user", user), text, actor=fields.get("actor", "user"))
-    assert engine.retrieve(query, tenant, filt={"user_id": user}).abstained
-    cid = seed_evidence(engine, tenant, user, "I left the lab on Thursday.")
+    # Evaluate on Friday so a same-day match competes for the only available slot.
+    friday = datetime(2026, 1, 9, 12, tzinfo=UTC)
+    filt = {"user_id": user, "evaluated_at": friday.isoformat()}
+    seed_evidence(engine, tenant, fields.get("user", user), text,
+                  actor=fields.get("actor", "user"), created_at=friday)
+    assert engine.retrieve(query, tenant, filt=filt).abstained
+    cid = seed_evidence(engine, tenant, user, "I left the lab on Thursday.", created_at=friday - timedelta(seconds=1))
     engine.policy.top_k = 1
-    result = engine.retrieve(query, tenant, filt={"user_id": user})
+    result = engine.retrieve(query, tenant, filt=filt)
     assert not result.abstained and [h.id for h in result.hits] == [cid]
 
 

@@ -21825,14 +21825,8 @@ _EVENT_EMPHASIS = re.compile(r"^actually,? |(?<=^i )(?:definitely|actually|reall
 _EVENT_DENIAL = re.compile(r"\bi\s+(never|did\s+not|didn['’]t)\s+", re.I)
 
 
-def _event_detail(ask: list[str], verb: int, text: str) -> _EventDetail | Literal[False] | None:
-    """Return the exact detail, reject a clear mismatch, or defer ambiguous wording.
-
-    Require the speaker, action, object and answer together. A denial can have
-    a later correction, and an apparent answer can be retracted.
-    """
-    subject, action, target = ask[2:verb], ask[verb], ask[verb + 1:]
-    pivot, end = len(subject), len(ask) - 2
+def _event_account(text: str) -> tuple[str, bool] | None:
+    """Separate indirect speech from a user's own answer, denial or unrelated comment."""
     one_turn = True
     if ":" in text:
         text = _extract_user_grounding_text(text, require_user=True)
@@ -21843,9 +21837,20 @@ def _event_detail(ask: list[str], verb: int, text: str) -> _EventDetail | Litera
     if "?" in text:
         text = _NO_ANSWER.sub("?", text)
     if text.startswith(('"', '“')) and text.rstrip(".!?").endswith(('"', '”')):
-        return False
+        return None
     if ('"' in text or "“" in text) and _QUOTED_EVENT.fullmatch(text):
-        return False
+        return None
+    return (text, one_turn) if text else None
+
+
+def _event_detail(ask: list[str], verb: int, text: str, one_turn: bool) -> _EventDetail | Literal[False] | None:
+    """Return the exact detail, reject a clear mismatch, or defer ambiguous wording.
+
+    Require the speaker, action, object and answer together. A denial can have
+    a later correction, and an apparent answer can be retracted.
+    """
+    subject, action, target = ask[2:verb], ask[verb], ask[verb + 1:]
+    pivot, end = len(subject), len(ask) - 2
     parts = [part for item in _verb_sentences(text.replace(";", "\n")) if (part := item.strip())]
     if not parts:
         return
@@ -29833,7 +29838,8 @@ def _compute_query_support(
         for idx, text in enumerate(user_hit_texts):
             if not text or hits[idx].metadata.get("actor") not in (None, "user", "human"):
                 continue
-            detail = _event_detail(_qa_low, _qa_v_idx, text)
+            account = _event_account(text)
+            detail = _event_detail(_qa_low, _qa_v_idx, *account) if account else False
             if detail is None:
                 ambiguous.append(text)
             elif detail and not detail.denied:

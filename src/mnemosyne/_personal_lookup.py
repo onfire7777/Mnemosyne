@@ -569,7 +569,7 @@ def event_answers(ops, hits, filt, query):
     """Prefer the requested detail to a denial. Respect a later withdrawal of that exact detail."""
     if len(hits) < 2 or not re.match(r"\s*(?:where|when)\s+did\s+i\b", query, re.I):
         return {}, {}
-    from mnemosyne.retrieval import _QUERY_WORD_RE, _dialogue_rows, _event_detail
+    from mnemosyne.retrieval import _QUERY_WORD_RE, _dialogue_rows, _event_account, _event_detail
 
     ask = _QUERY_WORD_RE.findall(query.lower().replace("’", "'"))
     if len(ask) < 5:
@@ -579,10 +579,11 @@ def event_answers(ops, hits, filt, query):
         if (hit.kind != "evidence" or hit.tenant_id != filt["tenant_id"] or hit.branch != filt["branch"]
                 or len(hit.text) > 256 or hit.metadata.get("required")):
             continue
-        if hit.metadata.get("actor") != "user" or hit.trust_tier not in (0, 1):
+        if (hit.metadata.get("actor") != "user" or hit.trust_tier not in (0, 1)
+                or not (account := _event_account(hit.text))):
             indirect.add(hit.id)
             continue
-        detail = _event_detail(ask, 3, hit.text)
+        detail = _event_detail(ask, 3, *account)
         if detail is not None:
             # A bare topic question can precede a declarative answer or denial.
             # Keep the normal exclusions for quotes, questions and hypotheticals.

@@ -65,7 +65,8 @@ compared like for like.
 | Capability | What it means for an assistant |
 | --- | --- |
 | Persistent evidence | Save context with content identifiers and provenance, then retrieve the supporting source. |
-| Time-aware memory | Correct or supersede beliefs while retaining their history; query earlier states or recall conversations in a caller-specified timezone. |
+| Time-aware memory | Keep the history of corrections, query earlier states and recall conversations in a chosen time zone. |
+| Personal recall | Prefer a firsthand statement over a conflicting assistant quote for supported [event questions](docs/retrieval-reliability.md#personal-questions-and-corrections). |
 | Hybrid retrieval | Combine lexical, vector and graph signals with configurable ranking and confidence. |
 | Grounded reflection | Gather memory across bounded hops and return source-validated citations or abstain, using a configured grounded provider. |
 | Maintained answers | Save a private question and cited answer, detect changed sources, and refresh manually or with an opt-in background worker without turning generated prose into evidence. |

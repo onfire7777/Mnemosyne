@@ -29,7 +29,14 @@ statement together with the later change under `history_sources`.
 | --- | --- | --- |
 | “My soap brand is Lotus. I plan to use a different detergent.” | Which detergent do I use? | Withhold the brand. It belongs to the soap. |
 | “I plan to sell my red bicycle.” | What color is my bicycle? | Keep the color. The sale is a plan. |
+| A user says “I left the lab on Thursday.” A pasted assistant reply says Friday. | When did I leave the lab? | Prefer Thursday, even on Friday with room for just one result. |
 | “My watch is called Merle.” followed by “The Merle brand is Aruna.” | What brand is my watch? | Check both statements and their ownership before connecting the name to the brand. |
+
+For short personal questions such as “When did I leave the lab?”, the reader
+checks who spoke and whether the statement gives the requested detail. A
+quotation or an assistant-only reply on its own leaves the question open.
+A later firsthand denial about Thursday can withdraw the Thursday answer.
+A denial about a different day leaves that answer intact.
 
 The named-item check covers simple personal questions about a brand, model
 or color. It checks eligible original statements, their order and trust, and
