@@ -116,17 +116,27 @@ def test_metadata_snapshot_isolates_each_result_and_defers_rich_values():
     assert native.snapshot_metadata(cycle) is None
 
 
+@pytest.fixture(scope="module")
+def support_lexicon():
+    from mnemosyne import retrieval
+
+    # The pure-dispatch CI run still compares the installed Rust kernel with Python.
+    if retrieval.NATIVE is None:
+        return native.SupportLexicon(retrieval._NUMERAL_WORDS, retrieval.QUERY_SUPPORT_STOPWORDS)
+    return retrieval._SUPPORT_WORDS
+
+
 @pytest.mark.skipif(not hasattr(native, "SupportLexicon"), reason="older native wheel")
 @given(texts, texts)
 @example("one, two\tthree FOUR. home. Work /b AliCe API_PORT", "two 7.12 Retry_3:4 API_PORT")
 @example("one-word:A:B+C.D. two words " * 400, "apiVersion-X_3 3.14 UPPER.cased 4.9B " * 200)
 @example("one two home\tWORK\nblue red. a couple four FOUR", "x9:y.z 4.10 abc..d eF v1.2beta")
 @settings(max_examples=250, deadline=None)
-def test_support_lexicon_preserves_word_boundaries_and_order(canon, original):
+def test_support_lexicon_preserves_word_boundaries_and_order(support_lexicon, canon, original):
     from mnemosyne import retrieval
 
     numbers, compounds, identifiers = retrieval._support_words_pure(canon, original)
-    got, joined, raw = retrieval._SUPPORT_WORDS(canon, original)
+    got, joined, raw = support_lexicon(canon, original)
     assert got == numbers
     assert list(dict.fromkeys(joined)) == list(dict.fromkeys(compounds))
     assert raw == list(identifiers)
