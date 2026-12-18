@@ -6,66 +6,24 @@ from typing import Any
 
 
 PARITY_ROUTES: dict[str, dict[str, object]] = {
-    "B1": {
-        "lane": "B1",
-        "row": 1,
-        "title": "Production Postgres retrieval",
-        "runbook": ".planning/runbooks/row-01-production-postgres-retrieval.md",
-    },
-    "B2": {
-        "lane": "B2",
-        "row": 2,
-        "title": "Tenant isolation and auth",
-        "runbook": ".planning/runbooks/row-02-tenant-isolation-and-auth.md",
-    },
-    "B3": {
-        "lane": "B3",
-        "row": 3,
-        "title": "CLI/MCP runtime coverage",
-        "runbook": ".planning/runbooks/row-03-cli-mcp-runtime-coverage.md",
-    },
-    "B4": {
-        "lane": "B4",
-        "row": 4,
-        "title": "Consolidation role pipeline",
-        "runbook": ".planning/runbooks/row-04-consolidation-role-pipeline.md",
-    },
-    "B5": {
-        "lane": "B5",
-        "row": 5,
-        "title": "Signed provenance",
-        "runbook": ".planning/runbooks/row-05-signed-provenance.md",
-    },
-    "B6": {
-        "lane": "B6",
-        "row": 6,
-        "title": "Multimodal retrieval",
-        "runbook": ".planning/runbooks/row-06-multimodal-retrieval.md",
-    },
-    "B7": {
-        "lane": "B7",
-        "row": 7,
-        "title": "Privacy and erasure",
-        "runbook": ".planning/runbooks/row-07-privacy-and-erasure.md",
-    },
-    "B8": {
-        "lane": "B8",
-        "row": 8,
-        "title": "Observability dashboards",
-        "runbook": ".planning/runbooks/row-08-observability-dashboards.md",
-    },
-    "B9": {
-        "lane": "B9",
-        "row": 9,
-        "title": "Parametric tier",
-        "runbook": ".planning/runbooks/row-09-parametric-tier.md",
-    },
-    "B10": {
-        "lane": "B10",
-        "row": 10,
-        "title": "Live parity suite",
-        "runbook": ".planning/runbooks/row-10-live-parity-suite.md",
-    },
+    f"B{row}": {
+        "lane": f"B{row}",
+        "row": row,
+        "title": title,
+        "runbook": f".planning/runbooks/row-{row:02d}-{slug}.md",
+    }
+    for row, (title, slug) in enumerate((
+        ("Production Postgres retrieval", "production-postgres-retrieval"),
+        ("Tenant isolation and auth", "tenant-isolation-and-auth"),
+        ("CLI/MCP runtime coverage", "cli-mcp-runtime-coverage"),
+        ("Consolidation role pipeline", "consolidation-role-pipeline"),
+        ("Signed provenance", "signed-provenance"),
+        ("Multimodal retrieval", "multimodal-retrieval"),
+        ("Privacy and erasure", "privacy-and-erasure"),
+        ("Observability dashboards", "observability-dashboards"),
+        ("Parametric tier", "parametric-tier"),
+        ("Live parity suite", "live-parity-suite"),
+    ), start=1)
 }
 
 
@@ -113,7 +71,7 @@ def parity_lane_sort_key(lane: str) -> tuple[int, str]:
 
 def parity_routes_for_lanes(lanes: list[str]) -> list[dict[str, object]]:
     return [
-        PARITY_ROUTES[lane]
+        PARITY_ROUTES[lane].copy()
         for lane in sorted(set(lanes), key=parity_lane_sort_key)
         if lane in PARITY_ROUTES
     ]
@@ -136,9 +94,22 @@ def build_parity_row_readiness(
     *,
     row_errors: dict[str, list[str]] | None = None,
 ) -> list[dict[str, object]]:
-    rows: dict[str, dict[str, object]] = {}
-    seen_artifacts: dict[str, set[str]] = {}
-    seen_checks: dict[str, set[tuple[str, str, str]]] = {}
+    rows: dict[str, dict[str, Any]] = {}
+
+    def row_for(lane: str) -> dict[str, Any]:
+        if lane not in rows:
+            route = PARITY_ROUTES[lane]
+            rows[lane] = {
+                "lane": lane,
+                "row": route["row"],
+                "strict_audit_row": route["row"],
+                "title": route["title"],
+                "runbook": route["runbook"],
+                "required_input_artifacts": set(),
+                "checks": set(),
+            }
+        return rows[lane]
+
     includes_exists = any("exists" in artifact for artifact in artifacts)
     row_errors = row_errors or {}
 
@@ -159,25 +130,10 @@ def build_parity_row_readiness(
             lane = route.get("lane")
             if not isinstance(lane, str) or lane not in PARITY_ROUTES:
                 continue
-            row = rows.setdefault(
-                lane,
-                {
-                    "lane": lane,
-                    "row": PARITY_ROUTES[lane]["row"],
-                    "strict_audit_row": PARITY_ROUTES[lane]["row"],
-                    "title": PARITY_ROUTES[lane]["title"],
-                    "runbook": PARITY_ROUTES[lane]["runbook"],
-                    "required_input_artifacts": [],
-                    "checks": [],
-                },
-            )
-            seen_artifacts.setdefault(lane, set())
-            if relative_path not in seen_artifacts[lane]:
-                row["required_input_artifacts"].append(relative_path)
-                seen_artifacts[lane].add(relative_path)
+            row = row_for(lane)
+            row["required_input_artifacts"].add(relative_path)
             if includes_exists and exists is False:
                 row.setdefault("missing_input_artifacts", []).append(relative_path)
-            seen_checks.setdefault(lane, set())
             for check in checks:
                 if not isinstance(check, dict):
                     continue
@@ -189,50 +145,19 @@ def build_parity_row_readiness(
                 option = check.get("option")
                 if not all(isinstance(value, str) for value in (name, command, option)):
                     continue
-                check_key = (name, command, option)
-                if check_key in seen_checks[lane]:
-                    continue
-                row["checks"].append(
-                    {
-                        "name": name,
-                        "command": command,
-                        "option": option,
-                    }
-                )
-                seen_checks[lane].add(check_key)
+                row["checks"].add((command, name, option))
 
     for lane, errors in row_errors.items():
-        if lane not in PARITY_ROUTES:
-            continue
-        row = rows.setdefault(
-            lane,
-            {
-                "lane": lane,
-                "row": PARITY_ROUTES[lane]["row"],
-                "strict_audit_row": PARITY_ROUTES[lane]["row"],
-                "title": PARITY_ROUTES[lane]["title"],
-                "runbook": PARITY_ROUTES[lane]["runbook"],
-                "required_input_artifacts": [],
-                "checks": [],
-            },
-        )
-        row.setdefault("input_artifact_errors", []).extend(errors)
+        if lane in PARITY_ROUTES:
+            row_for(lane).setdefault("input_artifact_errors", []).extend(errors)
 
     for row in rows.values():
-        required = row["required_input_artifacts"]
-        if isinstance(required, list):
-            row["required_input_artifact_count"] = len(required)
-            row["required_input_artifacts"] = sorted(required)
-        checks = row["checks"]
-        if isinstance(checks, list):
-            row["checks"] = sorted(
-                checks,
-                key=lambda item: (
-                    str(item.get("command", "")) if isinstance(item, dict) else "",
-                    str(item.get("name", "")) if isinstance(item, dict) else "",
-                    str(item.get("option", "")) if isinstance(item, dict) else "",
-                ),
-            )
+        row["required_input_artifact_count"] = len(row["required_input_artifacts"])
+        row["required_input_artifacts"] = sorted(row["required_input_artifacts"])
+        row["checks"] = [
+            {"name": name, "command": command, "option": option}
+            for command, name, option in sorted(row["checks"])
+        ]
         if includes_exists:
             missing = sorted(set(_string_list(row.get("missing_input_artifacts", []))))
             errors = sorted(set(_string_list(row.get("input_artifact_errors", []))))

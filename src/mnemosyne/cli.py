@@ -1051,15 +1051,21 @@ def _ops_finding(code: str, message: str, *, case_id: str | None = None) -> dict
     return finding
 
 
-def _postgres_role_fingerprint(report: Mapping[str, Any]) -> str:
-    stable = {
-        "target": report.get("target"),
-        "requirements": report.get("requirements"),
-        "roles": report.get("roles"),
-        "checks": report.get("checks"),
-        "findings": report.get("findings"),
-    }
+def _ops_fingerprint(report: Mapping[str, Any], *fields: str) -> str:
+    fields = fields or ("bundle", "requirements")
+    stable = {key: report.get(key) for key in (*fields, "checks", "findings")}
     return sha256(json.dumps(stable, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def _emit_check(report: dict[str, Any], expected: str | None, name: str) -> None:
+    # Compare the original report before adding the result of the comparison.
+    report["expected_fingerprint_present"] = bool(expected)
+    if expected and expected.strip().lower() != report["fingerprint"]:
+        report["ok"] = False
+        report["findings"].append(_ops_finding("fingerprint_mismatch", f"{name} fingerprint mismatch"))
+    emit(report)
+    if not report["ok"]:
+        raise SystemExit(1)
 
 
 def _postgres_role_target(dsn: str) -> dict[str, Any]:
@@ -1380,16 +1386,8 @@ def cmd_postgres_role_check(args: argparse.Namespace) -> None:
         "checks": checks,
         "findings": findings,
     }
-    report["fingerprint"] = _postgres_role_fingerprint(report)
-    report["expected_fingerprint_present"] = bool(args.expected_fingerprint)
-    if args.expected_fingerprint and args.expected_fingerprint.strip().lower() != report["fingerprint"]:
-        report["ok"] = False
-        report["findings"].append(
-            _ops_finding("fingerprint_mismatch", "postgres-role-check report fingerprint mismatch")
-        )
-    emit(report)
-    if not report["ok"]:
-        raise SystemExit(1)
+    report["fingerprint"] = _ops_fingerprint(report, "target", "requirements", "roles")
+    _emit_check(report, args.expected_fingerprint, "postgres-role-check report")
 
 
 def cmd_idp_authz_policy_check(args: argparse.Namespace) -> None:
@@ -2870,18 +2868,7 @@ def cmd_forgetting_policy_check(args: argparse.Namespace) -> None:
         min_cases=args.min_cases,
         required_case_ids=args.require_case,
     )
-    report["expected_fingerprint_present"] = bool(args.expected_fingerprint)
-    if args.expected_fingerprint and args.expected_fingerprint.strip().lower() != report["fingerprint"]:
-        report["ok"] = False
-        report["findings"].append(
-            {
-                "code": "fingerprint_mismatch",
-                "message": "forgetting policy suite fingerprint mismatch",
-            }
-        )
-    emit(report)
-    if not report["ok"]:
-        raise SystemExit(1)
+    _emit_check(report, args.expected_fingerprint, "forgetting policy suite")
 
 
 def _ops_metric[T: (int, float)](
@@ -3097,13 +3084,7 @@ class _OpsChecks:
                     report["findings"].append(_ops_finding("required_check_failed", f"{check['name']} did not pass"))
                     report["ok"] = False
         report["fingerprint"] = _ops_fingerprint(report)
-        report["expected_fingerprint_present"] = bool(expected)
-        if expected and expected.strip().lower() != report["fingerprint"]:
-            report["ok"] = False
-            report["findings"].append(_ops_finding("fingerprint_mismatch", f"{name} fingerprint mismatch"))
-        emit(report)
-        if not report["ok"]:
-            raise SystemExit(1)
+        _emit_check(report, expected, name)
 
 
 def _report_options(args: argparse.Namespace, *names: str) -> dict[str, Any]:
@@ -3210,28 +3191,7 @@ def cmd_policy_ops_check(args: argparse.Namespace) -> None:
         min_diversity=args.min_diversity,
         max_proxy_gap=args.max_proxy_gap,
     )
-    report["expected_fingerprint_present"] = bool(args.expected_fingerprint)
-    if args.expected_fingerprint and args.expected_fingerprint.strip().lower() != report["fingerprint"]:
-        report["ok"] = False
-        report["findings"].append(
-            {
-                "code": "fingerprint_mismatch",
-                "message": "policy ops bundle fingerprint mismatch",
-            }
-        )
-    emit(report)
-    if not report["ok"]:
-        raise SystemExit(1)
-
-
-def _ops_fingerprint(report: Mapping[str, Any]) -> str:
-    payload = {
-        "bundle": report.get("bundle"),
-        "requirements": report.get("requirements"),
-        "checks": report.get("checks"),
-        "findings": report.get("findings"),
-    }
-    return sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    _emit_check(report, args.expected_fingerprint, "policy ops bundle")
 
 
 def _privacy_cases(raw: Any, *, section: str) -> list[Mapping[str, Any]]:
@@ -5908,18 +5868,7 @@ def cmd_belief_revision_check(args: argparse.Namespace) -> None:
         min_cases=args.min_cases,
         required_case_ids=args.require_case,
     )
-    report["expected_fingerprint_present"] = bool(args.expected_fingerprint)
-    if args.expected_fingerprint and args.expected_fingerprint.strip().lower() != report["fingerprint"]:
-        report["ok"] = False
-        report["findings"].append(
-            {
-                "code": "fingerprint_mismatch",
-                "message": "belief revision suite fingerprint mismatch",
-            }
-        )
-    emit(report)
-    if not report["ok"]:
-        raise SystemExit(1)
+    _emit_check(report, args.expected_fingerprint, "belief revision suite")
 
 
 def _load_provenance_trust_suite(args: argparse.Namespace) -> Mapping[str, Any]:
@@ -5957,16 +5906,6 @@ def _provenance_bool(value: Any, *, field: str, default: bool) -> bool:
     if isinstance(value, bool):
         return value
     raise SystemExit(f"provenance trust suite field {field} must be boolean")
-
-
-def _provenance_trust_fingerprint(report: Mapping[str, Any]) -> str:
-    payload = {
-        "suite": report.get("suite"),
-        "required_case_ids": report.get("required_case_ids"),
-        "checks": report.get("checks"),
-        "findings": report.get("findings"),
-    }
-    return sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
 def cmd_provenance_trust_check(args: argparse.Namespace) -> None:
@@ -6183,16 +6122,8 @@ def cmd_provenance_trust_check(args: argparse.Namespace) -> None:
         "checks": checks,
         "findings": findings,
     }
-    report["fingerprint"] = _provenance_trust_fingerprint(report)
-    report["expected_fingerprint_present"] = bool(args.expected_fingerprint)
-    if args.expected_fingerprint and args.expected_fingerprint.strip().lower() != report["fingerprint"]:
-        report["ok"] = False
-        report["findings"].append(
-            _ops_finding("fingerprint_mismatch", "provenance trust suite fingerprint mismatch")
-        )
-    emit(report)
-    if not report["ok"]:
-        raise SystemExit(1)
+    report["fingerprint"] = _ops_fingerprint(report, "suite", "required_case_ids")
+    _emit_check(report, args.expected_fingerprint, "provenance trust suite")
 
 
 def _nonblank_strings(value: Any) -> list[str]:
@@ -7759,16 +7690,6 @@ def cmd_ops_metrics_push(args: argparse.Namespace) -> None:
         _time.sleep(args.interval)
 
 
-def _ops_dashboard_fingerprint(report: Mapping[str, Any]) -> str:
-    payload = {
-        "mode": report.get("mode"),
-        "source": report.get("source"),
-        "checks": report.get("checks"),
-        "findings": report.get("findings"),
-    }
-    return sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
-
-
 def _read_dashboard_json(path: Path, *, label: str) -> Mapping[str, Any]:
     try:
         loaded = json.loads(path.read_text(encoding="utf-8"))
@@ -8177,14 +8098,8 @@ def cmd_ops_dashboard_check(args: argparse.Namespace) -> None:
         "checks": checks,
         "findings": findings,
     }
-    report["fingerprint"] = _ops_dashboard_fingerprint(report)
-    report["expected_fingerprint_present"] = bool(args.expected_fingerprint)
-    if args.expected_fingerprint and args.expected_fingerprint.strip().lower() != report["fingerprint"]:
-        report["ok"] = False
-        report["findings"].append(_ops_finding("fingerprint_mismatch", "ops dashboard fingerprint mismatch"))
-    emit(report)
-    if not report["ok"]:
-        raise SystemExit(1)
+    report["fingerprint"] = _ops_fingerprint(report, "mode", "source")
+    _emit_check(report, args.expected_fingerprint, "ops dashboard")
 
 
 def _display_url(url: str) -> str:
@@ -14070,13 +13985,7 @@ def cmd_hosted_llm_check(args: argparse.Namespace) -> None:
         "findings": findings,
     }
     report["fingerprint"] = _hosted_llm_fingerprint(report)
-    report["expected_fingerprint_present"] = bool(args.expected_fingerprint)
-    if args.expected_fingerprint and args.expected_fingerprint.strip().lower() != report["fingerprint"]:
-        report["ok"] = False
-        report["findings"].append({"code": "fingerprint_mismatch", "message": "hosted LLM check fingerprint mismatch"})
-    emit(report)
-    if not report["ok"]:
-        raise SystemExit(1)
+    _emit_check(report, args.expected_fingerprint, "hosted LLM check")
 
 
 def _provider_latency_summary_ms(values: list[float]) -> dict[str, float | int]:

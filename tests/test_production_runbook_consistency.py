@@ -4,7 +4,7 @@ import json
 import re
 from pathlib import Path
 
-from mnemosyne.production_parity import PARITY_LANES_BY_COMMAND
+from mnemosyne.production_parity import PARITY_LANES_BY_COMMAND, parity_routes_for_lanes
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -19,6 +19,15 @@ PHASE_06_SUMMARY = (
 INPUT_ARTIFACT_CHECKLIST = REPO / "infra" / "templates" / "production-input-artifacts.checklist.md"
 OPERATOR_ENV_INVENTORY = REPO / "infra" / "templates" / "production-operator-env.inventory.md"
 PROVIDER_MANIFEST_TEMPLATE = REPO / "infra" / "templates" / "provider-manifest.production.template.json"
+
+
+def test_manifest_routes_are_independent_and_open_the_published_runbooks():
+    lanes = [f"B{n}" for n in range(1, 11)]
+    routes = parity_routes_for_lanes(lanes[::-1])
+    assert [r["lane"] for r in routes] == lanes
+    assert [REPO / r["runbook"] for r in routes] == sorted(RUNBOOK_DIR.glob("row-*.md"))
+    routes[0]["title"] = "Draft"
+    assert parity_routes_for_lanes(["B1"])[0]["title"] == "Production Postgres retrieval"
 
 
 def _markdown_table_cells(line: str) -> list[str]:
