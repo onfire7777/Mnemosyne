@@ -639,7 +639,8 @@ def _source_triggers(*tables):
 def _lexical_pages(rows: str, score: str, key: str, cast: str) -> tuple[str, str]:
     """Build the initial and refill statements from one query over fixed schema columns."""
     # Match any query term. plainto_tsquery alone requires every word.
-    ranked = f"""WITH q AS (
+    # A generic prepared plan can otherwise reparse the question for every candidate.
+    ranked = f"""WITH q AS MATERIALIZED (
         SELECT replace(plainto_tsquery('english', %s)::text, ' & ', ' | ')::tsquery AS query
     ), ranked AS ({rows}) SELECT * FROM ranked"""
     # Break ties before the database cutoff so the visible reranker has the
