@@ -7,9 +7,8 @@ One engine runs with thin canaries, the other with ``MNEMOSYNE_THIN_CANARIES=0``
 full branches). Their main branches must be identical after canonical relabelling, excluding
 only the bookkeeping the golden harness documents (merged canaries, per-merge replay rows).
 
-The mix deliberately produces unstable groups - a retracted, more trusted fact next to the
-active one, whose replays supersede and restore it at every merge - which is where replaying a
-live row instead of the canary's copy goes wrong.
+The mix includes retracted facts next to active facts of a lower trust tier.
+A closed fact must stay closed, even when its earlier source was more trusted.
 
 A second mix spells one attribute several ways ("lives_in" and "residence", "likes" and
 "does_not_like"), adds additive predicates and gives facts different owners. Revision compares
@@ -103,8 +102,7 @@ def _run(ops: list[tuple[Any, ...]], thin: bool, monkeypatch: pytest.MonkeyPatch
                 engine.add_relation(Relation(tenant_id=TENANT, source=source, predicate=predicate, target=target),
                                     branch=name)
             if read is not None:
-                # The canary reads main as the previous merges left it: deferred replays must be
-                # invisible here, exactly as if every merge had replayed everything.
+                # A draft must see the same prior merges as a full copy.
                 clock.tick()
                 subject, deep = read
                 reads.append(engine.retrieve(f"what is {subject}", tenant_id=TENANT, branch=name, deep=deep).to_dict())
@@ -220,9 +218,7 @@ def test_a_merged_revision_closes_the_old_facts_relation_on_main(
 
 
 def test_retracted_trusted_fact_is_replayed_from_the_canary_copy(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The regression the golden conflicts scenario caught: a retracted tier-0 fact and an active
-    tier-1 fact in one group. Each merge replays the retracted copy (which supersedes the active
-    fact) and then the active fact's own copy (which restores it); the active fact must survive."""
+    """A retracted tier-0 fact cannot replace a current tier-1 fact on a later merge."""
     ops: list[tuple[Any, ...]] = [
         ("main", "S0", "red", 0, "retracted", True),
         ("gate", "canary-a", [("S0", "blue", 1, True)], [], True, None),
@@ -236,7 +232,38 @@ def test_retracted_trusted_fact_is_replayed_from_the_canary_copy(monkeypatch: py
     assert statuses["blue"] == "active" and statuses["red"] == "retracted"
 
 
-def test_corrected_fact_survives_immediate_and_deferred_canary_replay(monkeypatch):
+@pytest.mark.parametrize("materialize", [False, True])
+def test_repeat_reads_count_only_on_the_canary(monkeypatch, materialize):
+    from mnemosyne.engine import LocalMemoryEngine
+    from tests.records import seed_assertion, seed_evidence
+
+    monkeypatch.setenv(THIN_CANARIES_ENV, "1")
+    engine = LocalMemoryEngine()
+    policy = {"tenant": TENANT}
+    cid = seed_evidence(engine, TENANT, "u", "The ferry stops at East Quay.", access_policy=policy,
+                        metadata={"lifecycle": {"salience": 0.37}})
+    aid = seed_assertion(engine, TENANT, "ferry", "stops at", "East Quay", user_id="u", status="active",
+                         source_evidence_cids=[cid], access_policy=policy)
+    engine.branch("draft", kind="canary", tenant_id=TENANT)
+    for previous in (0, 1):
+        result = engine.retrieve("Where does the ferry stop?", tenant_id=TENANT, branch="draft", filt={"user_id": "u"})
+        hits = {hit.id: hit for hit in result.hits}
+        assert result.explain["read_marks"] == {"assertions": 1, "evidence": 1}
+        assert hits[aid].metadata["access_count"] == previous
+        assert hits[cid].metadata.get("lifecycle", {}).get("access_count", 0) == previous
+        lifecycle = engine.get_evidence(TENANT, cid, "draft").metadata["lifecycle"]
+        assert lifecycle["access_count"] == previous + 1
+        assert lifecycle["salience"] == 0.37
+    assert engine.overlay_stats["materialized"] == 0
+    if materialize:
+        _ = engine.assertions  # Convert the draft before merging it.
+        assert engine.get_evidence(TENANT, cid, "draft").metadata["lifecycle"]["access_count"] == 2
+    engine.merge("draft", tenant_id=TENANT)
+    assert engine.get_evidence(TENANT, cid).metadata.get("lifecycle", {}).get("access_count", 0) == 0
+    assert engine._get_projection_for_adapter(TENANT, "main", "assertion", aid).access_count == 0
+
+
+def test_corrected_fact_survives_subsequent_unrelated_canary_merges(monkeypatch):
     from mnemosyne.engine import LocalMemoryEngine
     from mnemosyne.models import Assertion, Evidence
 
@@ -251,7 +278,6 @@ def test_corrected_fact_survives_immediate_and_deferred_canary_replay(monkeypatc
         TENANT, "studio", "location", "Osaka", user_id="u", status="active", source_evidence_cids=cids[1:],
         calibration={"replaces_assertion_id": previous}), "move")
     engine.merge("move", tenant_id=TENANT)
-    # Unrelated promotions defer replay of stable groups until the next physical read.
     for name in ("next", "later"):
         engine.branch(name, kind="canary", tenant_id=TENANT)
         engine.merge(name, tenant_id=TENANT)

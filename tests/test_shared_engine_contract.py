@@ -1506,14 +1506,16 @@ def test_shared_engine_contract_working_hit_cannot_collide_with_or_mark_durable_
 
 def test_access_batches_count_repeated_assertions_once_per_hit_and_sources_once_per_batch(engine_bundle):
     engine, tenant, user = engine_bundle
-    cid = _append_evidence(engine, tenant, user, "Archive visits")
+    cid = _append_evidence(engine, tenant, user, "Archive visits", metadata={"lifecycle": {"salience": 0.37}})
     aid = seed_assertion(engine, tenant, "archive", "tracks", "visits", user_id=user,
                          source_evidence_cids=[cid], trust_tier=0, status="active")
     hit = sample_hit(aid, "Archive visits", 1., tenant_id=tenant, kind="assertion")
     # A merged async batch can contain the same assertion twice, without inline provenance.
     assert engine._record_retrieval_access([hit, hit]) == {"assertions": 2, "evidence": 1}
     assert _exported_assertion(engine, tenant, aid)["access_count"] == 2
-    assert engine.get_evidence(tenant, cid).metadata["lifecycle"]["access_count"] == 1
+    lifecycle = engine.get_evidence(tenant, cid).metadata["lifecycle"]
+    assert lifecycle["access_count"] == 1
+    assert lifecycle["salience"] == 0.37
     engine.forget(tenant, cid)
     stale = sample_hit(cid, "Archive visits", 1., tenant_id=tenant)
     assert engine._record_retrieval_access([stale]) == {"assertions": 0, "evidence": 0}
@@ -4623,6 +4625,38 @@ def test_shared_engine_contract_merges_branch_evidence_assertions_and_relations(
     )
 
 
+def test_merging_an_unrelated_note_preserves_fact_history(engine_bundle):
+    engine, tenant, user = engine_bundle
+    cid = seed_evidence(engine, tenant, user, "The ferry stops at East Quay.")
+    ids = [seed_assertion(
+        engine, tenant, f"ferry {state}", "stops at", "East Quay", user_id=user, status=state,
+        source_evidence_cids=[cid], access_count=3, last_accessed=datetime(2025, 1, 1, tzinfo=UTC),
+        access_policy={"tenant": tenant},
+    ) for state in ("active", "contested", "quarantined", "retracted", "superseded")]
+
+    def history():
+        return {a["status"]: (a["transaction_time"], a["last_accessed"], a["access_count"])
+                for a in engine.export_tenant(tenant)["assertions"] if a["id"] in ids and a["branch"] == "main"}
+
+    _branch(engine, "draft", tenant)
+    seed_evidence(engine, tenant, user, "Tuesday is a holiday.", store_branch="draft")
+    # Reading main after the fork must neither lose this read nor add a second one.
+    hit = sample_hit(ids[0], "ferry active stops at East Quay", 1.0, tenant_id=tenant, kind="assertion")
+    assert engine._record_retrieval_access([hit])["assertions"] == 1
+    original = history()
+    assert len(original) == len(ids)
+    report = _merge(engine, "draft", tenant)
+    assert report.evidence_added == 1
+    assert set(report.assertion_id_map.values()) == set(ids)
+    assert history() == original
+    # The merge has its own receipt. Unchanged facts didn't get new support.
+    exported = engine.export_tenant(tenant)
+    assert exported["merge_log"][-1]["assertion_id_map"] == report.assertion_id_map
+    assert not {"upsert_assertion.noop_or_reinforce", "upsert_assertion.reinforce"} & {
+        row["op"] for row in exported["audit_log"]
+    }
+
+
 def test_shared_engine_contract_assertion_merge_reinforces_and_preserves_source(
     engine_bundle: tuple[Any, str, str],
 ) -> None:
@@ -4657,6 +4691,8 @@ def test_shared_engine_contract_assertion_merge_reinforces_and_preserves_source(
     assert len(main) == 1
     assert main[0]["confidence"] == 0.9
     assert main[0]["source_evidence_cids"] == [first_cid, second_cid]
+    assert main[0]["last_accessed"] is not None  # The new source really did reinforce this fact.
+    assert main[0]["calibration"]["last_confirmed_at"]
     assert source
     assert report.assertions_merged >= 1
 
@@ -4700,11 +4736,7 @@ def test_shared_engine_contract_repeated_merge_converges_and_resolves_supersessi
 
     _merge(engine, branch, tenant)
     second = engine.export_tenant(tenant)["assertions"]
-    assert len(second) == len(first)
-    assert {item["id"] for item in second} == first_ids
-    for item in second:
-        if item.get("superseded_by"):
-            assert item["superseded_by"] in first_ids
+    assert sorted(second, key=lambda a: a["id"]) == sorted(first, key=lambda a: a["id"])
 
 
 def _idmap_assertion(tenant: str, user: str, subject: str, obj: str, cid: str, **kw: Any) -> Assertion:

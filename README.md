@@ -70,7 +70,7 @@ compared like for like.
 | Hybrid retrieval | Combine lexical, vector and graph signals with configurable ranking and confidence. |
 | Grounded reflection | Gather memory across bounded hops and return source-validated citations or abstain, using a configured grounded provider. |
 | Maintained answers | Save a private question and cited answer, detect changed sources, and refresh manually or with an opt-in background worker without turning generated prose into evidence. |
-| Branches | Try memory changes on a branch, then merge or discard them. |
+| Branches | Try a change in a draft, then merge or discard it. Reading an existing fact in the draft leaves its read history on the main branch intact. |
 | Reusable skills | Import Agent Skills, Markdown and portable `.burnskill` files; expose active skills as MCP prompts and their files as resources. |
 | Books to BurnSkills | Turn PDF or EPUB text into a linked framework with source citations, coverage reports and audits. |
 | Working and prospective memory | Stage temporary context and evaluate scheduled intentions through authenticated interfaces. |

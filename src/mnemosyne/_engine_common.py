@@ -1226,7 +1226,7 @@ class AssertionReplay:
     source: Assertion
     forked_at: Any
     corrected_id: str | None
-    existing: bool = False
+    existing: Assertion | None = None
 
     @classmethod
     def from_source(cls, source, prior, forked_at, planned=None):
@@ -1273,7 +1273,7 @@ def replay_assertions(report: MergeReport, rows: Sequence[Assertion], planned: M
         replay = AssertionReplay.from_source(source, prior, forked_at, planned)
         actual = apply(item, replay)
         report.assertion_id_map[source.id] = actual
-        if actual == item.id and not replay.existing:
+        if actual == item.id and replay.existing is None:
             report.assertions_added += 1
         else:
             report.assertions_merged += 1
@@ -1294,7 +1294,7 @@ def hold_assertion_closure(incoming: Assertion, stored: Assertion | None, *, reo
     if stored is None:
         return
     if replay is not None:
-        replay.existing = True
+        replay.existing = stored
         keep_target_reopen(incoming, stored, replay.forked_at)
         reopen = merge_carries_reopen(incoming, stored)
     if incoming.user_id != stored.user_id:
@@ -1397,7 +1397,7 @@ def upsert_assertion_transition(
     invalidate_vector: Callable[[Assertion], None] | None = None,
     now: datetime | None = None,
     audit: bool = True,
-    row_snapshot: Callable[[Assertion], dict[str, Any]] | None = None,
+    row_snapshot: Callable[[Assertion], dict[str, Any]] = Assertion.to_dict,
     union_sources: Callable[[Any, Any], list[Any]] | None = None,
 ) -> tuple[str, Assertion | None, list[tuple[str, str, dict[str, Any], int | None]]]:
     """Execute assertion conflict/reinforce/insert state transitions.
@@ -1406,7 +1406,6 @@ def upsert_assertion_transition(
     each emitted audit is ``(op, target_id, diff, trust_tier)``.
     Existing ``holders`` are mutated in place (contest/supersede/reinforce).
     """
-    incoming.transaction_time = utc_now() if now is None else now
     requested_status = incoming.status
     incoming.status = "active" if incoming.status == "candidate" else incoming.status
     apply_reality_monitoring(incoming)
@@ -1513,13 +1512,25 @@ def upsert_assertion_transition(
             incoming.source_evidence_cids if incoming.user_id is not None else None,
         )
 
+    stamp = utc_now() if now is None else now
+    if replay and (stored := replay.existing) is not None:
+        # A fork carries the parent's old counters. Its merge isn't a read.
+        incoming.last_accessed = stored.last_accessed
+        incoming.access_count = stored.access_count
+        incoming.transaction_time = stored.transaction_time
+        # Compare only after checking current sources, closures and conflicts.
+        if not conflicts and winner is None and incoming == stored:
+            return stored.id, None, []
+        # An absorbed successor has a different ID on the other branch. The
+        # final ID remap updates the link without creating a new version.
+        if (stored.superseded_by and incoming.superseded_by
+                and replace(incoming, superseded_by=stored.superseded_by) == stored):
+            stamp = stored.transaction_time
+    incoming.transaction_time = stamp
+
     if winner is not None and (replacement_id is None or incoming.status != "superseded"):
-        previous_object = winner.object
-        before = (
-            row_snapshot(winner)
-            if (audit and row_snapshot is not None)
-            else (copy.deepcopy(winner.to_dict()) if audit else None)
-        )
+        # These updates replace fields. Freeze audit payloads only for real changes.
+        before = copy.copy(winner)
         winner.access_policy = merge_access_policies(
             [winner.access_policy, incoming.access_policy],
             tenant_id=winner.tenant_id,
@@ -1543,12 +1554,13 @@ def upsert_assertion_transition(
                     | set(incoming.source_evidence_cids)
                 )
             )
-        if invalidate_vector and (winner.object != previous_object or vector_partition_for_item(
+        if invalidate_vector and (winner.object != before.object or vector_partition_for_item(
             sensitivity=winner.sensitivity, access_policy=winner.access_policy, status=winner.status,
         ) == "none"):
             invalidate_vector(winner)
         winner.trust_tier = more_trusted(winner.trust_tier, incoming.trust_tier)
-        winner.last_accessed = utc_now() if now is None else now
+        if replay is None or confirms:
+            winner.last_accessed = utc_now() if now is None else now
         apply_reality_monitoring(winner)
         fast_path = winner.calibration.get("schema_fast_path")
         if (winner.status == "contested" and isinstance(fast_path, dict)
@@ -1586,19 +1598,14 @@ def upsert_assertion_transition(
                      "source_evidence_cids": incoming.source_evidence_cids},
                     incoming.trust_tier,
                 ))
-        if audit:
-            after = (
-                row_snapshot(winner)
-                if row_snapshot is not None
-                else copy.deepcopy(winner.to_dict())
-            )
+        if audit and (replay is None or winner != before or emitted_audits):
             emitted_audits.append(
                 (
                     "upsert_assertion.noop_or_reinforce",
                     winner.id,
                     {
-                        "before": before,
-                        "after": after,
+                        "before": row_snapshot(before),
+                        "after": row_snapshot(winner),
                         "source_evidence_cids": winner.source_evidence_cids,
                     },
                     winner.trust_tier,

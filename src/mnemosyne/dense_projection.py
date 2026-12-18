@@ -43,7 +43,7 @@ def expand_source_vectors(engine, query, hits, candidates, k, filt, *, oracle=No
         row = candidates[index]
         if (row.kind, row.id) in direct or row.metadata.get("embedding_partition") == VECTOR_PARTITION_NONE:
             continue
-        branch = getattr(candidates, "branch_override", row.branch)
+        branch = row.branch if candidates.branch_override is None else candidates.branch_override
         anchors = [hit for cid in row.provenance if (hit := sources.get((row.tenant_id, branch, cid)))]
         if anchors:
             anchor = max(anchors, key=attrgetter("score"))

@@ -363,21 +363,6 @@ def test_internal_retrievals_explicitly_disable_audit_writes(name):
         assert isinstance(option, ast.Constant) and option.value is False
 
 
-@pytest.mark.parametrize("name", ["engine", "postgres_engine", "canary_overlay"])
-def test_read_mark_implementations_cannot_write_salience(name):
-    tree = ast.parse((ROOT / "src" / "mnemosyne" / f"{name}.py").read_text())
-    bodies = [
-        n
-        for n in ast.walk(tree)
-        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
-        and n.name in {"_record_retrieval_access", "_overlay_record_access"}
-    ]
-    assert bodies
-    for body in bodies:
-        source = ast.unparse(body)
-        assert "['salience'] =" not in source
-
-
 def test_quality_gate_queries_do_not_write_access():
     tree = ast.parse((ROOT / "eval" / "run_quality_gate.py").read_text())
     calls = [

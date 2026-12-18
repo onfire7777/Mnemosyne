@@ -155,7 +155,10 @@ def test_thin_canary_rechecks_captured_source_expiry(clock):
     fact = derive(engine, cid)
     engine.branch("canary", kind="canary", tenant_id=TENANT)
     filt = {"tenant_id": TENANT, "branch": "canary", "user_id": "u"}
-    assert {cid, fact} <= {hit.id for hit in engine.lexical_search(QUERY, 10, filt)}
+    hits = engine.lexical_search(QUERY, 10, filt)
+    assert {cid, fact} <= {hit.id for hit in hits}
+    assert all(hit.branch == "canary" for hit in hits)
+    assert engine._record_retrieval_access(hits) == {"assertions": 1, "evidence": 1}
     clock[0] = deadline
     assert not {cid, fact} & {hit.id for hit in engine.lexical_search(QUERY, 10, filt)}
     assert engine._overlays

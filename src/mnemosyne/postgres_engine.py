@@ -3349,6 +3349,7 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
                 cur.execute(f"SELECT {_owner_sql('a', False)} AS name FROM assertions a WHERE id = %s",
                             (incoming.id,))
                 stored["external_user_id"] = cur.fetchone()["name"] or incoming.user_id
+            stored["tenant_name"] = incoming.tenant_id
             hold_assertion_closure(incoming, _row_to_assertion(stored), reopen=reopen, replay=replay)
         sources = AssertionSources(cur, db_tenant_id, branch, postgres=True)
         sources.guard(incoming)
@@ -3391,6 +3392,11 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
                     part = "none"
                 elif part == "public" and old["embedding_partition"] == "private":
                     part = "private"
+                if not events and part == old["embedding_partition"]:
+                    continue
+                touch = "" if replay and item.last_accessed == old["last_accessed"] else (
+                    "last_accessed = now(), access_count = access_count + 1,"
+                )
                 clear = old["object"] != item.object or part == "none"
                 reset = ", embedding = NULL" if clear else ""
                 if clear and self._embedding_space_column(cur, "assertions"):
@@ -3398,7 +3404,7 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
                 cur.execute(
                     f"""UPDATE assertions
                         SET confidence = %s, calibration = %s, source_evidence_cids = %s, trust_tier = %s,
-                            access_policy = %s, object = %s, last_accessed = now(), access_count = access_count + 1,
+                            access_policy = %s, object = %s, {touch}
                             status = %s, sensitivity = %s, embedding_partition = %s,
                             lexeme = to_tsvector('english', %s){reset}
                         WHERE id = %s""",
@@ -3413,6 +3419,8 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
                     (item.status, self._jsonb(item.calibration), item.superseded_by, item.valid_to, item.id),
                 )
         if inserted is None:
+            if not events:
+                return result_id
             for op, target, diff, tier in events:
                 if op == "upsert_assertion.contest_resolved":
                     self._audit(cur, db_tenant_id, "engine", op, target, diff, source="assertion", trust_tier=tier)

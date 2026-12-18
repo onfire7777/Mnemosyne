@@ -190,6 +190,14 @@ treated missing cached standing as zero. The expected rows were derived from
 the original standing records and then compared to both branch modes. All
 other fields, including the decision, hit order and abstention, matched.
 
+On 17 Dec 2026 a merge stopped counting an unchanged copy as a new read
+or transaction. The reference used full branches at 1a3b322c, restoring the
+original timestamps after a replay if only those timestamps changed. Sorting
+the same citations also preserved the last read. Across three scenarios this
+corrected 114 access times and 28 transaction times, plus IDs derived from
+the changed fields. The fourth fixture stayed identical. Two runs in each
+branch mode matched the reference after the same JSON serialization.
+
 To reproduce the original historical baseline, run
 
     python eval/perf/golden_equivalence.py dump --scenario NAME --src <737a1ef8 checkout>/src --out x.json

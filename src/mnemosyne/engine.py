@@ -1971,10 +1971,14 @@ class _ScanRows(list[Hit]):
 
     quantized: _QuantizedRows | None = None
 
+    # Thin canaries share parent templates. Only detached hits carry the draft name.
+    branch_override: str | None = None
+
     def clone(self, template: Hit) -> Hit:
         hit = _clone_candidate_hit(template)
-        finish = getattr(self, "finish", None)
-        return finish(hit, template) if finish else hit
+        if self.branch_override is not None:
+            hit.branch = self.branch_override
+        return hit
 
     def index_vectors(self, adapters, space, dims, stored, vectors) -> _QuantizedRows | None:
         from mnemosyne.quantized_vectors import QuantizedVectorIndex
@@ -2068,14 +2072,13 @@ class _ScanRows(list[Hit]):
         self, query: str, k: int, stats: _LexicalStats,
         narrow: Callable[[], set[str] | None] | None = None,
     ) -> list[Hit]:
-        finish = getattr(self, "finish", None)
         native = getattr(text_kernels.NATIVE, "NativeBM25Index", None)
         if native and k >= 0 and (len(self) >= 128 or stats.index is not None):
             if self._bm25_index is None:
                 self._bm25_index = stats.project(self.lexical_texts, native)
             index, view = self._bm25_index
             top = index.top_k(view, text_kernels.bm25_query_terms(query), min(k, len(self)))
-            return _ranked_template_hits(((s, self[i], None) for i, s in top), None, finish)
+            return _ranked_template_hits(((s, self[i], None) for i, s in top), None, self.clone)
         # Only the scalar fallback benefits from a second candidate index.
         allowed = narrow() if narrow is not None else None
         counts = stats.counts
@@ -2096,29 +2099,7 @@ class _ScanRows(list[Hit]):
             query, texts, corpus_size=len(self), avg_doc_len=self._avgdl, stats_cache=cache,
         )
         ranked = ((score, hit, None) for hit, score in zip(rows, scores, strict=True) if score > 0)
-        return _ranked_template_hits(ranked, k, finish)
-
-
-class _CandidateTemplates(_ScanRows):
-    """Candidates of a thin canary, projected from its parent's cached projections.
-
-    The templates carry the parent's branch until a channel keeps one: ``finish`` relabels the
-    kept clone with the canary's name and gives an inherited assertion its current access
-    stamps (a deferred merge replay re-stamps ``last_accessed``; see canary_overlay).
-    """
-
-    def __init__(self, *, branch_override: str, engine: Any, tenant_id: str) -> None:
-        super().__init__()
-        self.branch_override = branch_override
-        self.engine = engine
-        self.tenant_id = tenant_id
-        self.inherited: set[int] = set()
-
-    def finish(self, hit: Hit, template: Hit) -> Hit:
-        hit.branch = self.branch_override
-        if id(template) in self.inherited:
-            self.engine._overlay_patch_access(hit, self.tenant_id)
-        return hit
+        return _ranked_template_hits(ranked, k, self.clone)
 
 
 def _clone_candidate_hit(hit: Hit) -> Hit:
@@ -2188,7 +2169,7 @@ def _boost_segment_scores(rows, remaining):
 
 def _ranked_template_hits(
     rows: Iterable[tuple[float, Hit, bool | None]], k: int | None,
-    finish: Callable[[Hit, Hit], Hit] | None, *, segments=None, quantized=None,
+    clone: Callable[[Hit], Hit], *, segments=None, quantized=None,
 ) -> list[Hit]:
     """Detach just the winners. A missing storage flag denotes a lexical score."""
     if segments:
@@ -2202,9 +2183,7 @@ def _ranked_template_hits(
             rows = heapq.nlargest(k, rows, key=itemgetter(0))
     hits = []
     for score, template, stored in rows:
-        hit = _clone_candidate_hit(template)
-        if finish is not None:
-            hit = finish(hit, template)
+        hit = clone(template)
         hit.score = score
         channel = "lexical"
         if stored is not None:
@@ -2319,13 +2298,10 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
     # and peer views so hot paths stop walking every item of every branch. Any mapping
     # assigned to them is wrapped, so every existing writer keeps working unchanged.
     #
-    # Thin canaries (mnemosyne.canary_overlay) keep gate canaries as overlays and defer merge
-    # replays that only re-stamp facts. Used outside an overlay-aware operation, these three
-    # attributes first SETTLE: deferred replays are applied and live overlays become the full
-    # physical branches legacy builds. Code unaware of overlays therefore sees the legacy state.
+    # Materialize thin canaries before callers can modify their parent stores.
     @property
     def evidence(self) -> BranchIndexedStore:
-        if (self._overlays or self._overlay_flush_needed) and not self._overlay_depth:
+        if self._overlays and not self._overlay_depth:
             self._overlay_settle(reset=False)
         return self._evidence_items
 
@@ -2336,9 +2312,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
 
     @property
     def assertions(self) -> BranchIndexedStore:
-        if (
-            self._overlays or self._overlay_flush_needed or self._overlay_states
-        ) and not self._overlay_depth:
+        if (self._overlays or self._overlay_states) and not self._overlay_depth:
             self._overlay_settle(reset=True)
         return self._assertion_items
 
@@ -2348,9 +2322,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
 
     @property
     def relations(self) -> BranchIndexedStore:
-        if (
-            self._overlays or self._overlay_flush_needed or self._overlay_states
-        ) and not self._overlay_depth:
+        if (self._overlays or self._overlay_states) and not self._overlay_depth:
             self._overlay_settle(reset=True)
         return self._relation_items
 
@@ -4882,7 +4854,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             if not self._segment_vectors and adapters.embed_missing_on_read:
                 indexed = self._indexed_hashing_rows(query_vec, templates, k, filt)
                 if indexed is not None:
-                    hits = _ranked_template_hits(indexed, None, getattr(templates, "finish", None))
+                    hits = _ranked_template_hits(indexed, None, templates.clone)
                     return self._mark_retrieved_text_as_data(hits)
             rows = self._hashing_scores(query_vec, templates, filt)
         else:
@@ -4895,7 +4867,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             if (projection is None or projection.adapters is not adapters
                     or projection.space != space or projection.index.dims != len(query_vec)):
                 # A thin canary applies its child branch before looking up stored vectors.
-                candidates = [templates.clone(row) for row in templates] if hasattr(templates, "finish") else templates
+                candidates = [templates.clone(row) for row in templates] if templates.branch_override is not None else templates
                 vectors, stored = self._resolve_vectors(candidates, filt)
                 projection = templates.index_vectors(adapters, space, len(query_vec), stored, vectors) if quantize else None
             if projection is None:
@@ -4911,7 +4883,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         return self._finish_dense_search(query, templates, rows, k, filt, best, background, quantized=mode)
 
     def _finish_dense_search(self, query, templates, rows, k, filt, best, background, *, sqlite=None, quantized=None):
-        hits = _ranked_template_hits(rows, k, getattr(templates, "finish", None), segments=best, quantized=quantized)
+        hits = _ranked_template_hits(rows, k, templates.clone, segments=best, quantized=quantized)
         if not self.adapters.embed_missing_on_read:
             from .dense_projection import expand_source_vectors
 
@@ -4931,7 +4903,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         if not self.adapters.reuse_stored_embeddings:
             return None
         candidates = range(len(templates))
-        if type(templates) is _ScanRows and len(segments) * 2 < len(templates):
+        if type(templates) is _ScanRows and templates.branch_override is None and len(segments) * 2 < len(templates):
             # Restore scan order on ties even when SQLite returned segments by CID.
             positions = templates.evidence_positions
             candidates = sorted({positions[cid] for _, _, cid in segments if cid in positions})
@@ -4963,7 +4935,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
         if not (self._overlays or self.assertions or self.preferences or self.observations or self.knowledge_pages):
             filt = {key: value for key, value in filt.items() if key != "query_mode"}
         templates = self._candidate_templates(filt)
-        return self._candidate_hits(filt) if hasattr(templates, "finish") else templates
+        return self._candidate_hits(filt) if templates.branch_override is not None else templates
 
     def passage_candidates(self, filt: dict[str, Any]) -> list[Hit]:
         """Every source passage the caller may read. Clone a row before changing it."""
@@ -4984,9 +4956,7 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                 if overlay is not None and overlay.tenant_id == tenant_id:
                     row = self._assertion_items.get(key)
                     if row is None:
-                        row = self._overlay_parent_row(
-                            self._assertion_items, tenant_id, branch, item_id, evidence=False
-                        )
+                        row = self._assertion_items.get(self._branch_key(tenant_id, overlay.parent, item_id))
                         return replace(clone_record(row), branch=branch) if row is not None else None
                 else:
                     row = self.assertions.get(key)
@@ -5283,8 +5253,6 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             return copy.deepcopy(cal) if cal is not None else None
 
     def _record_retrieval_access(self, hits: list[Hit]) -> dict[str, int]:
-        if self._overlays and any(hit.branch in self._overlays for hit in hits):
-            return self._overlay_record_access(hits)
         if self._read_only:
             return {"assertions": 0, "evidence": 0}
         with self._lock:
@@ -5292,8 +5260,16 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
             assertions_map, evidence_map = {}, {}
             visits = 0
             for (tenant, branch), (counts, cids) in retrieval_access_refs(hits).items():
+                overlay = self._overlays.get(branch) if self._overlays else None
+                if overlay and tenant != overlay.tenant_id:
+                    continue
                 for ident, count in counts.items():
-                    item = self.assertions.get(self._branch_key(tenant, branch, ident))
+                    key = self._branch_key(tenant, branch, ident)
+                    if overlay and key not in self._assertion_items:
+                        parent = self._assertion_items.get(self._branch_key(tenant, overlay.parent, ident))
+                        if parent is not None:
+                            self._copy_branch_item(self._assertion_items, parent, key, branch)
+                    item = (self._assertion_items if overlay else self.assertions).get(key)
                     if item is None:
                         continue
                     assertions_map[tenant, branch, ident] = item
@@ -5306,7 +5282,11 @@ class LocalMemoryEngine(_EngineCommonMixin, _EngineCustodyMixin, CanaryOverlayMi
                     if ev is not None and not ev.erased:
                         if self._source_transaction_state is not None:
                             self._preserve_source(self._evidence_key(tenant, branch, cid))
-                        ev._mark_access(next_access_lifecycle(ev.metadata, stamp))
+                        if overlay and ev.branch != branch:
+                            prior = overlay.visits.get(cid, (None, 0))[1]
+                            overlay.visits[cid] = stamp, prior + 1
+                        else:
+                            ev._mark_access(next_access_lifecycle(ev.metadata, stamp))
                         evidence_map[tenant, branch, cid] = ev
             result = {"assertions": visits, "evidence": len(evidence_map)}
             if result["assertions"] or result["evidence"]:

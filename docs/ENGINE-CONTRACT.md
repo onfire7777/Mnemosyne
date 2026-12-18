@@ -256,6 +256,19 @@ and atomically records the transition and audit receipt. Its optional
 conjunctive scope restrictions; omitting them is the supported tenant-wide
 sweep. Repeating the same sweep returns no items.
 
+## Read history across branches
+
+A read belongs to the branch where it happened. Suppose you open a draft,
+read a fact twice there and read it once on the main branch. Merging the
+draft leaves the main branch with one additional read. It also preserves
+the last read and transaction time of an unchanged fact, including a
+retracted one. The merge receipt records which facts matched. Reordering
+the same citations gives a fact no new support.
+
+These rules apply to merges performed by this version. Earlier releases
+could refresh timestamps during an unrelated merge. The stored history
+cannot reliably distinguish those updates from actual reads.
+
 ## Cross-engine assertion-identity map
 
 Every engine's branch `merge(frm, into, tenant_id)` returns a `MergeReport`

@@ -13,25 +13,16 @@ the copies a full branch would hold. A group is everything one upsert can read o
 tenant's assertions about one subject under one semantic predicate (``assertion_group_key``),
 whatever its spelling or polarity - "lives_in" and "residence", "likes" and "does_not_like".
 
-MERGE replays what the legacy merge replays, in the same order within each group:
-
-* every group the canary touched, every group holding a fact born at the previous merge (its
-  first replay normalises it), and every *unstable* group - one whose replay rewrites another
-  fact - is replayed eagerly through the real upsert code;
-* every other group would only be re-stamped by the replay (``last_accessed`` of an active fact,
-  ``transaction_time`` of a superseded one, idempotent recomputations). Those replays are
-  DEFERRED: they are run later through the same upsert code, with the merge's own time, before
-  anything can observe them (``flush``). Replaying a stable group at the last merge only is
-  identical to replaying it at every merge.
+The first merge checks every group. Later merges replay touched groups, newly
+inserted rows and any groups whose members can change one another. Changed
+evidence invalidates that shortcut. Replaying an identical copy no longer
+changes access or transaction times, so stable groups need no deferred work.
 
 The two outcomes that legacy keeps forever and that nothing reads are not reproduced (approved
 contract): the merged canary branch itself, and the per-merge audit rows of re-upserted copies.
 
-SAFETY NET. The engine's public ``evidence``/``assertions``/``relations`` attributes settle
-first whenever they are used outside an overlay-aware operation: deferred replays are flushed
-and every live overlay is converted into the full physical branch legacy would have built, in
-legacy order. Code that knows nothing about overlays therefore always sees exactly the legacy
-state. ``MNEMOSYNE_THIN_CANARIES=0`` turns the whole mechanism off.
+Direct access to the parent stores materializes each live overlay in insertion
+order. Set ``MNEMOSYNE_THIN_CANARIES=0`` to use full branches throughout.
 """
 
 from __future__ import annotations
@@ -46,10 +37,9 @@ from datetime import datetime
 from typing import Any
 
 from mnemosyne.access_policy import evidence_expiry_deadline
-from mnemosyne.assertion_semantics import tenant_fact_holds
+from mnemosyne.assertion_semantics import assertion_object_key, assertion_value_key, tenant_fact_holds
 from mnemosyne.branch_index import assertion_group_key
-from mnemosyne.cid_lists import evidence_epoch
-from mnemosyne.security import revision_rank
+from mnemosyne.cid_lists import evidence_caching_safe, evidence_epoch
 
 THIN_CANARIES_ENV = "MNEMOSYNE_THIN_CANARIES"
 _ACTIVE = ("active", "contested")
@@ -78,21 +68,24 @@ def thin_canaries_enabled() -> bool:
 class CanaryOverlay:
     tenant_id: str
     parent: str
+    # Keep only visits. A later read must use the source's current privacy rules.
+    visits: dict[str, tuple[datetime, int]] = field(default_factory=dict)
+
+    def with_visits(self, item):
+        if self.visits and item is not None and (mark := self.visits.get(item.cid)):
+            from mnemosyne._engine_common import next_access_lifecycle
+
+            lifecycle = next_access_lifecycle(item.metadata, *mark)
+            return replace(item, metadata={**item.metadata, "lifecycle": lifecycle})
+        return item
 
 
 @dataclass
 class TenantMergeState:
     """What the overlay merges know about one tenant's main branch."""
 
-    gen: int = 0
-    time: datetime | None = None
-    # True until a merge has replayed every group once since the state was (re)built.
-    first: bool = True
-    # Deferred replays of merge `gen` not yet applied.
-    pending: bool = False
-    # Assertion groups that already carry merge `gen`'s replay (eager or flushed).
-    replayed_groups: set[tuple[str, str]] = field(default_factory=set)
-    # Main keys inserted by merge `gen`: not replayed by it, replayed first by the next one.
+    checked_sources: tuple[int, int, bool, int] | None = None
+    # Rows inserted by the last merge get their first replay in the next one.
     born_last: list[str] = field(default_factory=list)
     born_last_relations: list[str] = field(default_factory=list)
     # Assertion groups whose replay rewrites another fact, and relation keys with several
@@ -107,13 +100,11 @@ class CanaryOverlayMixin:
     _overlays: dict[str, CanaryOverlay] | None = None
     _overlay_states: dict[str, TenantMergeState] | None = None
     _overlay_depth: int = 0
-    _overlay_flush_needed: bool = False
 
     def _overlay_init(self) -> None:
         self._overlays = {}
         self._overlay_states = {}
         self._overlay_depth = 0
-        self._overlay_flush_needed = False
         # Candidate projections of parent rows, per access context: evidence entries carry the
         # fields they were built from, assertion entries are dropped when a merge touches them.
         self._overlay_projection: OrderedDict[Any, tuple[dict[str, Any], dict[str, Any]]] = OrderedDict()
@@ -133,9 +124,9 @@ class CanaryOverlayMixin:
     # ------------------------------------------------------------------ settling (safety net)
 
     def _overlay_settle(self, *, reset: bool) -> None:
-        """Flush deferred replays and turn every overlay into the legacy physical branch."""
+        """Materialize every live overlay in branch order."""
         if os.environ.get("MNEMOSYNE_OVERLAY_TRACE") and (
-            self._overlays or self._overlay_flush_needed or (reset and self._overlay_states)
+            self._overlays or (reset and self._overlay_states)
         ):
             import traceback
 
@@ -150,8 +141,6 @@ class CanaryOverlayMixin:
             try:
                 # The caller may change anything next: no cached projection survives it.
                 self._overlay_projection.clear()
-                if self._overlay_flush_needed:
-                    self._overlay_flush_all()
                 for name in list(self._overlays or ()):
                     self._overlay_materialize(name)
                 if reset and self._overlay_states:
@@ -159,13 +148,6 @@ class CanaryOverlayMixin:
                     self._overlay_states.clear()
             finally:
                 self._overlay_depth -= 1
-
-    def _overlay_flush_all(self) -> None:
-        for tenant_id, state in (self._overlay_states or {}).items():
-            if state.pending:
-                self._overlay_flush_tenant(tenant_id, state)
-        self._overlay_flush_needed = False
-        self.overlay_stats["flushed"] += 1
 
     def _overlay_forget_projections(self, keys: Any = None) -> None:
         """Drop cached assertion projections for ``keys`` (all of them when None)."""
@@ -191,41 +173,7 @@ class CanaryOverlayMixin:
             return {}
         return {key: copy.deepcopy(item) for key, item in members.items()}
 
-    def _overlay_flush_tenant(self, tenant_id: str, state: TenantMergeState) -> None:
-        self._overlay_forget_projections()
-        born = set(state.born_last)
-        snapshots: dict[tuple[str, str], dict[str, Any]] = {}
-        for key, item in list(self._assertion_items.in_branch(tenant_id, "main").items()):
-            group = _group_of(item)
-            if key in born or group in state.replayed_groups:
-                continue
-            snapshot = snapshots.get(group)
-            if snapshot is None:
-                snapshot = snapshots[group] = self._overlay_group_snapshot(tenant_id, "main", group)
-            own = snapshot.pop(key, None)
-            self._overlay_replay(item if own is None else own, "main", now=state.time, audit=False,
-                                 persist=False)
-        state.pending = False
-        state.replayed_groups = set()
-
-    def _overlay_flush_group(self, tenant_id: str, group: tuple[str, str]) -> None:
-        state = (self._overlay_states or {}).get(tenant_id)
-        if state is None or not state.pending or group in state.replayed_groups:
-            return
-        born = set(state.born_last)
-        members = list(self._assertion_items.peers(tenant_id, "main", *group).items())
-        snapshot = self._overlay_group_snapshot(tenant_id, "main", group)
-        for key, item in members:
-            if key not in born:
-                own = snapshot.get(key)
-                self._overlay_replay(item if own is None else own, "main", now=state.time, audit=False,
-                                     persist=False)
-        self._overlay_forget_projections(key for key, _ in members)
-        state.replayed_groups.add(group)
-        self.overlay_stats["group_flushes"] += 1
-
-    def _overlay_replay(self, source: Any, into: str, *, now: datetime | None, audit: bool = True,
-                        persist: bool = True, forked_at: Any = None) -> str:
+    def _overlay_replay(self, source: Any, into: str, *, now: datetime, forked_at: Any) -> str:
         from mnemosyne._engine_common import AssertionReplay
 
         replaced = (source.calibration or {}).get("replaces_assertion_id")
@@ -233,7 +181,7 @@ class CanaryOverlayMixin:
                  if isinstance(replaced, str) else None)
         replay = AssertionReplay.from_source(source, prior, forked_at)
         # The upsert owns its incoming copy. Keep the source branch for provenance and stored vectors.
-        return self._upsert_assertion_core(source, into, now=now, audit=audit, persist=persist, replay=replay)
+        return self._upsert_assertion_core(source, into, now=now, replay=replay)
 
     def _overlay_materialize(self, name: str) -> None:
         """Build the physical branch legacy ``branch()`` would have built, in legacy order."""
@@ -255,6 +203,8 @@ class CanaryOverlayMixin:
                     del store[key]
                     store[key] = existing
                 else:
+                    if attr == "cid":
+                        item = overlay.with_visits(item)
                     self._copy_branch_item(store, item, key, name)
             for key, item in local:
                 if key not in copied and dict.get(store, key) is item:
@@ -303,7 +253,6 @@ class CanaryOverlayMixin:
         """Copy one assertion group and its relation peers as a full branch holds them."""
         tenant_id = overlay.tenant_id
         group = (subject, assertion_group_key(predicate))
-        self._overlay_flush_group(tenant_id, group)
         members = list(self._assertion_items.peers(tenant_id, overlay.parent, *group).values())
         for item in members:
             key = self._branch_key(tenant_id, name, item.id)
@@ -324,7 +273,6 @@ class CanaryOverlayMixin:
     def evidence_rows_for_reading(self) -> Any:
         """The evidence map for code that only READS rows (no settling, no copies).
 
-        Deferred merge replays never touch evidence, so reading rows directly is exact.
         Callers must not mutate what they get.
         """
         return self._evidence_items
@@ -336,6 +284,7 @@ class CanaryOverlayMixin:
             overlay = self._overlays.get(branch)
             if overlay is not None and overlay.tenant_id == tenant_id:
                 item = dict.get(self._evidence_items, self._evidence_key(tenant_id, overlay.parent, cid))
+                return overlay.with_visits(item)
         return item
 
     def superseded_fact_ids_on_branch(self, tenant_id: str, branch: str, fact_ids: Any) -> set[str]:
@@ -367,8 +316,7 @@ class CanaryOverlayMixin:
         """Whether ``branch`` holds a current fact of this group with no owner and no scope (that ``obj`` joins or revises).
 
         A keyed read that settles nothing. An overlay that has not copied the group
-        answers with its parent's rows, which are the rows a copy would hold; a deferred
-        replay only re-stamps a group, so owner, scope and status are already exact.
+        answers with its parent's rows unless it has its own copy.
         """
         overlay = (self._overlays or {}).get(branch)
         group = (subject, assertion_group_key(predicate))
@@ -381,35 +329,21 @@ class CanaryOverlayMixin:
     # ------------------------------------------------------------------ stability
 
     def _overlay_group_unstable(self, tenant_id: str, group: tuple[str, str]) -> bool:
-        """Would replaying this group at a merge change anything but each fact's own stamps?
+        """Only live twins can reinforce one another when replayed unchanged.
 
-        Mirrors ``_upsert_assertion_core``'s choice for a re-upserted copy of each member: an
-        active member reinforces itself unless it has an active twin; a superseded or retracted
-        member re-inserts itself unless it would reinforce, supersede or contest an active one.
+        Use the same value keys as belief revision. Distinct scopes and time
+        intervals may require less work, but never more than this upper bound.
         """
-        members = list(self._assertion_items.peers(tenant_id, "main", *group).values())
-        actives = [item for item in members if item.status in _ACTIVE]
-        for item in members:
+        members = self._assertion_items.peers(tenant_id, "main", *group)
+        seen = set()
+        for item in members.values():
             if item.status == "candidate":
                 return True
-            peers = [other for other in actives if other.scope == item.scope]
-            same = [other for other in peers if other.object == item.object]
-            if item.status in _ACTIVE:
-                if len(same) > 1:
+            if len(members) > 1 and item.status in _ACTIVE:
+                key = (item.user_id, assertion_value_key(item.predicate), assertion_object_key(item.object))
+                if key in seen:
                     return True
-                continue
-            if same:
-                return True
-            conflicts = [other for other in peers if other.object != item.object]
-            if not conflicts:
-                continue
-            current = min(conflicts, key=lambda other: (revision_rank(other.trust_tier), -other.valid_from.timestamp()))
-            if revision_rank(item.trust_tier) < revision_rank(current.trust_tier):
-                return True
-            if revision_rank(item.trust_tier) > revision_rank(current.trust_tier):
-                continue
-            if item.valid_from >= current.valid_from:
-                return True
+                seen.add(key)
         return False
 
     # ------------------------------------------------------------------ merge and discard
@@ -424,8 +358,8 @@ class CanaryOverlayMixin:
             self._require_branch(frm, tenant)
             self._require_branch(into, tenant)
             state = self._overlay_states.get(tenant)
-            state = (replace(state, unstable=state.unstable.copy(), multi_relations=state.multi_relations.copy(),
-                             replayed_groups=state.replayed_groups.copy()) if state else TenantMergeState())
+            state = (replace(state, unstable=state.unstable.copy(), multi_relations=state.multi_relations.copy())
+                     if state else TenantMergeState())
             stage(self._overlay_states, tenant, state)
             now = self._overlay_now()
             report = MergeReport(frm, into, 0, 0, 0, 0, [])
@@ -449,7 +383,9 @@ class CanaryOverlayMixin:
             new_items = [item for item in canary_items if item.id not in copies]
             sources_total += len(new_items)
             touched = [_group_of(item) for item in canary_items]
-            if state.first:
+            sources = (evidence.revision, evidence_epoch(), self.policy.schema_fast_path_enabled,
+                       self.policy.schema_fast_path_min_corroboration)
+            if sources != state.checked_sources or not evidence_caching_safe():
                 eager = [_group_of(item) for item in main_view.values()] + touched
             else:
                 dirty = [_group_of(item) for key in state.born_last
@@ -488,7 +424,6 @@ class CanaryOverlayMixin:
 
             touched_keys_main: list[str] = []
             for group in eager_groups:
-                self._overlay_flush_group(tenant, group)
                 members = list(assertions.peers(tenant, into, *group).items())
                 # The canary's copies of untouched members are main's rows as they stand now;
                 # snapshot them before the first replay can rewrite one (see _overlay_group_snapshot).
@@ -514,7 +449,7 @@ class CanaryOverlayMixin:
             canary_relation_copies = {item.id: item for item in canary_relations
                                      if dict.get(relations, self._branch_key(tenant, into, item.id)) is not None}
             touched_keys = [(rel.source, rel.predicate, rel.target) for rel in canary_relations]
-            if state.first:
+            if state.checked_sources is None:
                 rel_eager = [(rel.source, rel.predicate, rel.target)
                              for rel in relations.in_branch(tenant, into).values()] + touched_keys
             else:
@@ -555,14 +490,9 @@ class CanaryOverlayMixin:
                     state.multi_relations.add(key3)
                 else:
                     state.multi_relations.discard(key3)
-            state.gen += 1
-            state.time = now
-            state.first = False
-            state.replayed_groups = set(eager_groups)
+            state.checked_sources = sources if evidence_caching_safe() else None
             state.born_last = added_keys
             state.born_last_relations = added_rel_keys
-            state.pending = True
-            self._overlay_flush_needed = True
             self.overlay_stats["eager_groups"] += len(eager_groups)
             self.overlay_stats["merged"] += 1
 
@@ -581,13 +511,6 @@ class CanaryOverlayMixin:
         stage(self.branches, name, None)
         stage(self._overlays, name, None)
 
-    def _overlay_parent_row(self, store: Any, tenant_id: str, branch: str, ident: str, *, evidence: bool) -> Any:
-        overlay = (self._overlays or {}).get(branch)
-        if overlay is None or overlay.tenant_id != tenant_id:
-            return None
-        keyed = self._evidence_key if evidence else self._branch_key
-        return dict.get(store, keyed(tenant_id, overlay.parent, ident))
-
     def _overlay_candidate_templates(self, filt: dict[str, Any], overlay: CanaryOverlay) -> Any:
         """The canary's candidates in legacy order without copying the parent's rows.
 
@@ -597,7 +520,7 @@ class CanaryOverlayMixin:
         name) and reused; a copy the canary holds replaces its parent at the parent's position.
         Returns None for the rare shapes this does not cover, and the caller settles instead.
         """
-        from mnemosyne.engine import _CandidateTemplates
+        from mnemosyne.engine import _ScanRows
 
         branch = filt.get("branch", "main")
         tenant = filt.get("tenant_id")
@@ -618,10 +541,16 @@ class CanaryOverlayMixin:
         else:
             self._overlay_projection.move_to_end(context)
         evidence_cache, assertion_cache = cached
-        out = _CandidateTemplates(branch_override=branch, engine=self, tenant_id=tenant)
+        out = _ScanRows()
+        out.branch_override = branch
         source_custody: dict[tuple[Any, ...], tuple[Any, Any]] = {}
         with self._overlay_context():
             for key, ev in self._evidence_items.in_branch(tenant, overlay.parent).items():
+                if overlay.visits and ev.cid in overlay.visits:
+                    out.extend(self._candidate_hits_uncached(
+                        parent_filt, evidence_items=(overlay.with_visits(ev),), assertion_items=(), include_preferences=False
+                    ))
+                    continue
                 entry = evidence_cache.get(key)
                 if entry is None or not _same_evidence(entry[0], ev):
                     hits = self._candidate_hits_uncached(
@@ -643,17 +572,17 @@ class CanaryOverlayMixin:
                     out.extend(hits)
                     continue
                 entry = assertion_cache.get(key)
-                if entry is None or entry[0] is not item:
+                if (entry is None or entry[0] is not item or entry[2] != item.access_count
+                        or entry[3] != item.last_accessed):
                     hits = self._candidate_hits_uncached(
                         parent_filt, evidence_items=(), assertion_items=(item,), include_preferences=False,
                         source_custody=source_custody,
                     )
-                    entry = (item, hits[0] if hits else None)
+                    entry = (item, hits[0] if hits else None, item.access_count, item.last_accessed)
                     if not _expires(item.access_policy):
                         assertion_cache[key] = entry
                 if entry[1] is not None:
                     out.append(entry[1])
-                    out.inherited.add(id(entry[1]))
             if own:
                 out.extend(self._candidate_hits_uncached(
                     filt, evidence_items=(), assertion_items=tuple(own.values()), include_preferences=False,
@@ -664,25 +593,6 @@ class CanaryOverlayMixin:
             ))
         return out
 
-    def _overlay_patch_access(self, hit: Any, tenant_id: str) -> None:
-        """Give a kept inherited assertion hit the access stamps its canary copy would carry."""
-        key = self._branch_key(tenant_id, "main", hit.id)
-        item = dict.get(self._assertion_items, key)
-        if item is None:
-            return
-        last = item.last_accessed
-        state = (self._overlay_states or {}).get(tenant_id)
-        if (
-            state is not None
-            and state.pending
-            and item.status in _ACTIVE
-            and _group_of(item) not in state.replayed_groups
-            and key not in state.born_last
-        ):
-            last = state.time  # the deferred replay of the last merge re-stamps it
-        hit.metadata["last_accessed"] = last.isoformat() if last else None
-        hit.metadata["access_count"] = item.access_count
-
     def _graph_relation_rows(self, tenant_id: str | None, branch: str | None) -> list[tuple[Any, Any]]:
         """(relation, branch it belongs to) for graph_ppr; an overlay lists its parent's first."""
         overlay = (self._overlays or {}).get(branch) if branch is not None else None
@@ -691,95 +601,6 @@ class CanaryOverlayMixin:
             rows += [(rel, branch) for rel in self._relation_items.in_branch(tenant_id, branch).values()]
             return rows
         return [(rel, rel.branch) for rel in self.relations.select(tenant_id, branch).values()]
-
-    def _overlay_access_carries(self, tenant_id: str, item: Any) -> bool:
-        """Would a merge carry the canary copy's access stamps of ``item`` into main?
-
-        A replay that REINFORCES (an active fact whose own row is still active when its turn
-        comes) ignores the copy's ``last_accessed``/``access_count``. Every other replay
-        re-inserts the copy whole: a superseded or retracted fact, or an active one in a group
-        whose earlier replays can knock it out first (an unstable group).
-        """
-        if item.status not in _ACTIVE:
-            return True
-        return self._overlay_group_unstable(tenant_id, _group_of(item))
-
-    def _overlay_record_access(self, hits: list[Any]) -> dict[str, int]:
-        """``_record_retrieval_access`` for hits on a canary overlay.
-
-        Counts exactly what the legacy full branch counts. An inherited row whose stamps a
-        merge would ignore (it reinforces) is not written: on a full branch that write lands on
-        a canary copy that no merge carries into main and a discard drops, so leaving the
-        parent row untouched is observably the same. An inherited row whose copy a merge would
-        re-insert has its group copied into the overlay first, and the copy is stamped.
-        """
-        from mnemosyne.engine import utc_now
-
-        if self._read_only:
-            return {"assertions": 0, "evidence": 0}
-        touched_assertions = 0
-        touched_evidence = 0
-        now = utc_now()
-        with self._lock, self._overlay_context():
-            evidence_cids: set[tuple[str, str, str]] = set()
-            for hit in hits:
-                if hit.kind == "working":
-                    continue
-                if hit.kind == "evidence" and hit.id:
-                    evidence_cids.add((hit.tenant_id, hit.branch, hit.id))
-                for cid in hit.provenance:
-                    if cid:
-                        evidence_cids.add((hit.tenant_id, hit.branch, str(cid)))
-                if hit.kind == "assertion":
-                    assertion = dict.get(self._assertion_items, self._branch_key(hit.tenant_id, hit.branch, hit.id))
-                    branch_of_row = assertion.branch if assertion is not None else hit.branch
-                    if assertion is None:
-                        assertion = self._overlay_parent_row(
-                            self._assertion_items, hit.tenant_id, hit.branch, hit.id, evidence=False
-                        )
-                        if assertion is None:
-                            continue
-                        overlay = self._overlays[hit.branch]
-                        if self._overlay_access_carries(hit.tenant_id, assertion):
-                            # The merge re-inserts this copy, access stamps and all: copy the
-                            # group now and stamp the copy, exactly as on a full branch.
-                            self._overlay_materialize_group(hit.branch, overlay, assertion.subject, assertion.predicate)
-                            assertion = dict.get(self._assertion_items,
-                                                 self._branch_key(hit.tenant_id, hit.branch, hit.id))
-                            assertion.last_accessed = now
-                            assertion.access_count += 1
-                    else:
-                        assertion.last_accessed = now
-                        assertion.access_count += 1
-                    touched_assertions += 1
-                    for cid in assertion.source_evidence_cids:
-                        if cid:
-                            evidence_cids.add((assertion.tenant_id, branch_of_row, str(cid)))
-            for tenant_id, branch, cid in sorted(evidence_cids):
-                ev = dict.get(self._evidence_items, self._evidence_key(tenant_id, branch, cid))
-                inherited = ev is None
-                if inherited:
-                    ev = self._overlay_parent_row(self._evidence_items, tenant_id, branch, cid, evidence=True)
-                if ev is None or ev.erased:
-                    continue
-                if not inherited:
-                    metadata = dict(ev.metadata)
-                    lifecycle = metadata.get("lifecycle")
-                    lifecycle = dict(lifecycle) if isinstance(lifecycle, dict) else {}
-                    try:
-                        access_count = int(lifecycle.get("access_count", 0))
-                    except (TypeError, ValueError):
-                        access_count = 0
-                    access_count += 1
-                    lifecycle["access_count"] = access_count
-                    lifecycle["last_accessed"] = now.isoformat()
-                    metadata["lifecycle"] = lifecycle
-                    ev.metadata = metadata
-                touched_evidence += 1
-            if touched_assertions or touched_evidence:
-                self._persist()
-        return {"assertions": touched_assertions, "evidence": touched_evidence}
-
 
 def _expires(access_policy: Any, metadata: Any = None) -> bool:
     """A row whose readability changes with time is never served from the projection cache."""
