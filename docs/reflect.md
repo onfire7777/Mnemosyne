@@ -149,13 +149,23 @@ quarter on each later hop; rows past the evidence or character budget are left
 out rather than failing the request. Too many queries still fail closed.
 Provider commands have per-command timeouts; these limits do not impose one
 overall wall-clock deadline for the complete request.
-The same immutable authorization context applies to every retrieval. Evidence
-is assembled once before the reader and assembled again after it, and the two
-assemblies must match hop by hop, so each query costs two retrievals; content or
-access policy drift causes abstention. A direct assembly without a reader
-replays every hop itself. Retrieval does not record access reinforcement,
-and generated answers are never written to the memory ledger. Existing provider
-caches and service housekeeping retain their normal behavior.
+
+Every retrieval uses the same caller identity and access limits. The standard
+path checks the selected passages after the query planner runs. It gathers
+the evidence again after the reader answers and compares each hop. A direct
+assembly without a reader replays its own hops.
+
+In a multi-step reflection, a note can disappear while a provider is thinking.
+Mnemosyne rechecks the sources before using a follow-up query and before
+returning the result. The check covers uncited context as well as citations.
+An observation or knowledge page can lose access even if its source stays
+readable. If a check fails, the controller abstains and clears the compiled
+context, step queries and source IDs. A reader that simply cannot answer can
+still leave verified context available to the Python caller.
+
+These checks cannot retract text a provider already received. Retrieval does
+not reinforce access counts or save generated answers to the memory ledger.
+Provider caches and service housekeeping retain their normal behavior.
 
 The reader receives evidence in chronological order. Mnemosyne compares the
 full UTC timestamps, using `valid_from` when present and `created_at` otherwise.

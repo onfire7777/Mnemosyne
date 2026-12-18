@@ -294,9 +294,10 @@ No new benchmark result is claimed by this README update.
 The [Hindsight comparison](docs/HINDSIGHT-COMPARISON.md) maps source-verified
 capabilities and remaining gaps. The [memory audit](docs/2026-10-22-memory-audit-report.md)
 records implemented repairs and development evidence. Grounded
-[`reflect`](docs/reflect.md) gathers authorized evidence over bounded hops and
-returns validated quotations or deterministic calculations with citations; it
-requires a configured grounded provider.
+[`reflect`](docs/reflect.md) gathers authorized evidence and rechecks access
+as it builds an answer. With a grounded provider it can return verified quotes
+or calculations with citations. With no provider configured it returns a dated
+evidence pack for the calling model to read.
 The separate [mental-model lifecycle](docs/mental-models.md) persists private
 answers, checks source freshness on reads, and exposes refresh and version history
 through Python, MCP and `mneme mental-model`. An opt-in worker supports persistent

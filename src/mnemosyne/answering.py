@@ -847,6 +847,15 @@ class GroundedAnswerOrchestrator:
                 if disp is not None:
                     h_claims = h_claims[: disp.max_claims(len(h_claims))]
                 if h_claims and h_evidence:
+                    if not hierarchical.get("exact_question_match"):
+                        try:
+                            live = _verify_live_authorized_evidence(
+                                self.engine, request.context, hierarchical["evidence_cids"], disposition=disp
+                            )
+                        except Exception:
+                            return self._abstain("replay_error")
+                        if _fingerprint(live) != hierarchical["evidence_fingerprint"]:
+                            return self._abstain("replay_drift")
                     h_hop = AnswerHop(
                         index=0,
                         queries=(request.question,),
@@ -999,6 +1008,19 @@ class GroundedAnswerOrchestrator:
                 ],
             }
             response = self.decomposer.decompose(payload)
+            if authorized:
+                # A model call can outlast permission to read a source. Verify
+                # the original occurrences before forwarding them or using their anchors.
+                windows = {
+                    cid: (row["content"], {"char_start": start, "char_end": start + len(row["content"])})
+                    for cid, row in authorized.items() if (start := row.get("content_start")) is not None
+                }
+                try:
+                    live = self._authorized_rows(request.context, set(authorized), windows=windows)
+                except (ValueError, LookupError) as exc:
+                    raise _EvidenceReplayDrift("authorized evidence changed") from exc
+                if _fingerprint(live) != _fingerprint(authorized):
+                    raise _EvidenceReplayDrift("authorized evidence changed")
             proposals = self._query_proposals(response)
             queries = _later_hop_anchors(
                 proposals, tuple(row["content"] for row in authorized.values()),
@@ -3173,241 +3195,141 @@ class AgenticReflectController:
         effective_mission = disp.mission if disp is not None else mission
         steps: list[ReflectToolStep] = []
         authorized_rows: dict[str, dict[str, Any]] = {}
-        matched_models: list[dict[str, Any]] = []
-        matched_observations: list[dict[str, Any]] = []
-        matched_pages: list[dict[str, Any]] = []
-        hierarchy_claims: list[AnswerClaim] = []
-        # Only an exact-question mental model may skip the reader; other layers are evidence.
-        hierarchy_exact = False
+        layers = {
+            "search_mental_models": ("mental_model", "mental_models"),
+            "search_observations": ("observation", "observations"),
+            "search_knowledge_pages": ("knowledge_page", "knowledge_pages"),
+        }
+        matched = {key: [] for _, key in layers.values()}
+        layer_checks: dict[tuple[str, str], list[dict[str, Any]]] = {}
         exact_claims: list[AnswerClaim] = []
         resolved_layer = "none"
         hops: list[AnswerHop] = []
+        remaining = self.limits.max_characters
 
-        def _record_authorized(live_map: Mapping[str, dict[str, Any]]) -> list[str]:
-            added: list[str] = []
-            for cid, row in live_map.items():
-                if cid in authorized_rows:
-                    continue
+        def replay_error() -> GroundedFailureKind | None:
+            if not authorized_rows:
+                return None
+            try:
+                live = _verify_live_authorized_evidence(self.engine, context, list(authorized_rows), disposition=disp)
+                if _fingerprint(live) != _fingerprint(authorized_rows):
+                    return "replay_drift"
+                # A summary can be withdrawn independently of its sources.
+                for (query, key), items in layer_checks.items():
+                    fresh = hierarchy(query)[key]
+                    if any(item not in fresh for item in items):
+                        return "replay_drift"
+            except Exception:
+                return "replay_error"
+            return None
+
+        def fail(kind: GroundedFailureKind | None) -> AgenticReflectResult:
+            # Keep useful context on an ordinary abstention, but never return
+            # provider-generated queries or IDs after a failed replay.
+            unsafe = kind if kind in ("replay_drift", "replay_error") else replay_error()
+            return self._fail_closed(
+                request.question, steps=steps, resolved_layer=resolved_layer,
+                failure_kind=unsafe or kind, compiled_context=None if unsafe else compile_context()[1],
+            )
+
+        def compile_context():
+            evidence = tuple(
+                GroundedAnswerOrchestrator._evidence(cid, row, 0)
+                for cid, row in sorted(authorized_rows.items(), key=lambda item: _episode_key(item[1], item[0]))
+            )
+            return evidence, compile_answer_context(
+                request.question, evidence=evidence, evaluated_at=evaluated_at, **matched
+            )
+
+        def _record_authorized(live):
+            nonlocal remaining
+            for cid, row in live.items():
                 if len(authorized_rows) >= self.limits.max_evidence:
                     break
-                current_chars = sum(
-                    len(str(item.get("content") or ""))
-                    for item in authorized_rows.values()
-                )
-                if current_chars + len(str(row.get("content") or "")) > self.limits.max_characters:
-                    continue
-                authorized_rows[cid] = dict(row)
-                added.append(cid)
-            return added
+                if cid not in authorized_rows and len(row["content"]) <= remaining:
+                    authorized_rows[cid] = dict(row)
+                    remaining -= len(row["content"])
 
-        def _run_tool(
-            iteration: int, tool: str, tool_query: str, cids_arg: Sequence[str] = ()
-        ) -> tuple[str, list[str]]:
-            nonlocal resolved_layer, hierarchy_exact
-            clean_q = (tool_query or request.question).strip()[: self.limits.max_query_characters]
-            if tool == "search_mental_models":
-                hier = resolve_hierarchical_evidence(
-                    self.engine,
-                    clean_q,
-                    context,
-                    disposition=disp,
-                    mission=effective_mission,
-                    include_evidence_fallback=False,
-                )
-                models = list(hier.get("mental_models") or [])
-                if hier.get("resolved_layer") == "mental_model" and models:
-                    live = _verify_live_authorized_evidence(
-                        self.engine, context, hier.get("evidence_cids") or [], disposition=disp
-                    )
-                    _record_authorized(live)
-                    for m in models:
-                        if m not in matched_models:
-                            matched_models.append(m)
-                    hierarchy_claims.extend(hier.get("claims") or [])
-                    if bool(hier.get("exact_question_match")) and _comparison(
-                        clean_q
-                    ) == _comparison(request.question):
-                        hierarchy_exact = True
-                        exact_claims.extend(hier.get("claims") or [])
-                    if resolved_layer == "none":
-                        resolved_layer = "mental_model"
-                    cids_found = sorted(live)
-                else:
-                    cids_found = []
-                steps.append(
-                    ReflectToolStep(
-                        iteration=iteration,
-                        tool=tool,
-                        query=clean_q,
-                        result_count=len(models),
-                        cids=tuple(cids_found),
-                    )
-                )
-                return "mental_model" if models else "none", cids_found
+        def hierarchy(query):
+            return resolve_hierarchical_evidence(
+                self.engine, query, context, disposition=disp, mission=effective_mission,
+                include_evidence_fallback=False,
+            )
 
-            if tool == "search_observations":
-                hier = resolve_hierarchical_evidence(
-                    self.engine,
-                    clean_q,
-                    context,
-                    disposition=disp,
-                    mission=effective_mission,
-                    include_evidence_fallback=False,
+        def search_layer(iteration, tool, query, result, *, automatic=False):
+            nonlocal resolved_layer
+            layer, key = layers[tool]
+            items = result.get(key) or []
+            found = ()
+            if items and result.get("resolved_layer") == layer:
+                live = _verify_live_authorized_evidence(
+                    self.engine, context, result["evidence_cids"], disposition=disp
                 )
-                obs_list = list(hier.get("observations") or [])
-                if hier.get("resolved_layer") == "observation" and obs_list:
-                    live = _verify_live_authorized_evidence(
-                        self.engine, context, hier.get("evidence_cids") or [], disposition=disp
-                    )
-                    _record_authorized(live)
-                    for item in obs_list:
-                        if item not in matched_observations:
-                            matched_observations.append(item)
-                    hierarchy_claims.extend(hier.get("claims") or [])
-                    if resolved_layer == "none":
-                        resolved_layer = "observation"
-                    cids_found = sorted(live)
-                else:
-                    cids_found = []
-                steps.append(
-                    ReflectToolStep(
-                        iteration=iteration,
-                        tool=tool,
-                        query=clean_q,
-                        result_count=len(obs_list),
-                        cids=tuple(cids_found),
-                    )
-                )
-                return "observation" if obs_list else "none", cids_found
+                if not live or _fingerprint(live) != result["evidence_fingerprint"]:
+                    return False
+                _record_authorized(live)
+                found = tuple(sorted(live))
+                # A summary can only accompany the authorized sources that
+                # fit in this answer. It must never bypass a source budget.
+                if live.keys() <= authorized_rows.keys():
+                    layer_checks.setdefault((query, key), []).extend(items)
+                    for item in items:
+                        if item not in matched[key]:
+                            matched[key].append(item)
+                    if (layer == "mental_model" and result.get("exact_question_match")
+                            and _comparison(query) == _comparison(request.question)):
+                        exact_claims.extend(result.get("claims") or [])
+                if resolved_layer == "none":
+                    resolved_layer = layer
+                if automatic:
+                    hops.append(AnswerHop(
+                        index=len(hops), queries=(query,), retrieved_cids=found,
+                        channels=(f"hierarchy:{layer}",), evidence_fingerprint=_fingerprint(live), context=context,
+                    ))
+            steps.append(ReflectToolStep(iteration, tool, query, len(items), found))
+            return True
 
-            if tool == "search_knowledge_pages":
-                hier = resolve_hierarchical_evidence(
-                    self.engine,
-                    clean_q,
-                    context,
-                    disposition=disp,
-                    mission=effective_mission,
-                    include_evidence_fallback=False,
-                )
-                pages = list(hier.get("knowledge_pages") or [])
-                if hier.get("resolved_layer") == "knowledge_page" and pages:
-                    live = _verify_live_authorized_evidence(
-                        self.engine, context, hier.get("evidence_cids") or [], disposition=disp
-                    )
-                    _record_authorized(live)
-                    for page in pages:
-                        if page not in matched_pages:
-                            matched_pages.append(page)
-                    hierarchy_claims.extend(hier.get("claims") or [])
-                    if resolved_layer == "none":
-                        resolved_layer = "knowledge_page"
-                    cids_found = sorted(live)
-                else:
-                    cids_found = []
-                steps.append(
-                    ReflectToolStep(
-                        iteration=iteration,
-                        tool=tool,
-                        query=clean_q,
-                        result_count=len(pages),
-                        cids=tuple(cids_found),
-                    )
-                )
-                return "knowledge_page" if pages else "none", cids_found
-
-            if tool == "recall_facts":
+        def _run_tool(iteration: int, tool: str, tool_query: str, cids_arg: Sequence[str] = ()):
+            nonlocal resolved_layer
+            clean_q = (tool_query or request.question).strip()[:self.limits.max_query_characters]
+            if tool == "done":
+                steps.append(ReflectToolStep(iteration, tool, clean_q, len(authorized_rows), tuple(sorted(authorized_rows))))
+                return ()
+            if tool == "expand_source_evidence":
+                cids_cand = [c for c in cids_arg if isinstance(c, str) and c.strip()][:8]
+                clean_q = ",".join(cids_cand)
+            else:
                 try:
                     retrieved = self.engine.retrieve(
-                        clean_q,
-                        tenant_id=context.tenant_id,
-                        branch=context.branch,
-                        deep=True,
-                        filt={**context.to_filter(), "include_synthesized": True},
-                        record_access=False,
+                        clean_q, tenant_id=context.tenant_id, branch=context.branch, deep=True,
+                        filt={**context.to_filter(), "include_synthesized": True}, record_access=False,
                     )
                 except Exception:
-                    steps.append(
-                        ReflectToolStep(
-                            iteration=iteration,
-                            tool=tool,
-                            query=clean_q,
-                            result_count=0,
-                            note="retrieve_error",
-                        )
-                    )
-                    return "none", []
-                cids_cand: list[str] = []
-                channels_seen: set[str] = set()
-                for hit in getattr(retrieved, "hits", []) or []:
+                    steps.append(ReflectToolStep(iteration, tool, clean_q, 0, note="retrieve_error"))
+                    return ()
+                cids_cand = []
+                channels_seen = set()
+                for hit in getattr(retrieved, "hits", None) or ():
                     channels_seen.add(str(getattr(hit, "channel", "")))
                     if getattr(hit, "kind", None) == "evidence":
                         cids_cand.append(str(hit.id))
                     else:
-                        meta = getattr(hit, "metadata", {}) or {}
-                        cids_cand.extend(
-                            str(c)
-                            for c in (
-                                meta.get("source_evidence_cids")
-                                or getattr(hit, "provenance", ())
-                                or ()
-                            )
-                            if c
-                        )
-                live = _verify_live_authorized_evidence(
-                    self.engine, context, cids_cand, disposition=disp
-                )
-                _record_authorized(live)
-                if live:
-                    if resolved_layer == "none":
-                        resolved_layer = "evidence"
-                    hops.append(
-                        AnswerHop(
-                            index=len(hops),
-                            queries=(clean_q,),
-                            retrieved_cids=tuple(sorted(live)),
-                            channels=tuple(sorted(c for c in channels_seen if c)),
-                            evidence_fingerprint=_fingerprint(live),
-                            context=context,
-                        )
-                    )
-                steps.append(
-                    ReflectToolStep(
-                        iteration=iteration,
-                        tool=tool,
-                        query=clean_q,
-                        result_count=len(live),
-                        cids=tuple(sorted(live)),
-                    )
-                )
-                return ("evidence" if live else "none"), sorted(live)
-
-            if tool == "expand_source_evidence":
-                req_cids = [str(c) for c in cids_arg if isinstance(c, str) and c.strip()][:8]
-                live = _verify_live_authorized_evidence(
-                    self.engine, context, req_cids, disposition=disp
-                )
-                _record_authorized(live)
-                steps.append(
-                    ReflectToolStep(
-                        iteration=iteration,
-                        tool=tool,
-                        query=",".join(req_cids),
-                        result_count=len(live),
-                        cids=tuple(sorted(live)),
-                    )
-                )
-                return ("evidence" if live else "none"), sorted(live)
-
-            steps.append(
-                ReflectToolStep(
-                    iteration=iteration,
-                    tool="done",
-                    query=clean_q,
-                    result_count=len(authorized_rows),
-                    cids=tuple(sorted(authorized_rows)),
-                )
-            )
-            return "done", sorted(authorized_rows)
+                        meta = getattr(hit, "metadata", None) or {}
+                        refs = meta.get("source_evidence_cids") or getattr(hit, "provenance", ()) or ()
+                        cids_cand.extend(str(c) for c in refs if c)
+            live = _verify_live_authorized_evidence(self.engine, context, cids_cand, disposition=disp)
+            _record_authorized(live)
+            found = tuple(sorted(live))
+            if live and tool == "recall_facts":
+                if resolved_layer == "none":
+                    resolved_layer = "evidence"
+                hops.append(AnswerHop(
+                    index=len(hops), queries=(clean_q,), retrieved_cids=found,
+                    channels=tuple(sorted(c for c in channels_seen if c)),
+                    evidence_fingerprint=_fingerprint(live), context=context,
+                ))
+            steps.append(ReflectToolStep(iteration, tool, clean_q, len(found), found))
+            return found
 
         # Check if a pluggable tool-calling provider is attached (`reflect_step` / `tool_step`).
         step_fn = (
@@ -3419,134 +3341,52 @@ class AgenticReflectController:
         provider_proposal: Any = None
         if callable(step_fn):
             for iteration in range(1, self.max_iterations + 1):
-                compiled_now = compile_answer_context(
-                    request.question,
-                    evidence=tuple(
-                        GroundedAnswerOrchestrator._evidence(cid, row, 0)
-                        for cid, row in sorted(
-                            authorized_rows.items(),
-                            key=lambda item: _episode_key(item[1], item[0]),
-                        )
-                    ),
-                    observations=matched_observations,
-                    mental_models=matched_models,
-                    knowledge_pages=matched_pages,
-                    evaluated_at=evaluated_at,
-                )
-                step_payload = {
-                    "question": request.question,
-                    "iteration": iteration,
-                    "max_iterations": self.max_iterations,
-                    "available_tools": list(AGENTIC_REFLECT_TOOLS),
-                    "compiled_context": compiled_now["text"],
-                    "evidence": [
-                        {"cid": cid, "content": row["content"]}
-                        for cid, row in sorted(authorized_rows.items())
-                    ],
-                }
+                if error := replay_error():
+                    return fail(error)
+                _, compiled_now = compile_context()
                 try:
-                    decision = step_fn(step_payload)
+                    decision = step_fn({
+                        "question": request.question, "iteration": iteration, "max_iterations": self.max_iterations,
+                        "available_tools": list(AGENTIC_REFLECT_TOOLS), "compiled_context": compiled_now["text"],
+                        "evidence": [{"cid": cid, "content": row["content"]} for cid, row in sorted(authorized_rows.items())],
+                    })
                 except Exception:
-                    return self._fail_closed(
-                        request.question,
-                        steps=steps,
-                        resolved_layer=resolved_layer,
-                        compiled_context=compiled_now,
-                        failure_kind="reader_error",
-                    )
+                    return fail("reader_error")
                 if not isinstance(decision, Mapping):
                     break
-                tool_name = str(decision.get("tool") or "done").strip()
-                if tool_name not in AGENTIC_REFLECT_TOOLS:
+                tool = str(decision.get("tool") or "done").strip()
+                if tool not in AGENTIC_REFLECT_TOOLS:
                     break
-                if tool_name == "done":
+                if tool == "done":
                     if "claims" in decision and "unresolved" in decision:
-                        provider_proposal = {
-                            "claims": decision["claims"],
-                            "unresolved": decision["unresolved"],
-                        }
-                    _run_tool(iteration, "done", request.question)
+                        provider_proposal = {"claims": decision["claims"], "unresolved": decision["unresolved"]}
+                    _run_tool(iteration, tool, request.question)
                     break
-                _run_tool(
-                    iteration,
-                    tool_name,
-                    str(decision.get("query") or request.question),
-                    decision.get("cids") or (),
-                )
+                if error := replay_error():
+                    return fail(error)
+                query = str(decision.get("query") or request.question).strip()[:self.limits.max_query_characters]
+                if tool in layers:
+                    if not search_layer(iteration, tool, query, hierarchy(query)):
+                        return fail("replay_drift")
+                else:
+                    _run_tool(iteration, tool, query, decision.get("cids") or ())
         else:
-            # Deterministic bounded <=6-step hierarchical + multi-hop CARA escalation:
-            # 1) single hierarchical probe covering MentalModels -> Observations -> KnowledgePages
-            # 2) recall_facts on the primary question if hierarchy didn't resolve
-            # 3) entity-bridge follow-up recall_facts if decomposer/entity spans reveal uncovered hops
-            # 4) done
             iteration = 0
-            hier = resolve_hierarchical_evidence(
-                self.engine,
-                request.question,
-                context,
-                disposition=disp,
-                mission=effective_mission,
-                include_evidence_fallback=False,
-            )
-            for layer_name, tool_name, key_name in (
-                ("mental_model", "search_mental_models", "mental_models"),
-                ("observation", "search_observations", "observations"),
-                ("knowledge_page", "search_knowledge_pages", "knowledge_pages"),
-            ):
-                if layer_name not in (hier.get("layers_checked") or []):
+            hier = hierarchy(request.question)
+            for tool, (layer, _) in layers.items():
+                if layer not in hier["layers_checked"]:
                     continue
                 if iteration >= self.max_iterations - 1:
                     break
                 iteration += 1
-                items_found = list(hier.get(key_name) or [])
-                if hier.get("resolved_layer") == layer_name and items_found:
-                    live = _verify_live_authorized_evidence(
-                        self.engine, context, hier.get("evidence_cids") or [], disposition=disp
-                    )
-                    _record_authorized(live)
-                    if layer_name == "mental_model":
-                        matched_models.extend(items_found)
-                    elif layer_name == "observation":
-                        matched_observations.extend(items_found)
-                    elif layer_name == "knowledge_page":
-                        matched_pages.extend(items_found)
-                    hierarchy_claims.extend(hier.get("claims") or [])
-                    hierarchy_exact = bool(hier.get("exact_question_match"))
-                    if hierarchy_exact:
-                        exact_claims.extend(hier.get("claims") or [])
-                    resolved_layer = layer_name
-                    hops.append(
-                        AnswerHop(
-                            index=len(hops),
-                            queries=(request.question,),
-                            retrieved_cids=tuple(sorted(live)),
-                            channels=(f"hierarchy:{layer_name}",),
-                            evidence_fingerprint=_fingerprint(live),
-                            context=context,
-                        )
-                    )
-                    steps.append(
-                        ReflectToolStep(
-                            iteration=iteration,
-                            tool=tool_name,
-                            query=request.question,
-                            result_count=len(items_found),
-                            cids=tuple(sorted(live)),
-                        )
-                    )
+                if not search_layer(iteration, tool, request.question, hier, automatic=True):
+                    return fail("replay_drift")
+                if resolved_layer != "none":
                     break
-                steps.append(
-                    ReflectToolStep(
-                        iteration=iteration,
-                        tool=tool_name,
-                        query=request.question,
-                        result_count=0,
-                    )
-                )
 
-            if not hierarchy_exact and iteration < self.max_iterations:
+            if not exact_claims and iteration < self.max_iterations:
                 iteration += 1
-                _, first_cids = _run_tool(iteration, "recall_facts", request.question)
+                first_cids = _run_tool(iteration, "recall_facts", request.question)
                 if first_cids and iteration < self.max_iterations - 1:
                     follow_queries: list[str] = []
                     seen_q = {_comparison(request.question)}
@@ -3591,6 +3431,8 @@ class AgenticReflectController:
                     for fq in follow_queries[:2]:
                         if iteration >= self.max_iterations - 1:
                             break
+                        if error := replay_error():
+                            return fail(error)
                         iteration += 1
                         _run_tool(iteration, "recall_facts", fq)
 
@@ -3598,29 +3440,11 @@ class AgenticReflectController:
                 iteration += 1
                 _run_tool(iteration, "done", request.question)
 
-        evidence_tuple = tuple(
-            GroundedAnswerOrchestrator._evidence(cid, row, 0)
-            for cid, row in sorted(
-                authorized_rows.items(),
-                key=lambda item: _episode_key(item[1], item[0]),
-            )
-        )
-        compiled_ctx = compile_answer_context(
-            request.question,
-            evidence=evidence_tuple,
-            observations=matched_observations,
-            mental_models=matched_models,
-            knowledge_pages=matched_pages,
-            evaluated_at=evaluated_at,
-        )
         if not authorized_rows:
-            return self._fail_closed(
-                request.question,
-                steps=steps,
-                resolved_layer=resolved_layer,
-                compiled_context=compiled_ctx,
-                failure_kind=None,
-            )
+            return fail(None)
+        if error := replay_error():
+            return fail(error)
+        evidence_tuple, compiled_ctx = compile_context()
 
         # Synthesize claims if hierarchy didn't already yield verified claims.
         candidate_claims: tuple[AnswerClaim, ...] = ()
@@ -3636,26 +3460,14 @@ class AgenticReflectController:
                         {"question": request.question, "evidence": _reader_rows(evidence_tuple)}
                     )
                 except Exception:
-                    return self._fail_closed(
-                        request.question,
-                        steps=steps,
-                        resolved_layer=resolved_layer,
-                        compiled_context=compiled_ctx,
-                        failure_kind="reader_error",
-                    )
+                    return fail("reader_error")
             if proposal is not None:
                 try:
                     candidate_claims = GroundedAnswerOrchestrator._claims(
                         proposal, evidence_map, partial=True, dates=_record_days(evidence_tuple)
                     )
                 except Exception:
-                    return self._fail_closed(
-                        request.question,
-                        steps=steps,
-                        resolved_layer=resolved_layer,
-                        compiled_context=compiled_ctx,
-                        failure_kind="invalid_reader_proposal",
-                    )
+                    return fail("invalid_reader_proposal")
             if not candidate_claims and adaptive_synthesis:
                 try:
                     candidate_claims = _adaptive_claims(request.question, evidence_tuple, disp)
@@ -3669,118 +3481,26 @@ class AgenticReflectController:
             candidate_claims = candidate_claims[: disp.max_claims(len(candidate_claims))]
 
         if not candidate_claims:
-            return self._fail_closed(
-                request.question,
-                steps=steps,
-                resolved_layer=resolved_layer,
-                compiled_context=compiled_ctx,
-                failure_kind=None,
-            )
+            return fail(None)
 
-        # Mandatory post-generation custody replay & span SHA-256 citation verification.
-        return self._verify_and_finalize(
-            request.question,
-            context=context,
-            disp=disp,
-            claims=candidate_claims,
-            pre_rows=authorized_rows,
-            hops=hops,
-            steps=steps,
-            resolved_layer=resolved_layer,
-            compiled_context=compiled_ctx,
-        )
-
-    def _verify_and_finalize(
-        self,
-        question: str,
-        *,
-        context: AnswerReadContext,
-        disp: ReflectDisposition | None,
-        claims: tuple[AnswerClaim, ...],
-        pre_rows: Mapping[str, dict[str, Any]],
-        hops: Sequence[AnswerHop],
-        steps: Sequence[ReflectToolStep],
-        resolved_layer: str,
-        compiled_context: dict[str, Any],
-    ) -> AgenticReflectResult:
-        cited_cids = list(
-            dict.fromkeys(
-                cid
-                for claim in claims
-                for cid in (*claim.evidence_cids, *(span.cid for span in claim.spans))
-            )
-        )
-        if not cited_cids or any(cid not in pre_rows for cid in cited_cids):
-            return self._fail_closed(
-                question,
-                steps=steps,
-                resolved_layer=resolved_layer,
-                compiled_context=compiled_context,
-                failure_kind="invalid_reader_proposal",
-            )
-        try:
-            replayed_rows = _verify_live_authorized_evidence(
-                self.engine, context, cited_cids, disposition=disp
-            )
-        except Exception:
-            return self._fail_closed(
-                question,
-                steps=steps,
-                resolved_layer=resolved_layer,
-                compiled_context=compiled_context,
-                failure_kind="replay_error",
-            )
-        pre_subset = {cid: pre_rows[cid] for cid in cited_cids}
-        if (
-            set(replayed_rows) != set(cited_cids)
-            or _fingerprint(replayed_rows) != _fingerprint(pre_subset)
-        ):
-            return self._fail_closed(
-                question,
-                steps=steps,
-                resolved_layer=resolved_layer,
-                compiled_context=compiled_context,
-                failure_kind="replay_drift",
-            )
+        # Recheck the entire disclosure, including uncited context, before
+        # returning only the evidence supporting the accepted claims.
+        if error := replay_error():
+            return fail(error)
+        claims = candidate_claims
+        cited_cids = {cid for claim in claims for cid in (*claim.evidence_cids, *(span.cid for span in claim.spans))}
+        if not cited_cids or not cited_cids <= authorized_rows.keys():
+            return fail("invalid_reader_proposal")
+        replayed_rows = {cid: authorized_rows[cid] for cid in cited_cids}
         for claim in claims:
             if not claim.spans:
-                return self._fail_closed(
-                    question,
-                    steps=steps,
-                    resolved_layer=resolved_layer,
-                    compiled_context=compiled_context,
-                    failure_kind="invalid_reader_proposal",
-                )
+                return fail("invalid_reader_proposal")
             for span in claim.spans:
-                live_row = replayed_rows.get(span.cid)
-                if live_row is None:
-                    return self._fail_closed(
-                        question,
-                        steps=steps,
-                        resolved_layer=resolved_layer,
-                        compiled_context=compiled_context,
-                        failure_kind="replay_drift",
-                    )
-                live_content = str(live_row.get("content") or "")
-                if not (0 <= span.start < span.end <= len(live_content)):
-                    return self._fail_closed(
-                        question,
-                        steps=steps,
-                        resolved_layer=resolved_layer,
-                        compiled_context=compiled_context,
-                        failure_kind="invalid_reader_proposal",
-                    )
-                actual_sha = hashlib.sha256(
-                    live_content[span.start : span.end].encode("utf-8")
-                ).hexdigest()
-                if actual_sha != span.slice_sha256:
-                    return self._fail_closed(
-                        question,
-                        steps=steps,
-                        resolved_layer=resolved_layer,
-                        compiled_context=compiled_context,
-                        failure_kind="replay_drift",
-                    )
+                content = replayed_rows[span.cid]["content"]
+                if not 0 <= span.start < span.end <= len(content):
+                    return fail("invalid_reader_proposal")
+                if hashlib.sha256(content[span.start:span.end].encode()).hexdigest() != span.slice_sha256:
+                    return fail("replay_drift")
 
         verified_evidence = tuple(
             GroundedAnswerOrchestrator._evidence(cid, row, 0)
@@ -3793,7 +3513,7 @@ class AgenticReflectController:
         trace_hops = tuple(hops) or (
             AnswerHop(
                 index=0,
-                queries=(question,),
+                queries=(request.question,),
                 retrieved_cids=tuple(sorted(replayed_rows)),
                 channels=(f"agentic:{resolved_layer}",),
                 evidence_fingerprint=fp,
@@ -3812,7 +3532,7 @@ class AgenticReflectController:
             answer=grounded,
             steps=tuple(steps),
             resolved_layer=resolved_layer,
-            compiled_context=compiled_context,
+            compiled_context=compiled_ctx,
             custody_verified=True,
             iterations=len(steps),
         )
@@ -3823,9 +3543,12 @@ class AgenticReflectController:
         *,
         steps: Sequence[ReflectToolStep],
         resolved_layer: str,
-        compiled_context: dict[str, Any],
         failure_kind: GroundedFailureKind | None,
+        compiled_context: dict[str, Any] | None,
     ) -> AgenticReflectResult:
+        if compiled_context is None:
+            steps = tuple(replace(step, query="", cids=()) for step in steps)
+            compiled_context = compile_answer_context(question)
         return AgenticReflectResult(
             answer=GroundedAnswer(
                 answer="",

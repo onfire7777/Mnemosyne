@@ -5,6 +5,7 @@ from typing import Any
 import pytest
 
 from mnemosyne.answering import (
+    AgenticReflectController,
     AnswerReadContext,
     AnswerRequest,
     GroundedAnswerOrchestrator,
@@ -73,6 +74,90 @@ def test_assembly_rechecks_stale_synthesized_hits_after_access_is_withdrawn(kind
         page.access_policy = {"allow_principals": ["bob"]}
         engine.knowledge_page_update(page)
     assert not reader._retrieve("Atlas", ctx)[0]
+
+
+def test_reader_cannot_return_an_observation_withdrawn_during_synthesis():
+    engine = LocalMemoryEngine()
+    cid = _observe(engine, "My passport renewal took six weeks.", "passport")
+
+    class Reader(RecordingReader):
+        def read(self, payload):
+            answer = super().read(payload)
+            assert engine.forget("t", cid)["erased"]
+            return answer
+
+    reader = Reader("six weeks")
+    result = _answer(engine, "How long did the passport renewal take?", reader)
+    assert reader.reads and result.abstained and not result.evidence
+    assert result.failure_kind == "replay_drift"
+
+
+def test_decomposer_cannot_forward_withdrawn_evidence_to_the_reader():
+    engine = LocalMemoryEngine()
+    cid = seed_evidence(engine, "t", "u", "Reykjavik.")
+    removed = []
+
+    class Decomposer:
+        def decompose(self, payload):
+            if payload["evidence"] and not removed:
+                removed.append(engine.forget("t", cid)["erased"])
+            return {"queries": []}
+
+    reader = RecordingReader("Reykjavik")
+    request = AnswerRequest("Reykjavik", AnswerReadContext(tenant_id="t", user_id="u"))
+    result = GroundedAnswerOrchestrator(engine, Decomposer()).answer(request, reader)
+    assert removed == [True] and result.abstained
+    assert not reader.reads
+    assert result.failure_kind == "replay_drift"
+
+
+@pytest.mark.parametrize("layer", ["observations", "knowledge_pages"])
+@pytest.mark.parametrize("withdraw", [False, True])
+def test_reflection_keeps_only_current_context_on_reader_abstention(withdraw, layer):
+    from mnemosyne.knowledge_pages import KnowledgePage
+
+    engine = LocalMemoryEngine()
+    text = "My passport renewal took six weeks."
+    if layer == "observations":
+        cid = _observe(engine, text, "passport")
+    else:
+        cid = _seed(engine, text)
+        page = KnowledgePage("t", "passport/renewal", "Passport renewal", text, user_id="u", source_evidence_cids=[cid])
+        engine.knowledge_page_create(page)
+    context = AnswerReadContext(tenant_id="t", user_id="u")
+    request = AnswerRequest("How long did my passport renewal take?", context)
+
+    class Reader(RecordingReader):
+        def reflect_step(self, payload):
+            if payload["iteration"] == 1:
+                return {"tool": f"search_{layer}"}
+            assert "six weeks" in payload["compiled_context"]
+            if payload["iteration"] == 2:
+                return {"tool": "recall_facts", "query": "six weeks"}
+            return {"tool": "done"}
+
+        def read(self, payload):
+            if withdraw:
+                if layer == "observations":
+                    row, = engine.observation_list("t", branch="main", user_id="u")
+                    row.access_policy = {"allow_principals": ["bob"]}
+                    engine.observation_upsert(row)
+                else:
+                    page.access_policy = {"allow_principals": ["bob"]}
+                    engine.knowledge_page_update(page)
+            return super().read(payload)
+
+    reader = Reader()
+    result = AgenticReflectController(engine, reader=reader).reflect(request, adaptive_synthesis=False)
+    assert reader.reads and result.answer.abstained
+    assert engine.get_evidence("t", cid).content.endswith("six weeks.")
+    if withdraw:
+        assert result.answer.failure_kind == "replay_drift"
+        assert "six weeks" not in str(result) and cid not in str(result)
+    else:
+        assert result.answer.failure_kind is None
+        assert "six weeks" in result.compiled_context["text"]
+        assert [step.tool for step in result.steps] == [f"search_{layer}", "recall_facts", "done"]
 
 
 def test_hierarchy_observation_needs_reader_validation_and_is_capped():

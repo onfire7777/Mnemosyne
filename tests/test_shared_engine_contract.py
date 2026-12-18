@@ -237,6 +237,53 @@ def engine_bundle(request: pytest.FixtureRequest, tmp_path: Path) -> tuple[Any, 
     return PostgresEngine(dsn), tenant, user
 
 
+@pytest.mark.parametrize("withdraw", ["next_step", "before_read", "during_read", "uncited", "never"])
+def test_reflection_never_reuses_withdrawn_context(engine_bundle, withdraw):
+    from mnemosyne.answering import AgenticReflectController, AnswerReadContext, AnswerRequest
+
+    engine, tenant, user = engine_bundle
+    cid = seed_evidence(engine, tenant, user, "The museum tour starts Friday.", trust_tier=1)
+    other = seed_evidence(engine, tenant, user, "The other tour starts Saturday.", trust_tier=1)
+    deliveries = []
+
+    class Reader:
+        def reflect_step(self, payload):
+            if not deliveries:
+                deliveries.append("request")
+                return {"tool": "expand_source_evidence", "cids": [cid, other]}
+            if "Friday" in str(payload):
+                deliveries.append("step")
+            if withdraw in {"next_step", "before_read"} and deliveries.count("step") == 1:
+                engine.forget(tenant, cid)
+                if withdraw == "next_step":
+                    return {"tool": "recall_facts", "query": "Friday"}
+            return {"tool": "done"}
+
+        def read(self, payload):
+            if "Friday" in str(payload):
+                deliveries.append("reader")
+            if withdraw == "during_read":
+                engine.forget(tenant, cid)
+            if withdraw == "uncited":
+                engine.forget(tenant, other)
+            return {"claims": [{"spans": [{"cid": cid, "quote": "Friday"}]}], "unresolved": False}
+
+    context = AnswerReadContext(tenant_id=tenant, user_id=user)
+    result = AgenticReflectController(engine, reader=Reader()).reflect(
+        AnswerRequest("When does the museum tour start?", context)
+    )
+    assert deliveries == (["request", "step"] if withdraw in {"next_step", "before_read"}
+                          else ["request", "step", "reader"])
+    if withdraw == "never":
+        assert result.custody_verified and result.answer.answer == "Friday"
+        assert "Friday" in result.compiled_context["text"] and "Saturday" in result.compiled_context["text"]
+        assert [row.cid for row in result.answer.evidence] == [cid]
+    else:
+        assert result.answer.abstained and not result.custody_verified
+        assert result.answer.failure_kind == "replay_drift"
+        assert not any(value in str(result) for value in ("Friday", "Saturday", cid, other))
+
+
 def engine_capabilities(engine: Any) -> frozenset[str]:
     """Contract-level capability flags replacing isinstance() branching.
 

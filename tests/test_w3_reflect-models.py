@@ -52,7 +52,7 @@ def _delivered(tools, engine, query=ZEPHYR_Q):
 
 @pytest.mark.parametrize("kind", ["local", "sqlite"])
 def test_agent_created_mental_model_is_delivered_to_readers(kind, tmp_path):
-    from mnemosyne.answering import resolve_hierarchical_evidence
+    from mnemosyne.answering import AgenticReflectController, AnswerRequest
 
     engine = LocalMemoryEngine() if kind == "local" else SqliteEngine(tmp_path / "s")
     _seed(engine, "Project Zephyr launches Friday.")
@@ -61,7 +61,10 @@ def test_agent_created_mental_model_is_delivered_to_readers(kind, tmp_path):
     refreshed = tools.mental_model_refresh("t", "u", mid)
     assert refreshed["status"] == "ready" and refreshed["refreshed_at"]
     assert _delivered(tools, engine) == [mid]
-    assert resolve_hierarchical_evidence(engine, ZEPHYR_Q, _reader(engine))["resolved_layer"] == "mental_model"
+    result = AgenticReflectController(engine).reflect(AnswerRequest(ZEPHYR_Q, _reader(engine)))
+    assert result.resolved_layer == "mental_model" and result.custody_verified
+    assert result.answer.answer == "Friday"
+    assert [step.tool for step in result.steps] == ["search_mental_models", "done"]
     # A model pinned to a past instant is not delivered to a present-time reader.
     pinned = tools.mental_model_create("t", "u", "Zephyr then", ZEPHYR_Q, as_of="2099-01-01T00:00:00+00:00")
     tools.mental_model_refresh("t", "u", pinned["model_id"], as_of="2099-01-01T00:00:00+00:00")
