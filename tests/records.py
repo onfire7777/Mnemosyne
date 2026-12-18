@@ -108,17 +108,35 @@ def sql_reads(statements, *tables):
     return [q for q in normalized if q.startswith(("select ", "with ")) and source.search(q)]
 
 
+def database_peer(engine):
+    """A separate connection to the same store, when the engine supports one."""
+    from mnemosyne.postgres_engine import PostgresEngine
+    from mnemosyne.sqlite_engine import SqliteEngine
+
+    if isinstance(engine, SqliteEngine):
+        return SqliteEngine(engine.root_dir)
+    if isinstance(engine, PostgresEngine):
+        return PostgresEngine(engine.dsn, require_safe_role=True)
+    return None
+
+
 @contextmanager
-def trace_sql(engine, tenant):
+def trace_sql(engine, tenant, *, before=None):
     """Record actual backend statements only during one test operation."""
     import pytest
     from mnemosyne.postgres_engine import PostgresEngine
     from mnemosyne.sqlite_engine import SqliteEngine
 
     statements = []
+
+    def record(sql):
+        statements.append(sql)
+        if before:
+            before(sql)
+
     if isinstance(engine, SqliteEngine):
         conn = engine._connect(tenant)
-        conn.set_trace_callback(statements.append)
+        conn.set_trace_callback(record)
         try:
             yield statements
         finally:
@@ -127,7 +145,7 @@ def trace_sql(engine, tenant):
         execute = engine._psycopg.Cursor.execute
 
         def trace(cur, sql, *args, **kwargs):
-            statements.append(str(sql))
+            record(str(sql))
             return execute(cur, sql, *args, **kwargs)
 
         with pytest.MonkeyPatch.context() as patch:

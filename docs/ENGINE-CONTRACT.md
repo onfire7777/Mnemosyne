@@ -43,6 +43,25 @@ its fixture param (`@pytest.fixture(params=["local", "postgres", "sqlite"])`) an
 parity suites (`tests/test_parity_*.py`) pass against the `LocalMemoryEngine`
 oracle.
 
+## PostgreSQL upgrade checks
+
+Apply [the schema](../sql/schema.sql) to a new store as the schema owner.
+Run clients under a separate role without superuser or row-security bypass
+privileges. Before upgrading an existing store, back it up and compare its
+policies with the schema. The schema script can replace named policies.
+
+Older engine versions could create `observations` or `knowledge_pages`
+with indexes but without their tenant policies. When opening those tables
+the engine checks that row security is enabled and forced, and that the
+standard policy restricts reads and writes to the current tenant. A schema
+owner can repair a missing policy on an unprotected table. A runtime role
+may lack the privileges for this repair.
+
+If the engine reports a policy conflict, inspect the table's policies in
+`pg_policies` with the database owner. The engine leaves a customized policy
+in place and stops the operation. Review any additional policies as well.
+Verify cross-tenant reads and writes with the runtime role after the upgrade.
+
 ## Evidence ingestion acknowledgement
 
 `append_evidence` returns a CID even when an erased-replay guard or the

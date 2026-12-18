@@ -219,6 +219,8 @@ clients and add `--apply` to write it. Rows move as stored, with their times, pr
 erased content stays erased. Runtime side state (profile, learning pointers, gate cases, queued jobs, metrics) moves too,
 scrubbed of anything built on erased evidence. In a Local or SQLite target holding several tenants, a tenant's own gate cases stay in its scope, read only by a runtime bound to that tenant (`--tenant`). A PostgreSQL target needs `sql/schema.sql` applied first and UUID record ids.
 The PostgreSQL credentials above belong to the development compose configuration.
+For a shared server, read the [PostgreSQL upgrade checks](docs/ENGINE-CONTRACT.md#postgresql-upgrade-checks)
+before opening an older store with a runtime role.
 
 ## Skills and books
 

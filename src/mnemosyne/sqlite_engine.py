@@ -82,6 +82,7 @@ from mnemosyne.engine import (
     trimmed_calibration,
 )
 from mnemosyne._engine_common import (
+    mutation_scope_sql,
     DenseSegment,
     audit_record,
     EvidenceReview,
@@ -229,7 +230,6 @@ from mnemosyne.retrieval import (
     LocalSimilarityReranker,
     RetrievalAdapters,
     embed_query,
-    is_retired_summary_metadata,
 )
 from mnemosyne.sqlite_schema import (
     EMBEDDING_ALIGNED_SQL, EMBEDDING_DIMS_SQL, TEXT_WIDTH,
@@ -2862,18 +2862,7 @@ class SqliteEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin):
 
     def _mutation_scope(self, tenant_id, branch):
         with self._lock:
-            conn = self._connect(tenant_id)
-            facts = {r[0] for r in conn.execute(
-                "SELECT id FROM assertions WHERE tenant_id=? AND branch=? AND status='active'", (tenant_id, branch),
-            ) if r[0]}
-            rows = conn.execute(
-                "SELECT cid, CASE WHEN json_type(metadata, '$.summary')='object' "
-                "THEN json_extract(metadata, '$.summary') END FROM evidence "
-                "WHERE tenant_id=? AND branch=? AND erased=0 AND retired_at IS NULL", (tenant_id, branch),
-            )
-            live = {cid for cid, summary in rows
-                    if cid and not (summary and is_retired_summary_metadata({"summary": json_value(summary)}))}
-        return facts, live
+            return mutation_scope_sql(self._connect(tenant_id), tenant_id, branch)
 
     def superseded_fact_ids_on_branch(self, tenant_id, branch, fact_ids):
         with self._lock:

@@ -11,6 +11,11 @@ from typing import Any
 
 def bind_tenant(cur: Any, name: str, db_id: str | None = None, *, create: bool = False) -> str | None:
     """Bind both the registered name and storage ID in one round trip. Unregistered reads stay empty."""
+    return _bind_tenant_row(cur, name, db_id, create=create)[0]
+
+
+def _bind_tenant_row(cur, name, db_id=None, *, create=False, columns="", params=()):
+    """Append internal catalog probes to the binding, never client-supplied SQL."""
     if db_id is None:
         from .ids import stable_uuid
 
@@ -19,18 +24,18 @@ def bind_tenant(cur: Any, name: str, db_id: str | None = None, *, create: bool =
         cur.execute("INSERT INTO tenants(id, name) VALUES (%s, %s) ON CONFLICT (id) DO NOTHING", (db_id, name))
     # The UUID of a named tenant is itself a valid external name. Never grant
     # access to the first tenant through that second name, even for a privileged job.
-    cur.execute("""
+    cur.execute(f"""
         SELECT set_config('mnemosyne.tenant_id', CASE WHEN t.name = %s THEN t.id::text ELSE '' END, true),
-               t.name
+               t.name{columns}
         FROM (VALUES (%s::uuid)) AS requested(id) LEFT JOIN tenants t USING (id)
-    """, (name, db_id))
+    """, (name, *params, db_id))
     row = cur.fetchone()
     owner = row["name"] if isinstance(row, dict) else row[1]
     if owner is None and not create:
-        return None
+        return None, row
     if owner != name:
         raise ValueError("tenant does not match its registered name")
-    return db_id
+    return db_id, row
 
 
 def env_flag(name: str, *, default: bool = False) -> bool:
@@ -104,11 +109,23 @@ TENANT_POLICY_PRESENT = """
 
 
 def enforce_runtime_tenant_policy(cur: Any, table: str) -> None:
-    if table not in {"runtime_jobs", "runtime_state"}:
+    if table not in {
+        "runtime_jobs", "runtime_state", "observations", "knowledge_pages",
+        "evidence_segment_vectors", "graph_ppr_cache", "isotonic_calibrators",
+    }:
         raise ValueError("unknown runtime table")
     cur.execute(f"ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")
     cur.execute(f"ALTER TABLE {table} FORCE ROW LEVEL SECURITY")
-    cur.execute(f"DROP POLICY IF EXISTS {table}_tenant_isolation ON {table}")
+    if table in ("observations", "knowledge_pages"):
+        # These tables may predate engine-managed policies. Never widen a custom one.
+        cur.execute("SELECT 1 FROM pg_policy WHERE polrelid=to_regclass(%s) LIMIT 1", (table,))
+        if cur.fetchone():
+            cur.execute(f"SELECT 1 WHERE {TENANT_POLICY_PRESENT}", (table, table + "_tenant_isolation"))
+            if cur.fetchone():
+                return
+            raise RuntimeError(f"Review the existing {table} tenant policy before upgrading")
+    else:
+        cur.execute(f"DROP POLICY IF EXISTS {table}_tenant_isolation ON {table}")
     cur.execute(f"""CREATE POLICY {table}_tenant_isolation ON {table}
                     USING (tenant_id = mnemosyne_current_tenant())
                     WITH CHECK (tenant_id = mnemosyne_current_tenant())""")

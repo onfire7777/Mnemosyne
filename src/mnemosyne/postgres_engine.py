@@ -64,6 +64,7 @@ from mnemosyne.engine import (
     trimmed_calibration,
 )
 from mnemosyne._engine_common import (
+    mutation_scope_sql,
     audit_fields,
     EvidenceReview,
     hit_embedding_partition,
@@ -208,9 +209,12 @@ from mnemosyne.knowledge_pages import (
 from mnemosyne.passages import SEGMENT_MIN_CHARS
 from mnemosyne.policy import OperatingPolicy
 from mnemosyne.postgres_security import (
+    TENANT_POLICY_PRESENT,
+    _bind_tenant_row,
     _PostgresConnectionPool as _PostgresConnectionPool,
     _PostgresConnections,
     bind_tenant,
+    enforce_runtime_tenant_policy,
     env_flag,
     postgres_safe_role_required,
 )
@@ -1439,18 +1443,7 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
             )
             """
         )
-        cur.execute("ALTER TABLE evidence_segment_vectors ENABLE ROW LEVEL SECURITY")
-        cur.execute("ALTER TABLE evidence_segment_vectors FORCE ROW LEVEL SECURITY")
-        cur.execute(
-            "DROP POLICY IF EXISTS evidence_segment_vectors_tenant_isolation ON evidence_segment_vectors"
-        )
-        cur.execute(
-            """
-            CREATE POLICY evidence_segment_vectors_tenant_isolation ON evidence_segment_vectors
-              USING (tenant_id = mnemosyne_current_tenant())
-              WITH CHECK (tenant_id = mnemosyne_current_tenant())
-            """
-        )
+        enforce_runtime_tenant_policy(cur, "evidence_segment_vectors")
         cur.execute(
             """
             CREATE OR REPLACE FUNCTION mnemosyne_drop_evidence_segment_vectors()
@@ -1520,18 +1513,7 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
             END $$;
             """
         )
-        cur.execute("ALTER TABLE graph_ppr_cache ENABLE ROW LEVEL SECURITY")
-        cur.execute("ALTER TABLE graph_ppr_cache FORCE ROW LEVEL SECURITY")
-        cur.execute(
-            "DROP POLICY IF EXISTS graph_ppr_cache_tenant_isolation ON graph_ppr_cache"
-        )
-        cur.execute(
-            """
-            CREATE POLICY graph_ppr_cache_tenant_isolation ON graph_ppr_cache
-              USING (tenant_id = mnemosyne_current_tenant())
-              WITH CHECK (tenant_id = mnemosyne_current_tenant())
-            """
-        )
+        enforce_runtime_tenant_policy(cur, "graph_ppr_cache")
 
     @classmethod
     def _ensure_isotonic_calibrators_schema(cls, cur: Any) -> None:
@@ -1549,18 +1531,7 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
             )
             """
         )
-        cur.execute("ALTER TABLE isotonic_calibrators ENABLE ROW LEVEL SECURITY")
-        cur.execute("ALTER TABLE isotonic_calibrators FORCE ROW LEVEL SECURITY")
-        cur.execute(
-            "DROP POLICY IF EXISTS isotonic_calibrators_tenant_isolation ON isotonic_calibrators"
-        )
-        cur.execute(
-            """
-            CREATE POLICY isotonic_calibrators_tenant_isolation ON isotonic_calibrators
-              USING (tenant_id = mnemosyne_current_tenant())
-              WITH CHECK (tenant_id = mnemosyne_current_tenant())
-            """
-        )
+        enforce_runtime_tenant_policy(cur, "isotonic_calibrators")
         cur.execute(
             """
             DO $$
@@ -5565,14 +5536,7 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
 
     def _mutation_scope(self, tenant_id, branch):
         with self._tenant_cursor(tenant_id) as (cur, tenant):
-            cur.execute("SELECT id FROM assertions WHERE tenant_id=%s AND branch=%s AND status='active'",
-                        (tenant, branch))
-            facts = {str(row[0]) for row in cur}
-            cur.execute("SELECT cid, metadata->'summary' FROM evidence WHERE tenant_id=%s AND branch=%s "
-                        "AND NOT erased AND retired_at IS NULL", (tenant, branch))
-            live = {_bytes_to_cid(cid) for cid, summary in cur
-                    if cid and not (summary and is_retired_summary_metadata({"summary": summary}))}
-        return facts, live
+            return mutation_scope_sql(cur, tenant, branch, postgres=True)
 
     def superseded_fact_ids_on_branch(self, tenant_id, branch, fact_ids):
         with self._tenant_cursor(tenant_id) as (cur, tenant):
@@ -6841,11 +6805,32 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
 
     # --- observations & knowledge pages (Milestone 2) ------------------------
 
+    @staticmethod
+    def _projection_schema(cur, tenant, table, checks):
+        """Read policy and indexes with the tenant binding, or on an already bound cursor."""
+        columns = f"{TENANT_POLICY_PRESENT} AS secured, {checks}"
+        params = (table, table + "_tenant_isolation")
+        if tenant is None:
+            cur.execute("SELECT " + columns, params)
+            row = cur.fetchone()
+            return (None, *(row.values() if isinstance(row, dict) else row))
+        db_tenant, row = _bind_tenant_row(cur, tenant, columns=", " + columns, params=params)
+        # The first two columns are set_config and the registered name.
+        return (db_tenant, *(tuple(row.values()) if isinstance(row, dict) else row)[2:])
+
     @classmethod
-    def _ensure_observations_schema(cls, cur: Any) -> None:
-        # last object this helper creates; CREATE INDEX takes SHARE even as a no-op
-        if cls._relation_exists(cur, "observations_tenant_topic_idx"):
-            return
+    def _ensure_observations_schema(cls, cur, tenant=None):
+        db_tenant, secured, indexed = cls._projection_schema(
+            cur, tenant, "observations", "to_regclass('observations_tenant_topic_idx') IS NOT NULL AS indexed"
+        )
+        if not indexed:
+            cls._create_observations(cur)
+        if not secured:
+            enforce_runtime_tenant_policy(cur, "observations")
+        return db_tenant
+
+    @staticmethod
+    def _create_observations(cur: Any) -> None:
         cur.execute(
             """
             CREATE TABLE IF NOT EXISTS observations (
@@ -6900,12 +6885,33 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
         )
 
     @classmethod
-    def _ensure_knowledge_pages_schema(cls, cur: Any) -> None:
-        if cls._column_exists(cur, "knowledge_pages", "maintenance") and cls._relation_exists(
-            cur, "knowledge_pages_tenant_branch_page_id_unique"
-        ):
-            cls._ensure_knowledge_page_owner_paths(cur)
-            return
+    def _ensure_knowledge_pages_schema(cls, cur, tenant=None):
+        new, old = "knowledge_pages_tenant_branch_user_path_unique", "knowledge_pages_tenant_branch_path_unique"
+        db_tenant, secured, ready, per_owner, tenant_wide = cls._projection_schema(cur, tenant, "knowledge_pages", f"""
+            EXISTS (SELECT FROM pg_attribute WHERE attrelid=to_regclass('knowledge_pages')
+                    AND attname='maintenance' AND NOT attisdropped)
+            AND to_regclass('knowledge_pages_tenant_branch_page_id_unique') IS NOT NULL AS ready,
+            to_regclass('{new}') IS NOT NULL AS per_owner, to_regclass('{old}') IS NOT NULL AS tenant_wide
+        """)
+        if not ready:
+            cls._create_knowledge_pages(cur)
+        if not secured:
+            enforce_runtime_tenant_policy(cur, "knowledge_pages")
+        # Replace the tenant-wide path key only once the per-owner key exists.
+        if not per_owner:
+            cls._apply_optional_ddl(
+                cur, f"CREATE UNIQUE INDEX IF NOT EXISTS {new} ON knowledge_pages (tenant_id, branch, user_id, path) "
+                "WHERE status != 'retired' AND status != 'archived'",
+                description=f"index {new} (per-owner knowledge page paths)",
+            )
+        if tenant_wide and (per_owner or cls._relation_exists(cur, new)):
+            cls._apply_optional_ddl(
+                cur, f"DROP INDEX IF EXISTS {old}", description=f"drop index {old} (tenant-wide page paths)"
+            )
+        return db_tenant
+
+    @staticmethod
+    def _create_knowledge_pages(cur: Any) -> None:
         cur.execute(
             """
             CREATE TABLE IF NOT EXISTS knowledge_pages (
@@ -6941,27 +6947,6 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
         )
 
         cur.execute("ALTER TABLE knowledge_pages ADD COLUMN IF NOT EXISTS maintenance JSONB NOT NULL DEFAULT '{}'::jsonb")
-        cls._ensure_knowledge_page_owner_paths(cur)
-
-    @classmethod
-    def _ensure_knowledge_page_owner_paths(cls, cur: Any) -> None:
-        """Hand-made page paths are unique per owner, not tenant-wide.
-
-        The new key is looser, so building it cannot fail on existing rows; the
-        tenant-wide index goes only once the per-owner one exists.
-        """
-        new, old = "knowledge_pages_tenant_branch_user_path_unique", "knowledge_pages_tenant_branch_path_unique"
-        if not cls._relation_exists(cur, new):
-            cls._apply_optional_ddl(
-                cur,
-                f"CREATE UNIQUE INDEX IF NOT EXISTS {new} ON knowledge_pages (tenant_id, branch, user_id, path) "
-                "WHERE status != 'retired' AND status != 'archived'",
-                description=f"index {new} (per-owner knowledge page paths)",
-            )
-        if cls._relation_exists(cur, old) and cls._relation_exists(cur, new):
-            cls._apply_optional_ddl(
-                cur, f"DROP INDEX IF EXISTS {old}", description=f"drop index {old} (tenant-wide page paths)"
-            )
 
     def _store_observation(self, obs: Observation, *, reconcile=False, expected=None):
         tenant, branch = obs.tenant_id, obs.branch
@@ -6991,23 +6976,19 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
 
     def _read_observation(self, tenant, key, branch):
         with self._mental_model_connection(tenant) as conn, conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
-            db_tenant = bind_tenant(cur, tenant)
-            if self._active_mental_model_connection(tenant) is None:
-                self._ensure_observations_schema(cur)
+            bind = bind_tenant if self._active_mental_model_connection(tenant) is not None else self._ensure_observations_schema
+            db_tenant = bind(cur, tenant)
             cur.execute(f"SELECT {OBSERVATION_SELECT} FROM observations "
                         "WHERE tenant_id = %s AND branch = %s AND observation_id = %s", (db_tenant, branch, key))
             row = cur.fetchone()
             return _row_to_observation(row, tenant) if row else None
 
     def _projection_window(self, query, after, size):
-        tenant = _stable_uuid("tenant", query.tenant)
         guarded = query.pages and self._active_mental_model_connection(query.tenant) is not None
         cm = self._mental_model_connection(query.tenant) if query.pages else self.connect()
         with cm as conn, conn.cursor(row_factory=self._psycopg.rows.dict_row) as cur:
-            bind_tenant(cur, query.tenant, tenant)
-            if not guarded:
-                ensure = self._ensure_knowledge_pages_schema if query.pages else self._ensure_observations_schema
-                ensure(cur)
+            bind = self._ensure_knowledge_pages_schema if query.pages else self._ensure_observations_schema
+            tenant = (bind_tenant if guarded else bind)(cur, query.tenant)
             cur.execute(*query.sql(tenant, after, size, postgres=True))
             decode = _row_to_knowledge_page if query.pages else _row_to_observation
             return [decode(row, query.tenant) for row in cur]
@@ -7016,8 +6997,7 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
         """Moves whenever an observation of the branch is added, changed or removed."""
         with self.connect() as conn:
             with conn.cursor() as cur:
-                db_tenant_id = bind_tenant(cur, tenant_id)
-                self._ensure_observations_schema(cur)
+                db_tenant_id = self._ensure_observations_schema(cur, tenant_id)
                 cur.execute(
                     # External edits can leave both the application version and timestamp intact.
                     "SELECT COUNT(*), SUM(version), MAX(updated_at), SUM(xmin::text::bigint) "

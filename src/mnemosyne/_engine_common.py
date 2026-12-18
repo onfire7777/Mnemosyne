@@ -131,6 +131,32 @@ def _to_utc_opt(dt: datetime | None) -> datetime | None:
     return dt.astimezone(UTC)
 
 
+def mutation_scope_sql(cur, tenant, branch, *, postgres=False):
+    """Both limits must see the same commit. SQLite can scan its live index in row order."""
+    if postgres:
+        scope, active, summary = "tenant_id=%s AND branch=%s", "NOT erased", "metadata->'summary'"
+    else:
+        scope, active = "tenant_id=? AND branch=?", "erased=0"
+        summary = "CASE WHEN json_type(metadata, '$.summary')='object' THEN json_extract(metadata, '$.summary') END"
+    rows = cur.execute(f"""
+        SELECT id, NULL, NULL FROM assertions WHERE {scope} AND status='active'
+        UNION ALL
+        SELECT NULL, cid, summary FROM (
+            SELECT cid, {summary} AS summary FROM evidence
+            WHERE {scope} AND {active} AND retired_at IS NULL {"" if postgres else "ORDER BY rowid"}
+        ) AS live
+    """, (tenant, branch, tenant, branch))
+    facts, live = set(), set()
+    for fact, cid, summary in rows:
+        if fact:
+            facts.add(str(fact))
+        elif cid:
+            if summary and is_retired_summary_metadata({"summary": summary if postgres else json.loads(summary)}):
+                continue
+            live.add(cid.hex() if postgres else cid)
+    return facts, live
+
+
 def _capture_scopes(engine, tenant_id, branch, cids):
     """Probe active and tombstoned capture keys together, without fetching bodies or vectors."""
     if _native_evidence_reader(engine):

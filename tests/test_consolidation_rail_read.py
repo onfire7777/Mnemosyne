@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import random
 import time
+from contextlib import closing
 from datetime import timedelta
 from typing import Any
 from uuid import uuid4
@@ -25,7 +26,7 @@ from mnemosyne.consolidation import ConsolidationWorker, ProviderProposalLedger
 from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.models import Assertion, utc_now
 from mnemosyne.security import TrustTier
-from tests.records import sql_reads, trace_sql
+from tests.records import database_peer, sql_reads, trace_sql
 
 TENANT = "rail-read-tenant"
 OTHER = "rail-read-other-tenant"
@@ -96,6 +97,7 @@ def test_mutation_limits_exclude_retired_sources_without_exporting_the_tenant(en
     tenant = f"budget-{uuid4()}"
     worker = ConsolidationWorker(engine, [_budget_case()], consolidation_min_steps=0)
     live = _append(engine, tenant, "active")
+    current = _append(engine, tenant, "still current", metadata={"summary": {"retired_at": None, "superseded_by": []}})
     expired = _append(engine, tenant, "retired")
     erased = _append(engine, tenant, "erased")
     engine.retire_evidence(tenant, expired)
@@ -111,9 +113,34 @@ def test_mutation_limits_exclude_retired_sources_without_exporting_the_tenant(en
         budget = worker._new_mutation_rail_budget(tenant, "main")
         superseded = worker._branch_superseded_fact_ids(tenant, budget, "candidate")
     assert budget.active_fact_ids == {fact}
-    assert budget.active_memory_cids == {live}
+    assert budget.active_memory_cids == {live, current}
     assert superseded == {fact}
     assert not exports and not sql_reads(queries, "audit_log", "deletion_log", "merge_log")
+
+
+def test_cleanup_limits_cannot_mix_facts_before_erasure_with_memories_after(engine):
+    peer = database_peer(engine)
+    if peer is None:
+        pytest.skip("requires independent database connections")
+    with closing(peer):
+        tenant = f"budget-{uuid4()}"
+        cid = _append(engine, tenant, "active")
+        fact = engine.upsert_assertion(_fact(tenant, "Atlas", "one", cid, trust_tier=int(TrustTier.NORMAL)))
+        before = ({fact}, {cid})
+        assert engine._mutation_scope(tenant, "main") == before
+        started = False
+
+        def forget_once(sql):
+            nonlocal started
+            if not started and sql_reads([sql], "evidence"):
+                started = True
+                peer.forget(tenant, cid)
+
+        with trace_sql(engine, tenant, before=forget_once):
+            during = engine._mutation_scope(tenant, "main")
+        after = engine._mutation_scope(tenant, "main")
+        assert started and after == (set(), set())
+        assert during in (before, after)
 
 
 def test_rail_read_equals_the_export_snapshot_on_random_branch_states() -> None:

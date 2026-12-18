@@ -13,6 +13,7 @@ from mnemosyne.engine import LocalMemoryEngine
 from mnemosyne.mental_models import MentalModelService
 from mnemosyne.models import Evidence
 from mnemosyne.sqlite_engine import SqliteEngine
+from tests.records import database_peer
 from tests.test_mental_model_watermark import SimpleProvider
 
 
@@ -344,12 +345,7 @@ def test_unavailable_tracking_uses_fresh_legacy_snapshots(setup, monkeypatch):
 def test_sensitive_writes_immediately_purge_cached_plaintext_across_live_engines(setup, operation):
     engine, service, context = setup
     cid, _ = ready(engine, service, context)
-    other = None
-    if isinstance(engine, SqliteEngine):
-        other = SqliteEngine(engine.root_dir)
-    elif not isinstance(engine, LocalMemoryEngine):
-        from mnemosyne.postgres_engine import PostgresEngine
-        other = PostgresEngine(engine.dsn, require_safe_role=True)
+    other = database_peer(engine)
     if other:
         MentalModelService(other)._snapshot(context)
     engines = [engine, *([other] if other else [])]
@@ -444,11 +440,7 @@ def test_committed_erasure_waits_for_inflight_snapshot_publication(setup, monkey
     from threading import Event
     import mnemosyne.mental_model_sources as sources
     cid = append(engine, context)
-    if isinstance(engine, SqliteEngine):
-        writer = SqliteEngine(engine.root_dir)
-    else:
-        from mnemosyne.postgres_engine import PostgresEngine
-        writer = PostgresEngine(engine.dsn, require_safe_role=True)
+    writer = database_peer(engine)
     blocked, release, committed, purge_returned = Event(), Event(), Event(), Event()
     original_result, original_purge = sources.SourceSnapshot.result, sources.purge_source_snapshot_caches
     calls = 0

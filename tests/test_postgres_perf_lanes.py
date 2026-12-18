@@ -1382,3 +1382,64 @@ def test_entity_registry_completes_partial_upgrade_and_preserves_rows(missing):
                     "ON CONFLICT (tenant_id, canonical) DO NOTHING", (tenant,))
         cur.execute("SELECT canonical, source_evidence_cids, updated_at IS NOT NULL FROM entities")
         assert cur.fetchall() == [("Orion", [], True)]
+
+
+@pytest.mark.parametrize("table,ensure", [
+    ("observations", PostgresEngine._ensure_observations_schema),
+    ("knowledge_pages", PostgresEngine._ensure_knowledge_pages_schema),
+])
+def test_engine_created_tables_require_the_same_tenant_for_read_and_write(table, ensure):
+    if not (dsn := os.environ.get("MNEMOSYNE_POSTGRES_ADMIN_DSN")):
+        pytest.skip("A schema owner is required for the migration fixture")
+    import psycopg
+    from mnemosyne.postgres_security import TENANT_POLICY_PRESENT
+
+    with psycopg.connect(dsn) as conn, conn.transaction(force_rollback=True), conn.cursor() as cur:
+        schema = "isolated_" + uuid4().hex
+        cur.execute(f"CREATE SCHEMA {schema}")
+        cur.execute(f"SET LOCAL search_path TO {schema}")
+        cur.execute("CREATE TABLE tenants(id UUID PRIMARY KEY)")
+        cur.execute("CREATE TABLE branches(tenant_id UUID, name TEXT, PRIMARY KEY(tenant_id, name))")
+        cur.execute("CREATE FUNCTION mnemosyne_current_tenant() RETURNS UUID LANGUAGE SQL STABLE "
+                    "AS $$ SELECT nullif(current_setting('mnemosyne.tenant_id', true), '')::uuid $$")
+
+        def open_table():
+            ensure(cur)
+            name = table + "_tenant_isolation"
+            cur.execute(f"SELECT {TENANT_POLICY_PRESENT}, oid FROM pg_policy "
+                        "WHERE polrelid=to_regclass(%s) AND polname=%s", (table, name, table, name))
+            row = cur.fetchone()
+            assert row and row[0]
+            return row[1]
+
+        policy = open_table()
+        assert open_table() == policy
+        cur.execute(f"ALTER TABLE {table} NO FORCE ROW LEVEL SECURITY")
+        assert open_table() == policy
+        cur.execute(f"DROP POLICY {table}_tenant_isolation ON {table}")
+        open_table()  # An older fallback could leave all indexes but no policy.
+        owner, other = uuid4(), uuid4()
+        cur.execute("INSERT INTO tenants VALUES (%s), (%s)", (owner, other))
+        cur.execute("INSERT INTO branches VALUES (%s, 'main'), (%s, 'main')", (owner, other))
+        fields = ("observation_id, subject, topic, content" if table == "observations"
+                  else "page_id, path, title, content_markdown")
+        cur.execute(f"GRANT USAGE ON SCHEMA {schema} TO mnemosyne_app")
+        cur.execute(f"GRANT SELECT, INSERT, UPDATE ON {table} TO mnemosyne_app")
+        cur.execute("SET LOCAL ROLE mnemosyne_app")
+        ensure(cur)
+        for tenant in (owner, other):
+            cur.execute("SELECT set_config('mnemosyne.tenant_id', %s, true)", (str(tenant),))
+            cur.execute(f"INSERT INTO {table}(tenant_id,user_id,{fields}) "
+                        "VALUES (%s,'user','same-id','example','topic','content')", (tenant,))
+            cur.execute(f"SELECT tenant_id FROM {table}")
+            assert cur.fetchall() == [(tenant,)]
+        with pytest.raises(psycopg.errors.InsufficientPrivilege), conn.transaction():
+            cur.execute(f"UPDATE {table} SET tenant_id=%s", (owner,))
+        cur.execute("RESET ROLE")
+
+        cur.execute(f"ALTER POLICY {table}_tenant_isolation ON {table} WITH CHECK (false)")
+        with pytest.raises(RuntimeError, match="tenant policy"):
+            ensure(cur)
+        cur.execute("SELECT pg_get_expr(polwithcheck, polrelid) FROM pg_policy WHERE polrelid=to_regclass(%s)",
+                    (table,))
+        assert cur.fetchone() == ("false",)
