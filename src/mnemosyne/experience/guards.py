@@ -112,6 +112,8 @@ def _folded_bounds(state: dict) -> tuple[dict, dict]:
 
 def _outcome_bounds(episodes, receipts, base=None) -> tuple[dict, dict]:
     """Add resolved outcomes to the per-target evidence ceilings for posterior counts."""
+    if base is not None and not episodes:
+        return base
     outcome_bounds, verified_bounds = (dict(base[0]), dict(base[1])) if base else ({}, {})
     for episode in episodes:
         if episode.get("status") != "resolved":
@@ -143,22 +145,20 @@ def _outcome_bounds(episodes, receipts, base=None) -> tuple[dict, dict]:
     return outcome_bounds, verified_bounds
 
 
-def _carried_bounds(before: dict, index) -> tuple[dict, dict] | None:
-    """Ceilings for ``before`` from an earlier snapshot's, when it has only gained outcomes since."""
-    if not index or index.get("bounds") is None:
+def _carried_bounds(before, after, changes, tables):
+    """Extend a committed snapshot only across additive peer outcomes."""
+    from .retention import BOUNDS
+
+    if before["policy"].get(BOUNDS) is not after["policy"].get(BOUNDS):
+        return None  # Erasing a folded outcome need not touch any current episode.
+    if any(name == tables["receipts"] and key in before["receipts"] for name, key in changes):
         return None
-    episodes, receipts = index["episodes"], index["receipts"]
-    if episodes is before["episodes"] and receipts is before["receipts"]:
-        return index["bounds"]
-    # Another connection wrote in between: unchanged rows keep their objects, so compare identities.
-    if any(before["receipts"].get(key) is not row for key, row in receipts.items()):
+    keys = {key for name, key in changes if name == tables["episodes"]}
+    if len(keys) > 1000 or any(key not in after["episodes"] or
+                               before["episodes"].get(key, {}).get("status") == "resolved" for key in keys):
         return None
-    changed = [key for key, row in before["episodes"].items() if episodes.get(key) is not row]
-    if episodes.keys() - before["episodes"].keys() or len(changed) > 1000 or any(
-        (episodes.get(key) or {}).get("status") == "resolved" for key in changed
-    ):
-        return None
-    return _outcome_bounds([before["episodes"][key] for key in changed], before["receipts"], index["bounds"])
+    added = [after["episodes"][key] for key in sorted(keys)]
+    return _outcome_bounds(added, after["receipts"], before.bounds)
 
 
 def _forbidden_inputs(value, code: str) -> None:
@@ -492,7 +492,7 @@ def _validate_stats(
             require(_finite(new, 0.8, 1.2) and all(_finite(step, -0.4, 0.4) for step in steps)
                     and math.isclose(new - old, sum(steps), abs_tol=1e-12, rel_tol=0),
                     "X3", "utility change does not match the recorded credit step")
-    bounds = _carried_bounds(before, index) if changed is not None else None
+    bounds = getattr(before, "bounds", None) if index is not None and changed is not None else None
     if changed is not None and any(
         (before["episodes"].get(key) or {}).get("status") == "resolved" for key in changed["episodes"]
     ):
@@ -1030,7 +1030,7 @@ def validate(
     ``changed`` (from :func:`changed_records`) limits row checks to the rows a
     mutation touched, which accepts and rejects exactly what a full check does
     when ``before`` itself passed validation. Omit it for a full audit.
-    ``index`` carries outcome ceilings from one write to the next.
+    ``index`` collects validated outcome ceilings for the new snapshot.
     """
     if operation in FULL_VALIDATION_OPERATIONS:
         changed = None

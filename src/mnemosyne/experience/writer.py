@@ -13,7 +13,7 @@ from mnemosyne.ids import new_id
 
 from .guards import LearningGuardError, changed_records, validate
 from .receipts import digest
-from .store import LearningStore, _StoredEpisode, _to_plain, _wrap_state_cow
+from .store import LearningStore, _StoredEpisode, _changed_payloads, _wrap_state_cow
 
 _MISSING = object()
 _IMMUTABLE_AUDIT_OPS = frozenset({"observe", "capture"})
@@ -120,7 +120,6 @@ class LearningWriter:
     def __init__(self, engine):
         self.store = LearningStore(engine)
         self._migrated = set()
-        self._bounds = {}  # tenant -> (episodes, receipts, outcome ceilings) of the last saved snapshot
 
     def read(self, tenant: str) -> dict:
         state = self.store.read(tenant)
@@ -148,13 +147,12 @@ class LearningWriter:
         if operation != "legacy_migration" and tenant not in self._migrated:
             self.read(tenant)
         error = None
-        with self.store.transaction(tenant, nowait=nowait, defer_write=defer_write) as (state, handle):
-            before = {key: rows._origin for key, rows in state.items()}
+        with self.store._transaction(tenant, nowait=nowait, defer_write=defer_write) as (before, handle):
+            state = _wrap_state_cow(before)
             revision = state["policy"].get("revision", 0)
             if expected_revision is not None and revision != expected_revision:
                 raise LearningRevisionConflict("learning revision conflict")
-            cached = self._bounds.get(tenant)
-            index = dict(zip(("episodes", "receipts", "bounds"), cached)) if cached else {}
+            index = {}
             try:
                 result = mutation(state)
                 changed = changed_records(before, state)
@@ -193,39 +191,28 @@ class LearningWriter:
                 return copy.deepcopy(result)
             state["policy"]["revision"] = revision + 1
             changed["policy"].add("revision")
+            updates = _changed_payloads(before, state, changed)
             changes = []
-            for collection, records in changed.items():
+            for collection, records in updates.items():
                 for key in sorted(records):
                     audit_old = before[collection].get(key)
-                    audit_new = _to_plain(dict.get(state[collection], key), audit_old)
+                    audit_new = records[key]
                     if isinstance(audit_old, _StoredEpisode):
                         audit_old = dict(audit_old)
                     if operation in _IMMUTABLE_AUDIT_OPS:
                         audit_old = _slim_immutable_audit_value(collection, audit_old)
                         audit_new = _slim_immutable_audit_value(collection, audit_new)
-                    changes.append(
-                        {
-                            "collection": collection,
-                            "key": key,
-                            "before": audit_old,
-                            "after": audit_new,
-                        }
-                    )
+                    change = {"collection": collection, "key": key, "before": audit_old, "after": audit_new}
                     if isinstance(audit_old, dict) and isinstance(audit_new, dict):
-                        # Audit only mutated top-level fields across all dict
-                        # collections (policy, episodes, receipts, artifacts,
-                        # credit, stats, defects) so unchanged multi-MB subtrees
-                        # such as episode tool_events are never re-logged.
-                        names = [
-                            name
-                            for name in audit_old.keys() | audit_new.keys()
-                            if audit_old.get(name, _MISSING) != audit_new.get(name, _MISSING)
-                        ]
-                        changes[-1].update(
-                            before={name: audit_old[name] for name in names if name in audit_old},
-                            after={name: audit_new[name] for name in names if name in audit_new},
+                        # Never log a multi-MB transcript again for an unrelated field edit.
+                        names = [k for k in audit_old.keys() | audit_new.keys()
+                                 if audit_old.get(k, _MISSING) != audit_new.get(k, _MISSING)]
+                        change.update(
+                            before={k: audit_old[k] for k in names if k in audit_old},
+                            after={k: audit_new[k] for k in names if k in audit_new},
                             partial=True,
                         )
+                    changes.append(change)
             event = {
                 "id": new_id(),
                 "op": "learning." + operation,
@@ -234,15 +221,13 @@ class LearningWriter:
                 "created_at": datetime.now(UTC).isoformat(),
             }
             self.store.save(
-                tenant, before, state, handle, event, erasure_terms=erasure_terms,
+                tenant, before, state, handle, event, updates, erasure_terms=erasure_terms,
                 # A contained guard failure deleted nothing, so no audit key retires.
                 retire_slots=audit_retired if error is None and audit_retired else None,
+                bounds=index.get("bounds") if error is None else None,
             )
-            saved = getattr(self.store, "_pending_save", None)
         if error:
             raise error
-        if saved is not None and index.get("bounds") is not None:
-            self._bounds[tenant] = (saved["episodes"], saved["receipts"], index["bounds"])
         return copy.deepcopy(result)
 
     def apply_deferred(self, tenant: str, operation: str, mutation) -> None:

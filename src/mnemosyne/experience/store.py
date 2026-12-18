@@ -54,6 +54,16 @@ def _decode_episode(raw):
     return json.loads(raw) if len(raw) <= _LARGE_RECORD else _large_record(raw)
 
 
+class _Snapshot(dict):
+    """Outcome ceilings belong to one committed snapshot and never enter the ledger."""
+
+    __slots__ = ("bounds",)
+
+    def __reduce__(self):
+        # A rollback copy, export or defect record must recompute any derived state.
+        return dict, (dict(self),)
+
+
 class _EventArray:
     """Share one immutable transcript across views, including the first decode."""
 
@@ -523,6 +533,12 @@ def _to_plain(value, previous=None):
     return copy.deepcopy(value)
 
 
+def _changed_payloads(before, state, changed):
+    """Materialize each changed row once for the commit and its audit entry."""
+    return {name: {key: _to_plain(dict.get(state[name], key), before[name].get(key)) for key in keys}
+            for name, keys in changed.items() if keys}
+
+
 def _wrap_state_cow(snapshot: dict) -> dict:
     return {key: _CowDict(snapshot[key]) for key in TABLES}
 
@@ -710,7 +726,7 @@ class LearningStore:
         """
         if len(changed) > 5000:  # shortcut: a bulk rewrite reloads, raise if large patches beat a reload
             return None
-        snapshot = dict(snapshot)
+        before, snapshot = snapshot, _Snapshot(snapshot)
         for key, table in tables.items():
             keys = sorted({record_key for name, record_key in changed if name == table})
             if not keys:
@@ -732,10 +748,14 @@ class LearningStore:
                 else:
                     rows.pop(record_key, None)
             collection[key] = rows
+        if getattr(before, "bounds", None) is not None:
+            from .guards import _carried_bounds
+
+            snapshot.bounds = _carried_bounds(before, snapshot, changed, tables)
         return snapshot
 
     def _patched_sqlite_state(self, conn, tenant: str, cached: dict, seq: int | None) -> dict | None:
-        if seq is None or cached.get("seq") is None or seq < cached["seq"]:
+        if seq is None or cached.get("seq") is None or seq <= cached["seq"]:
             return None
         changed = conn.execute(
             "SELECT record_table, record_key FROM learning_changes WHERE tenant_id = ? AND seq > ?",
@@ -805,45 +825,50 @@ class LearningStore:
         read_audit_maps(conn, tenant, snapshot["policy"])
         return snapshot
 
+    def _sqlite_version(self, conn, tenant):
+        schema = conn.tracking_schema(learning=True)
+        if schema is not None:
+            rev = self._sqlite_counter(conn, tenant, "revision", "learning_revisions")
+            if rev and rev > 0:
+                return schema, rev
+        # An incomplete feed needs both this connection's writes and commits by peers.
+        return None, (conn.total_changes, conn.execute("PRAGMA data_version").fetchone()[0])
+
     def _cached_sqlite_snapshot(self, conn, tenant: str, *, nested: bool, selective=False) -> dict:
         if nested and not selective:
             return self._load_sqlite_state(conn, tenant)
-        rev = None if nested else self._sqlite_counter(conn, tenant, "revision", "learning_revisions")
+        version = None if nested else self._sqlite_version(conn, tenant)
         cache = self._cache
         cached = None if nested else cache.get(tenant)
-        if cached is not None and cached["conn_id"] == id(conn):
-            if rev is not None and rev > 0 and cached["rev"] == rev:
-                return cached["snapshot"]
-            if cached["rev"] == rev:
-                dv = int(conn.execute("PRAGMA data_version").fetchone()[0])
-                if cached["fp"] == (conn.total_changes, dv):
-                    return cached["snapshot"]
+        if cached and cached["conn_id"] != id(conn):
+            cached = None
+        if cached and cached["version"] == version:
+            return cached["snapshot"]
         if selective:
             # A partial view must never populate the shared full-state cache.
             policy = dict(_sqlite_rows(conn, tenant, TABLES["policy"], AUDIT_TABLES))
             read_audit_maps(conn, tenant, policy, selective=True)
             return {"policy": policy}
-        # Read the counters before the rows: a write in between is fetched again next time.
         seq = self._sqlite_counter(conn, tenant, "MAX(seq)", "learning_changes")
         snapshot = None
-        if cached is not None and cached["conn_id"] == id(conn) and rev:
+        # A trigger may have been absent between schema versions. Even a valid
+        # change in the new feed cannot vouch for the missing interval.
+        if cached and version[0] is not None and version[0] == cached["version"][0] and version > cached["version"]:
             snapshot = self._patched_sqlite_state(conn, tenant, cached, seq)
         if snapshot is None:
             snapshot = self._load_sqlite_state(conn, tenant)
-        dv = int(conn.execute("PRAGMA data_version").fetchone()[0])
-        cache[tenant] = {
-            "conn_id": id(conn),
-            "rev": rev,
-            "seq": seq,
-            "fp": (conn.total_changes, dv),
-            "snapshot": snapshot,
-        }
+        cache[tenant] = {"conn_id": id(conn), "version": version, "seq": seq, "snapshot": snapshot}
         return snapshot
 
     @contextmanager
     def transaction(self, tenant: str, *, nowait: bool = False, defer_write: bool = False):
         """``nowait`` (SQLite only) raises the busy error at once instead of
         holding the engine lock while another process holds the write lock."""
+        with self._transaction(tenant, nowait=nowait, defer_write=defer_write) as (before, handle):
+            yield _wrap_state_cow(before), handle
+
+    @contextmanager
+    def _transaction(self, tenant, *, nowait, defer_write):
         with self.lock:
             if self.backend == "local":
                 if not hasattr(self.engine, "_learning_data"):
@@ -851,7 +876,7 @@ class LearningStore:
                 snapshot = self.engine._learning_data.get(tenant)
                 self._pending_save = None
                 try:
-                    yield _wrap_state_cow(snapshot if snapshot is not None else empty_state()), None
+                    yield snapshot if snapshot is not None else empty_state(), None
                 finally:
                     self._pending_save = None
                 return
@@ -874,26 +899,20 @@ class LearningStore:
                     pending_snapshot = None
                     try:
                         snapshot = self._cached_sqlite_snapshot(conn, tenant, nested=nested)
-                        state = _wrap_state_cow(snapshot)
                         self._pending_save = None
-                        yield state, conn
+                        yield snapshot, conn
                         pending_snapshot = self._pending_save
                         self._pending_save = None
                         if not nested:
-                            # Label the saved snapshot while this write lock still excludes other writers.
+                            # Sample the version under the write lock. A peer can commit as
+                            # soon as we release it, including on a store without revisions.
                             if pending_snapshot is not None:
-                                rev = self._sqlite_counter(conn, tenant, "revision", "learning_revisions")
+                                version = self._sqlite_version(conn, tenant)
                                 seq = self._sqlite_counter(conn, tenant, "MAX(seq)", "learning_changes")
                             conn.commit()
                             if pending_snapshot is not None:
-                                dv = int(conn.execute("PRAGMA data_version").fetchone()[0])
-                                cache[tenant] = {
-                                    "conn_id": id(conn),
-                                    "rev": rev,
-                                    "seq": seq,
-                                    "fp": (conn.total_changes, dv),
-                                    "snapshot": pending_snapshot,
-                                }
+                                cache[tenant] = {"conn_id": id(conn), "version": version, "seq": seq,
+                                                 "snapshot": pending_snapshot}
                         elif pending_snapshot is not None:
                             # Inside a nested source_transaction: invalidate cache until committed.
                             cache.pop(tenant, None)
@@ -916,7 +935,7 @@ class LearningStore:
                     rev = None if nested else self._postgres_learning_revision(cursor, db_tenant)
                     self._pending_save = None
                     try:
-                        yield _wrap_state_cow(self._cached_postgres_snapshot(cursor, tenant, db_tenant, rev)), cursor
+                        yield self._cached_postgres_snapshot(cursor, tenant, db_tenant, rev), cursor
                     except BaseException:
                         self._pending_save = None
                         cache.pop(tenant, None)
@@ -937,9 +956,11 @@ class LearningStore:
         state: dict,
         handle,
         event: dict,
+        changes: dict,
         *,
         erasure_terms=None,
         retire_slots=None,
+        bounds=None,
     ) -> None:
         """Only LearningWriter calls this method, while holding transaction()."""
         if erasure_terms:
@@ -959,13 +980,13 @@ class LearningStore:
 
             db_tenant = _stable_uuid("tenant", tenant)
         param = "%s" if postgres else "?"
-        # Sealing and revocation can also change policy rows after validation.
-        # Copy only the affected collections, detaching each newly supplied value.
-        snapshot = before.copy()
-        changes = changed_records(before, state)
+        # Only the policy can change during audit sealing or key retirement.
+        policy = changed_records(before, {"policy": state["policy"]})
+        changes.update(_changed_payloads(before, state, policy))
+        payload_param = "%s::jsonb" if postgres else "?"
+        snapshot = _Snapshot(before)
+        snapshot.bounds = bounds
         for key, records in changes.items():
-            if not records:
-                continue
             table = TABLES[key]
             updated = snapshot[key] = before[key].copy()
             # Keep batch insertion order. Existing keys retain their previous positions.
@@ -985,20 +1006,20 @@ class LearningStore:
                             (db_tenant, record_key),
                         )
                     continue
-                value, prior = dict.__getitem__(state[key], record_key), updated.get(record_key)
-                payload = _to_plain(value, prior)
-                updated[record_key] = payload
+                prior = updated.get(record_key)
+                payload = updated[record_key] = records[record_key]
                 if handle is not None:
                     if split:
+                        value = dict.__getitem__(state[key], record_key)
                         save_audit_map(handle, tenant, record_key, payload, prior, _touched_keys(value, prior))
                         if record_key in before[key]:
                             continue
                         payload = None  # Preserve absent versus empty on export.
                     encoded = json.dumps(payload, sort_keys=True, allow_nan=False)
                     handle.execute(
-                        f"INSERT INTO {table}(tenant_id,record_key,payload) VALUES ({param},{param},{param}) "
+                        f"INSERT INTO {table}(tenant_id,record_key,payload) VALUES ({param},{param},{payload_param}) "
                         "ON CONFLICT(tenant_id,record_key) DO UPDATE SET payload=excluded.payload",
-                        (db_tenant, record_key, self.engine._jsonb(payload) if postgres else encoded),
+                        (db_tenant, record_key, encoded),
                     )
         if self.backend == "local":
             old = self.engine._learning_data.get(tenant)
@@ -1009,7 +1030,7 @@ class LearningStore:
                 # Saving a context receipt does not change its evidence. A capture
                 # that also writes an episode, feedback or policy still invalidates.
                 if event["op"] == "learning.capture" and all(
-                    key == "receipts" or key == "policy" and records <= {"revision", *AUDIT_TABLES}
+                    key == "receipts" or key == "policy" and records.keys() <= {"revision", *AUDIT_TABLES}
                     for key, records in changes.items() if records
                 ):
                     self.engine._persist(receipt_only=True)

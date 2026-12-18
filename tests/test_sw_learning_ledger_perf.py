@@ -1,7 +1,6 @@
 """Learning ledger writes cost what they change, not how much history exists."""
 
 import functools
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -188,26 +187,29 @@ def test_first_tool_on_an_older_episode_survives_a_native_update(tmp_path):
         assert row["user_text"] == "new"
 
 
-@pytest.mark.parametrize("backend", ["sqlite", "postgres"])
-def test_another_connections_learning_writes_patch_the_cached_snapshot(tmp_path, backend):
-    from uuid import uuid4
+@pytest.fixture
+def other_writer(engine):
+    """Use a fresh connection for each writer on the persistent backends."""
+    from contextlib import ExitStack, closing
 
+    from mnemosyne.engine import LocalMemoryEngine
     from mnemosyne.experience.writer import LearningWriter
+    from mnemosyne.sqlite_engine import SqliteEngine
 
-    if backend == "sqlite":
-        from mnemosyne.sqlite_engine import SqliteEngine
+    with ExitStack() as stack:
+        def connect():
+            if isinstance(engine, LocalMemoryEngine):
+                return LearningWriter(engine)
+            target = engine.root_dir if isinstance(engine, SqliteEngine) else engine.dsn
+            return LearningWriter(stack.enter_context(closing(type(engine)(target))))
 
-        def engine():
-            return SqliteEngine(tmp_path)
-    else:
-        dsn = os.environ.get("MNEMOSYNE_POSTGRES_DSN") or pytest.skip("MNEMOSYNE_POSTGRES_DSN is not set")
-        from mnemosyne.postgres_engine import PostgresEngine
+        yield connect
 
-        def engine():
-            return PostgresEngine(dsn)
 
-    tenant = f"t-{uuid4().hex}"
-    here, there = LearningWriter(engine()), LearningWriter(engine())
+def test_another_writers_changes_keep_the_unmodified_snapshot_rows(ledger, other_writer):
+    here, tenant = ledger
+    there = other_writer()
+    can_delete = not hasattr(here.store.engine, "dsn")  # The Postgres app role cannot delete here.
     here.apply(tenant, "observe", lambda state: (
         state["episodes"].update({f"e{i}": _episode(f"e{i}") for i in range(50)}),
         state["defects"].update(gone={"id": "gone"})))
@@ -215,13 +217,13 @@ def test_another_connections_learning_writes_patch_the_cached_snapshot(tmp_path,
     there.apply(tenant, "observe", lambda state: (
         state["episodes"].update(e1={**state["episodes"]["e1"], "user_text": "edited elsewhere"},
                                  new=_episode("new")),
-        backend == "sqlite" and state["defects"].pop("gone")))  # the Postgres app role cannot delete here
+        can_delete and state["defects"].pop("gone")))
     patched = here.read(tenant)
     assert patched["episodes"]["e1"]["user_text"] == "edited elsewhere"
-    assert "new" in patched["episodes"] and ("gone" in patched["defects"]) == (backend == "postgres")
+    assert "new" in patched["episodes"] and ("gone" in patched["defects"]) == (not can_delete)
     assert dict.get(patched["episodes"], "e2") is cached["e2"]  # patched, not reloaded
     here.apply(tenant, "observe", lambda state: state["episodes"].update(last=_episode("last")))
-    reader = LearningWriter(engine())
+    reader = other_writer()
     latest = here.store.history(tenant)[-1]
     assert there.store.history(tenant, target="last") == [latest]
     assert reader.store.history(tenant, audit_id=latest["id"]) == [latest]
@@ -230,20 +232,66 @@ def test_another_connections_learning_writes_patch_the_cached_snapshot(tmp_path,
         name: dict(rows) for name, rows in fresh.items()}
 
 
-def test_outcome_ceilings_carry_across_a_foreign_write_only_when_outcomes_were_added():
-    from copy import deepcopy
+def test_writer_releases_replaced_history_while_staying_open():
+    import gc
+    import weakref
 
+    from mnemosyne.engine import LocalMemoryEngine
+    from mnemosyne.experience.writer import LearningWriter
+
+    class Text(str):
+        pass
+
+    engine = LocalMemoryEngine()
+    writer = LearningWriter(engine)
+    writer.apply("t", "compatibility_save", lambda state: state["episodes"].update(
+        e=_episode("e", user_text=Text("retired conversation"))))
+    old = weakref.ref(writer.read("t")["episodes"]["e"]["user_text"])
+    assert old() is not None
+    LearningWriter(engine).apply("t", "erasure", lambda state: state["episodes"].clear())
+    assert not writer.read("t")["episodes"]
+    gc.collect()
+    assert old() is None
+
+
+def test_another_writer_cannot_restore_credit_after_the_last_folded_outcome_is_erased(ledger, other_writer):
+    from mnemosyne.experience.retention import BOUNDS
+    from mnemosyne.experience.runtime import stat_key
+
+    writer, tenant = ledger
+    key = stat_key("class", "chores", 1, "chores")
+    score = {key: {"n": 1, "alpha": 2, "beta": 1}}
+    episode = _episode("e", tenant_id=tenant, status="resolved", reward=1, rpe=1)
+    writer.apply(tenant, "observe", lambda s: (s["episodes"].update(e=episode), s["stats"].update(score)))
+    writer.apply(tenant, "retention", lambda s: (
+        s["episodes"].pop("e"), s["policy"].update({BOUNDS: {key: [1, 1, 0, 1, 1]}})))
+    other_writer().apply(tenant, "erasure", lambda s: (s["stats"].pop(key), s["policy"].pop(BOUNDS)))
+
+    with pytest.raises(LearningGuardError, match="posterior evidence") as error:
+        writer.apply(tenant, "observe", lambda s: s["stats"].update(score))
+    assert error.value.code == "X16"
+    assert key not in writer.read(tenant)["stats"]
+
+
+def test_outcome_ceilings_carry_across_a_foreign_write_only_when_outcomes_were_added():
+    from mnemosyne.experience.retention import BOUNDS
+    from mnemosyne.experience.store import TABLES, LearningStore, _Snapshot
     from tests.fault_injection.learning import baseline
 
-    old = baseline()
-    bounds = guards._outcome_bounds(old["episodes"].values(), old["receipts"])
-    index = {"episodes": old["episodes"], "receipts": old["receipts"], "bounds": bounds}
-    added = {**old, "episodes": {**old["episodes"], "more": {
-        **deepcopy(old["episodes"]["episode"]), "id": "more", "receipt_ids": [], "reward": -1.0, "rpe": -2.0}}}
-    assert guards._carried_bounds(added, index) == guards._outcome_bounds(
-        added["episodes"].values(), added["receipts"])
-    rewritten = {**old, "episodes": {"episode": deepcopy(old["episodes"]["episode"])}}
-    assert guards._carried_bounds(rewritten, index) is None  # a resolved outcome may have changed
+    old = _Snapshot(baseline())
+    old["policy"][BOUNDS] = {"history": [1, 1, 0, 0, 0]}
+    old.bounds = guards._outcome_bounds(old["episodes"].values(), old["receipts"], guards._folded_bounds(old))
+
+    def patch(name, key, *values):
+        return LearningStore._patched_state(old, [(TABLES[name], key)], lambda table, keys: zip(keys, values))
+
+    added = patch("episodes", "more", {**old["episodes"]["episode"], "id": "more",
+                                      "receipt_ids": [], "reward": -1.0, "rpe": -2.0})
+    assert added.bounds == guards._outcome_bounds(
+        added["episodes"].values(), added["receipts"], guards._folded_bounds(added))
+    assert patch("episodes", "episode", dict(old["episodes"]["episode"])).bounds is None
+    assert patch("receipts", "receipt").bounds is None
+    assert patch("policy", BOUNDS).bounds is None
 
 
 @pytest.fixture

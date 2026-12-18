@@ -123,6 +123,20 @@ Ledgers hold counts, digests and identifiers, never turn text. Erasure scrubs a 
 
 Analyses that re-read raw episodes see retained episodes only: lesson, strategy, split and correction mining, paraphrase task matching, revalidation tests, and a session resumed after its turns were folded (its recent-turn exclusion). That raw history is what retention removes, so leave retention off if the store should keep mining it.
 
+### When two assistants learn from the same store
+
+A score needs enough recorded outcomes to support it. Each writer checks
+that limit against the committed history. If another writer erases a folded
+outcome, the next check rebuilds the affected limits even if the set of
+recent episodes stayed the same. This prevents a forgotten success from
+supporting a later score increase.
+
+SQLite can reuse a snapshot when its change tracking is complete. If a
+trigger is missing or the schema changes, Mnemosyne reloads the history
+before relying on changes from another writer. Only the derived cache
+is temporary. The folded outcomes remain in the retention ledger until
+an applicable erasure.
+
 ## Evaluation status
 
 All F1–F26 families have executable specialized probes, and the test suite exercises concrete guard faults for X1–X22 and E1–E4. Advanced probes report unmet training prerequisites explicitly. A full all-arm sealed evaluation, external-model evaluation and production latency validation have not been completed. Current diagnostics do not establish that every learning mechanism improves task success. See `eval/learning/COVERAGE.md` for the remaining evaluation work and `eval/learning/README.md` for reporting rules.

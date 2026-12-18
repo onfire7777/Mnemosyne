@@ -258,17 +258,20 @@ from mnemosyne.text import tokenize
 
 LEXICAL_BACKEND = "sqlite-fts5"
 GRAPH_BACKEND = "sqlite-cached-ppr"
-_SOURCE_TRIGGERS = {
-    sql.split()[5]: sql.strip().replace(" IF NOT EXISTS", "", 1)
-    for sql in BASE_STATEMENTS
-    if sql.strip().startswith(("CREATE TRIGGER IF NOT EXISTS memory_source_",
-                               "CREATE TRIGGER IF NOT EXISTS evidence_segment_vectors_"))
-}
 
 
-def _installed_source_triggers(conn):
-    return dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE type='trigger' AND "
-                             "(name GLOB 'memory_source_*' OR name GLOB 'evidence_segment_vectors_*')"))
+def _tracking_triggers(*prefixes):
+    names = tuple("CREATE TRIGGER IF NOT EXISTS " + p for p in prefixes)
+    return {sql.split()[5]: sql.strip().replace(" IF NOT EXISTS", "", 1)
+            for sql in BASE_STATEMENTS if sql.strip().startswith(names)}
+
+
+_SOURCE_TRIGGERS = _tracking_triggers("memory_source_", "evidence_segment_vectors_")
+_LEARNING_TRIGGERS = _tracking_triggers("learning_")
+
+
+def _installed_triggers(conn):
+    return dict(conn.execute("SELECT name, sql FROM sqlite_master WHERE type='trigger'"))
 
 
 def _is_busy_error(exc: sqlite3.OperationalError) -> bool:
@@ -698,7 +701,7 @@ class _SourceConnection(sqlite3.Connection):
     """Keep an explicit source transaction under its outer owner's control."""
 
     _source_guard: dict[str, Any] | None = None
-    _tracked_schema: tuple[int, bool] = (-1, False)
+    _tracked_schema: tuple[int, bool, bool] = (-1, False, False)
     _audit_schema: tuple[int, bool] = (-1, False)
 
     def audit_lookup_available(self) -> bool:
@@ -707,13 +710,14 @@ class _SourceConnection(sqlite3.Connection):
             self._audit_schema = version, audit_lookup_valid(self)
         return self._audit_schema[1] and self._source_guard is None
 
-    def tracking_schema(self) -> int | None:
+    def tracking_schema(self, *, learning=False) -> int | None:
         """Validate the change feed once per schema version, including external DDL."""
         version = self.execute("PRAGMA schema_version").fetchone()[0]
         if self._tracked_schema[0] != version:
-            installed = _installed_source_triggers(self)
-            self._tracked_schema = version, _SOURCE_TRIGGERS.items() <= installed.items()
-        return version if self._tracked_schema[1] else None
+            installed = _installed_triggers(self).items()
+            self._tracked_schema = version, _SOURCE_TRIGGERS.items() <= installed, _LEARNING_TRIGGERS.items() <= installed
+        _, sources_ok, learning_ok = self._tracked_schema
+        return version if (learning_ok if learning else sources_ok) else None
 
     def _reject_source_control(self) -> None:
         if self._source_guard is not None:
@@ -1060,7 +1064,7 @@ class SqliteEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin):
             conn.execute("BEGIN IMMEDIATE")
             version = check_schema_version(conn)
             SqliteEngine._validate_tenant_file_owner(conn, tenant_id)
-            previous = _installed_source_triggers(conn)
+            previous = _installed_triggers(conn)
             for statement in BASE_STATEMENTS:
                 conn.execute(statement)
             evidence_columns = {
