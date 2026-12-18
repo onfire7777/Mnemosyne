@@ -12,6 +12,13 @@ results into an assistant prompt.
 | `explain.confidence.decision_score` | Confidence in the decision to answer or abstain. A confident abstention can have a low answer score. |
 | `explain.confidence.query_support` | Inspect missing terms, anchors and any linked sources. Lean responses omit the full explanation. |
 
+For a question like “What did Riley tell Morgan?”, a note saying “I told
+Morgan” can be relevant while the speaker is still unconfirmed. Check
+`anchor_grounding.missing_proper` in the query support report. If Riley
+is missing, ask for a source that identifies Riley before attributing the
+statement. This also applies when the question follows several other
+questions in one message.
+
 ## Personal questions and corrections
 
 Use the same authenticated tenant and user across clients that should share

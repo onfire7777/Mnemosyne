@@ -1706,57 +1706,63 @@ _CLAUSE_SPLIT_BOUNDARY_RE = re.compile(
 )
 
 
-def _has_overt_third_party_subject_before(raw_text: str, verb_start: int) -> bool:
-    prefix = raw_text[:verb_start].rstrip()
-    if not prefix:
+_SUBJECT_WORD_RE = re.compile(r"[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*")
+
+
+def _has_overt_third_party_subject_before(
+    raw_text: str, verb_start: int, *, scanned: int = 0, tokens: list[re.Match] | None = None,
+) -> bool:
+    """Keep the current clause across successive verbs in one question."""
+    toks = [] if tokens is None else tokens
+    start = scanned
+    for boundary in _CLAUSE_SPLIT_BOUNDARY_RE.finditer(raw_text, scanned, verb_start):
+        start = boundary.end()
+    if start != scanned:
+        toks.clear()
+    elif toks and raw_text[scanned - 1] in "'’-":
+        # A previous verb can continue a token such as 're-tell'.
+        start = toks.pop().start()
+    toks.extend(_SUBJECT_WORD_RE.finditer(raw_text, start, verb_start))
+    start = 0
+    while start + 1 < len(toks) and toks[start][0].lower() in _LEADING_Q_AUX:
+        start += 1
+    if start:
+        del toks[:start]
+    # A trailing adverb for this verb can be internal to the next phrase.
+    end = len(toks)
+    while end and (word := toks[end - 1][0])[0].islower() and _is_adverb_tok(word.lower()):
+        end -= 1
+    if not end:
         return False
-    last_end = 0
-    for bm in _CLAUSE_SPLIT_BOUNDARY_RE.finditer(prefix):
-        last_end = bm.end()
-    tail_raw = prefix[last_end:]
-    tail = tail_raw.lstrip()
-    if not tail:
-        return False
-    tail_abs_start = last_end + (len(tail_raw) - len(tail))
-    toks = list(re.finditer(r"[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*", tail))
-    if not toks:
-        return False
-    while len(toks) >= 2 and toks[0].group(0).lower() in _LEADING_Q_AUX:
-        toks = toks[1:]
-    while toks and toks[-1].group(0)[0].islower() and _is_adverb_tok(toks[-1].group(0).lower()):
-        toks = toks[:-1]
-    if not toks:
-        return False
-    last_tok = toks[-1].group(0)
+    last = toks[end - 1]
+    last_tok = last[0]
     if _is_cap_proper_subject_tok(last_tok):
         if last_tok.lower() == "may":
-            before_tok = raw_text[: tail_abs_start + toks[-1].start()]
+            before_tok = raw_text[:last.start()]
             if not before_tok.strip() or _SENTENCE_END_RE.search(before_tok) is not None:
-                if _is_sentence_initial_modal_may_after(
-                    raw_text[tail_abs_start + toks[-1].end() :]
-                ):
+                if _is_sentence_initial_modal_may_after(raw_text[last.end():]):
                     return False
         return True
     last_low = last_tok.replace("’", "'").lower()
     if last_low in _THIRD_PARTY_NP_HEAD_BLOCKLIST or not last_low.isalpha():
         return False
-    for j in range(max(0, len(toks) - 8), len(toks) - 1):
+    for j in range(max(0, end - 8), end - 1):
         tj = toks[j].group(0)
         if (
             tj.lower().endswith(("'s", "’s"))
             and _is_cap_proper_subject_tok(tj)
             and not any(
                 t.group(0).replace("’", "'").lower() in _DET_NP_BREAKERS
-                for t in toks[j + 1 : -1]
+                for t in toks[j + 1 : end - 1]
             )
         ):
             return True
     if (
-        2 <= len(toks) <= 8
+        2 <= end <= 8
         and toks[0].group(0).lower() in _DETERMINERS_AND_QUANTIFIERS
         and not any(
             t.group(0).replace("’", "'").lower() in _DET_NP_BREAKERS
-            for t in toks[1:-1]
+            for t in toks[1:end - 1]
         )
     ):
         return True
@@ -11155,9 +11161,12 @@ def _er_positive_roots(c_norm: str) -> set[str]:
 
 def _explicit_third_party_framing_verbs(norm_text: str) -> set[str]:
     verbs: set[str] = set()
-    for m_sf in _RECALL_FRAMING.finditer(norm_text):
-        if _has_overt_third_party_subject_before(norm_text, m_sf.start()):
-            verbs.add(normalise_query_term(m_sf.group(0).lower()))
+    tokens = []
+    scanned = 0
+    for match in _RECALL_FRAMING.finditer(norm_text):
+        if _has_overt_third_party_subject_before(norm_text, match.start(), scanned=scanned, tokens=tokens):
+            verbs.add(normalise_query_term(match[0].lower()))
+        scanned = match.start()
     return verbs
 
 
@@ -12924,9 +12933,9 @@ def _parse_comparative_sides_and_er(
         joined_before = [True]
         comma_before = [False]
         for sm in _HYPHENATED_TOKEN_RE.finditer(side):
-            raw = sm.group(0)
-            is_poss = raw.lower().endswith("'s")
-            base = _ASCII_CONTRACTION_END_RE.sub("", raw)
+            raw = sm[0]
+            is_poss = raw.endswith(("'s", "'S"))
+            base = _ASCII_CONTRACTION_END_RE.sub("", raw) if "'" in raw else raw
             if not base:
                 continue
             low = base.lower()
@@ -12934,8 +12943,8 @@ def _parse_comparative_sides_and_er(
             is_cap = base[0].isupper()
             if s_toks:
                 gap = side[s_toks[-1][7]:sm.start()]
-                joined_before.append(_clean_gap(gap))
-                comma_before.append(_comma_gap(gap))
+                joined_before.append(gap == " " or _clean_gap(gap))
+                comma_before.append("," in gap and _comma_gap(gap))
             s_toks.append((raw, base, low, norm, is_poss, is_cap, sm.start(), sm.end()))
         if not s_toks:
             if allow_elliptic_rhs and side_idx > 0 and parsed_sides:
@@ -14049,7 +14058,13 @@ def _parse_comparative_sides_and_er(
                                 return True
             return False
 
-        def _is_framing_homograph_verb(v_idx: int, *, prior_verb: bool) -> bool:
+        def _has_prior_verb(pos: int) -> bool:
+            # Fallback verbs are appended left to right.
+            return (matrix_verb_idx is not None and matrix_verb_idx < pos) or (
+                bool(fallback_stopword_verbs) and fallback_stopword_verbs[0][0] < pos
+            )
+
+        def _is_framing_homograph_verb(v_idx: int, *, check_prior: bool) -> bool:
             _raw, _base, low_v, norm_v, is_poss_v, is_cap_v, _sv, _ev = s_toks[v_idx]
             if (
                 is_cap_v
@@ -14057,6 +14072,7 @@ def _parse_comparative_sides_and_er(
                 or norm_v not in _COMP_FRAMING_HOMOGRAPH_VERBS
             ):
                 return False
+            prior_verb = check_prior and _has_prior_verb(v_idx)
             if low_v != norm_v and low_v.endswith(("ed", "ing")):
                 return True
             if (
@@ -14579,7 +14595,7 @@ def _parse_comparative_sides_and_er(
                 is_framing_v = (
                     bool(side_subjs)
                     and not seen_main_verb
-                    and _is_framing_homograph_verb(k, prior_verb=False)
+                    and _is_framing_homograph_verb(k, check_prior=False)
                 )
                 if is_framing_v:
                     framing_verb_indices.add(k)
@@ -14951,9 +14967,7 @@ def _parse_comparative_sides_and_er(
                         pp_head_noun_norms.add(s_toks[p_idx][3])
 
         def _is_verb_slot(v_idx: int) -> bool:
-            if v_idx == matrix_verb_idx and not any(
-                f_idx < v_idx for f_idx, _fn in fallback_stopword_verbs
-            ):
+            if v_idx == matrix_verb_idx and not _has_prior_verb(v_idx):
                 return True
             if v_idx >= 1 and joined_before[v_idx]:
                 vp = _before_adverbs(v_idx)
@@ -14989,13 +15003,10 @@ def _parse_comparative_sides_and_er(
                             or not _destination_modifier(vp, v_idx, v_idx + 1)
                             or _other_modified_destination(v_idx)
                         )
-                has_prior_verb = (
-                    matrix_verb_idx is not None and matrix_verb_idx < vp
-                ) or any(f_idx < vp for f_idx, _fn in fallback_stopword_verbs)
                 if (
                     vp_low in {"and", "or", "then"}
                     and vp >= 1
-                    and has_prior_verb
+                    and _has_prior_verb(vp)
                     and v_idx + 1 < len(s_toks)
                     and joined_before[v_idx + 1]
                 ):
@@ -15146,13 +15157,8 @@ def _parse_comparative_sides_and_er(
                 pp_noun_seen = False
                 prep_adjunct_word = ""
             tok_in_pp[idx] = in_pp
-            has_prior_v_idx = (
-                matrix_verb_idx is not None and matrix_verb_idx < idx
-            ) or any(f_idx < idx for f_idx, _fn in fallback_stopword_verbs)
             is_prenom_comp_f = False
-            if idx not in subj_indices and _is_framing_homograph_verb(
-                idx, prior_verb=has_prior_v_idx
-            ):
+            if idx not in subj_indices and _is_framing_homograph_verb(idx, check_prior=True):
                 framing_verb_indices.add(idx)
                 framing_verb_norms.add(norm)
             else:
@@ -20820,7 +20826,7 @@ def _attribute_evidence(attr_norm, targets, texts, proper_noun_norms_set, fronte
                 broken_spans.append((start, start + len(clause.group(1) if clause else cop_m.group("pred"))))
 
         for sentence in re.finditer(r"[^.!?\n]+", text):
-            tokens = list(re.finditer(r"[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*", sentence[0]))
+            tokens = list(_SUBJECT_WORD_RE.finditer(sentence[0]))
             words = [m[0].lower() for m in tokens]
             for surf, stem in targets:
                 for i, word in enumerate(words):
@@ -26632,22 +26638,25 @@ def _compute_query_support(
         """The next word is an English auxiliary or finite verb ("Omar is", "Chi moved")."""
         if k + 1 >= len(words) or k + 1 in sentence_start_indices:
             return False
-        nxt = words[k + 1].lower()
+        nxt = lower_words[k + 1]
         return nxt in _CLAUSE_AUXILIARIES or _is_finite_verb_form(nxt)
+
+    non_initial_words = None
 
     def _lead_word_unnamed(k: int) -> bool:
         """A sentence-initial word of a clause, with no name evidence in the query or the hits."""
-        if k not in sentence_start_indices:
+        nonlocal non_initial_words
+        if k not in sentence_start_indices or k + 1 in sentence_start_indices:
             return False
+        end = k + 2 if k + 2 in sentence_start_indices else k + 3
         wk = _CONTRACTION_END_RE.sub("", words[k])
-        sent_end = min((j for j in sentence_start_indices if j > k), default=len(words))
-        return (
+        if not (
             # The framing cue follows at once ("Shall I", "Curious what", "Quick question:
             # what"). A keyword query ("Tokyo trip dates") or a name followed by its verb
             # ("Omar is allergic to shellfish?") keeps the capital as a name.
             any(
-                _word_in(w.lower(), _WH_WORDS, ("which", "whom", "whose", "i", "we", "you", "he", "she", "they"))
-                for w in words[k + 1 : min(k + 3, sent_end)]
+                _word_in(w, _WH_WORDS, ("which", "whom", "whose", "i", "we", "you", "he", "she", "they"))
+                for w in lower_words[k + 1 : end]
             )
             and not _english_verb_follows(k)
             and not any(c.isupper() or c.isdigit() for c in wk[1:])
@@ -26655,24 +26664,25 @@ def _compute_query_support(
             and wk.lower() not in _WEEKDAYS
             and wk.lower() not in _MONTHS
             and not _overlaps_date(word_matches[k])
-            and not any(
-                _CONTRACTION_END_RE.sub("", w) == wk
-                for j, w in enumerate(words)
-                if j not in sentence_start_indices
-            )
-            and not any(_name_present(_name_norm(wk), t) for t in user_hit_texts)
-        )
+        ):
+            return False
+        if non_initial_words is None:
+            non_initial_words = {
+                _CONTRACTION_END_RE.sub("", w) if "'" in w else w
+                for j, w in enumerate(words) if j not in sentence_start_indices
+            }
+        return wk not in non_initial_words and not any(_name_present(_name_norm(wk), t) for t in user_hit_texts)
 
     # A lead word before a wh-word ("Curious what ...") or an inverted pronoun
     # ("Shall I ...", "Might we ...") frames the question rather than naming anything.
     _lead_framing_norms = {
-        normalise_query_term(words[k].lower())
+        normalise_query_term(lower_words[k])
         for k in sentence_start_indices
         if k + 1 < len(words)
         and not norm_query_apos[word_matches[k].end() : word_matches[k + 1].start()].strip()
         and (
-            words[k + 1].lower() in {"what", "which", "who", "whom", "whose", "when", "where", "why", "how"}
-            or (words[k + 1].lower() in {"i", "we", "he", "she", "they"} and k + 2 < len(words))
+            lower_words[k + 1] in {"what", "which", "who", "whom", "whose", "when", "where", "why", "how"}
+            or (lower_words[k + 1] in {"i", "we", "he", "she", "they"} and k + 2 < len(words))
         )
         and _lead_word_unnamed(k)
     }
@@ -26949,11 +26959,10 @@ def _compute_query_support(
         _qa_orig = [m[0] for m in _qa_matches]
     else:
         _qa_matches, _qa_orig = word_matches, words
-    _qa_has_comma_after = [
-        i + 1 < len(_qa_matches)
-        and "," in norm_query_apos[m.end() : _qa_matches[i + 1].start()]
-        for i, m in enumerate(_qa_matches)
-    ]
+    _qa_has_comma_after = [False] * len(_qa_matches)
+    if "," in norm_query_apos:
+        for i, (left, right) in enumerate(pairwise(_qa_matches)):
+            _qa_has_comma_after[i] = "," in norm_query_apos[left.end():right.start()]
     _qa_low = lower_words if _qa_orig is words else list(map(str.lower, _qa_orig))
 
     _QA_OBJ_STOP = _QA_OBJ_STOP_BASE | comp_er_terms if comp_er_terms else _QA_OBJ_STOP_BASE

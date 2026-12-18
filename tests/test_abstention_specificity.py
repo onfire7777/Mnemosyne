@@ -10,6 +10,35 @@ def _make_hit(id: str, text: str, score: float = 1.0, metadata: dict | None = No
     return sample_hit(id, text, score, tenant_id="test-tenant", trust_tier=0, metadata=metadata or {})
 
 
+def test_multiple_questions_keep_the_speaker_without_rescanning_every_prefix(monkeypatch):
+    from mnemosyne import retrieval
+
+    query = "Curious what did I buy? Did I mention the bike? " * 32 + "What did Riley tell Morgan?"
+    hit = _make_hit("h", "I bought the red bike. I told Morgan.", metadata={"actor": "user"})
+    boundaries = retrieval._CLAUSE_SPLIT_BOUNDARY_RE
+    contractions = retrieval._CONTRACTION_END_RE
+
+    class CountScans:
+        chars = words = 0
+
+        def finditer(self, text, start=0, end=None):
+            end = len(text) if end is None else end
+            self.chars += end - start
+            return boundaries.finditer(text, start, end)
+
+        def sub(self, repl, text):
+            self.words += 1
+            return contractions.sub(repl, text)
+
+    counts = CountScans()
+    monkeypatch.setattr(retrieval, "_CLAUSE_SPLIT_BOUNDARY_RE", counts)
+    monkeypatch.setattr(retrieval, "_CONTRACTION_END_RE", counts)
+    grounding = query_support(query, [hit])["anchor_grounding"]
+    assert not grounding["satisfied"] and grounding["missing_proper"] == ["Riley"]
+    assert counts.chars <= 2 * len(query)
+    assert counts.words <= 4 * len(query.split())
+
+
 def test_proper_noun_absence_caps_support_and_abstains() -> None:
     hit_sf = _make_hit(
         "h1",
