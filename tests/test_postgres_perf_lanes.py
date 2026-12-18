@@ -1167,43 +1167,67 @@ def _append(engine: PostgresEngine, tenant: str, content: str) -> str:
     )
 
 
-def test_prepared_lexical_pages_parse_the_question_once_per_page():
+@pytest.fixture
+def prepared_cursor():
+    if not (dsn := os.environ.get("MNEMOSYNE_POSTGRES_ADMIN_DSN")):
+        pytest.skip("The prepared query checks need temporary objects")
+    import psycopg
+
+    with psycopg.connect(dsn, row_factory=psycopg.rows.dict_row, prepare_threshold=0) as conn:
+        with conn.transaction(force_rollback=True), conn.cursor() as cur:
+            cur.execute("SET LOCAL plan_cache_mode = force_generic_plan")
+            yield cur
+
+
+def test_catalog_tracks_visible_columns_across_migrations_and_shadowing(prepared_cursor):
+    """The prepared query can reuse its plan, never its last answer."""
+    cur = prepared_cursor
+    tables = ("evidence", "absent_table")
+    columns = ("tenant_id", "new_field")
+
+    def visible():
+        return PostgresEngine._catalog(cur, tables, columns, tables)
+
+    assert visible() == {"evidence", "evidence.tenant_id"}
+    cur.execute("CREATE TEMP TABLE evidence(new_field text)")
+    assert visible() == {"evidence", "evidence.new_field"}
+    cur.execute("ALTER TABLE pg_temp.evidence DROP COLUMN new_field")
+    assert visible() == {"evidence"}
+    cur.execute("DROP TABLE pg_temp.evidence")
+    assert visible() == {"evidence", "evidence.tenant_id"}
+
+
+def test_prepared_lexical_pages_parse_the_question_once_per_page(prepared_cursor):
     from mnemosyne.postgres_engine import _EVIDENCE_PAGES
     from mnemosyne.postgres_security import bind_tenant
 
-    if not (dsn := os.environ.get("MNEMOSYNE_POSTGRES_ADMIN_DSN")):
-        pytest.skip("The parse counter needs temporary objects")
-    import psycopg
-
+    cur = prepared_cursor
     words = ["agate", "agate and quartz", "quartz"]
-    with psycopg.connect(dsn, row_factory=psycopg.rows.dict_row) as conn, conn.transaction(force_rollback=True):
-        cur = conn.cursor()
-        tenant = bind_tenant(cur, f"lexical-{uuid4().hex}", create=True)
-        cur.execute("INSERT INTO branches (tenant_id) VALUES (%s)", (tenant,))
-        cur.execute("""
-            INSERT INTO evidence (tenant_id, cid, user_id, actor, source_type, content)
-            SELECT %s, digest(word, 'sha256'), gen_random_uuid(), 'user', 'note', word
-            FROM unnest(%s::text[]) AS word""", (tenant, [*words, "unrelated"]))
-        scope = ("agate quartz", tenant, "main", 1, 1, False, False)
-        # Count work in the server, independent of timing and connection warmup.
-        cur.execute("SET LOCAL plan_cache_mode = force_generic_plan")
-        cur.execute("CREATE TEMP SEQUENCE parses")
-        cur.execute("""
-            CREATE FUNCTION pg_temp.counted(regconfig, text) RETURNS tsquery LANGUAGE plpgsql STABLE AS $$
-            BEGIN
-                PERFORM nextval('pg_temp.parses');
-                RETURN plainto_tsquery($1, $2);
-            END $$""")
-        found, cursor = [], ()
-        for page in _EVIDENCE_PAGES:
-            cur.execute(page.replace("plainto_tsquery", "pg_temp.counted"), (*scope, *cursor, 2), prepare=True)
-            rows = cur.fetchall()
-            found.extend(row["content"] for row in rows)
-            last = rows[-1]
-            cursor = (last["score"], -last["trust_tier"], last["created_at"], last["cid"])
-        assert sorted(found) == words
-        cur.execute("SELECT currval('pg_temp.parses') AS count")
-        assert cur.fetchone()["count"] == 2
+    tenant = bind_tenant(cur, f"lexical-{uuid4().hex}", create=True)
+    cur.execute("INSERT INTO branches (tenant_id) VALUES (%s)", (tenant,))
+    cur.execute("""
+        INSERT INTO evidence (tenant_id, cid, user_id, actor, source_type, content)
+        SELECT %s, digest(word, 'sha256'), gen_random_uuid(), 'user', 'note', word
+        FROM unnest(%s::text[]) AS word""", (tenant, [*words, "unrelated"]))
+    scope = ("agate quartz", tenant, "main", 1, 1, False, False)
+    # Count work in the server, independent of timing and connection warmup.
+    cur.execute("CREATE TEMP SEQUENCE parses")
+    cur.execute("""
+        CREATE FUNCTION pg_temp.counted(regconfig, text) RETURNS tsquery LANGUAGE plpgsql STABLE AS $$
+        BEGIN
+            PERFORM nextval('pg_temp.parses');
+            RETURN plainto_tsquery($1, $2);
+        END $$""")
+    found, cursor = [], ()
+    for page in _EVIDENCE_PAGES:
+        cur.execute(page.replace("plainto_tsquery", "pg_temp.counted"), (*scope, *cursor, 2), prepare=True)
+        rows = cur.fetchall()
+        found.extend(row["content"] for row in rows)
+        last = rows[-1]
+        cursor = (last["score"], -last["trust_tier"], last["created_at"], last["cid"])
+    assert sorted(found) == words
+    cur.execute("SELECT currval('pg_temp.parses') AS count")
+    assert cur.fetchone()["count"] == 2
 
 
 def test_live_cross_tenant_isolation_across_reused_connection(

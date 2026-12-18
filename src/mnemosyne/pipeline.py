@@ -18,6 +18,7 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone, tzinfo
+from functools import lru_cache
 from typing import Any, Protocol
 
 from mnemosyne._callables import accepts_keywords
@@ -46,6 +47,7 @@ from mnemosyne.knowledge_pages import page_visible_to
 from mnemosyne.policy import OperatingPolicy
 from mnemosyne.premise_verifier import PremiseConsistencyVerifier
 from mnemosyne.retrieval import (
+    _CHANGED_INITIALS,
     _citation_page,
     classify_scoped_evidence,
     projection_sources_readable,
@@ -98,7 +100,7 @@ from mnemosyne.retrieval import (
     working_memory_route_hits,
 )
 from mnemosyne.security import TrustTier
-from mnemosyne.text import BUDGET_MARKER, approx_tokens, lexical_score, tokenize
+from mnemosyne.text import BUDGET_MARKER, approx_tokens, facet_tokens, lexical_score, tokenize
 
 # An operator override takes precedence over the capability tier.
 # Serial and parallel retrieval must feed fusion in the same channel order.
@@ -877,6 +879,16 @@ _ORDER_CUE_RE = re.compile(
 )
 
 
+def _verbatim_excerpt(query: str, candidates: Sequence[Hit]) -> bool:
+    """A time cue inside a copied passage describes the passage, not a sort request."""
+    from mnemosyne.context_composer import _single_request_only, _split_request_sentences
+
+    if "?" in query or not any(h.kind == "evidence" and query in h.text for h in candidates):
+        return False
+    sentences = _split_request_sentences(query)
+    return len(sentences) > 1 and not any(map(_single_request_only, sentences))
+
+
 def _best_round_span(hit: Hit) -> tuple[int, int] | None:
     """Find the ranker's best round in the unmodified source, ignoring speaker labels."""
     receipt = hit.metadata.get("multi_granularity")
@@ -1250,21 +1262,26 @@ class _FacetCoverage:
     """Share matches across expansion, diversification and calendar spread for this query only."""
 
     def __init__(self, facets, *, count_query=""):
-        self.count_terms = {_norm_stem(normalise_query_term(t)) for t in tokenize(count_query)
+        self.stem = lru_cache(maxsize=4096)(lambda t: _norm_stem(normalise_query_term(t)))
+        self.count_terms = {self.stem(t) for t in tokenize(count_query)
                             if len(t) > 2 and t not in QUERY_SUPPORT_STOPWORDS} if count_query else set()
         self.counted: set[str] = set()
         self.terms = [None if f == {"user_self"} else {_norm_stem(t) for t in f} for f in facets]
+        # The remaining morphology rules change only suffixes.
+        initials = {t[:1] for t in self.count_terms.union(*(f for f in self.terms if f))}
+        initials.update(word[:1] for word, stem in _CHANGED_INITIALS.items() if stem in initials)
+        self.initials = "".join(initials).encode("ascii", "ignore")
         self.matches: dict[str, tuple[set[int], set[int]]] = {}
 
     def mentions_query(self, text: str) -> bool:
         if text in self.matches:
             return text in self.counted
-        return any(_norm_stem(normalise_query_term(t)) in self.count_terms for t in tokenize(text) if len(t) > 2)
+        return any(self.stem(t) in self.count_terms for t in facet_tokens(text, self.initials))
 
     def match(self, text: str) -> tuple[set[int], set[int]]:
         if (cached := self.matches.get(text)) is not None:
             return cached
-        stems = {_norm_stem(normalise_query_term(t)) for t in set(tokenize(text)) if len(t) > 2}
+        stems = set(map(self.stem, facet_tokens(text, self.initials)))
         if self.count_terms and not stems.isdisjoint(self.count_terms):
             self.counted.add(text)
         partial, full = set(), set()
@@ -1283,18 +1300,29 @@ class _FacetCoverage:
     def diversify(self, hits: list[Hit], k: int) -> list[Hit]:
         if not self.terms or len(hits) < 2 or k <= 0:
             return hits
-        matches = [self.match(h.text) for h in hits]
-        # Prefer whole phrases whenever this candidate pool contains one.
-        strict = set().union(*(full for _, full in matches))
-        pool = [(h, full | (partial - strict)) for h, (partial, full) in zip(hits, matches, strict=True)]
+        pool = hits.copy()
         missing = set(range(len(self.terms)))
         selected = []
+        strict = None
         while missing and pool and len(selected) < k:
-            index = next((i for i, (_, covered) in enumerate(pool[:40]) if not covered.isdisjoint(missing)), 0)
-            hit, covered = pool.pop(index)
-            selected.append(hit)
-            missing.difference_update(covered)
-        return selected + [h for h, _ in pool]
+            for i, hit in enumerate(pool[:40]):
+                partial, full = self.match(hit.text)
+                if not (covered := partial & missing):
+                    continue
+                # Only a partial match can be displaced by a complete
+                # phrase elsewhere, including beyond this selection window.
+                if not covered <= full:
+                    if strict is None:
+                        strict = set().union(*(self.match(h.text)[1] for h in hits))
+                    covered -= strict - full
+                    if not covered:
+                        continue
+                missing -= covered
+                break
+            else:
+                i = 0
+            selected.append(pool.pop(i))
+        return selected + pool
 
 
 def _diversify_facets(query: str, hits: list[Hit], k: int) -> list[Hit]:
@@ -3587,9 +3615,10 @@ def run_retrieval_pipeline(
             window = replace(window, rest="", cased_rest=None, axis="source")
     window_explain: dict[str, Any] | None = None
     window_hits: list[Hit] = []
+    seq_order_match = _SEQUENCE_ORDER_RE.search(query)
     diversify_learning = (
         window is None and not deep and not passage_mode and passage_graph is None
-        and not effective_filter.get("as_of") and not _SEQUENCE_ORDER_RE.search(query)
+        and not effective_filter.get("as_of") and not seq_order_match
     )
     request_cache = {} if effective_filter.get("_exclude_request_echoes") else None
     source_scopes = {}
@@ -4264,7 +4293,6 @@ def run_retrieval_pipeline(
     relevance_order = (
         passage_mode or semantic or window is not None or source_ranked is not None or semantic_fusion
     )
-    seq_order_match = _SEQUENCE_ORDER_RE.search(query)
     chronological_order: str | None = None
     if window_explain and window_explain.get("order"):
         chronological_order = window_explain.get("order")
@@ -4273,7 +4301,7 @@ def run_retrieval_pipeline(
             chronological_order = "latest_first"
         else:
             chronological_order = "earliest_first"
-    elif window is None and (order_cue := _ORDER_CUE_RE.search(query)):
+    elif window is None and (order_cue := _ORDER_CUE_RE.search(query)) and not _verbatim_excerpt(query, fused[:k]):
         chronological_order = "earliest_first" if order_cue.group("early") else "latest_first"
     elif resume_intent:
         # "Where did we leave off on the billing bug?": the newest of the relevant turns first.

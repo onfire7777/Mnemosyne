@@ -391,6 +391,39 @@ def _pg_scalar(dsn: str, sql: str):
         return conn.execute(sql).fetchone()[0]
 
 
+def test_postgres_read_marks_skip_vector_index_updates_and_legacy_prefixes_still_work(pg_dsn):
+    import psycopg
+
+    from mnemosyne.postgres_engine import PostgresEngine
+
+    dsn, prefix = pg_dsn(), "a" * 64
+    engine = PostgresEngine(dsn, require_safe_role=False)
+    try:
+        for session in ("first", "second"):
+            engine.append_evidence(Evidence("t", "u", "user", "learning_turn", session,
+                                           session_id=session, metadata={"prefix_hash": prefix}))
+        with psycopg.connect(dsn) as db:
+            # A spare page slot is guaranteed here. Count physical work, independent of elapsed time.
+            db.execute("""UPDATE evidence SET metadata = metadata || '{"lifecycle":{"access_count":1}}'
+                          WHERE content = 'first'""")
+            assert db.execute("SELECT pg_stat_get_xact_tuples_hot_updated('evidence'::regclass)").fetchone() == (1,)
+        assert engine._repeated_template("t", "u", "new", prefix)
+        with psycopg.connect(dsn) as db:
+            db.execute("UPDATE evidence SET metadata = metadata - 'prefix_hash' WHERE content = 'first'")
+        assert not engine._repeated_template("t", "u", "new", prefix)
+        with psycopg.connect(dsn) as db:
+            # Reapply the schema to a populated table without the generated column.
+            db.execute("ALTER TABLE evidence DROP COLUMN learning_prefix")
+            db.execute("UPDATE evidence SET metadata = metadata || jsonb_build_object('prefix_hash', %s::text)",
+                       (prefix,))
+            db.execute((Path(__file__).resolve().parents[1] / "sql" / "schema.sql").read_text())
+            assert not engine._column_exists(db.cursor(), "evidence", "learning_prefix")
+        assert engine._repeated_template("t", "u", "new", prefix)
+        assert not engine._repeated_template("t", "u", "second", prefix)
+    finally:
+        engine.close()
+
+
 def test_local_to_postgres_to_sqlite_keeps_every_row(pg_local_store: Path, pg_dsn, tmp_path: Path) -> None:
     from mnemosyne.postgres_engine import PostgresEngine
 

@@ -1340,9 +1340,10 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
     def _catalog(cur, tables, columns, relations, *, vector_checks=False):
         """Resolve names together on the active search path. No cache across connections or migrations."""
         sql = """
-            SELECT t.name || '.' || a.attname AS name
-            FROM pg_attribute a JOIN unnest(%s::text[]) AS t(name) ON a.attrelid = to_regclass(t.name)
-            WHERE a.attnum > 0 AND NOT a.attisdropped AND a.attname = ANY(%s::name[])
+            SELECT a.attrelid::regclass::text || '.' || a.attname AS name
+            FROM pg_attribute a
+            WHERE a.attrelid = ANY(ARRAY(SELECT to_regclass(name) FROM unnest(%s::text[]) t(name)))
+              AND a.attnum > 0 AND NOT a.attisdropped AND a.attname = ANY(%s::name[])
             UNION ALL
             SELECT name FROM unnest(%s::text[]) AS names(name) WHERE to_regclass(name) IS NOT NULL
         """
@@ -7115,11 +7116,21 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
                 return {row[0] for row in cur.fetchall()}
 
     @staticmethod
-    def _user_turn_filter(cur, tenant, branch, user, session_only, session_id, actor="user"):
+    def _user_turn_filter(cur, tenant, branch, user, session_only, session_id, actor="user", *, prefix=None):
         where = ("e.tenant_id = %s AND e.branch = %s AND e.user_id = %s "
                  "AND (e.metadata->>'_external_user_id' = %s) IS NOT FALSE "
                  "AND e.actor = %s AND e.erased = false")
-        args = [bind_tenant(cur, tenant), branch, _stable_uuid("user", user), user, actor]
+        # Probe the generated column only for template detection, in the tenant binding round trip.
+        probe = "" if prefix is None else """, EXISTS (
+            SELECT FROM pg_attribute WHERE attrelid = 'evidence'::regclass AND attname = 'learning_prefix'
+            AND attgenerated = 's' AND NOT attisdropped) AS indexed"""
+        db_tenant, row = _bind_tenant_row(cur, tenant, columns=probe)
+        args = [db_tenant, branch, _stable_uuid("user", user), user, actor]
+        if prefix is not None:
+            indexed = row["indexed"] if isinstance(row, dict) else row[2]
+            where += (" AND e.learning_prefix = %s" if indexed else
+                      " AND length(e.metadata->>'prefix_hash')=64 AND e.metadata->>'prefix_hash'=%s")
+            args.append(prefix)
         if session_only:
             where += (" AND e.session_id = %s::uuid" if session_id else " AND e.session_id IS NOT DISTINCT FROM %s::uuid")
             where += " AND (e.metadata->>'_external_session_id' = %s) IS NOT FALSE"
@@ -7147,14 +7158,15 @@ class PostgresEngine(_GraphCacheMixin, _EngineCommonMixin, _EngineCustodyMixin, 
             return [_bytes_to_cid(cid) for cid, in cur]
 
     def _repeated_template(self, tenant, user, session, prefix):
+        if not prefix:
+            return False
         with self._mental_model_connection(tenant) as conn, conn.cursor() as cur:
-            where, args = self._user_turn_filter(cur, tenant, "main", user, False, None)
+            where, args = self._user_turn_filter(cur, tenant, "main", user, False, None, prefix=prefix)
             sid = "COALESCE(NULLIF(e.metadata->>'_external_session_id',''),e.session_id::text)"
             cur.execute(
                 f"SELECT DISTINCT {sid} FROM evidence e WHERE {where} AND e.source_type='learning_turn' "
-                f"AND e.retired_at IS NULL AND e.session_id IS NOT NULL AND {sid} <> %s "
-                "AND length(e.metadata->>'prefix_hash')=64 AND e.metadata->>'prefix_hash'=%s LIMIT 2",
-                [*args, session, prefix],
+                f"AND e.retired_at IS NULL AND e.session_id IS NOT NULL AND {sid} <> %s LIMIT 2",
+                [*args, session],
             )
             return len(cur.fetchall()) == 2
 

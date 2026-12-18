@@ -2217,7 +2217,7 @@ def test_schema_sql_persists_every_field_of_core_models() -> None:
 
     def columns_for(table: str) -> set[str]:
         match = re.search(
-            rf"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?{table}\s*\((.*?)\n\);",
+            rf"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?{table}\s*\((.*?)\n\)(?:\s+WITH\s*\([^;]*\))?;",
             schema_sql,
             re.IGNORECASE | re.DOTALL,
         )

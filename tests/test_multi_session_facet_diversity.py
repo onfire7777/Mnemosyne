@@ -104,7 +104,7 @@ def test_multi_session_counts_cover_both_facets_without_restemming_every_pass(mo
         result = engine.retrieve("How many postcards and posters did I pick up?", tenant_id="t", record_access=False)
         assert not result.abstained and result.explain["temporal_bucket_spread"]["per_facet"]
         assert [h.id for h in result.hits[:4]] == [ids[i] for i in (12, 14, 9, 13)]
-        assert visits <= len(ids)
+        assert visits <= 1
     finally:
         engine.close()
 
@@ -135,6 +135,34 @@ def test_comparison_diversifies_over_the_named_alternatives() -> None:
         _make_hit("sam", "Sam started singing in February.", score=0.7),
     ]
     assert {hit.id for hit in _diversify_facets(query, hits, k=2)[:2]} == {"nora", "sam"}
+
+
+def test_diversification_only_reads_the_tail_if_a_partial_match_could_win():
+    from mnemosyne import pipeline
+
+    hits = [_make_hit("rain", "Rain boots."), _make_hit("sun", "Sun hat.")]
+    tail = [_make_hit(str(i), f"Trip report {i}") for i in range(45)]
+    terms = [{"rain", "boot"}, {"sun", "hat"}]
+    coverage = pipeline._FacetCoverage(terms)
+    assert coverage.diversify(hits + tail, 2) == hits + tail
+    assert coverage.matches.keys() == {h.text for h in hits}
+
+    # Only 40 candidates compete per slot, but a whole phrase anywhere in
+    # this pool still blocks an earlier partial match for that subject.
+    partial = _make_hit("partial", "Rain tomorrow.")
+    start = [partial, hits[1], *tail]
+    coverage = pipeline._FacetCoverage(terms)
+    assert coverage.diversify(start, 1) == start
+    assert coverage.diversify(start + [hits[0]], 1) == [hits[1], partial, *tail, hits[0]]
+
+
+def test_facet_matches_keep_rewritten_initials_compound_parts_and_non_latin_text():
+    from mnemosyne import pipeline
+
+    for text in ("I ate crème-brûlée at the café.", "I ate crème at a café in 東京."):
+        coverage = pipeline._FacetCoverage([{"eat", "creme"}, {"cafe"}, {"user_self"}], count_query="brûlée")
+        assert coverage.match(text) == ({0, 1, 2}, {0, 1, 2})
+        assert coverage.mentions_query(text) == ("brûlée" in text)
 
 
 def test_trim_hit_window_preserves_salient_passage() -> None:

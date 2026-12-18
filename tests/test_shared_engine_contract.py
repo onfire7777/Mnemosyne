@@ -284,6 +284,27 @@ def test_reflection_never_reuses_withdrawn_context(engine_bundle, withdraw):
         assert not any(value in str(result) for value in ("Friday", "Saturday", cid, other))
 
 
+@pytest.mark.parametrize("actor", ["user", "assistant"])
+def test_verbatim_excerpt_keeps_its_source_ahead_of_older_partial_matches(engine_bundle, actor):
+    engine, tenant, user = engine_bundle
+    excerpt = ("The northern gardens outside the cottage host bees. "
+               "The original landscape design preserved the orchard and protected spring nesting sites.")
+
+    def save(day, text):
+        return seed_evidence(engine, tenant, user, text, actor=actor, source_type="doc",
+                             trust_tier=2 if actor == "assistant" else 1,
+                             created_at=datetime(2026, 1, day, tzinfo=UTC))
+
+    for day in range(1, 9):
+        save(day, f"Plans for landscape plot {day} preserve garden nesting sites and the northern orchard. "
+                  "There are bees outside.")
+    exact = save(9, excerpt + " We asked the local nursery about the path.")
+    result = engine.retrieve(excerpt, tenant, record_access=False, filt={"user_id": user})
+    assert result.hits[0].id == exact
+    # Finding the assistant's words never turns them into a firsthand account.
+    assert result.abstained == (actor == "assistant")
+
+
 def engine_capabilities(engine: Any) -> frozenset[str]:
     """Contract-level capability flags replacing isinstance() branching.
 

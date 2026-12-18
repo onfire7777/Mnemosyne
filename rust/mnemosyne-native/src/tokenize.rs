@@ -407,6 +407,19 @@ pub fn tokenize_terms(text: &str) -> Vec<String> {
     terms
 }
 
+/// Filter after compound expansion. Python supplies every possible initial,
+/// including irregular spellings, and remains responsible for stemming.
+#[pyfunction]
+pub fn facet_terms(text: &str, initials: &[u8]) -> Vec<String> {
+    let mut terms = Vec::new();
+    for_each_term(text, |term| {
+        if term.len() > 2 && initials.contains(&term.as_bytes()[0]) {
+            terms.push(term.to_owned());
+        }
+    });
+    terms
+}
+
 /// Group each spelling once, preserving the order before Python applies stemming.
 #[pyfunction]
 pub fn support_groups<'py>(

@@ -423,9 +423,16 @@ fn index_one_doc(raw_text: &str, norm_text: &str) -> DocIndexed {
     let mut bags = vec![count_terms(norm_text)];
     let mut seen = HashMap::new();
     let mut index = |s| {
-        if s == norm_text {
+        // Parsed role labels use canonical capitalization. Tokenization
+        // folds ASCII case, so those labels need no second set of counts.
+        if norm_text.eq_ignore_ascii_case(s) {
             return 0;
         }
+        let s = parts
+            .user
+            .as_deref()
+            .filter(|u| u.eq_ignore_ascii_case(s))
+            .unwrap_or(s);
         *seen.entry(s).or_insert_with(|| {
             bags.push(count_terms(s));
             bags.len() - 1
@@ -1617,6 +1624,18 @@ mod tests {
             blocks.len()
         );
         assert_eq!(split_line_blocks("short\nlog"), vec!["short\nlog"]);
+    }
+
+    #[test]
+    fn speaker_case_does_not_recount_the_same_round_and_user_turn() {
+        let text = "user: BLUE-Bird\nassistant: café";
+        let doc = index_one_doc(text, text);
+        assert_eq!(doc.rounds, [0]);
+        assert_eq!(doc.turns, Some(vec![doc.user]));
+        assert_eq!(doc.bags.len(), 2);
+        let user = &doc.bags[doc.user].counts;
+        assert_eq!(user["bird"][EXACT], 1);
+        assert!(!user.contains_key("café"));
     }
 
     #[test]

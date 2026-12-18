@@ -111,6 +111,7 @@ fn mnemosyne_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(tokenize::numeric_privacy_hints, m)?)?;
     m.add_function(wrap_pyfunction!(tokenize::tokenize, m)?)?;
     m.add_function(wrap_pyfunction!(tokenize::tokenize_terms, m)?)?;
+    m.add_function(wrap_pyfunction!(tokenize::facet_terms, m)?)?;
     m.add_function(wrap_pyfunction!(tokenize::support_groups, m)?)?;
     m.add_function(wrap_pyfunction!(lexical::lexical_score, m)?)?;
     m.add_function(wrap_pyfunction!(lexical::lexical_scan, m)?)?;

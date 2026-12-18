@@ -57,9 +57,15 @@ CREATE TABLE IF NOT EXISTS evidence (
   anchor_version INTEGER NOT NULL DEFAULT 0,
   erased BOOLEAN NOT NULL DEFAULT false,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  -- Index a stable value instead of metadata. Recording a read can then
+  -- reuse the existing vector and text index entries on this page.
+  learning_prefix TEXT GENERATED ALWAYS AS (CASE
+    WHEN branch = 'main' AND source_type = 'learning_turn' AND NOT erased AND retired_at IS NULL
+      AND actor = 'user' AND length(metadata->>'prefix_hash') = 64
+    THEN metadata->>'prefix_hash' END) STORED,
   PRIMARY KEY (tenant_id, branch, cid),
   FOREIGN KEY (tenant_id, branch) REFERENCES branches(tenant_id, name)
-);
+) WITH (fillfactor = 80);
 
 -- Additive migration: legacy evidence keeps its original content identity.
 ALTER TABLE evidence ADD COLUMN IF NOT EXISTS document_segment_id TEXT;
@@ -96,10 +102,21 @@ CREATE INDEX IF NOT EXISTS evidence_branch_recent ON evidence (tenant_id, branch
 CREATE INDEX IF NOT EXISTS evidence_learning_session ON evidence
   (tenant_id, user_id, session_id, actor, trust_tier, created_at DESC)
   WHERE branch = 'main' AND source_type = 'learning_turn' AND NOT erased AND retired_at IS NULL;
-CREATE INDEX IF NOT EXISTS evidence_learning_prefix ON evidence
-  (tenant_id, user_id, (metadata->>'prefix_hash'), session_id)
-  WHERE branch = 'main' AND source_type = 'learning_turn' AND NOT erased AND retired_at IS NULL
-    AND actor = 'user' AND length(metadata->>'prefix_hash') = 64;
+-- Adding a stored column rewrites a populated table. Leave existing stores in place.
+DO $$
+BEGIN
+  IF EXISTS (SELECT FROM pg_attribute WHERE attrelid = 'evidence'::regclass
+             AND attname = 'learning_prefix' AND attgenerated = 's' AND NOT attisdropped) THEN
+    CREATE INDEX IF NOT EXISTS evidence_learning_prefix ON evidence
+      (tenant_id, user_id, learning_prefix, session_id)
+      WHERE learning_prefix IS NOT NULL;
+  ELSE
+    CREATE INDEX IF NOT EXISTS evidence_learning_prefix ON evidence
+      (tenant_id, user_id, (metadata->>'prefix_hash'), session_id)
+      WHERE branch = 'main' AND source_type = 'learning_turn' AND NOT erased AND retired_at IS NULL
+        AND actor = 'user' AND length(metadata->>'prefix_hash') = 64;
+  END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS assertions (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),

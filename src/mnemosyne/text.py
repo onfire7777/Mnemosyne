@@ -189,6 +189,12 @@ def tokenize(text: str) -> list[str]:
     return tokens
 
 
+def facet_tokens(text: str, initials: bytes) -> Iterable[str]:
+    if (select := getattr(NATIVE, "facet_terms", None)) and (ascii_text := _project_ascii_separators(text)) is not None:
+        return select(ascii_text, initials)
+    return (t for t in tokenize(text) if len(t) > 2)
+
+
 def term_counts(text: str) -> Counter[str]:
     return Counter(tokenize(text))
 

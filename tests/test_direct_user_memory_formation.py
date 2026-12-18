@@ -27,6 +27,25 @@ def source(engine, content, **kwargs):
     ))
 
 
+def test_projection_avoids_decoding_vectors_and_respects_reader_overrides(tmp_path, monkeypatch):
+    from mnemosyne import sqlite_engine
+
+    with SqliteEngine(tmp_path / "db") as store:
+        cid = source(store, "I live in Paris.", embedding=[0.5] * 1024)
+        original = store.get_evidence
+        assert original("t", cid).embedding == [0.5] * 1024
+        unpack = sqlite_engine.unpack_embedding
+
+        def text_only(blob):
+            assert blob is None
+            return unpack(blob)
+
+        monkeypatch.setattr(sqlite_engine, "unpack_embedding", text_only)
+        assert project_direct_user_memory(store, "t", cid)["assertion_ids"]
+        monkeypatch.setattr(store, "get_evidence", lambda tenant, key, *, branch: None)
+        assert not project_direct_user_memory(store, "t", cid)["assertion_ids"]
+
+
 def test_projection_with_legacy_positional_only_owner_filter_preserves_custody():
     class LegacyStore(LocalMemoryEngine):
         def knowledge_source_batch(

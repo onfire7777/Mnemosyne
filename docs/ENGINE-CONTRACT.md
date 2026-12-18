@@ -50,6 +50,16 @@ Run clients under a separate role without superuser or row-security bypass
 privileges. Before upgrading an existing store, back it up and compare its
 policies with the schema. The schema script can replace named policies.
 
+New PostgreSQL stores reserve space on evidence pages for updates
+(`fillfactor = 80`). A generated column holds the learning prefix for active
+user turns. When a read updates only access metadata and the row still fits
+on its page, PostgreSQL can reuse existing index entries. This can reduce
+write work on read-heavy stores at the cost of leaving more space per page.
+
+Applying the schema to an existing evidence table keeps its storage settings
+and the original metadata expression index. The engine detects which layout
+is available. No table rewrite is required to keep using the older layout.
+
 Older engine versions could create `observations` or `knowledge_pages`
 with indexes but without their tenant policies. When opening those tables
 the engine checks that row security is enabled and forced, and that the

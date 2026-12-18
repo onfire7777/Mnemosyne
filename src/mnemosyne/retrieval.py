@@ -1372,11 +1372,7 @@ def _action_words(text: str) -> tuple[list[str], list[str]]:
 
 
 def _is_ing_participle_tok(w: str) -> bool:
-    return (
-        len(w) > 4
-        and w.endswith("ing")
-        and any(ch in "aeiouy" for ch in w[:-3])
-    )
+    return len(w) > 4 and w.endswith("ing") and _VOWEL_GROUP_RE.search(w, 0, len(w) - 3) is not None
 
 
 _SINGULAR_ICS_DISCIPLINES_5D = frozenset((
@@ -5354,6 +5350,7 @@ _PURE_NON_VERB_ADJECTIVES = frozenset((
 _ADJECTIVES = _COMMON_ADJECTIVES | _PURE_NON_VERB_ADJECTIVES
 _NP_ADJECTIVES = _COMMON_NP_MODIFIER_ADJECTIVES | _PURE_NON_VERB_ADJECTIVES
 _NP_ADJECTIVES_OR_QUALIFIERS = _NP_ADJECTIVES | _QUALIFIER_TERMS
+_NP_MODIFIERS = _NP_ADJECTIVES_OR_QUALIFIERS | _CLAUSE_NON_VERB_ED_NOUNS
 
 
 def _is_adjective_modifier(word: str) -> bool:
@@ -5368,38 +5365,25 @@ def _is_pure_adjective_not_verb(tok_low: str) -> bool:
     )
 
 
-def _is_np_modifier_adjective(
-    tok_low: str, pair_mods: set[str] | frozenset[str] = frozenset()
-) -> bool:
-    if (
-        tok_low in _NP_ADJECTIVES_OR_QUALIFIERS
-        or tok_low in _CLAUSE_NON_VERB_ED_NOUNS
-        or tok_low in pair_mods
-    ):
+def _is_np_modifier_adjective(tok_low: str, pair_mods: set[str] | frozenset[str] = frozenset()) -> bool:
+    if tok_low in _NP_MODIFIERS or tok_low in pair_mods:
         return True
-    # Check morphology before normalising a possible agent noun. The question
-    # parser separately disambiguates -ly verbs like "reply" and "supply".
     size = len(tok_low)
-    candidate = (
-        tok_low[:1].isdigit()
-        or (size >= 4 and tok_low.endswith(("ic", "ly")))
-        or (size >= 5 and tok_low.endswith(("ful", "less", "ous", "ish", "ary", "ory", "ed")))
-        or _is_ing_participle_tok(tok_low)
-        or (size >= 6 and tok_low.endswith(("able", "ible")))
-        or (
-            size >= 4
-            and tok_low.endswith("y")
-            and tok_low[-2] not in "aeiou"
-            and not (size >= 6 and tok_low.endswith(("acy", "ancy", "ency", "icy", "ocy")))
-            and not (size >= 5 and tok_low.endswith(("ity", "ify", "upy")))
-        )
-        or (
-            size >= 6
-            and tok_low.endswith("ive")
-            and tok_low not in {"relative", "native", "detective", "executive", "captive"}
-        )
-    )
-    return candidate and tok_low not in _SUBJ_MOD_NOUN_EXCL_5D and not _is_animate_or_agent_noun(tok_low)
+    if not tok_low[:1].isdigit():
+        if size < 4:
+            return False
+        if tok_low[-1] == "y":  # Includes -ly, -ary and -ory.
+            if (tok_low[-2] in "aeiou" or size >= 5 and tok_low.endswith(("ity", "ify", "upy"))
+                    or size >= 6 and tok_low.endswith(("acy", "ancy", "ency", "icy", "ocy"))):
+                return False
+        elif tok_low[-1] == "e":
+            if (size < 6 or not tok_low.endswith(("able", "ible", "ive"))
+                    or tok_low in {"relative", "native", "detective", "executive", "captive"}):
+                return False
+        elif not (tok_low.endswith("ic") or size >= 5 and tok_low.endswith(("ful", "less", "ous", "ish", "ed"))
+                  or _is_ing_participle_tok(tok_low)):
+            return False
+    return tok_low not in _SUBJ_MOD_NOUN_EXCL_5D and not _is_animate_or_agent_noun(tok_low)
 
 
 _INANIMATE_OBJ_ONLY_VERBS = frozenset((
@@ -11954,6 +11938,10 @@ _NUMERIC_DEGREE_ADVERBS = (
 )
 
 
+_COMPARE_SPLIT = re.compile(r"((?<!\brather)\s+\b(?:than|vs\.?|versus)\b\.?\s*)", re.I)
+_COMPARE_LINK = re.compile(r"\b(?:than|vs\.?|versus)\b", re.I)
+
+
 def _parse_comparative_sides_and_er(
     norm_query_apos: str,
     date_spans: Sequence[tuple[int, int]],
@@ -11982,9 +11970,7 @@ def _parse_comparative_sides_and_er(
         )
         if is_bare_article_quant:
             tail = masked[qm.end() :]
-            m_next_sep = re.search(
-                r"\b(?:than|vs\.?|versus)\b", tail, re.IGNORECASE
-            )
+            m_next_sep = _COMPARE_LINK.search(tail)
             tail_slice = tail[: m_next_sep.start()] if m_next_sep else tail
             tail_toks = [t.lower() for t in re.findall(r"[A-Za-z]+", tail_slice)]
             if any(
@@ -12009,23 +11995,13 @@ def _parse_comparative_sides_and_er(
                 and m_unit.group(1).lower() in _COMP_TEMPORAL_UNIT_HEADS
             ):
                 quant_excl_norms.add(normalise_query_term(m_unit.group(1).lower()))
-    parts = re.split(
-        r"((?<!\brather)\s+\b(?:than|vs\.?|versus)\b\.?\s*)",
-        split_masked,
-        flags=re.IGNORECASE,
-    )
+    parts = _COMPARE_SPLIT.split(split_masked)
     sides = parts[0::2]
     seps = parts[1::2]
-    has_than_sep = any(
-        re.fullmatch(r"than", sep.strip(" ."), re.IGNORECASE) is not None
-        for sep in seps
-    )
+    has_than_sep = any(sep.strip(" .").lower() == "than" for sep in seps)
     if len(sides) < 2:
         return result
-    m_lhs_sep = re.search(r"\b(?:than|vs\.?|versus)\b", seps[0], re.IGNORECASE)
-    lhs_char_end = len(parts[0]) + (
-        m_lhs_sep.start() if m_lhs_sep is not None else len(seps[0])
-    )
+    lhs_char_end = len(parts[0]) + len(seps[0]) - len(seps[0].lstrip())
     lhs_date_spec_indices = (
         {
             s_i
@@ -12150,18 +12126,26 @@ def _parse_comparative_sides_and_er(
     ) -> bool:
         if not side_hit_texts or not w_low or len(w_low) < 4:
             return False
-        # A preliminary scan costs more than the saved compilations on long passages.
-        short = all(len(t) <= 256 for t in side_hit_texts)
-        texts = side_hit_texts
-        if short and w_low.isascii():
-            texts = [t for t in texts if not t.isascii() or w_low in t.lower()]
-            if not texts:
-                return False
-        samples = texts if short else ()
+        # Every rule contains this literal. Keep Unicode on the regex path since
+        # IGNORECASE can recognize spellings that lower() does not.
+        texts = []
+        infinitive = False
+        for text in side_hit_texts:
+            if w_low.isascii() and text.isascii():
+                lower = text.lower()
+                if w_low not in lower:
+                    continue
+                infinitive = infinitive or "to" in lower
+            else:
+                infinitive = True
+            texts.append(text)
+        if not texts:
+            return False
+        samples = texts if all(len(t) <= 256 for t in texts) else ()
         pat_inflect = _VERB_INFLECTED.bind(w_low, samples)
-        pat_inf = (_VERB_TO_DETERMINER if strict else _VERB_TO).bind(w_low, samples)
+        pat_inf = infinitive and (_VERB_TO_DETERMINER if strict else _VERB_TO).bind(w_low, samples)
         pat_plural_subj = _VERB_PLURAL.bind(w_low, samples)
-        coord_ok = allow_bare_inf_coord and not _has_verb_ed_suffix(w_low)
+        coord_ok = infinitive and allow_bare_inf_coord and not _has_verb_ed_suffix(w_low)
         pat_right = coord_ok and _VERB_COORD_RIGHT.bind(w_low, samples)
         pat_left = coord_ok and _VERB_COORD_LEFT.bind(w_low, samples)
 
@@ -26276,6 +26260,24 @@ def _has_time_prefix(lower, i, norm, text, matches):
     return False
 
 
+_SUPPORT_TOKEN = re.compile(r"[A-Za-z0-9À-ÖØ-öø-ɏ]+(?:[\x27\x2D][A-Za-z0-9À-ÖØ-öø-ɏ]+)*")
+_ASSISTANT_ACTION = re.compile(
+    r"\b(?:you|assistant)\s+(?:recommend|recommended|suggest|suggested|mention|mentioned|say|said|tell|told|give|gave|provide|provided)\b", re.I,
+)
+_FIRST_PERSON_REF = re.compile(r"\b(?:I|my|mine|myself)\b", re.I)
+_OTHER_SPEAKER_REF = re.compile(r"\b(?:you|your|assistant)\b", re.I)
+_HYPHENATED_COMPOUND = re.compile(r"\b([a-zA-Z]{2,})-([a-zA-Z]{3,})\b")
+_COMPARISON_CUE = re.compile(r"\b(?<!rather\s)(?:than|vs\.?|versus)\b")
+_AGGREGATE_QUERY = re.compile(r"\b(?:how (?:many|much|often)|in addition to|or)\b", re.I)
+_QUERY_CONJUNCTION = re.compile(
+    r"(?:\b(between|from)\s+)?(?<![\x27\x22])\b([A-Za-z0-9'-]+)\s+and\s+(?:the\s+)?([A-Za-z0-9'-]+)\b(?![\x27\x22])", re.I,
+)
+_MULTIPLE_TARGETS = re.compile(
+    r"\b(?:how\s+many|how\s+much\s+total|total|between|compare|vs|versus|than|or\s+(?:the\s+)?['\"\w]+)\b",
+)
+_ASSISTANT_REPLY = re.compile(r"\byou (?:told|mentioned|created|said|recommended|gave)\b")
+
+
 def _compute_query_support(
     query: str, hits: Sequence[Hit], extra_texts: Sequence[str] = ()
 ) -> dict[str, Any]:
@@ -26289,9 +26291,7 @@ def _compute_query_support(
         names = _property_names(attribute, (h.text for h in hits if _property_source(h)))
         hits = [hit for hit in hits if not _unrelated_attribute(attribute, hit.text, names=names, grounding=True)]
     norm_query_apos = query.replace("’", "'")
-    word_matches = list(
-        re.finditer(r"[A-Za-z0-9À-ÖØ-öø-ɏ]+(?:[\x27\x2D][A-Za-z0-9À-ÖØ-öø-ɏ]+)*", norm_query_apos)
-    )
+    word_matches = list(_SUPPORT_TOKEN.finditer(norm_query_apos))
     words = [m.group(0) for m in word_matches]
     query_ies_alts: dict[str, str] = {}
     query_tokens = tokenize(query)
@@ -26481,17 +26481,8 @@ def _compute_query_support(
         if idx == 0 or _SENTENCE_END_RE.search(norm_query_apos, word_matches[idx - 1].end(), m.start())
     }
     hit_texts = [hit.text for hit in hits[:5]] + list(extra_texts)
-    allow_assistant = bool(
-        re.search(
-            r"\b(?:you|assistant)\s+(?:recommend|recommended|suggest|suggested|mention|mentioned|say|said|tell|told|give|gave|provide|provided)\b",
-            query,
-            re.I,
-        )
-    )
-    personal_recall = bool(
-        re.search(r"\b(?:I|my|mine|myself)\b", query, re.I)
-        and not re.search(r"\b(?:you|your|assistant)\b", query, re.I)
-    )
+    allow_assistant = bool(_ASSISTANT_ACTION.search(query))
+    personal_recall = bool(_FIRST_PERSON_REF.search(query) and not _OTHER_SPEAKER_REF.search(query))
     user_hit_texts = [
         _extract_user_grounding_text(t, allow_assistant=allow_assistant, require_user=personal_recall)
         for t in hit_texts
@@ -26785,13 +26776,13 @@ def _compute_query_support(
 
     # A. Explicit recognized compound anchors (require contiguous word-boundary phrase in query)
     for w1, w2, pattern in _RECOGNIZED_COMPOUND_ANCHORS:
-        if pattern.search(q_lower):
+        if w1 in q_lower and pattern.search(q_lower):
             t1, t2 = normalise_query_term(w1), normalise_query_term(w2)
             if not any(_co_occurs((t1, t2), text) for text in user_hit_texts):
                 missing_compounds.append(f"{w1} {w2}")
 
     # A2. Hyphenated technical/domain compounds (e.g., "two-factor", "open-source", "gluten-free")
-    for hm in re.finditer(r"\b([a-zA-Z]{2,})-([a-zA-Z]{3,})\b", q_lower):
+    for hm in _HYPHENATED_COMPOUND.finditer(q_lower):
         hw1, hw2 = hm.group(1), hm.group(2)
         if hw1 in {"non", "pre", "post", "sub", "anti", "re", "co", "ex", "self", "well", "up", "in", "on"}:
             continue
@@ -26901,7 +26892,7 @@ def _compute_query_support(
     proper_norms = dict.fromkeys(normalise_query_term(_POSSESSIVE_RE.sub("", pn).lower()) for pn in proper_nouns)
     has_multi_exceed_cue = _query_has_multi_exceed_cue(query, query_date_specs)
     explicit_subj_framing_verbs = _explicit_third_party_framing_verbs(norm_query_apos)
-    has_than_vs_comp = bool(re.search(r"\b(?<!rather\s)(?:than|vs\.?|versus)\b", q_lower))
+    has_than_vs_comp = bool(_COMPARISON_CUE.search(q_lower))
 
     # Parse and verify a comparison against the very same evidence window.
     # Multi-date comparisons are grounded per clause below.
@@ -29692,9 +29683,7 @@ def _compute_query_support(
     # When recalling one event, a verb repeated across unrelated turns is weak
     # evidence for its object. For counts and alternatives, the action still
     # identifies which events belong in the answer.
-    aggregate_or_alternative = re.search(
-        r"\b(?:how (?:many|much|often)|in addition to|or)\b", query, re.I
-    )
+    aggregate_or_alternative = _AGGREGATE_QUERY.search(query)
     boost_action_terms = not has_than_vs_comp and (
         not personal_dialogue or bool(aggregate_or_alternative)
         or _qa_low[:3] in (["when", "did", "i"], ["where", "did", "i"])
@@ -33277,12 +33266,7 @@ def _compute_query_support(
                 break
         return False
 
-    conj_matches = re.finditer(
-        r"(?:\b(between|from)\s+)?(?<![\x27\x22])\b([A-Za-z0-9'-]+)\s+and\s+(?:the\s+)?([A-Za-z0-9'-]+)\b(?![\x27\x22])",
-        norm_query_apos,
-        re.I,
-    )
-    for m in conj_matches:
+    for m in _QUERY_CONJUNCTION.finditer(norm_query_apos):
         prefix, c1, c2 = m.group(1), m.group(2).strip("'-"), m.group(3).strip("'-")
         if prefix or not c1 or not c2:
             continue
@@ -33378,10 +33362,7 @@ def _compute_query_support(
     is_multi_entity_or_agg = bool(
         conjunction_pairs
         or len(query_date_specs) >= 2
-        or re.search(
-            r"\b(?:how\s+many|how\s+much\s+total|total|between|compare|vs|versus|than|or\s+(?:the\s+)?['\"\w]+)\b",
-            q_lower,
-        )
+        or _MULTIPLE_TARGETS.search(q_lower)
     )
 
     extra_tok_norms = tuple(
@@ -33786,7 +33767,7 @@ def _compute_query_support(
             and t not in _GENERIC_DESCRIPTORS
         ]
         exchange = _REFERENCED_EXCHANGE.search(query)
-        single_conv_ref = exchange or re.search(r"\byou (?:told|mentioned|created|said|recommended|gave)\b", q_lower)
+        single_conv_ref = exchange or _ASSISTANT_REPLY.search(q_lower)
         if (single_conv_ref and len(domain_terms) >= 3) or (
             not is_multi_entity_or_agg and len(domain_terms) >= 5
         ):

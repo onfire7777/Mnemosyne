@@ -19,7 +19,7 @@ from mnemosyne.assertion_semantics import assertion_object_key, assertion_predic
 from mnemosyne._temporal_anchors import _SENTENCE_BREAK, anchor_reference_time
 from mnemosyne.event_ledger import _QUOTATION
 from mnemosyne.models import DIRECT_SOURCE_TYPES, utc_now
-from mnemosyne.retrieval import _evidence_sources_readable, derived_source_cids
+from mnemosyne.retrieval import _evidence_sources_readable, _native_evidence_reader, derived_source_cids
 from mnemosyne.security import is_write_tainted
 from mnemosyne.semantic_memory import (
     SemanticProjection, SourceSpan, build_semantic_projection, semantic_metadata, source_spans, _NOT_AN_IDENTITY,
@@ -649,7 +649,9 @@ def _projection_source(engine, tenant_id: str, cid: str, branch: str):
     """Authorize the exact row we will parse, loading its dependencies on this read."""
     if not isinstance(cid, str) or not cid or cid != cid.strip():
         return None
-    source = engine.get_evidence(tenant_id, cid, branch=branch)
+    page = getattr(engine, "_evidence_page", None)
+    source = (page(tenant_id, branch, (cid,), vectors=False)[0] if callable(page) and _native_evidence_reader(engine)
+              else engine.get_evidence(tenant_id, cid, branch=branch))
     if source is None or not _eligible_user_source(source):
         return None
     if not _evidence_sources_readable(
