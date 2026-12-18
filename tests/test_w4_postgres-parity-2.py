@@ -50,6 +50,15 @@ def test_nul_bytes_are_stored_as_replacement_char_with_predicted_cids(engine, tm
     assert view["content"] == "doc a�b"
 
 
+def test_nested_nul_in_metadata_does_not_rewrite_the_callers_input():
+    events = [{"tool": "read"}, {"o\x00ut": [0, None, "a\x00b"]}]
+    row = Evidence("t", "owner", "tool", "tool_output", "build ok", metadata={"events": events})
+    assert row.metadata == {"events": [{"tool": "read"}, {"o�ut": [0, None, "a�b"]}]}
+    assert events[1] == {"o\x00ut": [0, None, "a\x00b"]}
+    events[0]["tool"] = "write"
+    assert row.metadata["events"][0]["tool"] == "read"
+
+
 def test_legacy_nul_tombstone_still_blocks_replay(engine):
     tenant = f"nul-erase-{uuid4().hex[:10]}"
     if not isinstance(engine, (LocalMemoryEngine, SqliteEngine)):

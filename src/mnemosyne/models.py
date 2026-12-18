@@ -154,6 +154,27 @@ def strip_nul(value: Any) -> Any:
     return value
 
 
+_NUL_SAFE_SCALARS = (int, bool, float, bytes, type(None))
+
+
+def _nul_free_metadata(value: Any) -> bool:
+    """Skip rebuilding ordinary, already clean JSON. Preserve strip_nul for richer inputs."""
+    if type(value) is dict:
+        for key in value:
+            if type(key) is not str or "\x00" in key:
+                return False
+        value = value.values()
+    elif type(value) is not list:
+        return False
+    for item in value:
+        if type(item) is str:
+            if "\x00" in item:
+                return False
+        elif type(item) not in _NUL_SAFE_SCALARS and not _nul_free_metadata(item):
+            return False
+    return True
+
+
 @dataclass(slots=True, weakref_slot=True)
 class Evidence(TrackedEvidence):
     tenant_id: str
@@ -182,6 +203,8 @@ class Evidence(TrackedEvidence):
     def __post_init__(self) -> None:
         validate_document_segment_id(self.document_segment_id)
         if self.cid is None:  # new rows only: loaded rows keep their stored bytes and cid
+            if type(self.content) is str and "\x00" not in self.content and _nul_free_metadata(self.metadata):
+                return
             content, metadata = strip_nul(self.content), strip_nul(self.metadata)
             if content != self.content or metadata != self.metadata:
                 self.content, self.metadata = content, metadata

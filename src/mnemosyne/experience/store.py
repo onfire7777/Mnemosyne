@@ -986,41 +986,48 @@ class LearningStore:
         payload_param = "%s::jsonb" if postgres else "?"
         snapshot = _Snapshot(before)
         snapshot.bounds = bounds
-        for key, records in changes.items():
-            table = TABLES[key]
-            updated = snapshot[key] = before[key].copy()
-            # Keep batch insertion order. Existing keys retain their previous positions.
-            ordered = records
-            if len(records) > 1 and any(k not in updated for k in records):
-                ordered = [k for k in records if k not in state[key]]
-                ordered.extend(k for k in state[key] if k in records)
-            for record_key in ordered:
-                split = self.backend == "sqlite" and key == "policy" and record_key in AUDIT_TABLES
-                if record_key not in state[key]:
-                    if split:
-                        save_audit_map(handle, tenant, record_key, {}, updated[record_key])
-                    del updated[record_key]
+        # The rows are independent statements in the same transaction. Flush before audit.
+        pipeline = (
+            postgres
+            and any(len(rows) > 1 for name, rows in changes.items() if name != "policy")
+            and self.engine._psycopg.Pipeline.is_supported()
+        )
+        with handle.connection.pipeline() if pipeline else nullcontext():
+            for key, records in changes.items():
+                table = TABLES[key]
+                updated = snapshot[key] = before[key].copy()
+                # Keep batch insertion order. Existing keys retain their previous positions.
+                ordered = records
+                if len(records) > 1 and any(k not in updated for k in records):
+                    ordered = [k for k in records if k not in state[key]]
+                    ordered.extend(k for k in state[key] if k in records)
+                for record_key in ordered:
+                    split = self.backend == "sqlite" and key == "policy" and record_key in AUDIT_TABLES
+                    if record_key not in state[key]:
+                        if split:
+                            save_audit_map(handle, tenant, record_key, {}, updated[record_key])
+                        del updated[record_key]
+                        if handle is not None:
+                            handle.execute(
+                                f"DELETE FROM {table} WHERE tenant_id={param} AND record_key={param}",
+                                (db_tenant, record_key),
+                            )
+                        continue
+                    prior = updated.get(record_key)
+                    payload = updated[record_key] = records[record_key]
                     if handle is not None:
+                        if split:
+                            value = dict.__getitem__(state[key], record_key)
+                            save_audit_map(handle, tenant, record_key, payload, prior, _touched_keys(value, prior))
+                            if record_key in before[key]:
+                                continue
+                            payload = None  # Preserve absent versus empty on export.
+                        encoded = json.dumps(payload, sort_keys=True, allow_nan=False)
                         handle.execute(
-                            f"DELETE FROM {table} WHERE tenant_id={param} AND record_key={param}",
-                            (db_tenant, record_key),
+                            f"INSERT INTO {table}(tenant_id,record_key,payload) VALUES ({param},{param},{payload_param}) "
+                            "ON CONFLICT(tenant_id,record_key) DO UPDATE SET payload=excluded.payload",
+                            (db_tenant, record_key, encoded),
                         )
-                    continue
-                prior = updated.get(record_key)
-                payload = updated[record_key] = records[record_key]
-                if handle is not None:
-                    if split:
-                        value = dict.__getitem__(state[key], record_key)
-                        save_audit_map(handle, tenant, record_key, payload, prior, _touched_keys(value, prior))
-                        if record_key in before[key]:
-                            continue
-                        payload = None  # Preserve absent versus empty on export.
-                    encoded = json.dumps(payload, sort_keys=True, allow_nan=False)
-                    handle.execute(
-                        f"INSERT INTO {table}(tenant_id,record_key,payload) VALUES ({param},{param},{payload_param}) "
-                        "ON CONFLICT(tenant_id,record_key) DO UPDATE SET payload=excluded.payload",
-                        (db_tenant, record_key, encoded),
-                    )
         if self.backend == "local":
             old = self.engine._learning_data.get(tenant)
             audit_size = len(self.engine.audit_log)

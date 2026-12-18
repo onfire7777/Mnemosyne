@@ -2719,34 +2719,26 @@ class ConsolidationWorker:
         unmerged_pairs: set[tuple[str, str]] = set(getattr(resolver, "_unmerged_pairs", set()) or ())
         custom_aliases: dict[str, str] = dict(getattr(resolver, "custom_aliases", {}) or {})
 
+        reverse_aliases = defaultdict(list)
+        for alias, target in custom_aliases.items():
+            reverse_aliases[target].append(alias)
+
         def _alias_subject_candidates(subj: str) -> list[str]:
             if not subj or ":" in subj:
                 return []
-            candidates_out: list[str] = []
-            parts = subj.split("-")
-            if parts and parts[0] in _NICKNAME_GROUPS:
-                canonical_first = _NICKNAME_GROUPS[parts[0]]
-                canonical_full = "-".join([canonical_first, *parts[1:]])
-                if canonical_full != subj:
-                    candidates_out.append(canonical_full)
-                for nick, canon in _NICKNAME_GROUPS.items():
-                    if canon == canonical_first:
-                        alt = "-".join([nick, *parts[1:]])
-                        if alt != subj and alt not in candidates_out:
-                            candidates_out.append(alt)
-            if subj in custom_aliases:
-                target = custom_aliases[subj]
-                if target and target != subj and target not in candidates_out:
-                    candidates_out.append(target)
-            for alias_k, alias_v in custom_aliases.items():
-                if alias_v == subj and alias_k and alias_k != subj and alias_k not in candidates_out:
-                    candidates_out.append(alias_k)
+            first = subj.partition("-")[0]
+            family = _NICKNAME_GROUPS.get(first, ())
+            if not family and not custom_aliases:
+                return []
+            suffix = subj[len(first):]
+            candidates = [name + suffix for name in family if name != first]
+            if target := custom_aliases.get(subj):
+                candidates.append(target)
+            candidates.extend(reverse_aliases.get(subj, ()))
             return [
-                cand_k
-                for cand_k in candidates_out
-                if ":" not in cand_k
-                and (subj, cand_k) not in unmerged_pairs
-                and (cand_k, subj) not in unmerged_pairs
+                name for name in dict.fromkeys(candidates)
+                if name and name != subj and ":" not in name
+                and (subj, name) not in unmerged_pairs and (name, subj) not in unmerged_pairs
             ]
 
         list_obs = getattr(self.engine, "list_observation_records", None)
@@ -6409,96 +6401,36 @@ class MergeHistoryLedger(list[dict[str, Any]]):
         return [(str(r.get("merged_entity_id") or r.get("id") or ""), r) for r in self]
 
 
-_NICKNAME_GROUPS: dict[str, str] = {
-    "bob": "robert",
-    "bobby": "robert",
-    "rob": "robert",
-    "robbie": "robert",
-    "robert": "robert",
-    "bill": "william",
-    "billy": "william",
-    "will": "william",
-    "willy": "william",
-    "liam": "william",
-    "william": "william",
-    "alex": "alexander",
-    "al": "alexander",
-    "sasha": "alexander",
-    "lex": "alexander",
-    "alexander": "alexander",
-    "alexandra": "alexander",
-    "liz": "elizabeth",
-    "beth": "elizabeth",
-    "bess": "elizabeth",
-    "eliza": "elizabeth",
-    "betty": "elizabeth",
-    "elizabeth": "elizabeth",
-    "mike": "michael",
-    "mikey": "michael",
-    "mick": "michael",
-    "michael": "michael",
-    "jim": "james",
-    "jimmy": "james",
-    "jamie": "james",
-    "james": "james",
-    "dick": "richard",
-    "rick": "richard",
-    "ricky": "richard",
-    "rich": "richard",
-    "richard": "richard",
-    "dave": "david",
-    "davy": "david",
-    "david": "david",
-    "dan": "daniel",
-    "danny": "daniel",
-    "daniel": "daniel",
-    "tom": "thomas",
-    "tommy": "thomas",
-    "thomas": "thomas",
-    "chris": "christopher",
-    "christopher": "christopher",
-    "matt": "matthew",
-    "matty": "matthew",
-    "matthew": "matthew",
-    "joe": "joseph",
-    "joey": "joseph",
-    "joseph": "joseph",
-    "tony": "anthony",
-    "anthony": "anthony",
-    "sam": "samuel",
-    "sammy": "samuel",
-    "samuel": "samuel",
-    "ben": "benjamin",
-    "benny": "benjamin",
-    "benjamin": "benjamin",
-    "nick": "nicholas",
-    "nicky": "nicholas",
-    "nicholas": "nicholas",
-    "jen": "jennifer",
-    "jenny": "jennifer",
-    "jennifer": "jennifer",
-    "kate": "katherine",
-    "katie": "katherine",
-    "kathy": "katherine",
-    "cathy": "katherine",
-    "katherine": "katherine",
-    "catherine": "katherine",
-    "meg": "margaret",
-    "maggie": "margaret",
-    "peggy": "margaret",
-    "margaret": "margaret",
-    "sue": "susan",
-    "susie": "susan",
-    "suzy": "susan",
-    "susan": "susan",
-    "vicky": "victoria",
-    "tori": "victoria",
-    "victoria": "victoria",
-    "becky": "rebecca",
-    "rebecca": "rebecca",
-    "debbie": "deborah",
-    "deb": "deborah",
-    "deborah": "deborah",
+# Canonical first, then nicknames in lookup order. Each name points to the same tuple.
+_NICKNAME_GROUPS = {
+    name: family
+    for family in (
+        ("robert", "bob", "bobby", "rob", "robbie"),
+        ("william", "bill", "billy", "will", "willy", "liam"),
+        ("alexander", "alex", "al", "sasha", "lex", "alexandra"),
+        ("elizabeth", "liz", "beth", "bess", "eliza", "betty"),
+        ("michael", "mike", "mikey", "mick"),
+        ("james", "jim", "jimmy", "jamie"),
+        ("richard", "dick", "rick", "ricky", "rich"),
+        ("david", "dave", "davy"),
+        ("daniel", "dan", "danny"),
+        ("thomas", "tom", "tommy"),
+        ("christopher", "chris"),
+        ("matthew", "matt", "matty"),
+        ("joseph", "joe", "joey"),
+        ("anthony", "tony"),
+        ("samuel", "sam", "sammy"),
+        ("benjamin", "ben", "benny"),
+        ("nicholas", "nick", "nicky"),
+        ("jennifer", "jen", "jenny"),
+        ("katherine", "kate", "katie", "kathy", "cathy", "catherine"),
+        ("margaret", "meg", "maggie", "peggy"),
+        ("susan", "sue", "susie", "suzy"),
+        ("victoria", "vicky", "tori"),
+        ("rebecca", "becky"),
+        ("deborah", "debbie", "deb"),
+    )
+    for name in family
 }
 
 
@@ -6673,11 +6605,9 @@ class ContextualEntityResolver(DeterministicEntityResolver):
             return base_key
         if base_key in self.custom_aliases:
             return self.custom_aliases[base_key]
-        parts = base_key.split("-")
-        if parts and parts[0] in _NICKNAME_GROUPS:
-            canonical_first = _NICKNAME_GROUPS[parts[0]]
-            return "-".join([canonical_first, *parts[1:]])
-        return base_key
+        first = base_key.partition("-")[0]
+        family = _NICKNAME_GROUPS.get(first)
+        return family[0] + base_key[len(first):] if family else base_key
 
     @staticmethod
     def _namespaced_key(base_key: str, parsed: Mapping[str, Any], cluster_index: int = 0) -> str:

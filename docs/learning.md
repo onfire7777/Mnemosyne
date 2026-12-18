@@ -96,6 +96,13 @@ The runtime owns the lifecycle of learned and runtime-imported skills. `SkillSto
 
 Audit payloads are encrypted with independently revocable keys. Erasure removes the relevant keys and source-dependent learning state while retaining append-only audit events. Terminal revisions remain terminal. Rolling back retirement creates a new candidate revision for validation.
 
+When a PostgreSQL learning update changes several records together, the
+writer can send their statements in order without waiting for each reply.
+It checks the results before recording the audit event. A rejected record
+rolls back the update, leaving the previous state available for a retry.
+Clients without pipeline support use the same transaction one statement
+at a time.
+
 ### History retention (opt-in)
 
 Terminal episodes and their decision receipts are kept forever by default. Retention is off unless an operator runs it or sets `OperatingPolicy.learning_retention_days`:

@@ -348,3 +348,28 @@ def test_ledger_write_owns_nested_inputs_and_keeps_batch_order(ledger):
     stored = writer.read(tenant)["episodes"]
     assert stored["early"]["signals"][0]["source"] == "ci"
     assert list(stored) == list(supplied)
+
+
+@pytest.mark.parametrize("engine", ["postgres"], indirect=True)
+def test_postgres_rejects_bad_learning_batch_without_advancing_either_writer(ledger, other_writer):
+    from psycopg.errors import UntranslatableCharacter
+
+    writer, tenant = ledger
+    peer = other_writer()
+    seed = _episode("seed", tenant_id=tenant)
+    writer.apply(tenant, "observe", lambda state: state["episodes"].update(seed=seed))
+    before, history = peer.read(tenant), writer.store.history(tenant)
+    batch = {str(i): _episode(str(i), tenant_id=tenant) for i in range(20)}
+    # Valid in Python. PostgreSQL rejects the escaped NUL during its JSONB conversion.
+    batch["10"]["user_text"] = "broken\x00value"
+
+    def insert(state):
+        state["episodes"].update(batch)
+
+    with pytest.raises(UntranslatableCharacter):
+        writer.apply(tenant, "observe", insert)
+    assert writer.read(tenant) == peer.read(tenant) == before
+    assert peer.store.history(tenant) == history
+    batch["10"]["user_text"] = "corrected"
+    writer.apply(tenant, "observe", insert)
+    assert peer.read(tenant)["episodes"] == {"seed": seed, **batch}
